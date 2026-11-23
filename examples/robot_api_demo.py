@@ -50,7 +50,7 @@ def load_profile(path):
     # Optional offline describe only; online commands never load local YAML.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from adapters.core.runtime_config import unified_profile
-    from middleware.core.robot_api import RobotApiProfile
+    from middleware.core.robot.robot_api import RobotApiProfile
     profile = RobotApiProfile(path)
     return capability_profile(profile.describe() if unified_profile(path) else profile.describe_servo_j())
 

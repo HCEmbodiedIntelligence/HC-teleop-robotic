@@ -12,8 +12,8 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from adapters.core.runtime_config import unified_profile
-from middleware.core.robot_profiles import RobotProfileError, RobotProfileManager
-from middleware.core.robot_api import RobotApiProfile, selected_profile
+from middleware.core.robot.robot_profiles import RobotProfileError, RobotProfileManager
+from middleware.core.robot.robot_api import RobotApiProfile, selected_profile
 
 
 def load_selection(config_path: Path) -> tuple[str, RobotProfileManager]:

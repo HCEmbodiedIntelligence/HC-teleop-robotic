@@ -18,9 +18,9 @@ import yaml
 
 from .robot_profiles import RobotProfileError, UrdfModel, validate_profile_id
 from .binary_grip import BinaryGrip
-from .recording_cameras import recording_cameras
-from .recording_time import CAMERA_MAX_AGE_NS, JOINT_MAX_AGE_NS
-from .x1_recording import X1_BODY_JOINTS
+from ..recording.recording_cameras import recording_cameras
+from ..recording.recording_time import CAMERA_MAX_AGE_NS, JOINT_MAX_AGE_NS
+from ..recording.x1_recording import X1_BODY_JOINTS
 
 SCHEMA = "hc-robot-api/v1"
 INTERNAL_STATE = "/internal/robot/joint_states"

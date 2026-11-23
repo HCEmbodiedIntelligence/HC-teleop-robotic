@@ -10,9 +10,9 @@ from typing import Any, Callable
 
 from mcap.reader import make_reader
 
-from .binary_grip import BinaryGrip
+from ..robot.binary_grip import BinaryGrip
 from .recording_cdr import position_label, read_joint_state
-from .robot_api import SERVO_J_COMMANDED_STATE
+from ..robot.robot_api import SERVO_J_COMMANDED_STATE
 from .topic_recorder import read_recording_metadata
 
 

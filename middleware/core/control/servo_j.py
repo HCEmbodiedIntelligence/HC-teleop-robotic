@@ -8,7 +8,7 @@ from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import JointState
 from std_msgs.msg import String
 
-from .robot_api import RobotApiProfile, SERVO_J_COMMANDED_STATE
+from ..robot.robot_api import RobotApiProfile, SERVO_J_COMMANDED_STATE
 
 
 class ProfileServoJ:

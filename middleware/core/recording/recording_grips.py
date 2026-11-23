@@ -1,7 +1,7 @@
 """Project optional binary hands from independent measured and commanded MCAP sources."""
 from bisect import bisect_right
 
-from .binary_grip import BinaryGrip
+from ..robot.binary_grip import BinaryGrip
 
 SIDES = ('left', 'right')
 HAND_COMMANDS = {f'/action/{side}_hand/joint_states': side for side in SIDES}

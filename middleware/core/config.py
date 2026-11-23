@@ -321,7 +321,7 @@ def validate_config(config: dict[str, Any]) -> dict[str, Any]:
         number = corrections.setdefault(key, default)
         if isinstance(number, bool) or not isinstance(number, (float, int)) or not .01 <= number <= 2.:
             raise ConfigError('recording.corrections.'+key+' must be between .01 and 2 seconds')
-    from .recording_grips import hand_selection
+    from .recording.recording_grips import hand_selection
     try:
         hand_selection(recording.get('record_hands'))
     except ValueError as exc:

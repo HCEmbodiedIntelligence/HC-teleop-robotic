@@ -14,9 +14,9 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from .control_ownership import ControlToken
-from .protocol import envelope
-from .replay_alignment import HandAlignmentTrack, ReplayAlignmentPlanner
-from .robot_api import SERVO_J_COMMANDED_STATE
+from ..protocol import envelope
+from ..recording.replay_alignment import HandAlignmentTrack, ReplayAlignmentPlanner
+from ..robot.robot_api import SERVO_J_COMMANDED_STATE
 
 
 EventCallback = Callable[[dict[str, Any], list[str]], None]
@@ -253,7 +253,7 @@ class RosBridge:
         if config.get("servo_j_profile"):
             self._command_channels += ('left_arm', 'right_arm')
         if config.get("robot_api_profile"):
-            from .robot_api import RobotApiProfile
+            from ..robot.robot_api import RobotApiProfile
             self._public_api = RobotApiProfile(config["robot_api_profile"])
         self.on_event = on_event
         self.on_frame = on_frame
@@ -1828,13 +1828,13 @@ class RosBridge:
             last_emit: dict[str, float] = {}
 
             if self.config.get("robot_api_profile"):
-                from .robot_api_boundary import RobotApiBoundary
+                from ..robot.robot_api_boundary import RobotApiBoundary
                 robot_api_boundary = RobotApiBoundary(node, self._public_api, subscribe_commands=False)
                 self._boundary = robot_api_boundary
 
             dataset_config = self.config.get("dataset_topics", {})
             if dataset_config.get("enabled", False) and not self._control_actor_mode:
-                from .dataset_worker import DatasetTopicProcess
+                from ..recording.dataset_worker import DatasetTopicProcess
                 dataset_process = DatasetTopicProcess(
                     dataset_config, domain_id,
                     self.config.get("node_name", "hc_teleop_middleware") + "_dataset",
@@ -2064,7 +2064,7 @@ class RosBridge:
             if not self._control_actor_mode and self.config.get("rosout_diagnostics", True):
                 try:
                     from rcl_interfaces.msg import Log as RosoutLog
-                    from .diagnostic_logs import RosoutLogFilter
+                    from ..diagnostic_logs import RosoutLogFilter
 
                     rosout_filter = RosoutLogFilter()
 

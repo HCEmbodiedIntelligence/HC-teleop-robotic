@@ -45,7 +45,7 @@ def full_session(s):
     sys.path.insert(0,str(ROOT/'.deps'))
     from dagger_check_recordings import recorded_positions
     from mcap.reader import make_reader
-    from middleware.core.recording_cdr import read_event
+    from middleware.core.recording.recording_cdr import read_event
     from rclpy.serialization import deserialize_message
     from sensor_msgs.msg import JointState
     from geometry_msgs.msg import PoseStamped
