@@ -1,9 +1,40 @@
 camera:
-  enabled: false
+  enabled: true
   source: ros
   topic: /observation/cameras/head/color/compressed
   custom_topic: ''
-  streams: []
+  streams:
+  - id: head
+    name: 头部相机
+    topic: /observation/cameras/head/color/compressed
+    type: sensor_msgs/msg/CompressedImage
+    stereo: false
+    width: 640
+    height: 400
+    fps: 30
+    codec: H264
+    custom_topic: ''
+    enabled: true
+  - id: d405_left
+    name: 左腕相机
+    enabled: true
+    topic: /observation/cameras/d405_left/color/compressed
+    width: 640
+    height: 480
+    fps: 30
+    codec: H264
+    type: sensor_msgs/msg/CompressedImage
+    custom_topic: ''
+  - id: d405_right
+    name: 右腕相机
+    enabled: true
+    topic: /observation/cameras/d405_right/color/compressed
+    width: 640
+    height: 480
+    fps: 30
+    codec: H264
+    type: sensor_msgs/msg/CompressedImage
+    custom_topic: ''
   width: 640
   height: 400
   fps: 30
@@ -32,6 +63,35 @@ ros:
     - record
     max_hz: 0.0
     event_max_hz: 20.0
+  - topic: /observation/cameras/head/color/compressed
+    description: 头部相机
+    type: sensor_msgs/msg/CompressedImage
+    enabled: true
+    outputs:
+    - record
+    qos_reliability: best_effort
+  - topic: /observation/cameras/d405_left/color/compressed
+    description: 左腕相机
+    type: sensor_msgs/msg/CompressedImage
+    enabled: true
+    outputs:
+    - record
+    qos_reliability: best_effort
+  - topic: /observation/cameras/d405_right/color/compressed
+    description: 右腕相机
+    type: sensor_msgs/msg/CompressedImage
+    enabled: true
+    outputs:
+    - record
+    qos_reliability: best_effort
+  - topic: /observation/hands/joint_states
+    description: 左右夹爪位置
+    type: sensor_msgs/msg/JointState
+    enabled: true
+    outputs:
+    - websocket
+    - record
+    event_max_hz: 10.0
   command_mux:
     enabled: true
     source: vr

@@ -5,6 +5,7 @@ import copy
 import hashlib
 import json
 import os
+import stat
 import threading
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlencode, urlsplit, urlunsplit
@@ -41,6 +42,11 @@ def local_robot(config, config_dir):
                     serial_no=profile.get('serial_no'), model_version_id=profile.get('model_version_id'))
     except (OSError, ValueError, TypeError, AttributeError):
         raise UploadError('LOCAL_ROBOT_CONFIG_INVALID', '无法读取正在使用的机器人配置，请先检查机器人配置') from None
+
+
+def _credential_filename(base, organization_id, robot_id, identity):
+    key = hashlib.sha256(canonical([base, organization_id, robot_id, identity])).hexdigest()
+    return key + '.token'
 
 
 class PlatformConnection:
@@ -103,7 +109,34 @@ class PlatformConnection:
             identity = identity or self.state['current']
             if identity not in self.state['connections']:
                 raise UploadError('CONNECTION_REQUIRED', '请先粘贴平台连接链接')
-            return copy.deepcopy(self.state['connections'][identity])
+            connection = copy.deepcopy(self.state['connections'][identity])
+            connection['credential_ref'] = self._credential_ref(connection)
+            return connection
+
+    def _credential_ref(self, connection):
+        # A moved queue retains absolute paths to its original managed credentials.
+        ref = connection['credential_ref']
+        identity = connection.get('ingest_identity_id')
+        if not identity or not ref.startswith('file:/'):
+            return ref
+        old = Path(ref[5:])
+        name = _credential_filename(connection['platform_base_url'], connection['organization_id'],
+                                    connection['robot_id'], identity)
+        current = self.directory / 'credentials' / name
+        if (old == current or old.parts[-3:] != current.parts[-3:] or old.exists()
+                or old.is_symlink() or any(p.is_symlink() for p in old.parents)):
+            return ref
+        if current.parent.is_symlink() or current.is_symlink():
+            raise UploadError('CREDENTIAL_FILE_PERMISSIONS')
+        try:
+            info = current.lstat()
+        except FileNotFoundError:
+            return ref
+        except OSError:
+            raise UploadError('CREDENTIAL_FILE_PERMISSIONS') from None
+        if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077 or info.st_uid != os.getuid():
+            raise UploadError('CREDENTIAL_FILE_PERMISSIONS')
+        return 'file:' + str(current)
 
     def request(self, connection, method, endpoint, payload=None, *, redeem=False):
         cfg = {**self.upload.cfg, **connection}
@@ -147,9 +180,9 @@ class PlatformConnection:
             # A managed credential slot is scoped to one platform/org/identity.
             # Renewing that identity repairs old jobs without rewriting their
             # frozen target. External legacy credential references stay intact.
-            credential_key = hashlib.sha256(canonical([base, response['organization_id'],
-                response['robot_id'], response.get('ingest_identity_id') or key])).hexdigest()
-            credential_path = self.directory / 'credentials' / (credential_key + '.token')
+            filename = _credential_filename(base, response['organization_id'], response['robot_id'],
+                                            response.get('ingest_identity_id') or key)
+            credential_path = self.directory / 'credentials' / filename
             if credential_path.parent.is_symlink() or not credential_path.parent.resolve().is_relative_to(self.directory):
                 raise UploadError('CREDENTIAL_FILE_PERMISSIONS', '凭据目录不能使用外部链接')
             credential_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -213,9 +246,9 @@ class PlatformConnection:
             raise
         with self._lock:
             if generation == self._connection_generation:
-                connection.update({k: info[k] for k in ('organization_id', 'robot_name', 'platform_name')})
-                connection['verified'] = True
-                self.state['connections'][connection_id] = connection
+                saved = self.state['connections'][connection_id]
+                saved.update({k: info[k] for k in ('organization_id', 'robot_name', 'platform_name')})
+                saved['verified'] = True
                 self.save()
                 self.error = None
         return self.status()

@@ -1,6 +1,7 @@
 """Executable recording -> sealing -> real HTTP upload contract, using synthetic data."""
 import copy
 import json
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -55,13 +56,16 @@ def server():
     server.close()
 
 
-def environment(tmp_path, monkeypatch, server, fmt='mcap'):
+def environment(tmp_path, monkeypatch, server, fmt='mcap', *, background_upload=False):
     topics = ['/test', '/observation/joint_states', '/action/joint_states']
     cfg = {'ros': {'recording': {'format': fmt, 'directory': str(tmp_path/'data'), 'lerobot_fps': 15},
                    'subscriptions': [{'topic': t, 'type': 'sensor_msgs/msg/JointState', 'outputs': ['record']} for t in topics]},
            'uploads': {'queue_directory': str(tmp_path/'queue'), 'processing_endpoint': True, 'timeout_seconds': 2}}
+    if background_upload:
+        cfg['uploads'].update(timeout_seconds=20, poll_seconds=.05)
     platform = PlatformConnection(cfg, tmp_path, tmp_path/'data', identity_provider=lambda: dict(LOCAL))
-    monkeypatch.setattr(platform.upload, 'start', lambda: None)
+    if not background_upload:
+        monkeypatch.setattr(platform.upload, 'start', lambda: None)
     platform.capture_health = lambda: {t: {'has_data': True, 'hz': 15, 'state': 'ok'} for t in topics}
     platform.connect(server.base+'/#robot-connect='+'x'*48)
     return cfg, platform
@@ -99,6 +103,55 @@ def record(recorder, selection, name=''):
     finish(recorder)
     assert recorder.records()[-1]['state'] == 'queued', recorder.records()
     return path
+
+
+@pytest.mark.parametrize('upload_format', ['mcap', 'mcap_mp4'])
+def test_background_upload_commits_while_next_recording_is_open(upload_format, tmp_path, monkeypatch, server):
+    from mcap.reader import make_reader
+    from middleware.core.recording_cdr import read_string
+
+    receiving = threading.Event()
+    release = threading.Event()
+    committed = threading.Event()
+    handle = server.handle
+
+    def handle_request(request):
+        if request.command == 'PUT':
+            receiving.set()
+            if not release.wait(15):
+                return server.send(request, {}, 503)
+        handle(request)
+        if request.path.endswith(':commit'):
+            committed.set()
+
+    monkeypatch.setattr(server, 'handle', handle_request)
+    cfg, platform = environment(tmp_path, monkeypatch, server, background_upload=True)
+    recorder = recorder_for(cfg, platform, tmp_path, monkeypatch)
+    try:
+        recorder.set_upload_format(upload_format)
+        record(recorder, choice(platform, 'A'))
+        assert receiving.wait(15), platform.upload.status()
+        second = recorder.start(selection=choice(platform, 'B'))
+        assert recorder.record({'topic': '/test', 'payload': {'frame': 1}})
+        release.set()
+        assert committed.wait(15), platform.upload.status()
+        assert recorder.is_recording()
+        assert recorder.record({'topic': '/test', 'payload': {'frame': 2}})
+        jobs = platform.upload.queue.jobs()
+        assert [job['frozen']['task_id'] for job in jobs] == ['A']
+        assert server.calls['create'] == 1
+
+        recorder.stop()
+        finish(recorder)
+        with Path(second).open('rb') as stream:
+            frames = [json.loads(read_string(msg.data))['frame'] for _, _, msg in
+                      make_reader(stream, validate_crcs=True).iter_messages(topics=['/test'])]
+        assert frames == [1, 2]
+        assert [job['frozen']['task_id'] for job in platform.upload.queue.jobs()] == ['A', 'B']
+    finally:
+        release.set()
+        platform.upload.stop()
+        recorder.close()
 
 
 @pytest.mark.parametrize(('fmt', 'upload_format'), [
@@ -223,6 +276,30 @@ def test_revision_race_never_falls_back_and_explicit_reselection_recovers(tmp_pa
         record(recorder, updated)
         assert recorder.records()[-1]['capture_snapshot']['plan_revision'] == 2
     finally: recorder.close()
+
+
+@pytest.mark.parametrize('optional', [
+    {}, {'quality_policy': {}}, {'task_instruction': 'test task'},
+    {'quality_policy': None, 'task_instruction': None},
+])
+def test_snapshot_retains_optional_fields_as_hashed(optional):
+    snapshot = snapshot_document(task_document(), dict(recording_id='r', expected_plan_revision=1, source_format='MCAP'))
+    content = {k: v for k, v in snapshot.items() if k not in ('snapshot_sha256', 'quality_policy', 'task_instruction')}
+    content.update(optional)
+    document = {**content, 'snapshot_sha256': digest(content)}
+    assert validate_snapshot(document) == document
+    for field in optional:
+        with pytest.raises(UploadError, match='CAPTURE_SNAPSHOT_INVALID'):
+            validate_snapshot({**document, field: {'changed': True} if field == 'quality_policy' else 'changed'})
+
+
+@pytest.mark.parametrize('invalid', [{'quality_policy': []}, {'task_instruction': 1}, {'unexpected': True}])
+def test_snapshot_rejects_invalid_fields_even_with_valid_digest(invalid):
+    snapshot = snapshot_document(task_document(), dict(recording_id='r', expected_plan_revision=1, source_format='MCAP'))
+    content = {k: v for k, v in snapshot.items() if k != 'snapshot_sha256'}
+    content.update(invalid)
+    with pytest.raises(UploadError, match='CAPTURE_SNAPSHOT_INVALID'):
+        validate_snapshot({**content, 'snapshot_sha256': digest(content)})
 
 
 @pytest.mark.parametrize('field,value', [('recording_id','other'),('robot_id','other'),('dataset_id','other'),

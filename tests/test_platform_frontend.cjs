@@ -192,14 +192,16 @@ test('shared scheme details, pinned revision and independent receipt states rema
       : operation === 'tasks' ? { items: [task, { ...task, collection_task_id: 'B', selectable: false, reason: 'CAPTURE_MAPPING_UNVERIFIED' }], projects: [], total: 2 }
       : operation === 'recordings' ? { items: [{ recording_id: 'r', path: '/data/synthetic.mcap', state: 'queued', binding: { task } }],
         jobs: [{ id: 'u', local_recording_id: 'r', server_state: 'COMMITTED', processing_state: 'READY', quality_state: 'PASS',
-                 data_status: 'READABLE', annotation_status: 'NOT_CONFIGURED', training_status: 'NOT_READY' }] } : {};
+                 data_status: 'READABLE', annotation_status: 'NOT_CONFIGURED', training_status: 'NOT_READY' },
+               { id: 'bundle', task_id: 'A', server_state: 'COMMITTED', processing_state: 'QC_FAILED',
+                 quality_state: 'REJECT', state: 'quality_rejected' }] } : {};
     return { ok: true, json: async () => structuredClone(body) };
   };
   const settle = () => new Promise(resolve => setTimeout(resolve, 20));
   try {
     w.eval(fs.readFileSync(path.join(root, 'platform_panel.js'), 'utf8')); await settle();
     doc.getElementById('platformTasks').value = 'A'; await doc.getElementById('platformTasks').onchange();
-    assert.match(doc.getElementById('platformDescription').textContent, /视觉方案 v2.*LEROBOT_V3.*15 Hz.*映射 v3.*可选/);
+    assert.match(doc.getElementById('platformDescription').textContent, /视觉方案 v2.*LEROBOT_V3.*映射 v3.*可选/);
     assert.equal((await w.platformRecordingSelection()).expected_plan_revision, 1);
     task.capture_plan.revision = 2;
     await doc.getElementById('platformRefresh').onclick(); await settle();
@@ -208,6 +210,9 @@ test('shared scheme details, pinned revision and independent receipt states rema
     assert.equal([...doc.getElementById('platformTasks').options].find(o => o.value === 'B').disabled, true);
     assert.match(doc.getElementById('platformTasks').textContent, /CAPTURE_MAPPING_UNVERIFIED/);
     assert.match(doc.getElementById('platformRecordings').textContent, /数据：可读.*标注待配置.*训练交付：未就绪/);
+    const bundle = doc.getElementById('platformRecordings').lastElementChild;
+    assert.deepEqual([...bundle.cells].slice(3, 6).map(cell => cell.textContent),
+      ['已上传', '录制已登记', '未通过']);
     await doc.getElementById('platformTasks').onchange();
     assert.equal((await w.platformRecordingSelection()).expected_plan_revision, 2);
     assert.equal(requests.some(op => op.includes('prepare')), false);

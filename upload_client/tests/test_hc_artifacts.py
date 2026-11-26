@@ -53,6 +53,7 @@ class OfflinePlatform:
                     collection_job_id='test', target=dict(collection_task_id=m['collection_task_id'],organization_id='test',
                     project_id='test',dataset_id='test',region_code='test',task_status='ACTIVE'),
                     **{k:m[k] for k in ('capture_mode','source_format','source_format_version','capture_started_at','capture_ended_at')},
+                    cancelled_at=None,cancelled_by=None,
                     total_bytes=sum(a['size_bytes'] for a in m['assets']),state='UPLOADING',manifest_fingerprint='0'*64,
                     manifest=copy.deepcopy(m),cameras=[],assets=[dict(asset_id=a['asset_id'],path=a['path'],role=a['role'],
                     media_type=a['media_type'],object_key=a['path'],multipart_upload_id='test',state='UPLOADING',
@@ -319,13 +320,18 @@ def test_cross_process_read_lease(hc_cfg):
         with locks.read(d['artifact_id']): pass
 
 
-def test_platform_status_separation(hc_cfg):
+@pytest.mark.parametrize('status, quality', [
+    ('AWAITING_SLICE', 'NOT_EVALUATED'), ('SLICED', 'NOT_EVALUATED'),
+    ('PENDING_QC', 'PENDING'), ('QC_RUNNING', 'QC_RUNNING'),
+    ('QC_FAILED', 'REJECT'), ('QC_ERROR', 'QC_ERROR'),
+])
+def test_platform_status_separation(hc_cfg, status, quality):
     svc=service(hc_cfg); hc_cfg['binding_id']=svc.binding_snapshot()['binding_id']; d=ready(hc_cfg)
     svc.scan(); job=svc.queue.jobs()[0]
-    job.update(server_state='COMMITTED',state='awaiting_slice',recording_status='AWAITING_SLICE',quality_status='PASS')
+    job.update(server_state='COMMITTED',state='raw_committed',recording_status=status,quality_status='PASS')
     svc.queue.save(job); result=svc.jobs()[0]
-    assert result['upload_state']=='submitted' and result['processing_state']=='AWAITING_SLICE'
-    assert result['quality_state']=='NOT_EVALUATED'
+    assert result['upload_state']=='submitted' and result['processing_state']==status
+    assert result['quality_state']==quality
 
 
 def test_artifact_binding_cannot_be_reassigned(hc_cfg):
