@@ -259,6 +259,7 @@ class PublicationCapture:
                 raw = self.serializer(snapshot)
                 accepted = self.record_event(dict(kind='ros_message', topic=self.TOPIC,
                         msg_type=self.TYPE, record_only=True, _raw=raw,
+                        _driver_wire_copy=isinstance(snapshot, SerializedSnapshot),
                         stamp_ns=snapshot.publication_ns))
                 if not accepted:
                     raise RuntimeError('published action rejected by recorder ingress')

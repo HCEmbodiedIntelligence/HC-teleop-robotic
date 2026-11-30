@@ -6,12 +6,12 @@ converter on each direction; headers and absent optional measurements survive.
 import json
 import time
 
-from .robot_api import ENDPOINTS, INTERNAL_COMMAND, INTERNAL_STATE, RobotApiProfile
+from .robot_api import ENDPOINTS, INTERNAL_COMMAND, INTERNAL_STATE, SERVO_J_COMMANDED_STATE, RobotApiProfile
 from .robot_profiles import RobotProfileError
 
 
 class RobotApiBoundary:
-    def __init__(self, node, profile, *, subscribe_commands=True):
+    def __init__(self, node, profile, *, subscribe_commands=True, ros_config=None):
         from sensor_msgs.msg import JointState
         from std_msgs.msg import String
         from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy, qos_profile_sensor_data
@@ -43,7 +43,12 @@ class RobotApiBoundary:
         if subscribe_commands:
             self.subscriptions.append(node.create_subscription(
                 JointState, ENDPOINTS['joint_commands'], self.command, 1))
-        self.info_pub.publish(String(data=json.dumps(self.api.describe(), allow_nan=False)))
+        info = self.api.describe_motion(ros_config)
+        self.commanded_pub = None
+        if 'recording' in info:
+            self.body_names = frozenset(self.api.recording_body_models)
+            self.commanded_pub = node.create_publisher(JointState, SERVO_J_COMMANDED_STATE, 10)
+        self.info_pub.publish(String(data=json.dumps(info, allow_nan=False)))
 
     @staticmethod
     def stamp(msg):
@@ -128,6 +133,20 @@ class RobotApiBoundary:
         else:
             self.command_pub.publish(model)
         self.last_command_stamp.update(dict.fromkeys(model.name, stamp))
+        if self.commanded_pub is not None and self.commanded_pub.get_subscription_count():
+            # Only successfully published body axes and their command's original stamp.
+            from sensor_msgs.msg import JointState
+            out = JointState(header=model.header)
+            for name, position in zip(model.name, model.position):
+                if name in self.body_names:
+                    joint = self.api.joints[name]
+                    out.name.append(joint['public_name'])
+                    out.position.append((position-joint['offset'])/joint['scale'])
+            if out.name:
+                try:
+                    self.commanded_pub.publish(out)
+                except Exception as exc:
+                    self.node.get_logger().warning(f'could not report a published Motion body target: {exc}')
         return True
 
     def feedback_fresh(self):

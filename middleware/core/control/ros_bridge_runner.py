@@ -160,22 +160,6 @@ class RosBridgeRunner:
         )
         self.subscription_names.append(hardware_ready_topic)
 
-        control_source_topic = str(
-            mux_config.get("control_source_topic", "/control/source")
-        )
-        control_source_pub = self.node.create_publisher(
-            String,
-            control_source_topic,
-            QoSProfile(
-                reliability=ReliabilityPolicy.RELIABLE,
-                durability=DurabilityPolicy.TRANSIENT_LOCAL,
-                history=HistoryPolicy.KEEP_LAST,
-                depth=1,
-            ),
-        )
-        self.publishers[(control_source_topic, "std_msgs/msg/String")] = control_source_pub
-        control_source_pub.publish(String(data=bridge._command_source))
-
         output_topic = str(mux_config.get("output_topic", "/action/joint_states"))
         output_publisher = bridge._publisher(
             self.command_node,
@@ -231,6 +215,10 @@ class RosBridgeRunner:
                 hand_node=self.hand_node,
             )
             bridge._boundary = self.robot_api_boundary
+        elif bridge._public_api is not None and bridge._public_api.grip_sample_rate_hz is not None:
+            from .motion_grips import MotionGrips
+
+            bridge._motion_grips = MotionGrips(self.hand_node, self.control_node, bridge, bridge._public_api)
         bridge._setup_ownership_ros(
             self.control_node,
             self.publishers,
@@ -258,9 +246,10 @@ class RosBridgeRunner:
                 ),
             ),
         ):
+            if bridge._legacy_enabled and source == "motion":
+                continue
+
             def mux_callback(message: Any, *, source: str = source) -> None:
-                if bridge._legacy_enabled and source == "motion":
-                    return
                 bridge.forward_live_command(source, message, output_publisher.publish)
 
             self.subscriptions.append(
@@ -644,7 +633,7 @@ class RosBridgeRunner:
                 from ..robot.robot_api_boundary import RobotApiBoundary
 
                 self.robot_api_boundary = RobotApiBoundary(
-                    self.node, bridge._public_api, subscribe_commands=False
+                    self.node, bridge._public_api, subscribe_commands=False, ros_config=bridge.config
                 )
                 bridge._boundary = self.robot_api_boundary
 

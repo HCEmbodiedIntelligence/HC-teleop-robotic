@@ -9,7 +9,10 @@ from xml.etree import ElementTree
 try:
     from . import _collision_guard_cpp as _native_collision
 except ImportError:
-    _native_collision = None
+    try:
+        from humanoid_motion_server import _collision_guard_cpp as _native_collision
+    except ImportError:
+        _native_collision = None
 
 USING_NATIVE_EXT = (
     _native_collision is not None and os.environ.get("HC_NATIVE_EXT", "1") != "0"

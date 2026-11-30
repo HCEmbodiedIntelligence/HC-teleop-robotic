@@ -163,6 +163,8 @@ class HandoverHoldController:
                     hold.sent = True
                     bridge.ownership._event(spec["open_event"])
         finally:
+            if published_ns is not None:
+                bridge._report_commanded(message)
             bridge._complete_publication_capture(
                 capture,
                 ticket,

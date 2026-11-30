@@ -466,7 +466,10 @@ def register_recording_routes(
         data = await request.json() if request.can_read_body else {}
         try:
             result = await asyncio.to_thread(
-                recorder.convert_recordings_to_lerobot, data.get("filenames")
+                recorder.convert_recordings_to_lerobot,
+                data.get("filenames"),
+                data.get("training_schema", "auto"),
+                data.get("record_hands"),
             )
             return web.json_response(
                 result, status=202 if result.get("accepted") else 200

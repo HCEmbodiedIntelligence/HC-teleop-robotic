@@ -28,6 +28,17 @@ def setup_ownership_ros(
     from std_msgs.msg import Header, String
     from .control_ownership import ControlToken
 
+    mux_config = bridge.config.get("command_mux", {})
+    source_topic = str(mux_config.get("control_source_topic", "/control/source"))
+    source_qos = QoSProfile(
+        depth=1,
+        reliability=ReliabilityPolicy.RELIABLE,
+        durability=DurabilityPolicy.TRANSIENT_LOCAL,
+    )
+    control_source_publisher = node.create_publisher(String, source_topic, source_qos)
+    publishers[(source_topic, "std_msgs/msg/String")] = control_source_publisher
+    control_source_publisher.publish(String(data=bridge._command_source))
+
     observer_hook = (
         getattr(bridge, "_observer_ros_publish", None)
         if bridge._control_actor_mode
@@ -132,7 +143,9 @@ def setup_ownership_ros(
                 and not bridge._command_output_enabled
                 and not bridge._actor_output_blocked()
             ):
-                bridge._command_source = ownership.token.source
+                if bridge._command_source != ownership.token.source:
+                    bridge._command_source = ownership.token.source
+                    control_source_publisher.publish(String(data=bridge._command_source))
                 bridge._source_cutoff = ownership.cutoff_ns * 1e-9
                 bridge._command_output_enabled = True
         bridge._tick_handover_holds()

@@ -756,6 +756,23 @@
             "object",
             "null"
           ]
+        },
+        "cancelled_at": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date-time"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "cancelled_by": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [

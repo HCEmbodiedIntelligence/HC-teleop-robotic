@@ -135,18 +135,21 @@ def test_dagger_home_keeps_authority_and_exit_returns_vr(monkeypatch):
             assert solver.intervention.token==token and solver.intervention.authorized()
             assert len(teleop.intervention.grippers)==20
             before_home = len(outputs)
+            home_axes = set(cfg['control']['home_joint_names'])
+            other_axes = {n: values[n] for n in bridge._boundary.arm_fields if n in values and n not in home_axes}
             assert bridge.request_manual_home()
             until(lambda:any(m.header.frame_id=='home' for _,_,m,_ in outputs[before_home:]))
-            home_messages=[m for _,_,m,_ in outputs[before_home:] if m.header.frame_id=='home']
-            assert set(bridge._boundary.arm_fields)==set(home_messages[0].name)
-            assert {n for n,q in zip(home_messages[0].name,home_messages[0].position)
-                    if math.isfinite(q)} == set(arm_names+['leg_1','leg_2','zhi'])
             assert control.token==token and control.state=='MANUAL'
             if cycle != 1:
                 until(lambda:not teleop.homing and not solver.intervention.homing)
                 assert control.state=='MANUAL' and control.token==token
-                for name in arm_names:
+                for name in home_axes:
                     assert abs(values[name]-cfg['robot']['initial_joints'][name]) < .02
+            home_messages=[m for _,_,m,_ in outputs[before_home:] if m.header.frame_id=='home']
+            for message in home_messages:
+                assert set(message.name) == set(bridge._boundary.arm_fields)
+                assert {n for n,q in zip(message.name,message.position) if math.isfinite(q)} == home_axes
+            assert {n:values[n] for n in other_axes} == other_axes
             # The middle cycle releases Grip during home. Permit revocation
             # must cancel both the producer and solver home state.
 

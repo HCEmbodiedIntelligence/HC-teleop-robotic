@@ -9,6 +9,7 @@ from typing import Any
 import yaml
 
 from adapters.core.runtime_config import unified_profile
+from ..recording.x1_recording import X1_JOINT_CONTRACT_KEY, native_joint_contract
 from .robot_api import RobotApiProfile, selected_profile
 
 
@@ -59,8 +60,17 @@ def load_session_profile_metadata(
         metadata.update(
             robot_api_schema="hc-robot-api/v1",
             robot_api_revision=api.revision,
-            robot_api_info=json.dumps(api.describe(), separators=(",", ":")),
+            robot_api_info=json.dumps(api.describe_motion(config.get('ros')), separators=(",", ":")),
             free_joints=json.dumps([j["public_name"] for j in api.joints.values()]),
         )
+    elif (profile_dir / "robot_api.yaml").is_file():
+        # Existing v23 recordings and replay continue to use model joint names.
+        api = RobotApiProfile(profile_dir)
+        info = api.describe_servo_j(config.get("ros"))
+        metadata["robot_api_info"] = json.dumps(info, separators=(",", ":"))
+        if profile_id == "x1":
+            metadata[X1_JOINT_CONTRACT_KEY] = json.dumps(
+                native_joint_contract(api.teleop), separators=(",", ":")
+            )
     return metadata
 

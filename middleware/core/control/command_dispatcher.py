@@ -8,6 +8,7 @@ import threading
 import time
 from typing import Any, Callable
 
+from .motion_grips import MotionGripPublication
 from .handover_hold import _HANDOVER_HOLD_SPEC, _HOLD_ATTR_BY_SOURCE
 
 
@@ -131,11 +132,17 @@ class CommandDispatcher:
                 hands = {}
             if any(name in arms for name in key):
                 channel = "arms"
+                server = getattr(boundary, "servo_j", None)
+                if server is not None:
+                    for arm in ("left_arm", "right_arm"):
+                        if all(name in server.members.get(arm, ()) for name in key):
+                            channel = arm
+                            break
             else:
                 sides = [
                     side
-                    for side in ("right", "left")
-                    if any(name in hands.get(side, ()) for name in key)
+                    for side, joints in hands.items()
+                    if any(name in joints for name in key)
                 ]
                 channel = sides[0] + "_hand" if len(sides) == 1 else "other"
             if len(bridge._command_channel_cache) < 64:
@@ -145,17 +152,34 @@ class CommandDispatcher:
             return "other"
 
     @staticmethod
+    def live_command_route(bridge: Any, source: str, names: Any, publish: Callable | None):
+        if isinstance(publish, MotionGripPublication):
+            return publish.group, (source, publish.group)
+        if bridge._public_api is not None and not bridge._legacy_enabled and source == "vr" and not bridge.ownership.active:
+            # Ordinary Motion VR publishes independent arms and auxiliary targets.
+            channel = "arms" if any(name in bridge._public_arm_names for name in names) else "other"
+            return channel, (source, channel)
+        channel = bridge._command_channel(names)
+        return channel, (source, tuple(names)) if bridge._legacy_enabled else source
+
+    @staticmethod
     def queue_actor_target(
-        bridge: Any, source: str, message: Any, publish: Callable, token: Any
+        bridge: Any,
+        source: str,
+        message: Any,
+        publish: Callable,
+        token: Any,
+        *,
+        transfer: bool = False,
     ) -> bool:
         if source not in bridge._mux_received:
             return False
         now = time.monotonic()
-        channel = bridge._command_channel(getattr(message, "name", ()))
+        channel, stream = bridge._live_command_route(source, getattr(message, "name", ()), publish)
         with bridge._lock:
             bridge._count_live_input_locked(source, channel, now)
         try:
-            target = _copy_actor_message(message)
+            target = message if transfer else _copy_actor_message(message)
             names = tuple(target.name)
             stamp = target.header.stamp.sec + target.header.stamp.nanosec * 1e-9
             valid = (
@@ -171,7 +195,6 @@ class CommandDispatcher:
         except (AttributeError, TypeError, ValueError):
             return False
         key = source, channel
-        stream = (source, names) if bridge._legacy_enabled else source
         with bridge._lock:
             bridge._actor_counts["offered"] += 1
             revision = (
@@ -217,7 +240,7 @@ class CommandDispatcher:
                 return
             ready = []
             for source in ("vr", "exoskeleton", "motion"):
-                for channel in bridge.COMMAND_CHANNELS:
+                for channel in bridge._command_channels:
                     pending = bridge._actor_targets.pop((source, channel), None)
                     if pending is not None and pending[1] == bridge._output_epoch:
                         ready.append((source, pending))
@@ -238,13 +261,21 @@ class CommandDispatcher:
 
     @staticmethod
     def forward_live_command(
-        bridge: Any, source: str, message: Any, publish: Callable, token: Any = None
+        bridge: Any,
+        source: str,
+        message: Any,
+        publish: Callable,
+        token: Any = None,
+        *,
+        transfer: bool = False,
     ) -> bool:
         if bridge._control_actor_mode and not (
             bridge._actor_dispatching
             and bridge._actor_thread_ident == threading.get_ident()
         ):
-            return bridge._queue_actor_target(source, message, publish, token)
+            return bridge._queue_actor_target(
+                source, message, publish, token, transfer=transfer
+            )
         bridge._command_timing_sequence += 1
         if bridge._command_timing_sequence % 8 != 1:
             return bridge._forward_live_command(source, message, publish, token)
@@ -305,10 +336,11 @@ class CommandDispatcher:
     ) -> bool:
         bridge._actor_checkpoint(allow_snapshot=False)
         now = time.monotonic()
-        stream: Any = source
+        channel, stream = "other", source
+        motion_hand = isinstance(publish, MotionGripPublication)
         try:
             names, positions = message.name, message.position
-            stream = (source, tuple(names)) if bridge._legacy_enabled else source
+            channel, stream = bridge._live_command_route(source, names, publish)
             stamp = message.header.stamp.sec + message.header.stamp.nanosec * 1e-9
             valid = (
                 bool(names)
@@ -320,7 +352,7 @@ class CommandDispatcher:
                 and stamp > 0
                 and -0.05 <= bridge._ros_now() - stamp <= 0.3
             )
-            if valid and bridge._public_api is not None:
+            if valid and bridge._public_api is not None and not motion_hand:
                 bridge._public_api.convert(
                     message.name,
                     message.position,
@@ -330,9 +362,6 @@ class CommandDispatcher:
                 )
         except (AttributeError, TypeError, ValueError):
             valid, stamp = False, 0.0
-        channel = bridge._command_channel(
-            stream[1] if isinstance(stream, tuple) else getattr(message, "name", ())
-        )
         initial_attempt = bridge._command_instant(timing)
         with bridge._lock:
             initial_acquired = bridge._command_instant(timing)
@@ -383,7 +412,11 @@ class CommandDispatcher:
             timing, "initial_lock_wait", initial_attempt, initial_acquired
         )
         bridge._command_checkpoint(timing, "initial_gate")
-        prepared = bridge._boundary.prepare(message) if bridge._boundary else message
+        if motion_hand:
+            grip_intent, prepared = publish.intent, publish.target
+        else:
+            grip_intent = bridge._grip_targets.intent(channel, message) if bridge._grip_targets is not None else None
+            prepared = bridge._boundary.prepare(message) if bridge._boundary else message
         bridge._command_checkpoint(timing, "prepare")
         send, wire_cdr = publish, None
         prepare_publication = getattr(bridge._boundary, "prepare_publication", None)
@@ -457,19 +490,29 @@ class CommandDispatcher:
                 ):
                     bridge.ownership.fault(_HANDOVER_HOLD_SPEC[hold.mode]["deadline_reason"])
                     return False
-                if bridge._boundary and not (
-                    bridge._boundary.commit(prepared, intervention=True)
-                    if bridge.ownership.active
-                    else bridge._boundary.commit(prepared)
-                ):
+                if motion_hand:
+                    committed = bridge._boundary.feedback_fresh() and (
+                        token is None or bridge.ownership.active and bridge.ownership.allows(token)
+                    )
+                else:
+                    committed = not bridge._boundary or (
+                        bridge._boundary.commit(prepared, intervention=True)
+                        if bridge.ownership.active
+                        else bridge._boundary.commit(prepared)
+                    )
+                if not committed:
                     bridge._mux_rejected += 1
                     bridge._mux_rejection_reasons[source + ":commit_rejected"] += 1
                     return False
+                if bridge._motion_grips is not None and not motion_hand:
+                    bridge._motion_grips.note_model_command(prepared[0])
                 bridge._source_stamps[stream] = stamp
                 if bridge._legacy_enabled and bridge._boundary:
                     message = prepared[0]
                 commit_done = bridge._command_instant(timing)
                 send(message)
+                if grip_intent is not None:
+                    bridge._grip_targets.sent(grip_intent)
                 if closes_hold:
                     setattr(bridge, hold_attr, None)
                     if hold.sent:
@@ -486,10 +529,12 @@ class CommandDispatcher:
                 ):
                     evidence = bridge.ownership.sent(
                         token,
-                        message,
+                        prepared if motion_hand else message,
                         int(bridge._ros_now() * 1e9),
-                        arm_command=not bridge._legacy_enabled or arm_target,
+                        arm_command=not motion_hand and (not bridge._legacy_enabled or arm_target),
                     )
+                    if motion_hand and evidence is not None:
+                        evidence["command_topic"] = bridge._public_api.teleop["grippers"][channel.removesuffix("_hand")]["finger_topic"]
                     if evidence is not None:
                         evidence["command_stamp_ns"] = (
                             message.header.stamp.sec * 1_000_000_000
@@ -511,6 +556,8 @@ class CommandDispatcher:
             bridge._command_interval(timing, "dds_publish", commit_done, publish_done)
             bridge._command_interval(timing, "send_accounting", publish_done, released)
             bridge._command_checkpoint(timing, "commit_publish")
+            if published is not None:
+                bridge._report_commanded(published)
             bridge._complete_publication_capture(
                 capture, ticket, published, wire_cdr, publication_ns, publication_monotonic
             )
@@ -593,13 +640,14 @@ class CommandDispatcher:
                             raise
                         _, item = bridge._actor_replay.popitem()
                 command, args = item[:2]
-                if bridge._control_actor_mode:
-                    if not bridge._actor_queue_item_allowed(item):
-                        bridge._actor_counts["discarded_commands"] += 1
-                        continue
             except queue.Empty:
                 break
+            replay_published = False
+            replay_error = None
             try:
+                if bridge._control_actor_mode and not bridge._actor_queue_item_allowed(item):
+                    bridge._actor_counts["discarded_commands"] += 1
+                    continue
                 if command == "_actor_permit":
                     if bridge._permit_sender is not None:
                         bridge._permit_sender(*args)
@@ -692,7 +740,7 @@ class CommandDispatcher:
 
                     message = deserialize_message(raw_bytes, message_type)
                     if command == "replay_raw":
-                        bridge._publish_replay_joint_message(
+                        replay_published = bridge._publish_replay_joint_message(
                             node,
                             publishers,
                             topic,
@@ -752,6 +800,15 @@ class CommandDispatcher:
                         )
             except Exception as exc:
                 bridge._set_status(error=f"publish failed: {type(exc).__name__}: {exc}")
+                replay_error = str(exc)
+            finally:
+                if command == "replay_raw":
+                    with bridge._lock:
+                        if bridge._replay_epoch == args[3] and bridge._replay_active:
+                            bridge._replay_pending -= 1
+                            if not replay_published and not bridge._replay_error:
+                                reason = replay_error or "command rejected before publication"
+                                bridge._replay_error = f"replay output failed on {args[0]}: {reason}"
 
         with bridge._lock:
             bridge._ready_locked(time.monotonic())

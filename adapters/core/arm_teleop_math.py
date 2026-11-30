@@ -6,6 +6,17 @@ from typing import Sequence
 import numpy as np
 
 
+def grip_target(trigger: float, previous: float | None, config: dict) -> float | None:
+    """Keep an absolute target in the deadband; do not invent a first command."""
+    # Joy axes are float32. Compare both inputs and thresholds at wire precision.
+    value = np.float32(trigger)
+    if value >= np.float32(config.get("grip_close_threshold", 0.6)):
+        return 1.0
+    if value <= np.float32(config.get("grip_open_threshold", 0.4)):
+        return 0.0
+    return previous
+
+
 def binary_trigger_state(trigger: float, threshold: float = 0.5) -> float:
     """Map a normalized trigger value to an open/closed recording state."""
     trigger_value = float(trigger)

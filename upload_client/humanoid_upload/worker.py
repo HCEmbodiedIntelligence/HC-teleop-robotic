@@ -1,5 +1,6 @@
 import math
 import random
+import re
 import time
 from datetime import datetime
 from pathlib import Path
@@ -100,9 +101,9 @@ class Worker:
             # quality is unavailable until slicing; keep that distinction.
             state, terminal, action = ('raw_committed', True,
                 'MCAP 原始录制已处理；请到平台完成切片并查看 Episode 质检结果，无需重传')
-        if (upload["state"] == "COMMITTED" and self.cfg["processing_endpoint"]
-                and manifest['source_format'] == 'LEROBOT_V3'):
-            terminal = False  # A crash must not strand a terminal result without its episode receipt.
+        if (upload["state"] == "COMMITTED" and (manifest['source_format'] == 'CAPTURE_BUNDLE' or
+                (self.cfg["processing_endpoint"] and manifest['source_format'] == 'LEROBOT_V3'))):
+            terminal = False  # A crash must not strand a terminal result without its processing receipt.
         job.update(upload_id=upload["upload_id"], raw_source_id=upload.get("raw_source_id"),
                    server_state=upload["state"], processing_status=upload["processing_status"],
                    quality_status=upload["quality_status"], state=state, terminal=terminal,
@@ -242,37 +243,57 @@ class Worker:
             result[p["part_number"]] = p
         return result
 
-    def processing(self, job, http, path):
-        if job['manifest']['source_format']=='CAPTURE_BUNDLE':
-            request_id=job.get('processing_retry_request')
-            result=(http.api('POST',path+'/recording:retry',{'request_id':request_id}) if request_id
-                    else http.api('GET',path+'/recording'))
-            if (result.get('upload_id')!=job['upload_id'] or result.get('raw_source_id')!=job['raw_source_id']
-                    or result.get('status') not in {'REGISTERING','AWAITING_SLICE','SLICED','FAILED'}
-                    or type(result.get('terminal')) is not bool):
-                raise UploadError('PROCESSING_IDENTITY_MISMATCH')
-            complete=result['status'] in {'AWAITING_SLICE','SLICED'}
-            failed=result['status']=='FAILED'
-            import re
-            recording=result.get('recording_id')
-            if (result['terminal']!=(complete or failed) or type(result.get('poll_after_seconds')) is not int
-                    or not 0<=result['poll_after_seconds']<=60
-                    or (complete and (not isinstance(recording,str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}',recording)
-                        or result.get('page_path')!='/recordings/'+recording+'/slice' or result['poll_after_seconds']!=0))
-                    or (not complete and (recording is not None or result.get('page_path') is not None))):
+    def recording_receipt(self, job, result):
+        registered_states = {
+            'PENDING_QC': ('raw_committed', '录制已登记，等待平台质检'),
+            'QC_RUNNING': ('raw_committed', '录制已登记，平台正在质检'),
+            'QC_FAILED': ('quality_rejected', '录制已登记，质检未通过；请到平台查看质检结果'),
+            'QC_ERROR': ('needs_attention', '录制已登记，质检运行异常；请到平台查看原因'),
+            'AWAITING_SLICE': ('awaiting_slice', '到平台录制页面切片；尚未生成训练 episode'),
+            'SLICED': ('sliced', '切片已确认；请到平台查看 episode 的处理与质检结果'),
+        }
+        status = result.get('status')
+        if (result.get('upload_id') != job['upload_id'] or result.get('raw_source_id') != job['raw_source_id']
+                or status not in (*registered_states, 'REGISTERING', 'FAILED')):
+            raise UploadError('PROCESSING_IDENTITY_MISMATCH')
+        registered = status in registered_states
+        terminal = status != 'REGISTERING'
+        poll = result.get('poll_after_seconds')
+        if (result.get('terminal') is not terminal or type(poll) is not int
+                or not 0 <= poll <= 60 or (terminal and poll != 0)):
+            raise UploadError('PROCESSING_RESULT_INCONSISTENT')
+        recording = result.get('recording_id')
+        page = result.get('page_path')
+        if registered:
+            if (not isinstance(recording, str)
+                    or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}', recording)
+                    or page != '/recordings/' + recording + '/slice'):
                 raise UploadError('PROCESSING_RESULT_INCONSISTENT')
-            job.update(state='sliced' if result['status']=='SLICED' else 'awaiting_slice' if complete else 'processing_failed' if failed else 'processing',terminal=complete or failed,
-                processing_status='FAILED' if failed else 'NOT_REQUESTED' if complete else 'PROCESSING',
-                recording_id=result.get('recording_id'),page_path=result.get('page_path'),
-                recording_status=result['status'],registration_error=result.get('error_code'),
-                next_at=0 if complete or failed else time.time()+5,
-                next_action=('切片已确认；请到平台查看 episode 的处理与质检结果' if result['status']=='SLICED'
-                    else '到平台录制页面切片；尚未生成训练 episode' if complete
-                    else '平台原始录制处理失败；修复原因后重试处理，原始数据已保留' if failed
-                    else '平台登记失败，正在自动重试；保留本地数据' if result.get('error_code')
-                    else '平台正在处理原始录制并准备预览'))
-            job.pop('processing_retry_request',None)
-            self.queue.save(job)
+            state, action = registered_states[status]
+            processing = 'NOT_REQUESTED'
+        else:
+            if recording is not None or page is not None:
+                raise UploadError('PROCESSING_RESULT_INCONSISTENT')
+            if status == 'FAILED':
+                state, processing = 'processing_failed', 'FAILED'
+                action = '平台原始录制处理失败；修复原因后重试处理，原始数据已保留'
+            else:
+                state, processing = 'processing', 'PROCESSING'
+                action = ('平台登记失败，正在自动重试；保留本地数据' if result.get('error_code')
+                          else '平台正在处理原始录制并准备预览')
+        job.update(state=state, terminal=terminal, processing_status=processing,
+                   recording_id=recording, page_path=page, recording_status=status,
+                   registration_error=result.get('error_code'), next_action=action,
+                   next_at=0 if terminal else time.time() + max(1, poll))
+        job.pop('processing_retry_request', None)
+        self.queue.save(job)
+
+    def processing(self, job, http, path):
+        if job['manifest']['source_format'] == 'CAPTURE_BUNDLE':
+            request_id = job.get('processing_retry_request')
+            result = (http.api('POST', path + '/recording:retry', {'request_id': request_id})
+                      if request_id else http.api('GET', path + '/recording'))
+            self.recording_receipt(job, result)
             return
         # The optional /processing endpoint only accepts LeRobot v3. MCAP
         # transport remains valid, but must not be sent to that format-specific

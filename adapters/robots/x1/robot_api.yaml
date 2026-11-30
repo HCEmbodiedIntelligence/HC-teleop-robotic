@@ -27,6 +27,13 @@ auxiliary_joints:
   right_wheel_2: right_wheel_joint_2
   right_wheel_3: right_wheel_joint_3
   right_wheel_4: right_wheel_joint_4
+hand_servo_j:
+  left:
+    native_joints_from: finger_joint_names
+    native_unit: rad
+  right:
+    native_joints_from: finger_joint_names
+    native_unit: rad
 joint_overrides: {}
 poses:
   home:

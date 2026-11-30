@@ -53,6 +53,29 @@ def test_hysteresis_reordered_packets_and_profile_mapping():
     assert clutch.sample(frame) == (True, False)
 
 
+def test_configured_manual_grip_axis_requires_an_observation(monkeypatch):
+    monkeypatch.setitem(sys.modules, 'std_msgs.msg', types.SimpleNamespace(String=SimpleNamespace))
+    receiver = InterventionTeleop.__new__(InterventionTeleop)
+    receiver.node = SimpleNamespace(get_clock=lambda: SimpleNamespace(now=lambda: SimpleNamespace(nanoseconds=2_000_000_000)))
+    receiver.input = ClutchInput({})
+    receiver.trigger_axis = 1
+    receiver.input_instance, receiver.input_sequence = 'device', 0
+    receiver.last_input = 2.
+    receiver._pause_held = receiver._resume_held = receiver._resume_armed = False
+    receiver.input_pub = Mock()
+    data = packet(1, 1.)
+    data['hc_received_ns'] = 2_000_000_000
+    data['inputs']['left'] = {'trigger': .8}   # configured grip axis missing
+    data['inputs']['right']['trigger'] = 0.    # right grip axis really is 1
+    with patch('adapters.core.intervention.time.monotonic', return_value=2.):
+        receiver.observe(json.dumps(data))
+        assert receiver.triggers == {'right': 1.}
+        data.update(sequence=2, vr_timestamp=.02)
+        data['inputs']['left']['grip'] = 0.
+        receiver.observe(json.dumps(data))
+        assert receiver.triggers == {'right': 1., 'left': 0.}
+
+
 def test_reordered_sequence_cannot_inject_a_button_sample():
     clutch = ClutchInput({})
     assert clutch.sample(packet(8, 0.)) == (True, False)
@@ -94,6 +117,7 @@ def test_persistent_head_loss_cannot_rearm_takeover_and_recovery_requires_new_re
     bridge = RosBridge({}, lambda *args: None)
     bridge.ownership, bridge._lock = control, control.lock
     receiver = InterventionTeleop.__new__(InterventionTeleop)
+    receiver.trigger_axis = 0
     receiver.node = SimpleNamespace(control={}, get_clock=lambda: SimpleNamespace(
         now=lambda: SimpleNamespace(nanoseconds=now[0])))
     receiver.input = ClutchInput({})
@@ -145,6 +169,7 @@ def test_persistent_head_loss_cannot_rearm_takeover_and_recovery_requires_new_re
 def test_pause_resume_edges_share_the_validated_clutch_frame(monkeypatch):
     monkeypatch.setitem(sys.modules, 'std_msgs.msg', types.SimpleNamespace(String=SimpleNamespace))
     receiver = InterventionTeleop.__new__(InterventionTeleop)
+    receiver.trigger_axis = 0
     receiver.node = SimpleNamespace(control={}, get_clock=lambda: SimpleNamespace(
         now=lambda: SimpleNamespace(nanoseconds=2_000_000_000)))
     receiver.input = ClutchInput({})
@@ -201,6 +226,7 @@ def test_motion_grant_acknowledges_without_headset_or_manual_anchor(monkeypatch)
     monkeypatch.setitem(sys.modules, 'std_msgs.msg', types.SimpleNamespace(String=SimpleNamespace))
     receiver = InterventionTeleop.__new__(InterventionTeleop)
     receiver.node = Mock()
+    receiver.node._command_state_lock = None
     receiver.node.get_clock.return_value.now.return_value.nanoseconds = 1_000_000_003
     receiver.instance = 'test-teleop'
     receiver.token, receiver.phase, receiver.permit_stamp = None, '', 0

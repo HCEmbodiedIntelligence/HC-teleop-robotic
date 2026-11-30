@@ -240,8 +240,10 @@ class UploadService:
             item.update(capture_state='completed', artifact_state='deleted' if deleted else 'invalid' if invalid else 'ready',
                         upload_state='submitted' if committed else job['state'],
                         processing_state=job.get('recording_status') or job.get('processing_status') or 'UNKNOWN',
-                        quality_state=('NOT_EVALUATED' if job.get('recording_status') in {'AWAITING_SLICE', 'SLICED'}
-                                       else job.get('quality_status') or 'UNKNOWN'),
+                        quality_state={'PENDING_QC': 'PENDING', 'QC_RUNNING': 'QC_RUNNING',
+                               'QC_FAILED': 'REJECT', 'QC_ERROR': 'QC_ERROR',
+                               'AWAITING_SLICE': 'NOT_EVALUATED', 'SLICED': 'NOT_EVALUATED'}.get(
+                                   job.get('recording_status'), job.get('quality_status') or 'UNKNOWN'),
                         cancel_requested=self.queue.cancelled(job['id']))
             result.append(item)
         return result

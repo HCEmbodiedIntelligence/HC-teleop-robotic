@@ -117,7 +117,7 @@ class RecordingActionLabels:
         except Exception:
             pass  # Malformed newest status revokes labels; never reuse older status.
 
-    def _healthy_rearm(self, now_ns):
+    def _needs_feedback_labels(self, now_ns):
         status = self.status
         if status is None or not 0 <= now_ns-self.status_ns <= self.status_timeout_ns:
             return False
@@ -126,6 +126,11 @@ class RecordingActionLabels:
                 or not 0 <= now_ns-source_stamp <= self.status_timeout_ns):
             return False
         generic = status.get('generic_controller')
+        # Current ordinary VR publishes its measured holds through the actuator boundary.
+        # Older controllers and intervention recordings retain their existing rearm labels.
+        if (isinstance(generic, dict) and generic.get('emits_measured_arm_holds') is True
+                and self.owner and self.owner.get('state') == 'OFF'):
+            return False
         collision = status.get('collision_avoidance')
         return bool(status.get('mode') == 'ik_rearming'
                     and status.get('enabled') is True
@@ -187,9 +192,8 @@ class RecordingActionLabels:
             result.append({**event, 'topic': PUBLISHED_TOPIC, '_recording_derived': True})
             provenance = self._provenance(event, 'published_action', source_topic=ACTION_TOPIC,
                 source_stamp_ns=header_stamp_ns(event['_raw'], JOINT_TYPE))
-            # In the rearm phase the training action comes from feedback;
-            # the exact real command remains on PUBLISHED_TOPIC in all cases.
-            in_labels = not (output_allowed is True and self._healthy_rearm(int(event['stamp_ns'])))
+            # Publication evidence is retained even when older rearm recordings use feedback labels.
+            in_labels = not (output_allowed is True and self._needs_feedback_labels(int(event['stamp_ns'])))
             stamp = int(event['stamp_ns'])
             if in_labels and stamp <= self.last_action_output_ns:
                 in_labels = False
@@ -205,7 +209,7 @@ class RecordingActionLabels:
             return result
         stamp = int(event['stamp_ns'])
         source_stamp = header_stamp_ns(event['_raw'], JOINT_TYPE)
-        if (output_allowed is not True or not self.names or not self._healthy_rearm(stamp)
+        if (output_allowed is not True or not self.names or not self._needs_feedback_labels(stamp)
                 or source_stamp is None
                 or not 0 <= stamp-source_stamp <= self.feedback_timeout_ns
                 or source_stamp <= self.last_feedback_ns
@@ -247,7 +251,7 @@ class RecordingActionLabels:
                     status_timeout_ns=self.status_timeout_ns,
                     eligible_joint_names=sorted(self.eligible_joint_names) if self.eligible_joint_names is not None else None,
                     published_topic=PUBLISHED_TOPIC, provenance_topic=PROVENANCE_TOPIC,
-                    label_policy='fresh feedback only during healthy wait_release/wait_press; caller-authorized',
+                    label_policy='published actions in current ordinary VR; authorized rearm feedback for legacy/intervention',
                     action_clock='published: publication wall time; feedback_hold: original feedback header time')
 
 

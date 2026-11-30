@@ -9,7 +9,6 @@ import time
 from typing import Any
 
 from geometry_msgs.msg import Point, Pose, PoseArray, Quaternion
-import numpy as np
 from sensor_msgs.msg import Joy
 from std_msgs.msg import String
 
@@ -41,22 +40,29 @@ def pose_from_tuple(position: Any, orientation: Any) -> Pose:
     )
 
 
-def publish_hand_triggers(node: Any, inputs: dict[str, Joy]) -> None:
+def publish_hand_triggers(node: Any, inputs: dict[str, Joy], present: frozenset[str]) -> None:
     message = PoseArray()
     message.header.stamp = node.get_clock().now().to_msg()
+    # Every Joy from this envelope carries the same gateway receipt stamp.
+    joy = next(iter(inputs.values()), None)
+    if joy is not None and (joy.header.stamp.sec or joy.header.stamp.nanosec):
+        message.header.stamp = joy.header.stamp
     message.header.frame_id = "vr_hand_triggers_left_right"
     message.poses = [Pose(), Pose()]
     threshold = float(node.config["grippers"].get("binary_trigger_threshold", 0.5))
     for index, side in enumerate(("left", "right")):
         joy = inputs.get(side)
-        trigger = (
-            float(np.clip(joy.axes[0], 0.0, 1.0))
-            if joy is not None and joy.axes
-            else 0.0
-        )
-        message.poses[index].position.x = trigger
-        message.poses[index].position.y = binary_trigger_state(trigger, threshold)
-        message.poses[index].orientation.w = 1.0
+        pose = message.poses[index]
+        if side not in present:
+            # Positions are always left/right. -1 is outside both the
+            # normalized input and the binary label domains.
+            pose.position.x = pose.position.y = -1.0
+            pose.orientation.w = 0.0
+            continue
+        trigger = joy.axes[int(node.config["grippers"]["trigger_axis"])]
+        pose.position.x = float(trigger)
+        pose.position.y = binary_trigger_state(trigger, threshold)
+        pose.orientation.w = 1.0
     node.hand_trigger_pub.publish(message)
 
 
@@ -219,6 +225,7 @@ def publish_status(node: Any, now: float, feedback_fresh: bool) -> None:
         node.source_feedback_pending,
         node.stop_reason,
         node.collision_blocked,
+        tuple(arm.active for arm in node.arms.values()),
     )
     if (
         now - node.last_status_publish < 0.2
@@ -257,6 +264,7 @@ def publish_status(node: Any, now: float, feedback_fresh: bool) -> None:
             "clutch_hold": node._clutch_solver_held,
             "clutch_resume_pending": node._clutch_resume_pending,
             "hardware_ready": node.hardware_ready,
+            "emits_measured_arm_holds": node.backend == "v23",
         },
         "control_tick_timing": getattr(node, "control_tick_metrics", None),
         "qos_events": (

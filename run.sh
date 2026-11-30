@@ -165,6 +165,7 @@ done
 # 3. 真机安全默认值与配置文件检查
 # ------------------------------------------------------------------------------
 if [[ "${MODE}" == teleop ]]; then
+  /usr/bin/python3 "${PROJECT_ROOT}/tools/runtime/verify_checkout.py" --root "${PROJECT_ROOT}"
   # 真机遥操作安全保护：默认禁止控制器启动时自动使能、自动归零（homing）或直接下发运动指令，
   # 需待人工确认就绪后再开启控制（外部显式设置 HC_CONTROL_START_DISABLED=0 可覆盖）
   export HC_CONTROL_START_DISABLED="${HC_CONTROL_START_DISABLED:-1}"

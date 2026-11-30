@@ -137,6 +137,25 @@ class PosePacket:
         }
 
 
+def observed_grip_axis(frame: dict, side: str, axis: int) -> float | None:
+    """Read an explicit normalized input; pose-only v1 serializes placeholder zeros."""
+    if frame.get("protocol_version") == 1 or frame.get("tracking", {}).get(side) is not True:
+        return None
+    fields = frame.get("inputs", {}).get(side)
+    if not isinstance(fields, dict):
+        return None
+    if axis in (0, 1):
+        value = fields.get(("trigger", "grip")[axis])
+    elif 2 <= axis <= 5:
+        pair = fields.get("primary_axis" if axis < 4 else "secondary_axis")
+        if not isinstance(pair, list) or len(pair) != 2:
+            return None
+        value = pair[axis % 2]
+    else:
+        return None
+    return float(value) if type(value) in (int, float) and 0 <= value <= 1 else None
+
+
 def _pose(values: tuple[float, ...], offset: int) -> Pose:
     return Pose(
         position=tuple(values[offset : offset + 3]),  # type: ignore[arg-type]

@@ -16,6 +16,7 @@ _BRIDGE_METHODS = {
     "request_manual_home",
     "request_replay_home",
     "begin_replay",
+    "replay_delivery_complete",
     "end_replay",
     "emergency_stop",
     "set_control_source",
@@ -198,7 +199,14 @@ class ControlWorkerHost:
         self.non_isolated_cpus: set[int] | None = None
 
         core_config = copy.deepcopy(config)
-        core_config.update(_control_actor_mode=True, subscriptions=[])
+        # Keep recording discovery available while isolating the control node from camera payloads.
+        from ..recording.recording_cameras import recording_cameras
+
+        core_config.update(
+            _control_actor_mode=True,
+            subscriptions=[],
+            _recording_cameras=recording_cameras(config),
+        )
         core_config["node_name"] = (
             config.get("node_name", "hc_teleop_middleware") + "_control_owner"
         )

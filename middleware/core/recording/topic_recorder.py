@@ -20,9 +20,10 @@ from mcap.writer import Writer as McapWriter
 from .background_process import background_environment
 from .takeover_log import read_dagger_info, takeover_path
 from .recording_cdr import write_string
+from ..robot.robot_api import GRIP_TARGETS, SERVO_J_HAND_STATE
 from .x1_recording import ordinary_x1_capture
 from .capture_window import (
-    AUDIT_METADATA, WINDOW_METADATA, CaptureAudit, CaptureWindow,
+    AUDIT_METADATA, WINDOW_METADATA, CaptureAudit, CaptureWindow, JointSourceIntervals,
     buffered_sensor, read_capture_metadata,
 )
 
@@ -34,6 +35,11 @@ _PRIMITIVE_TYPES = {
 }
 
 RECORDING_METADATA_NAME = "hc_teleop.session"
+PUBLISHED_WIRE_METADATA = "hc_teleop.published_action/v1"
+
+
+def _ordinary_capture(metadata):
+    return not any(metadata.get(key) for key in ('capture_mode', 'capture_snapshot', 'capture_snapshots'))
 
 
 def _lower_recording_priority() -> None:
@@ -214,6 +220,7 @@ def _mcap_writer_process(
     os.environ.update(background_environment())
     _lower_recording_priority()
     record_only_topics = set()
+    arm_samples = wire_copies = 0
     x1_capture = ordinary_x1_capture(metadata)
     from .recording_action_labels import ActionLabelBuffer, ACTION_TOPIC, PUBLISHED_TOPIC
     label_buffer = (
@@ -231,21 +238,35 @@ def _mcap_writer_process(
                      if capture_window is not None and capture_window.enabled() else None)
     if capture_audit is not None and label_buffer is not None:
         capture_audit.action['topic'] = PUBLISHED_TOPIC
+    interval_topics = set()
+    ordinary = _ordinary_capture(metadata)
+    has_logical_grips = (GRIP_TARGETS, 'sensor_msgs/msg/JointState') in (recording_topics or ())
+    if ordinary:
+        for selected, stored in (('/observation/joint_states', '/observation/joint_states'),
+                                 (ACTION_TOPIC, PUBLISHED_TOPIC if label_buffer else ACTION_TOPIC)):
+            if recording_topics is None or (selected, 'sensor_msgs/msg/JointState') in recording_topics:
+                interval_topics.add(stored)
+    intervals = {topic: JointSourceIntervals() for topic in interval_topics}
     try:
         with Path(path).open("wb") as stream:
             writer = McapWriter(stream)
             writer.start(profile="ros2")
             if metadata:
                 writer.add_metadata(RECORDING_METADATA_NAME, metadata)
-            # Declare selected channels even when no publisher sends a sample.
-            # Channel/schema records do not create ROS messages or timestamps.
+            # Keep silent required channels visible to QC. In an ordinary capture
+            # with logical grippers, physical readback is optional and write_event
+            # registers each readback channel when it receives its first sample.
             for topic, msg_type in recording_topics or ():
+                if (ordinary and has_logical_grips and msg_type == 'sensor_msgs/msg/JointState'
+                        and topic in ('/observation/hands/joint_states', SERVO_J_HAND_STATE)):
+                    continue
                 if msg_type not in schemas:
                     schemas[msg_type] = writer.register_schema(
                         name=msg_type, encoding=SchemaEncoding.ROS2, data=_get_msg_def(msg_type))
                 channels[(topic, msg_type)] = writer.register_channel(
                     topic=topic, message_encoding=MessageEncoding.CDR, schema_id=schemas[msg_type])
             def write_event(event, *, allow_nan=True):
+                nonlocal arm_samples, wire_copies
                 topic = str(event.get("topic") or "/events")
                 msg_type = str(
                     event.get("msg_type") or "std_msgs/msg/String"
@@ -294,6 +315,13 @@ def _mcap_writer_process(
                     data=raw_data,
                     publish_time=stamp_ns,
                 )
+                if ordinary and not x1_capture and topic == ACTION_TOPIC:
+                    arm_samples += 1
+                    if (msg_type == 'sensor_msgs/msg/JointState'
+                            and event.get('_driver_wire_copy') is True):
+                        wire_copies += 1
+                if topic in intervals and msg_type == 'sensor_msgs/msg/JointState':
+                    intervals[topic].observe(raw_data, stamp_ns)
                 provenance = event.get('_provenance')
                 if provenance and not x1_capture and recording_topics is None:
                     write_event(dict(topic='/events/recording/sample_provenance',
@@ -377,6 +405,11 @@ def _mcap_writer_process(
                         write_event(output)
                     writer.add_metadata('hc_teleop.action_labels', {
                         'json': json.dumps(label_buffer.summary(), separators=(',', ':'))})
+                if arm_samples and wire_copies == arm_samples:
+                    writer.add_metadata(PUBLISHED_WIRE_METADATA, {
+                        'topic': ACTION_TOPIC, 'source': 'driver_publish_cdr',
+                        'message_count': str(wire_copies),
+                    })
                 window = capture_window.snapshot() if capture_window is not None else {}
                 if window:
                     if label_buffer is not None:
@@ -387,8 +420,14 @@ def _mcap_writer_process(
                     writer.add_metadata(WINDOW_METADATA, {
                         key: json.dumps(value) if isinstance(value, (list, dict)) else str(value)
                         for key, value in window.items()})
+                joint_intervals = {topic: tracker.snapshot() for topic, tracker in intervals.items()
+                                   if recording_topics is not None or tracker.valid or tracker.invalid}
+                if window or joint_intervals:
+                    audit = capture_audit.snapshot() if window else dict(schema_version='hc-capture-audit/v1')
+                    if joint_intervals:
+                        audit['joint_source_intervals'] = joint_intervals
                     writer.add_metadata(AUDIT_METADATA, {
-                        'json': json.dumps(capture_audit.snapshot(), separators=(',', ':'))})
+                        'json': json.dumps(audit, separators=(',', ':'))})
                 writer.finish()
     except Exception as exc:
         ready_event.set()
@@ -546,12 +585,20 @@ class TopicRecorder(CorrectionSupport):
         self.config, self.config_dir = dict(config), config_dir
         self.publication_capture = None
         self.action_label_policy = None
-        self._recording_topics = (None if topics is None else tuple(dict.fromkeys(
-            (str(item['topic']), str(item['type'])) for item in topics)))
+        selected = None if topics is None else {
+            (str(item['topic']), str(item['type'])): bool(item.get('ordinary_public')) for item in topics}
+        self._ordinary_topics = None if selected is None else tuple(selected)
+        self._frozen_topics = (None if selected is None else
+                               tuple(pair for pair, ordinary_only in selected.items() if not ordinary_only))
+        self._recording_topics = self._ordinary_topics
         directory = Path(str(config.get("directory", "runtime/topic_recordings"))).expanduser()
         if not directory.is_absolute():
             directory = config_dir / directory
         self.directory = directory.resolve()
+        from .recording_grips import hand_selection, hand_selection_label
+        sides = hand_selection(config.get('record_hands', 'none'))
+        self.record_hands = (None if config.get('record_hands') is None else
+                             hand_selection_label(sides))
         self.action_sources = config.get("action_sources", [])
         self.save_format = str(config.get("format", "mcap"))
         self.lerobot_fps = int(config.get("lerobot_fps", 15))
@@ -604,12 +651,22 @@ class TopicRecorder(CorrectionSupport):
                 self._accepted, self._queued_bytes, self._byte_budget, self._ingress_stats,
                 None if self._reusable else self._bulk_queue)
 
-    def convert_recordings_to_lerobot(self, identifiers):
+    def convert_recordings_to_lerobot(self, identifiers, training_schema='auto', record_hands=None):
         """Validate and enqueue a sequential, detached historical conversion batch."""
         from .export_progress import progress_path, read_progress
         from .lerobot_export import ensure_export_available
         from .recording_datasets import resolve_dataset
 
+        if training_schema not in ('auto', 'shared'):
+            raise ValueError('training_schema must be auto or shared')
+        from .recording_grips import HAND_COMMANDS, SIDES, hand_selection, hand_selection_label
+        hands = self.record_hands if record_hands is None else record_hands
+        if hands is None:
+            inferred = {HAND_COMMANDS.get(source['topic']) for source in self.action_sources}
+            sides = tuple(side for side in SIDES if side in inferred)
+        else:
+            sides = hand_selection(hands)
+        hand_label = hand_selection_label(sides)
         if not isinstance(identifiers, list) or not identifiers or len(identifiers) > 100:
             raise ValueError('请选择 1–100 个数据集')
         ensure_export_available()
@@ -622,7 +679,10 @@ class TopicRecorder(CorrectionSupport):
                     raise ValueError('仅 MCAP 文件可以转换为 LeRobot')
                 if active_path and target.resolve() == active_path:
                     raise ValueError('文件仍在录制中')
-                destination = self.directory / 'lerobot' / target.stem
+                suffix = ('.shared' if training_schema == 'shared' else '')
+                if suffix and sides:
+                    suffix += '-' + hand_label
+                destination = self.directory / 'lerobot' / (target.stem + suffix)
                 if (destination / 'meta/info.json').is_file():
                     skipped.append({'id': identifier, 'reason': 'LeRobot 数据集已存在'})
                     continue
@@ -649,7 +709,8 @@ class TopicRecorder(CorrectionSupport):
                 items.append({'source': str(target.resolve()), 'destination': str(destination.resolve()),
                               'fps': self.lerobot_fps, 'task': str(task),
                               'robot_type': str(robot_type),
-                              'action_sources': deepcopy(self.action_sources)})
+                              'action_sources': deepcopy(self.action_sources), 'record_hands': hands,
+                              'training_schema': training_schema})
                 accepted.append(identifier)
             except (ValueError, FileNotFoundError) as error:
                 skipped.append({'id': identifier, 'reason': str(error)})
@@ -719,11 +780,13 @@ class TopicRecorder(CorrectionSupport):
             for key, value in (metadata or {}).items()
             if value is not None
         }
-        # Snapshot/PRESERVE and intervention slots retain their existing capture
-        # contract. The shared sensor window is only for ordinary local X1 MCAP.
-        self._capture_window.reset(ordinary_x1_capture(self._active_metadata)
-            and not self._reusable and not self._active_metadata.get('capture_snapshot')
-            and not self._active_metadata.get('capture_snapshots'),
+        frozen = self._active_metadata.get('capture_snapshot') or self._active_metadata.get('capture_snapshots')
+        from .capture_formats import frozen_motion_projection
+        motion = frozen_motion_projection(self._active_metadata)
+        self._recording_topics = self._frozen_topics if frozen and motion is None else self._ordinary_topics
+        self._capture_window.motion_snapshot.value = motion is not None
+        # Snapshot captures and prearmed correction slots own their boundaries.
+        self._capture_window.reset(not self._reusable and _ordinary_capture(self._active_metadata),
             action_at_publication=self.publication_capture is not None
                 and self.records_topic('/action/joint_states', 'sensor_msgs/msg/JointState'))
         self._capture_evidence = {}
@@ -943,6 +1006,8 @@ class TopicRecorder(CorrectionSupport):
                    str(self.path), str(destination), "--fps", str(fps),
                    "--task", task, "--robot-type",
                    self._active_metadata.get("profile_id", "robot"), "--action-sources", json.dumps(self.action_sources)]
+        if self.record_hands is not None:
+            command.extend(["--record-hands", self.record_hands])
         try:
             # Export runs outside the ROS and video workers at lower priority.
             if sys.platform.startswith("linux"):
@@ -1005,7 +1070,12 @@ class TopicRecorder(CorrectionSupport):
     def record(self, event: dict[str, Any]) -> bool:
         if not _matches_recording_topics(event, self._recording_topics):
             return False
-        return enqueue_record(self.ipc_resources(), event)
+        window = None
+        if isinstance(event.get('_raw'), bytes) and event.get('topic') and event.get('msg_type'):
+            window = self._capture_window
+            if event.get('stamp_ns') is None and window.enabled():
+                event = {**event, 'stamp_ns': time.time_ns()}
+        return enqueue_record(self.ipc_resources(), event, capture_window=window)
 
     def record_publication(self, event: dict[str, Any]) -> bool:
         """Admit only the capture worker's already-reserved action messages.
