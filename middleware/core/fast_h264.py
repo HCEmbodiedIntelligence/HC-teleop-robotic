@@ -70,7 +70,7 @@ class FastH264Encoder(h264.H264Encoder):
         codec.profile = "Baseline"
         if backend == "nvenc":
             codec.options = {
-                "preset": "p1", "tune": "ull", "rc": "cbr",
+                "profile": "baseline", "preset": "p1", "tune": "ull", "rc": "cbr",
                 "zerolatency": "1", "bf": "0", "rc-lookahead": "0",
                 "delay": "0", "forced-idr": "1", "level": "3.1",
                 "maxrate": str(bitrate), "bufsize": str(max(1, bitrate // 4)),

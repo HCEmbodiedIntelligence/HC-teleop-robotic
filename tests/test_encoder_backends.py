@@ -109,7 +109,7 @@ class EncoderBackendsTests(unittest.TestCase):
             encoder = FastH264Encoder()
         finally:
             encoder_backend.reset(token)
-        rng = np.random.default_rng(31)
+        scene = np.random.default_rng(31).integers(0, 256, (400, 720, 3), dtype=np.uint8)
         sizes = []
         with patch("middleware.core.fast_h264.time.monotonic") as clock:
             self.addCleanup(encoder.close)
@@ -117,12 +117,18 @@ class EncoderBackendsTests(unittest.TestCase):
                 clock.return_value = index / 30
                 if index in (0, 80, 160, 240):
                     encoder.target_bitrate = (1_000_000, 2_500_000, 1_000_000, 500_000)[index // 80]
-                image = rng.integers(0, 256, (360, 640, 3), dtype=np.uint8)
+                offset = index % 36
+                image = scene[offset:offset + 360, offset:offset + 640]
                 nalus = list(encoder._encode_frame(frame(image, index), index == 195))
                 self.assertTrue(nalus)
                 if index == 0 and encoder.actual_backend != "nvenc":
                     self.skipTest("NVENC unavailable")
                 if index == 0:
+                    # NVENC has a private profile option in addition to AVCodecContext.profile.
+                    # Check the bitstream as opened by the driver (Baseline family, level 3.1).
+                    sps = next(unit for unit in nalus if unit[0] & 31 == 7)
+                    self.assertEqual(sps[1], 0x42)
+                    self.assertEqual(sps[3], 0x1F)
                     first_codec = encoder.codec
                 if index == 80 and encoder.dynamic_bitrate_updates == 0:
                     self.skipTest("NVENC driver uses encoder rebuilds for bitrate changes")
