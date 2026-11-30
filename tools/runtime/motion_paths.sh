@@ -8,3 +8,8 @@ else
 fi
 export HC_MOTION_INSTALL="${HC_MOTION_INSTALL:-${motion_install_default}}"
 export HC_MOTION_BUILD="${HC_MOTION_BUILD:-${motion_build_default}}"
+if [[ -x "${HC_MOTION_INSTALL}/humanoid_motion_server/lib/humanoid_motion_server/humanoid_motion_control_node" ]]; then
+  export HC_MOTION_CPP_BIN="${HC_MOTION_CPP_BIN:-${HC_MOTION_INSTALL}/humanoid_motion_server/lib/humanoid_motion_server/humanoid_motion_control_node}"
+else
+  export HC_MOTION_CPP_BIN="${HC_MOTION_CPP_BIN:-${HC_MOTION_INSTALL}/lib/humanoid_motion_server/humanoid_motion_control_node}"
+fi
