@@ -113,41 +113,16 @@ PIDS+=("$!")
 sleep 1
 
 _resolve_teleop_cpu() {
-  local cpu="${HC_TELEOP_CPU-auto}"
+  local cpu="${HC_TELEOP_CPU-off}"
   case "${cpu,,}" in
-    off|none|false|"")
+    off|none|false|auto|"")
       return 0 ;;
-    auto)
-      cpu=""
-      if [[ -r /sys/devices/system/cpu/isolated && -r /sys/devices/system/cpu/online ]]; then
-        local isolated_cpus online_cpus
-        isolated_cpus="$(cat /sys/devices/system/cpu/isolated)"
-        online_cpus="$(cat /sys/devices/system/cpu/online)"
-        if /usr/bin/python3 - "${isolated_cpus}" "${online_cpus}" <<'PY'
-import sys
-
-def parse_cpus(value):
-    cpus = set()
-    for part in value.split(','):
-        part = part.strip()
-        if not part:
-            continue
-        if '-' in part:
-            start, end = (int(item) for item in part.split('-', 1))
-            cpus.update(range(start, end + 1))
-        else:
-            cpus.add(int(part))
-    return cpus
-
-isolated = parse_cpus(sys.argv[1])
-online = parse_cpus(sys.argv[2])
-raise SystemExit(0 if (1 in isolated and 1 in online) else 1)
-PY
-        then
-          cpu=1
-        fi
-      fi
-      ;;
+    1)
+      # CPU 1 is owned by the EtherCAT SCHED_FIFO 90 real-time task (ecat_task)
+      # under isolcpus/nohz_full=1-3. Pinning SCHED_OTHER Python onto CPU 1
+      # starves RCU grace periods and triggers a fatal rcu_preempt stall.
+      warn "拒绝将 VR 遥操作控制节点绑定到 CPU 1（被 EtherCAT 实时任务 ecat_task 独占），改用默认非隔离核" >&2
+      return 0 ;;
   esac
   printf '%s' "${cpu}"
 }
@@ -156,12 +131,13 @@ TELEOP_COMMAND=(
   /usr/bin/python3 -u "${PROJECT_ROOT}/adapters/nodes/arm_controller.py"
   --config "${ARM_CONFIG}" --backend "${CONTROL_BACKEND}"
 )
-# X1 reserves CPUs 1-3 with isolcpus/nohz_full (CPU 2=v23 solver, CPU 3=control
-# owner + smoother). Pin the teleop heartbeat/adapter node to CPU 1 when free so
-# camera, recording and desktop jitter cannot stall its ownership heartbeat.
+# Do NOT pin arm_controller.py to isolated CPU 1 (owned by EtherCAT SCHED_FIFO 90
+# ecat_task; sharing nohz_full CPU 1 with SCHED_OTHER Python triggers rcu_preempt
+# stalls that freeze the Jetson kernel). Heartbeat stability is guaranteed by the
+# 20 Hz heartbeat, 1.0 s timeout, and idle AUTO FK skip across normal CPUs.
 TELEOP_CPU="$(_resolve_teleop_cpu)"
 if [[ -n "${TELEOP_CPU}" ]]; then
-  log "将 VR 遥操作控制节点绑定到隔离核 CPU ${TELEOP_CPU}"
+  log "将 VR 遥操作控制节点绑定到 CPU ${TELEOP_CPU}"
   TELEOP_COMMAND=(taskset -c "${TELEOP_CPU}" "${TELEOP_COMMAND[@]}")
 fi
 

@@ -294,12 +294,16 @@ def test_start_sh_resolve_teleop_cpu_syntax_and_overrides():
     assert res.returncode == 0, res.stderr
 
     snippet = (
+        "warn() { :; }\n"
         f"source <(sed -n '/^_resolve_teleop_cpu()/,/^}}/p' {script})\n"
+        '_resolve_teleop_cpu; echo "|"\n'
+        'HC_TELEOP_CPU=auto _resolve_teleop_cpu; echo "|"\n'
         'HC_TELEOP_CPU=off _resolve_teleop_cpu; echo "|"\n'
         'HC_TELEOP_CPU=1 _resolve_teleop_cpu; echo "|"\n'
+        'HC_TELEOP_CPU=6 _resolve_teleop_cpu; echo "|"\n'
     )
     out = subprocess.run(
         ["bash", "-c", snippet], capture_output=True, text=True, check=True
     ).stdout
-    assert out == "|\n1|\n"
+    assert out == "|\n|\n|\n|\n6|\n"
 
