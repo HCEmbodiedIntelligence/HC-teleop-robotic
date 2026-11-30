@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 import yaml
 
-from middleware.core.binary_grip import BinaryGrip
+from middleware.core.robot.binary_grip import BinaryGrip
 from middleware.core.robot.robot_api import RobotApiProfile, selected_profile
 from middleware.core.robot.robot_profiles import RobotProfileError, RobotProfileManager
 
@@ -29,7 +29,8 @@ def test_v23_recording_discovery(robot, arms, native_unit, physical_count):
     rec = info['recording']
     assert rec['schema'] == 'hc-servoj-recording/v1'
     assert rec['timing'] == dict(grid_clock='ros_epoch', grid_rounding='nearest_ns_half_up',
-                                 joint_max_age_ns=200_000_000, camera_max_age_ns=250_000_000,
+                                 joint_max_age_ns=30_000_000, camera_max_age_ns=40_000_000,
+                                 joint_timestamp_policy='positive_header_or_receipt_if_unstamped',
                                  selection='latest_not_after_grid')
     sides = ('right', 'left') if robot == 'x1' else ('left', 'right')
     expected = [f'{side}_joint_{i}' for side in sides for i in range(1, arms + 1)]

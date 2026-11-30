@@ -6,9 +6,10 @@ import threading
 import time
 import traceback
 from collections import deque
+from pathlib import Path
 from typing import Any
 
-from .topic_recorder import TopicRecorder, _counter_add, _lower_recording_priority
+from .topic_recorder import TopicRecorder, _lower_recording_priority
 from .x1_recording import is_x1
 from .capture_window import SensorPreroll, buffered_sensor
 from ..config import isolated_control_process_enabled
@@ -25,15 +26,23 @@ def recording_subscriptions(config: dict[str, Any], *, include_public=True) -> l
     # feedback and selected targets that the independent live recorder sees.
     # Explicitly excluded streams stay excluded; a custom single-topic capture
     # and frozen snapshots keep their original selection.
-    if include_public and config.get('servo_j_profile'):
+    if include_public and (config.get('servo_j_profile') or
+                           config.get('robot_api_profile') and config.get('grip_targets')):
         from ..robot.robot_api import SERVO_J_COMMANDED_STATE, SERVO_J_HAND_STATE
         names = {item['topic'] for item in selected}
         configured = {item['topic'] for item in config.get('subscriptions', [])}
         if {'/action/joint_states', '/observation/joint_states'} <= names:
-            for topic in (SERVO_J_COMMANDED_STATE, SERVO_J_HAND_STATE):
+            topics = [SERVO_J_COMMANDED_STATE]
+            if config.get('servo_j_profile'):
+                topics.append(SERVO_J_HAND_STATE)
+            if config.get('grip_targets'):
+                topics.append(config['grip_targets'])
+            for topic in topics:
                 if topic not in configured:
                     selected.append(dict(topic=topic, type='sensor_msgs/msg/JointState',
                                          enabled=True, outputs=['record'], max_hz=0., ordinary_public=True))
+                    if topic == config.get('grip_targets'):
+                        selected[-1]['qos_reliability'] = 'reliable'
     from .recording_action_labels import action_label_policy, OWNERSHIP_TOPIC
     if action_label_policy(config) and not any(item['topic'] == OWNERSHIP_TOPIC for item in selected):
         # Required provenance for derived labels, never an actuator input.
@@ -43,12 +52,9 @@ def recording_subscriptions(config: dict[str, Any], *, include_public=True) -> l
 
 
 def recording_reader_groups(config, subscriptions):
-    """Keep large payload wait-sets out of the ordinary X1 state reader.
-
-    This is part of the isolated control architecture. Other profiles and the
-    previous middleware mode retain their existing process/QoS contract.
-    """
-    if not (is_x1(config) and isolated_control_process_enabled(config)):
+    """Isolate bulk RGB-D traffic from high-rate joint recording."""
+    profile = Path(config.get('legacy_control_profile') or config.get('robot_api_profile') or '').name
+    if profile not in {'x1', 'HC_REALMAN', 'openarmx'}:
         return [('all', subscriptions)]
     images, small = [], []
     for item in subscriptions:
@@ -57,6 +63,8 @@ def recording_reader_groups(config, subscriptions):
             'sensor_msgs/msg/PointCloud2',
         } else small
         target.append(item)
+    if not (images and small) and not (is_x1(config) and isolated_control_process_enabled(config)):
+        return [('all', subscriptions)]
     return [(name, items) for name, items in [('small', small), ('images', images)] if items] or [('small', [])]
 
 
@@ -78,13 +86,14 @@ _IDLE_MONITOR_TOPICS = {
     # The dashboard needs the solver stage while capture is inactive.
     "/control/solver/joint_targets",
     # Camera frames arriving at capture start were exposed tens of ms earlier.
-    # Keep only the two small proprioception streams warm for true pre-roll.
+    # Keep the small state and grip-target streams warm for pre-roll.
     "/observation/joint_states",
     "/observation/hands/joint_states",
+    "/status/motion/grip_targets",
 }
 
 _STATE_PREROLL_TOPICS = {
-    "/observation/joint_states", "/observation/hands/joint_states",
+    "/observation/joint_states", "/observation/hands/joint_states", "/status/motion/grip_targets",
 }
 
 
@@ -132,9 +141,9 @@ def idle_monitoring_subscriptions(
     Keeping every small recording topic subscribed while idle used almost one
     CPU core on X1.  More importantly, their reliable depth-64 queues could
     back-pressure publishers whenever this low-priority process was delayed.
-    Ordinary X1 also keeps selected cameras and four small evidence streams
-    warm in this isolated process. These use explicitly non-blocking QoS and
-    bounded raw-byte history. Other modes retain the configured capture QoS.
+    Ordinary source-window recording keeps selected cameras and timestamped
+    evidence warm with bounded raw-byte history across capture boundaries.
+    Snapshot and correction captures retain their configured recording QoS.
     """
     return [
         item
@@ -269,7 +278,7 @@ def _raw_recording_process(
     capture_window: Any = None,
 ) -> None:
     """Receive serialized ROS messages without deserializing them."""
-    normal_priority = bool(config.get('_isolated_recording_reader', False))
+    normal_priority = bool(config.get('_normal_recording_priority', False))
     if not normal_priority:
         _lower_recording_priority()
     context = None
@@ -290,9 +299,14 @@ def _raw_recording_process(
     timestamps = {str(item["topic"]): deque(maxlen=120) for item in subscriptions}
     message_counts = {str(item["topic"]): 0 for item in subscriptions}
     gate = RateGate()
-    sensor_window = is_x1(config) and capture_window is not None
-    preroll = (SensorPreroll([str(item['topic']) for item in subscriptions if buffered_sensor(item)])
-               if sensor_window else StatePreroll())
+    sensor_window = capture_window is not None
+    # A publication-owned action already has its own pre-roll. Its DDS copy is
+    # subscribed only during capture for health reporting and never recorded twice.
+    idle_candidates = [item for item in subscriptions
+                       if item['topic'] != '/action/joint_states' or not config.get('record_action_at_publication')]
+    idle_subscriptions = idle_monitoring_subscriptions(idle_candidates, buffer_sensors=sensor_window)
+    warm_topics = {item['topic'] for item in idle_subscriptions if sensor_window and buffered_sensor(item)}
+    preroll = SensorPreroll(warm_topics) if sensor_window else StatePreroll()
     capture_active = False
     max_rates = {str(item['topic']): float(item.get('max_hz', 0.))
                  for item in subscriptions}
@@ -308,14 +322,14 @@ def _raw_recording_process(
         if not gate.allow(event['topic'], max_rates[event['topic']], received_at):
             counters['throttled'] += 1
             return
-        try:
-            if enqueue(event):
-                counters['recorded'] += 1
-                if historical:
-                    counters['preroll_recorded'] += 1
-        except queue.Full:
+        if enqueue(event):
+            counters['recorded'] += 1
+            if historical:
+                counters['preroll_recorded'] += 1
+        else:
+            # enqueue_record owns the shared drop counts and returns False
+            # on rejection. Count the reader outcome without counting it twice.
             counters['rejected'] += 1
-            _counter_add(dropped_counter)
 
     def begin_capture():
         nonlocal capture_active
@@ -325,10 +339,17 @@ def _raw_recording_process(
         # Historical receive times also drive configured limits. Applying one
         # current time to the whole batch would incorrectly discard all but one.
         for received_at, event in preroll.snapshot(time.monotonic()):
-            if (sensor_window and not capture_window.enabled()
-                    and (event['topic'] not in _STATE_PREROLL_TOPICS
-                         or time.monotonic()-received_at > .25)):
-                continue
+            if sensor_window and not capture_window.enabled():
+                if capture_window.motion_snapshot.value:
+                    # Only pre-start evidence for the first live state row. Earlier
+                    # state messages would create artificial leading snapshot rows.
+                    from .motion_capture_projection import COMMAND, GRIPS
+                    evidence = (event['topic'] in (COMMAND, GRIPS)
+                                or event['msg_type'] in ('sensor_msgs/msg/Image', 'sensor_msgs/msg/CompressedImage'))
+                    if not evidence or time.monotonic()-received_at > .25:
+                        continue
+                elif event['topic'] not in _STATE_PREROLL_TOPICS or time.monotonic()-received_at > .25:
+                    continue
             record_event(event, received_at, historical=True)
 
     def enqueue(event):
@@ -337,7 +358,6 @@ def _raw_recording_process(
             return enqueue_record(ingress_resources, event, capture_window=capture_window)
         return enqueue_record(ingress_resources, event)
 
-    idle_subscriptions = idle_monitoring_subscriptions(subscriptions, buffer_sensors=sensor_window)
     idle_topics = {str(item["topic"]) for item in idle_subscriptions}
     ros_subscriptions: dict[str, Any] = {}
     subscription_modes: dict[str, str] = {}
@@ -378,8 +398,9 @@ def _raw_recording_process(
                 "preroll_budget_evicted_bytes": getattr(preroll, 'evicted_bytes', 0),
                 "warm_qos_override": {
                     'reliability': 'BEST_EFFORT',
-                    'topics': sorted(source for source, mode in subscription_modes.items() if mode == 'warm'),
-                    'scope': 'ordinary X1 warm readers only; other recording readers use configured QoS',
+                    'topics': sorted(source for source, mode in subscription_modes.items()
+                                     if mode == 'warm' and source != '/status/motion/grip_targets'),
+                    'scope': 'ordinary warm sensors; logical grip targets retain their configured reliability',
                 } if sensor_window else None,
                 "preroll_buffered_messages": len(preroll.samples),
                 "error": error,
@@ -487,15 +508,18 @@ def _raw_recording_process(
                 message_counts[topic] = 0
             for key in counters:
                 counters[key] = 0
-            # Ordinary X1 reuses its persistent best-effort warm readers with
+            # Ordinary recording reuses its persistent warm readers with
             # unchanged DDS identity across capture boundaries. Other streams
             # and snapshot/correction modes use configured recording QoS.
             ordinary = sensor_window and capture_window.enabled()
             for item in subscriptions:
                 for source in recording_inputs(str(item["topic"]), config):
                     create_subscription(item, source, recording=True,
-                                        warm=ordinary and buffered_sensor(item))
-            has_capture_subscriptions = any(source not in idle_topics for source in ros_subscriptions)
+                                        warm=ordinary and item['topic'] in warm_topics)
+            # Even an all-camera worker needs to restore its warm QoS after a
+            # frozen capture that subscribed to the same topics with different QoS.
+            has_capture_subscriptions = any(source not in idle_topics or mode == 'recording'
+                                            for source, mode in subscription_modes.items())
             subscriptions_ready_event.set()
             publish_status("ready")
 
@@ -507,7 +531,7 @@ def _raw_recording_process(
                     subscription_modes.pop(source, None)
             for item in idle_subscriptions:
                 create_subscription(item, str(item["topic"]), recording=False,
-                                    warm=sensor_window and buffered_sensor(item))
+                                    warm=item['topic'] in warm_topics)
             capture_seen = False
             has_capture_subscriptions = False
             subscriptions_ready_event.clear()
@@ -515,7 +539,7 @@ def _raw_recording_process(
 
         for item in idle_subscriptions:
             create_subscription(item, str(item["topic"]), recording=False,
-                                warm=sensor_window and buffered_sensor(item))
+                                warm=item['topic'] in warm_topics)
         publish_status("monitoring" if ros_subscriptions else "standby")
         last_status = time.monotonic()
         while not stop_event.is_set():
@@ -598,13 +622,13 @@ class RosRecordingExecutor:
         # Reconcile readers before opening ingress, never at the first frame.
         base = getattr(recorder, 'recorder', recorder)
         base.prepare_capture_window = self.prepare_recording
-        window = getattr(base, '_capture_window', None)
-        if window is not None and is_x1(config) and not getattr(base, '_reusable', False):
+        self._capture_window = None if getattr(base, '_reusable', False) else getattr(base, '_capture_window', None)
+        if self._capture_window is not None:
             # First ordinary preflight must not briefly replace the warm
             # readers with configured ones and then recreate them again when
-            # the first writer freezes its ordinary-X1 metadata. Snapshot
+            # the first writer freezes its ordinary capture metadata. Snapshot
             # metadata explicitly changes the mode before its final preflight.
-            window.reset(True)
+            self._capture_window.reset(True)
         self.domain_id = int(config.get("domain_id", 14))
         self.subscriptions = recording_subscriptions(config)
         self._mp = mp.get_context("spawn")
@@ -613,9 +637,11 @@ class RosRecordingExecutor:
         self._subscriptions_ready_event = self._mp.Event()
         self._status_queue = self._mp.Queue(maxsize=4)
         self._process: Any = None
-        self._isolated_readers = bool(is_x1(config) and isolated_control_process_enabled(config))
+        groups = recording_reader_groups(config, self.subscriptions)
+        self._isolated_readers = groups[0][0] != 'all'
+        self._normal_priority = is_x1(config) and isolated_control_process_enabled(config)
         self._workers = []
-        for index, (name, items) in enumerate(recording_reader_groups(config, self.subscriptions)):
+        for index, (name, items) in enumerate(groups):
             self._workers.append(dict(name=name, subscriptions=items, process=None, status={},
                 reset=self._reset_event if index == 0 else self._mp.Event(),
                 ready=self._subscriptions_ready_event if index == 0 else self._mp.Event(),
@@ -635,7 +661,7 @@ class RosRecordingExecutor:
             "preroll_recorded": 0,
             "state_preroll_ms": 250.0,
             "topic_health": {},
-            "priority": "normal" if self._isolated_readers else "low",
+            "priority": "normal" if self._normal_priority else "low",
             "error": None,
         }
 
@@ -651,12 +677,12 @@ class RosRecordingExecutor:
             if self._isolated_readers:
                 worker_config = {**self.config,
                     'node_name': self.config.get('node_name', 'hc_teleop_middleware')+'_'+worker['name'],
-                    '_isolated_recording_reader': True, '_recording_reader_group': worker['name']}
+                    '_normal_recording_priority': self._normal_priority, '_recording_reader_group': worker['name']}
             worker['process'] = self._mp.Process(
                 target=_raw_recording_process,
                 args=(worker_config, worker['subscriptions'], event_queue, accepting_event,
                     dropped_counter, self._stop_event, worker['reset'], worker['ready'],
-                    worker['status_queue'], resources, getattr(self.recorder, '_capture_window', None)),
+                    worker['status_queue'], resources, self._capture_window),
                 name='ros-cdr-recorder-'+worker['name'] if self._isolated_readers else 'ros-cdr-recorder',
                 daemon=True)
             worker['process'].start()
@@ -729,7 +755,7 @@ class RosRecordingExecutor:
             combined['active'] = any(state.get('active') for state in states)
             combined['warm_qos_override'] = (dict(reliability='BEST_EFFORT',
                 topics=[topic for state in states for topic in (state.get('warm_qos_override') or {}).get('topics', [])],
-                scope='ordinary X1 independent raw readers; configured QoS retained outside warm sensor streams')
+                scope='ordinary warm sensors; logical grip targets retain their configured reliability')
                 if any(state.get('warm_qos_override') is not None for state in states) else None)
         combined['readers'] = [{**worker['status'], 'group': worker['name']} for worker in self._workers]
         with self._lock:

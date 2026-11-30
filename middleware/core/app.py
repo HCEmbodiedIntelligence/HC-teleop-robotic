@@ -178,6 +178,7 @@ class MiddlewareRuntime:
         self.config["ros"].pop("robot_api_profile", None)
         self.config["ros"].pop("legacy_control_profile", None)
         self.config["ros"].pop("servo_j_profile", None)
+        self.config["ros"].pop("grip_targets", None)
         if profile_dir is not None and unified_profile(profile_dir):
             RobotApiProfile(profile_dir)
             self.config["ros"]["robot_api_profile"] = str(profile_dir)
@@ -188,6 +189,10 @@ class MiddlewareRuntime:
             "legacy_topics", False
         ):
             self.config["ros"]["legacy_control_profile"] = str(profile_dir)
+
+        info = json.loads(self.session_profile_metadata.get('robot_api_info') or '{}')
+        if grip_topic := info.get('endpoints', {}).get('grip_targets'):
+            self.config['ros']['grip_targets'] = grip_topic
 
     def _wire_ros_and_recorder(self, base_recorder: TopicRecorder) -> None:
         dataset_config = self.config["ros"].get("dataset_topics", {})

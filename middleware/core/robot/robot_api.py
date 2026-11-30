@@ -17,9 +17,9 @@ from xml.etree import ElementTree
 import yaml
 
 from .robot_profiles import RobotProfileError, UrdfModel, validate_profile_id
-from .binary_grip import BinaryGrip
+from .binary_grip import BinaryGrip, configured_grippers
 from ..recording.recording_cameras import recording_cameras
-from ..recording.recording_time import CAMERA_MAX_AGE_NS, JOINT_MAX_AGE_NS
+from ..recording.recording_time import CAMERA_MAX_AGE_NS, JOINT_MAX_AGE_NS, JOINT_TIMESTAMP_POLICY
 from ..recording.x1_recording import X1_BODY_JOINTS
 
 SCHEMA = "hc-robot-api/v1"
@@ -28,6 +28,7 @@ INTERNAL_COMMAND = "/internal/robot/joint_commands"
 SERVO_J_STATE = "/status/motion/joint_states"
 SERVO_J_COMMANDED_STATE = "/status/motion/commanded_joint_states"
 SERVO_J_HAND_STATE = "/status/motion/hand_joint_states"
+GRIP_TARGETS = "/status/motion/grip_targets"
 SERVO_J_STATUS = "/status/motion/status"
 ENDPOINTS = {
     "joint_states": "/observation/joint_states",
@@ -133,6 +134,16 @@ class RobotApiProfile:
         self.hand_state_endpoint = SERVO_J_HAND_STATE
         self.binary_grips = {}
         self._resolve_hand_servo_j()
+        grippers = self.teleop.get('grippers', {})
+        logical = grippers.get('logical_grip_targets', False)
+        if type(logical) is not bool:
+            raise RobotProfileError('logical_grip_targets must be boolean')
+        self.grip_sample_rate_hz = None
+        if logical and self.binary_grips:
+            rate = grippers.get('grip_sample_rate_hz', 100)
+            if type(rate) not in (int, float) or not math.isfinite(rate) or rate <= 0:
+                raise RobotProfileError('grip_sample_rate_hz must be finite and positive')
+            self.grip_sample_rate_hz = float(rate)
         self.poses = self._resolve_poses()
         self.driver = self._resolve_driver()
         self.revision = hashlib.sha256(b"".join(
@@ -156,7 +167,7 @@ class RobotApiProfile:
     def _reference(self, reference):
         allowed = {"robot.initial_joints", "body.waist_joint_names", "body.neck_joint_names"}
         allowed.update(f"arms.{side}.joint_names" for side in self.teleop.get("arms", {}))
-        allowed.update(f"grippers.{side}.finger_joint_names" for side in ("left", "right"))
+        allowed.update(f"grippers.{side}.finger_joint_names" for side in configured_grippers(self.teleop.get("grippers", {})))
         if reference not in allowed:
             raise RobotProfileError(f"unknown profile field reference: {reference}")
         value = self.teleop
@@ -457,42 +468,84 @@ class RobotApiProfile:
                     servo={k: self.motion[k] for k in ("control_frequency_hz", "servo_lease_ms",
                            "feedback_max_age_ms", "input_stamp_max_age_s", "input_stamp_future_tolerance_s")})
 
+    @property
+    def recording_body_models(self):
+        if 'whole_body' in self.groups:
+            return self.groups['whole_body']
+        return list(dict.fromkeys(model for side in ('left_arm', 'right_arm')
+                                  for model in self.groups.get(side, ())))
+
+    def describe_motion(self, ros_config=None):
+        info = self.describe()
+        if self.grip_sample_rate_hz is None or (ros_config or {}).get('command_mux', {}).get('enabled') is False:
+            return info
+        info['joints'] = [self._describe_joint(j) for j in self.joints.values()]
+        if 'whole_body' not in info['groups']:
+            body = [self.joints[model] for model in self.recording_body_models]
+            info['groups']['whole_body'] = dict(joint_names=[j['public_name'] for j in body], count=len(body),
+                units=[j['unit'] for j in body], limits=[copy.deepcopy(j['limits']) for j in body],
+                commands=[], endpoints={}, base_frame=None, tip_frame=None, fk_pose_topic=None)
+        info['groups']['whole_body']['joint_states'] = ENDPOINTS['joint_states']
+        info['endpoints']['commanded_joint_states'] = SERVO_J_COMMANDED_STATE
+        for name, grip in self.binary_grips.items():
+            spec, joint = self._describe_hand(name, grip)
+            spec.update(joint_states=None, state_semantics='previous_sample_command_target')
+            info['groups'][name] = spec
+            info['joints'].append(joint)
+        self._describe_recording(info, self.recording_body_models, list(self.binary_grips), ros_config)
+        info['recording']['state']['name_domain'] = 'public_name'
+        return info
+
+    @staticmethod
+    def _describe_joint(joint):
+        return {k: copy.deepcopy(joint[k]) for k in ('model_name', 'public_name', 'unit', 'limits', 'scale', 'offset')}
+
+    def _describe_hand(self, name, grip):
+        limits = dict(lower=0.0, upper=1.0, velocity=None, acceleration=None, jerk=None, effort=None)
+        joint = dict(public_name=grip.name, model_name=None, unit='1', limits=limits,
+                     scale=None, offset=None, command_semantics='binary_grasp')
+        spec = dict(command_semantics='binary_grasp', values={'open': 0, 'closed': 1},
+                    grip_calibration=grip.describe(), joint_names=[grip.name], count=1,
+                    units=['1'], limits=[limits], commands=['servo_j'],
+                    endpoints={'servo_j': self.servo_j_endpoints[name]},
+                    native_command_topic=self.teleop['grippers'][name[:-5]]['finger_topic'],
+                    base_frame=None, tip_frame=None, fk_pose_topic=None)
+        return spec, joint
+
     def describe_servo_j(self, ros_config=None):
         info = self.describe()
         info['servo']['requires_measured_velocity'] = False
         info['endpoints'].update(joint_states=SERVO_J_STATE, status=SERVO_J_STATUS,
                                  commanded_joint_states=SERVO_J_COMMANDED_STATE)
-        info['joints'] = [{k: copy.deepcopy(j[k]) for k in ('model_name', 'public_name', 'unit', 'limits', 'scale', 'offset')}
-                          for n, j in self.servo_j_joints.items() if n not in self.native_hand_names]
-        groups = dict(self.groups)
-        groups.update(self.servo_j_members)
+        info['joints'] = [self._describe_joint(j) for n, j in self.servo_j_joints.items()
+                          if n not in self.native_hand_names]
+        groups = {**self.groups, **self.servo_j_members}
         if self.binary_grips:
             info['endpoints']['hand_joint_states'] = self.hand_state_endpoint
         for name, names in groups.items():
             spec = info['groups'].setdefault(name, dict(base_frame=None, tip_frame=None))
             grip = self.binary_grips.get(name)
             if grip is not None:
-                limits = dict(lower=0.0, upper=1.0, velocity=None, acceleration=None, jerk=None, effort=None)
-                # A binary grasp is a calibrated posture, not an affine rename of one actuator.
-                joints = [dict(public_name=grip.name, model_name=None, unit='1', limits=limits,
-                               scale=None, offset=None, command_semantics='binary_grasp')]
-                info['joints'].extend(joints)
-                grippers = self.teleop['grippers']
-                spec.update(command_semantics='binary_grasp', values={'open': 0, 'closed': 1},
-                            state_semantics='thresholded_measured_position', grip_calibration=grip.describe(),
-                            native_command_topic=grippers[name[:-5]]['finger_topic'],
-                            native_state_topic=('/observation/joint_states' if grippers.get('feedback_in_joint_state')
-                                                else '/observation/hands/joint_states'))
-            else:
-                joints = [self.servo_j_joints[n] for n in names]
+                hand, joint = self._describe_hand(name, grip)
+                info['joints'].append(joint)
+                spec.update(hand, state_semantics='thresholded_measured_position',
+                            native_state_topic=('/observation/joint_states' if self.teleop['grippers'].get('feedback_in_joint_state')
+                                                else '/observation/hands/joint_states'),
+                            joint_states=self.hand_state_endpoint, commanded_joint_states=SERVO_J_COMMANDED_STATE)
+                continue
+            joints = [self.servo_j_joints[n] for n in names]
             spec.update(joint_names=[j['public_name'] for j in joints], count=len(joints),
                         units=[j['unit'] for j in joints], limits=[j['limits'] for j in joints],
                         commands=['servo_j'] if name in self.servo_j_endpoints else [],
                         endpoints={'servo_j': self.servo_j_endpoints[name]} if name in self.servo_j_endpoints else {},
-                        joint_states=self.hand_state_endpoint if grip else SERVO_J_STATE,
+                        joint_states=SERVO_J_STATE,
                         commanded_joint_states=SERVO_J_COMMANDED_STATE, fk_pose_topic=None)
 
-        models = groups.get('whole_body', ())
+        self._describe_recording(info, groups.get('whole_body', ()),
+                                 [name for name in groups if name.endswith('_hand')], ros_config)
+        return info
+
+    def _describe_recording(self, info, models, hands, ros_config):
         historical_x1 = self.profile_id == 'x1' and set(models) == set(X1_BODY_JOINTS)
         if historical_x1:
             models = X1_BODY_JOINTS
@@ -501,11 +554,12 @@ class RobotApiProfile:
             'schema': 'hc-servoj-recording/v1',
             'timing': {'grid_clock': 'ros_epoch', 'grid_rounding': 'nearest_ns_half_up',
                        'joint_max_age_ns': JOINT_MAX_AGE_NS, 'camera_max_age_ns': CAMERA_MAX_AGE_NS,
+                       'joint_timestamp_policy': JOINT_TIMESTAMP_POLICY,
                        'selection': 'latest_not_after_grid'},
             'message_type': 'sensor_msgs/msg/JointState',
             'name_domain': 'public_name',
             'cameras': recording_cameras(ros_config),
-            'hands': [name for name in groups if name.endswith('_hand')],
+            'hands': hands,
             'body': {'order': 'x1_training' if historical_x1 else 'whole_body_group',
                      'model_names': list(models), 'joint_names': [j['public_name'] for j in body],
                      'units': [j['unit'] for j in body]},
@@ -518,7 +572,15 @@ class RobotApiProfile:
                 'velocity': 'empty', 'effort': 'empty', 'idle_republish': False,
             },
         }
-        return info
+        if self.grip_sample_rate_hz is not None:
+            info['endpoints']['grip_targets'] = GRIP_TARGETS
+            info['servo']['grip_sample_rate_hz'] = self.grip_sample_rate_hz
+            info['recording']['grip_targets'] = dict(
+                topic=GRIP_TARGETS, sample_rate_hz=self.grip_sample_rate_hz,
+                state='previous_sample_command_target', action='current_command_target',
+                fields={'state': '<public_name>.state', 'action': '<public_name>.action'},
+                values={'open': 0, 'closed': 1}, missing='unknown',
+                stamp='sample_header.stamp')
 
     def write_runtime(self, directory):
         """Generate inspectable, immutable-per-launch parameters. No live activation."""
@@ -569,10 +631,18 @@ class RobotApiProfile:
                       endpoint=f'/internal/vr/{vr["group"]}/{vr["kind"]}')
             vr.pop("fk_pose_topic", None)
             channels.append(vr)
+        driver_params = self.driver["parameters"]
+        # A profile may retain the optional neck endpoint while its head group is
+        # disabled. RosTopicRobotDriver requires one topic per active driver group.
+        if (driver_params.get("plugin_class") == "humanoid_driver_runtime/RosTopicRobotDriver"
+                and "head" not in self.driver["groups"] and not self.teleop["body"].get("neck_joint_names")):
+            driver_params = dict(driver_params, plugin_parameters=[
+                item for item in driver_params.get("plugin_parameters", [])
+                if not item.startswith("command_topic.head=")])
         files = {"robot_api.resolved.yaml": resolved,
                  "motion.yaml": {"humanoid_motion_control": {"ros__parameters": params}},
                  "sdk.yaml": sdk, "channels.yaml": {"channels": channels},
-                 "driver.yaml": {self.driver["kind"]: {"ros__parameters": self.driver["parameters"]}}}
+                 "driver.yaml": {self.driver["kind"]: {"ros__parameters": driver_params}}}
         for name, value in files.items():
             (output / name).write_text(yaml.dump(value, Dumper=_RuntimeYamlDumper, sort_keys=False), encoding="utf-8")
         (output / "robot_info.json").write_text(json.dumps(self.describe(), indent=2, allow_nan=False) + "\n")

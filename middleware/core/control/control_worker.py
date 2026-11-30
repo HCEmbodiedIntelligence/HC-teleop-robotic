@@ -16,6 +16,7 @@ _BRIDGE_METHODS = {
     "request_manual_home",
     "request_replay_home",
     "begin_replay",
+    "replay_delivery_complete",
     "end_replay",
     "emergency_stop",
     "set_control_source",

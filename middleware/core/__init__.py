@@ -32,6 +32,8 @@ _SUBPACKAGE_MODULES: dict[str, str] = {
     "ros_bridge": "control",
     "ros_executor": "control",
     "ros_qos": "control",
+    "grip_targets": "control",
+    "motion_grips": "control",
     "servo_j": "control",
     # media
     "camera": "media",
@@ -51,6 +53,7 @@ _SUBPACKAGE_MODULES: dict[str, str] = {
     "artifact_state": "recording",
     "background_process": "recording",
     "batch_lerobot_export": "recording",
+    "motion_capture_projection": "recording",
     "capture_formats": "recording",
     "capture_requirements": "recording",
     "capture_window": "recording",

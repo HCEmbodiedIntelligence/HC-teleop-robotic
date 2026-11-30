@@ -12,6 +12,7 @@ ROBOT_NAME="${HC_ROBOT_NAME:-$(/usr/bin/python3 -m middleware.profile_cli active
 V23_DIR="${SCRIPT_DIR}/adapters/v23"
 MOTION_INSTALL="${HC_MOTION_INSTALL:-${PROJECT_ROOT}/install_motion}"
 MOTION_CPP_BIN="${HC_MOTION_CPP_BIN:-${MOTION_INSTALL}/humanoid_motion_server/lib/humanoid_motion_server/humanoid_motion_control_node}"
+V23_CPP_BIN="${V23_DIR}/cpp/build/controller_v2_3_ros2_cpp"
 USE_V23_CPP="${HC_V23_CPP:-1}"
 MODE="${1:---check}"
 
@@ -56,17 +57,21 @@ PY
   printf '%s' "${cpu}"
 }
 
-if [[ "${USE_V23_CPP}" != "0" && -x "${MOTION_CPP_BIN}" ]]; then
-  if [[ -f "${MOTION_INSTALL}/setup.bash" ]]; then
+if [[ "${USE_V23_CPP}" != "0" && ( -x "${MOTION_CPP_BIN}" || -x "${V23_CPP_BIN}" ) ]]; then
+  if [[ -x "${MOTION_CPP_BIN}" && -f "${MOTION_INSTALL}/setup.bash" ]]; then
     set +u
     source "${MOTION_INSTALL}/setup.bash"
     set -u
   fi
+  if [[ -x "${MOTION_CPP_BIN}" ]]; then
+    CONTROLLER_COMMAND=("${MOTION_CPP_BIN}" --v23-config "${CONFIG_V23}")
+  else
+    CONTROLLER_COMMAND=("${V23_CPP_BIN}" "${CONFIG_V23}")
+  fi
   if [[ "${MODE}" == "--check" ]]; then
-    echo "controller environment ready (humanoid_motion_server C++17 Pinocchio): binary=${MOTION_CPP_BIN}, reconstructed_v23=cpp"
+    echo "controller environment ready (C++17 Pinocchio): binary=${CONTROLLER_COMMAND[0]}, reconstructed_v23=cpp"
     exit 0
   fi
-  CONTROLLER_COMMAND=("${MOTION_CPP_BIN}" --v23-config "${CONFIG_V23}")
   V23_CPU="$(_resolve_v23_cpu)"
   if [[ -n "${V23_CPU}" ]]; then
     exec taskset -c "${V23_CPU}" "${CONTROLLER_COMMAND[@]}"

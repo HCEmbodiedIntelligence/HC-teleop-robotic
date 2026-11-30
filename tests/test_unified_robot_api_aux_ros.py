@@ -35,9 +35,17 @@ def test_actual_vr_auxiliary_and_clutch_paths(tmp_path):
     shutil.copytree(source,profile)
     config=yaml.safe_load((profile/'arm_teleop.yaml').read_text())
     assert config['body']['neck_tracking_enabled'] is False
-    config['body']['neck_tracking_enabled']=True
+    config['body'].update(neck_tracking_enabled=True, neck_joint_names=['head_1','head_2'],
+                          neck_yaw_joint='head_1', neck_pitch_joint='head_2')
     config['control']['backend']='motion'
     (profile/'arm_teleop.yaml').write_text(yaml.safe_dump(config))
+    api_path = profile/'robot_api.yaml'
+    mapping = yaml.safe_load(api_path.read_text())
+    mapping['groups']['head'] = dict(model_joints_from='body.neck_joint_names', public_name_prefix='head_joint_')
+    mapping['driver']['groups'].append('head')
+    for name in config['body']['neck_joint_names']:
+        del mapping['auxiliary_joints'][name]
+    api_path.write_text(yaml.safe_dump(mapping))
     with FakeRig(profile,report,with_teleop=True) as rig:
         rig.select('vr')
         hands=[]; aux=[]; mapped=[]
@@ -88,6 +96,39 @@ def test_actual_vr_auxiliary_and_clutch_paths(tmp_path):
         assert len(mapped)==count
         (report/'result.json').write_text(json.dumps(dict(waist_moved=True,head_retained=True,
             finger_closed=True,arm_aux_separated=True,simultaneous_arm_waist=True,clutch_gated=True),indent=2))
+
+
+def test_vr_grip_on_shipped_x1_driver_groups(tmp_path):
+    profile = tmp_path/'x1'
+    shutil.copytree(ROOT/'adapters/robots/x1', profile)
+    arm_file = profile/'arm_teleop.yaml'
+    config = yaml.safe_load(arm_file.read_text())
+    config['control']['backend'] = 'motion'
+    arm_file.write_text(yaml.safe_dump(config))
+    with FakeRig(profile, tmp_path/'driver_and_grip', with_teleop=True) as rig:
+        rig.select('vr')
+        hands, samples = [], []
+        rig.node.create_subscription(JointState, '/action/right_hand/joint_states', hands.append, 10)
+        rig.node.create_subscription(JointState, '/status/motion/grip_targets', samples.append, 10)
+        vr = rig.node.create_publisher(String, '/vrdata', 1)
+        pose = dict(position=[0.,1.,0.], quaternion=[0.,0.,0.,1.])
+        frame = dict(tracking=dict(head=True,left=True,right=True),
+                     poses={name:pose for name in ('head','left','right')},
+                     inputs=dict(left=dict(grip=0.), right=dict(grip=0.)))
+        def send():
+            vr.publish(String(data=json.dumps(frame)))
+        rig.pump(.5,send)
+        assert samples and all(not msg.name for msg in samples)
+        assert not hands
+        for bit in (0.,1.,0.):
+            frame['inputs']['right']['trigger'] = bit
+            rig.pump(.25,send)
+            hand = config['grippers']['right']
+            assert hands[-1].name == hand['finger_joint_names'] + [hand['binary_state_joint']]
+            assert list(hands[-1].position) == pytest.approx(
+                hand['finger_closed' if bit else 'finger_open'] + [bit])
+            assert dict(zip(samples[-1].name,samples[-1].position)) == {
+                'right_grip.action': bit, 'right_grip.state': bit}
 
 
 def collision_profile(tmp_path):

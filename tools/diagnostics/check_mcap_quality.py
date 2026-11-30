@@ -241,6 +241,9 @@ def inspect_mcap(
     topic_filter: Sequence[str] = (),
     max_gap_samples: int = 5,
     strict: bool = False,
+    require_body: bool = False,
+    body_fps: int = 30,
+    require_logical_grips: bool = False,
 ) -> dict[str, Any]:
     """Inspect all channels inside ``path`` for head/tail coverage and frame-interval delays."""
     if gap_ms <= 0 or head_tail_ms <= 0:
@@ -260,6 +263,13 @@ def inspect_mcap(
     metadata: dict[str, dict[str, str]] = {}
     vr_entries: list[tuple[int, dict[str, Any]]] = []
     summary = None
+    body_monitor = None
+    required_body = None
+    body_failures = []
+    logical_grips = None
+    grip_failures = []
+    if not 1 <= body_fps <= 120:
+        raise ValueError("body_fps must be 1..120")
 
     with target.open('rb') as stream:
         reader = make_reader(stream, validate_crcs=True)
@@ -271,6 +281,21 @@ def inspect_mcap(
                 rows[ch.topic]['encoding'] = ch.message_encoding
         for record in reader.iter_metadata():
             metadata[record.name] = dict(record.metadata)
+        if require_body or metadata.get('hc_teleop.session', {}).get('robot_api_schema') == 'hc-robot-api/v1':
+            from tools.diagnostics.mcap_required_body import RequiredBody
+            try:
+                body_monitor = RequiredBody(metadata)
+            except (TypeError, ValueError, KeyError) as exc:
+                if require_body:
+                    body_failures.append(f'required body: missing or invalid recorded arm layout: {exc}')
+            if require_body:
+                required_body = body_monitor
+        if require_logical_grips:
+            from tools.diagnostics.mcap_logical_grips import LogicalGrips
+            try:
+                logical_grips = LogicalGrips(metadata)
+            except (TypeError, ValueError, KeyError) as exc:
+                grip_failures.append(f'logical grips: missing or invalid recorded layout: {exc}')
         for schema, channel, message in reader.iter_messages(log_time_order=False):
             if channel.topic == ACTION_PROVENANCE:
                 continue
@@ -284,6 +309,13 @@ def inspect_mcap(
                     row['invalid_headers'] += 1
                 else:
                     row['header'].append(stamp)
+            if body_monitor is not None and (channel.topic == body_monitor.subset_topic or
+                                              require_body and channel.topic in body_monitor.samples):
+                body_monitor.observe(channel.topic, row['schema'], channel.message_encoding,
+                                     header_stamp(message.data), message.log_time, message.data)
+            if logical_grips is not None and channel.topic == logical_grips.topic:
+                logical_grips.observe(row['schema'], channel.message_encoding,
+                                      header_stamp(message.data), message.log_time, message.data)
             if channel.topic == '/vrdata':
                 decoded = _decode_vrdata_timing(message.data)
                 if decoded is not None:
@@ -325,6 +357,10 @@ def inspect_mcap(
         if has_header and row['header']:
             clocks['header'] = _clock_metrics(row['header'], threshold_ns, window, max_gap_samples=max_gap_samples)
 
+        if body_monitor is not None and topic == body_monitor.subset_topic:
+            for clock, metrics in clocks.items():
+                if metrics['duplicates']:
+                    metrics['duplicates'] = body_monitor.subset_duplicates(clock)
         primary = clocks.get(primary_clock) or clocks['log']
         prerolled = (topic in buffered_topics or topic in {ACTION, PUBLISHED_ACTION})
         low_rate = is_inherent_low_rate(topic)
@@ -392,6 +428,14 @@ def inspect_mcap(
     if empty_topics and not strict:
         warnings.append(f'{len(empty_topics)} registered channel(s) have 0 messages')
 
+    body_report = None
+    if required_body is not None:
+        body_report, body_failures = required_body.report(window, body_fps, max_gap_samples)
+    failures.extend(body_failures)
+    grip_report = None
+    if logical_grips is not None:
+        grip_report, grip_failures = logical_grips.report(window, body_fps, max_gap_samples)
+    failures.extend(grip_failures)
     result = 'FAIL' if failures else 'WARN' if warnings else 'PASS'
     return {
         'path': str(target.resolve()),
@@ -399,6 +443,8 @@ def inspect_mcap(
         'gap_threshold_ms': gap_ms,
         'head_tail_threshold_ms': head_tail_ms,
         'clock_mode': clock_mode,
+        **({'required_body': body_report} if require_body else {}),
+        **({'logical_grips': grip_report} if require_logical_grips else {}),
         'window_source': window_source,
         'window': ({k: v for k, v in window.items() if k != 'buffered_topics'}
                    | {'buffered_topics': sorted(buffered_topics),
@@ -523,6 +569,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument('--max-gap-samples', type=int, default=5, help='Max gap examples shown per topic (0 = all, default: 5)')
     parser.add_argument('--include-empty', action='store_true', help='List channels with 0 messages')
     parser.add_argument('--strict', action='store_true', help='Fail on low-rate topics > gap-ms and 0-message channels')
+    parser.add_argument('--require-body', action='store_true',
+                        help='Require recorded dual-arm axes; inspect raw state/action messages and causal grid coverage at 30 ms')
+    parser.add_argument('--require-logical-grips', action='store_true',
+                        help='Check configured binary hand targets, previous sampled target and 30 ms causal coverage')
+    parser.add_argument('--body-fps', type=int, default=30, help='Sampling grid for --require-body (default: 30 Hz)')
     parser.add_argument('--json', action='store_true', help='Print full JSON report to stdout')
     parser.add_argument('--json-output', type=Path, help='Write full JSON report to path')
     args = parser.parse_args(argv)
@@ -536,6 +587,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         topic_filter=args.topics,
         max_gap_samples=args.max_gap_samples,
         strict=args.strict,
+        require_body=args.require_body,
+        body_fps=args.body_fps,
+        require_logical_grips=args.require_logical_grips,
     )
     encoded = json.dumps(report, ensure_ascii=False, indent=2)
     if args.json_output:

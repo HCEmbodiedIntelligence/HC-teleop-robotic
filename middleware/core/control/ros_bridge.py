@@ -23,7 +23,8 @@ from .ownership_ros_wire import setup_ownership_ros
 from .replay_bridge import ReplayBridgeController
 from .ros_bridge_runner import RosBridgeRunner
 from .topic_health import DEFAULT_TOPIC_STANDARDS, TopicHealthTracker
-from ..robot.robot_api import SERVO_J_COMMANDED_STATE
+from ..robot.binary_grip import configured_grippers
+from ..robot.robot_api import GRIP_TARGETS, SERVO_J_COMMANDED_STATE
 
 EventCallback = Callable[[dict[str, Any], list[str]], None]
 
@@ -57,6 +58,9 @@ class RosBridge:
         self._actor_flush_commands = None
         self._actor_wake = None
         self._qos_event_observer = None
+        self._grip_targets = None
+        self._motion_grips = None
+        self._motion_hand_topics = frozenset()
         self._public_api = None
         self._legacy_enabled = bool(config.get("legacy_control_profile"))
         self._command_channels = self.COMMAND_CHANNELS
@@ -66,6 +70,16 @@ class RosBridge:
             from ..robot.robot_api import RobotApiProfile
 
             self._public_api = RobotApiProfile(config["robot_api_profile"])
+            if self._public_api.grip_sample_rate_hz is not None:
+                self._motion_hand_topics = frozenset(
+                    self._public_api.teleop["grippers"][group.removesuffix("_hand")]["finger_topic"]
+                    for group in self._public_api.binary_grips
+                )
+            self._public_arm_names = frozenset(
+                self._public_api.joints[name]["public_name"]
+                for group in ("left_arm", "right_arm")
+                for name in self._public_api.groups.get(group, ())
+            )
         self.on_event = on_event
         self.on_frame = on_frame
         self.camera_topic = str(camera_topic)
@@ -136,6 +150,9 @@ class RosBridge:
         self._output_epoch = 0
         self._hardware_enable_sent_epoch = None
         self._replay_active = False
+        self._replay_pending = 0
+        self._replay_error = None
+        self._replay_epoch = None
         self._replay_home_available = False
         self._replay_home_publisher = None
         self._replay_alignment = None
@@ -335,7 +352,7 @@ class RosBridge:
 
     def publish(self, topic: str, msg_type: str, data: dict[str, Any]) -> bool:
         if (
-            str(topic) in ("/control/joint_cmd", SERVO_J_COMMANDED_STATE)
+            str(topic) in ("/control/joint_cmd", SERVO_J_COMMANDED_STATE, GRIP_TARGETS)
             or "/msg/" not in str(msg_type)
         ):
             return False
@@ -372,7 +389,10 @@ class RosBridge:
                 epoch = self._output_epoch
                 if not self._replay_allowed_locked(epoch):
                     return False
-            return self._enqueue("replay_raw", (topic, msg_type, raw_data, epoch))
+                if not self._enqueue("replay_raw", (topic, msg_type, raw_data, epoch)):
+                    return False
+                self._replay_pending += 1
+                return True
         return self._enqueue("publish_raw", (topic, msg_type, raw_data))
 
     def _replay_allowed_locked(self, epoch: int) -> bool:
@@ -380,6 +400,15 @@ class RosBridge:
 
     def begin_replay(self) -> bool:
         return ReplayBridgeController.begin_replay(self)
+
+    def replay_delivery_complete(self) -> bool:
+        """True after the final actuator publications in the active replay."""
+        with self._lock:
+            if not self._replay_active or self._replay_epoch != self._output_epoch:
+                raise RuntimeError("replay output was revoked before completion")
+            if self._replay_error:
+                raise RuntimeError(self._replay_error)
+            return self._replay_pending == 0
 
     def end_replay(self, require_reset: bool = True) -> None:
         ReplayBridgeController.end_replay(self, require_reset=require_reset)
@@ -416,9 +445,11 @@ class RosBridge:
 
     def _is_final_joint_command(self, topic: str) -> bool:
         mux_config = self.config.get("command_mux", {})
+        if topic in self._motion_hand_topics:
+            return True
         if self._legacy_enabled and self._boundary:
             hands = self._boundary.teleop["grippers"]
-            if str(topic) in {hands[s]["finger_topic"] for s in ("right", "left")}:
+            if str(topic) in {cfg["finger_topic"] for cfg in configured_grippers(hands).values()}:
                 return True
         return str(topic) in {
             str(mux_config.get("output_topic", "/action/joint_states")),
@@ -475,6 +506,8 @@ class RosBridge:
             self._replay_active = False
         self._source_cutoff = self._ros_now()
         self._output_epoch += 1
+        if self._grip_targets is not None:
+            self._grip_targets.reset()
         if self._control_actor_mode:
             self._actor_clear_targets()
 
@@ -923,6 +956,19 @@ class RosBridge:
         with self._telemetry_count_lock:
             self._telemetry_messages += 1
 
+    def register_hand_channels(self, hands) -> None:
+        with self._lock:
+            for side in hands:
+                channel = side + "_hand"
+                if channel not in self._command_channels:
+                    self._command_channels += (channel,)
+                    self._mux_channel_received[channel] = self._mux_channel_forwarded[channel] = 0
+                    self._mux_channel_received_times[channel] = deque(maxlen=300)
+                    self._mux_channel_forwarded_times[channel] = deque(maxlen=300)
+
+    def _live_command_route(self, source, names, publish=None):
+        return CommandDispatcher.live_command_route(self, source, names, publish)
+
     def _command_channel(self, names: Any) -> str:
         return CommandDispatcher.command_channel(self, names)
 
@@ -956,7 +1002,11 @@ class RosBridge:
                         wake()
                     return True
                 if command == "replay_raw":
-                    self._actor_replay[(data[0], data[1])] = item
+                    key = (data[0], data[1])
+                    if key in self._actor_replay:
+                        self._replay_pending -= 1
+                        self._replay_error = self._replay_error or f"pending replay command replaced on {data[0]}"
+                    self._actor_replay[key] = item
                     wake = self._actor_wake
                     if callable(wake):
                         wake()

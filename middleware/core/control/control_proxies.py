@@ -411,6 +411,9 @@ class IsolatedRosBridge:
             raise ValueError("control source must be vr, exoskeleton or motion")
         return self._client.call("set_control_source", source, urgent=True)
 
+    def replay_delivery_complete(self) -> bool:
+        return self._client.call("replay_delivery_complete")
+
     def begin_replay(self) -> Any:
         return self._client.call("begin_replay")
 

@@ -103,7 +103,10 @@ from .teleop_publishers import (
     publish_status,
     publish_target_poses,
 )
-from .teleop_state import ArmRuntime, BodyRuntime, IkCandidate
+from .teleop_state import (
+    ArmRuntime, BodyRuntime, IkCandidate, MeasuredHoldCadence, measured_arm_feedback_fresh,
+)
+from middleware.core.robot.binary_grip import configured_grippers
 from .teleop_tick_pipeline import (
     command_seed,
     control_tick,
@@ -159,6 +162,21 @@ class RobotArmTeleopNode(Node):
             for key, value in LEGACY_IK_DEFAULTS.items():
                 self.control.setdefault(key, value)
         self._validate_config()
+        grips = self.config["grippers"]
+        self.grip_controllers = {}
+        for hand, cfg in configured_grippers(grips).items():
+            controller = cfg.get("vr_controller", hand if hand in ("left", "right") else None)
+            if controller is not None:
+                if controller not in ("left", "right"):
+                    raise ValueError(f"{hand}.vr_controller must be left, right or null")
+                self.grip_controllers[hand] = controller
+        self.motion_grips = ({side: self.robot_api.binary_grips[side + '_hand']
+                              for side in self.grip_controllers if side + '_hand' in self.robot_api.binary_grips}
+                             if self.backend == 'motion' and grips.get('logical_grip_targets') else {})
+        if grips.get("logical_grip_targets") and not (
+            0 <= grips.get("grip_open_threshold", 0.4) < grips.get("grip_close_threshold", 0.6) <= 1
+        ):
+            raise ValueError("grip_open_threshold must be below grip_close_threshold, both in [0, 1]")
 
         self._init_runtime_state()
         self._init_pybullet_model()
@@ -195,6 +213,10 @@ class RobotArmTeleopNode(Node):
         self.solver_message_count = 0
         self.generic_command_stamp = 0.0
         self.generic_command_count = 0
+        self.idle_holds = MeasuredHoldCadence(float(self.control["rate_hz"]))
+        self._last_arm_output_stamp_ns = 0
+        self._manual_solver_stamp_ns = 0
+        self._manual_solver_seen = -math.inf
         self.generic_command_pipeline = _generic_pipeline_metrics()
         self.control_tick_metrics = dict(
             ticks=0,
@@ -329,16 +351,14 @@ class RobotArmTeleopNode(Node):
         ) = None
         self.base_yaw_alignment_offset: float = 0.0
         self.zeros = [0.0] * len(self.dof_joint_indices)
+        self.arm_joint_names = self.arms["right"].joint_names + self.arms["left"].joint_names
         self.controlled_names = (
-            self.arms["right"].joint_names
-            + self.arms["left"].joint_names
-            + self.body.joint_names
+            self.arm_joint_names + self.body.joint_names
             + self.neck_joint_names
         )
         if self.config["grippers"].get("include_sim_joints", True):
             self.controlled_names += [
-                self.config["grippers"]["right"]["sim_joint"],
-                self.config["grippers"]["left"]["sim_joint"],
+                self.config["grippers"][side]["sim_joint"] for side in self.grip_controllers
             ]
 
     def _init_head_base_followers(self) -> dict[str, Any]:
@@ -507,21 +527,16 @@ class RobotArmTeleopNode(Node):
                 np.asarray(self.config["grippers"][side]["finger_open"], dtype=float),
                 np.asarray(self.config["grippers"][side]["finger_closed"], dtype=float),
             )
-            for side in ("left", "right")
+            for side in self.grip_controllers
         }
-        self.finger_pubs = {
-            side: self.create_publisher(
-                JointState,
-                (
-                    f"/control/vr/{side}_hand/joint_states"
-                    if self.backend == "v23"
-                    and self.control.get("legacy_intervention", False)
-                    else self.config["grippers"][side]["finger_topic"]
-                ),
-                10,
-            )
-            for side in ("left", "right")
-        }
+        self.finger_pubs = {}
+        for side in self.grip_controllers:
+            topic = self.config["grippers"][side]["finger_topic"]
+            if side in self.motion_grips:
+                topic = f"/internal/vr/{side}_hand/grip_target"
+            elif self.backend == "v23" and self.control.get("legacy_intervention", False):
+                topic = f"/control/vr/{side}_hand/joint_states"
+            self.finger_pubs[side] = self.create_publisher(JointState, topic, 10)
         self.hand_trigger_pub = self.create_publisher(
             PoseArray, "/observation/hands/triggers", 10
         )
@@ -728,7 +743,7 @@ class RobotArmTeleopNode(Node):
             if self.body.reference_head is None and not self.body.active:
                 self.body.reference_head = pose
 
-    def _joy_callback(self, arm: ArmRuntime, message: Joy) -> None:
+    def _joy_callback(self, arm: ArmRuntime, message: Joy, *, trigger_present=True) -> None:
         if all(math.isfinite(float(value)) for value in message.axes):
             stamp = self._input_source_stamp(
                 message, float(self.control["input_timeout"])
@@ -747,11 +762,12 @@ class RobotArmTeleopNode(Node):
                 return
             arm.joy = message
             arm.joy_stamp = stamp
+            arm.trigger_present = trigger_present
 
     def _vr_data_callback(self, message: String) -> None:
         if getattr(self, "intervention", None):
             self.intervention.observe(message.data)
-        frame = decode_vr_frame(message.data)
+        frame = decode_vr_frame(message.data, trigger_axis=int(self.config["grippers"]["trigger_axis"]))
         if frame is None:
             return
         head = frame.poses.get("head")
@@ -779,8 +795,8 @@ class RobotArmTeleopNode(Node):
                 self.arms[side].predictor.reset()
             joy = frame.inputs.get(side)
             if joy is not None:
-                self._joy_callback(self.arms[side], joy)
-        self._publish_hand_triggers(frame.inputs)
+                self._joy_callback(self.arms[side], joy, trigger_present=side in frame.trigger_present)
+        self._publish_hand_triggers(frame.inputs, frame.trigger_present)
         resume_rising = frame.resume_requested and not self._prev_resume_requested
         self._prev_resume_requested = frame.resume_requested
         if (
@@ -831,10 +847,14 @@ class RobotArmTeleopNode(Node):
         )
 
     def _reset_control_references(self) -> None:
+        self.idle_holds.clear()
         self._cancel_solver_clutch()
         with (getattr(self, "_command_state_lock", None) or nullcontext()):
             self._release_all(send_base_zero=True)
             self.arms["right"].joy = None  # A cached release cannot rearm the solver.
+            for arm in self.arms.values():
+                arm.grip_target = None
+                arm.trigger_present = False
             self.body.smoothed_head_pose = None
             self.homing = False
             self.generic_aux_command.clear()
@@ -892,12 +912,8 @@ class RobotArmTeleopNode(Node):
             self._ensure_generic_targets()
             with state_lock:
                 self.source_feedback_pending = False
-            if (
-                self.enabled
-                and self.control_source == "vr"
-                and self.backend in {"v23", "generic"}
-                and not (self.intervention and self.intervention.active)
-            ):
+            if (self.backend == "generic" and self.enabled and self.control_source == "vr"
+                    and not (self.intervention and self.intervention.active)):
                 # Hold the arms at measured positions while waiting for the IK reset/Grip.
                 names = self.arms["right"].joint_names + self.arms["left"].joint_names
                 hold = JointState(
@@ -912,6 +928,9 @@ class RobotArmTeleopNode(Node):
             and self.control_source == "vr"
         ):
             self._check_initial_homing()
+        if self.backend == "v23":
+            self.idle_holds.pending = message
+            self._flush_measured_arm_hold()
         if self.external_ik and self.solver_rearm.observe_feedback():
             cutoff_ns = int(self.get_clock().now().nanoseconds)
             self.solver_reset_pub.publish(Bool(data=True))
@@ -1164,7 +1183,9 @@ class RobotArmTeleopNode(Node):
         arm.reseed_target_position = None
         arm.reseed_target_orientation = None
 
-    def _release_all(self, *, send_base_zero: bool) -> None:
+    def _release_all(self, *, send_base_zero: bool, discard_pending_hold: bool = True) -> None:
+        if discard_pending_hold:
+            self.idle_holds.pending = None
         self.head_velocity_reference = None
         self.last_head_velocity_time = None
         self.head_base_state = "idle"
@@ -1201,20 +1222,102 @@ class RobotArmTeleopNode(Node):
             arm.predictor.reset()
         return fresh
 
-    def _clutch_pressed(self, arm: ArmRuntime) -> bool:
+    def _ordinary_vr_arm_output_allowed(self) -> bool:
+        return (self.enabled and self.hardware_ready and not self.homing and not self.stop_reason
+                and not self.collision_blocked and self.control_source == "vr" and not self.source_feedback_pending
+                and not (self.intervention and self.intervention.active) and self._complete_feedback_fresh()
+                and all(name in self.joint_state for name in self.arm_joint_names))
+
+    def _hold_sample_fresh(self, stamp_ns: int) -> bool:
+        return measured_arm_feedback_fresh(self.get_clock().now().nanoseconds, stamp_ns)
+
+    def _manual_arm_sides(self, now: float) -> set[str]:
+        right = self.arms["right"]
+        if (self.solver_rearm.blocked or now - right.joy_stamp > self.control["input_timeout"]
+                or not self._clutch_value_pressed(right)):
+            return set()
+        return {side for side, arm in self.arms.items() if arm.active and arm.pose is not None
+                and now - arm.pose_stamp <= self.control["pose_timeout"]}
+
+    def _measured_hold_due(self, stamp_ns: int) -> bool:
+        if (not self._ordinary_vr_arm_output_allowed() or stamp_ns != self.joint_state_source_ns
+                or stamp_ns <= self._last_arm_output_stamp_ns or not self._hold_sample_fresh(self.joint_state_source_ns)):
+            return False
+        now = self._monotonic()
+        # Allow two nominal 100 Hz solver periods before feedback takes over.
+        return not self._manual_arm_sides(now) or now - self._manual_solver_seen >= 0.020
+
+    def _hold_auxiliary_targets(self) -> dict[str, float]:
+        # Waist targets disappear on clutch release. Neck and virtual gripper
+        # targets come from their own controllers, never from arm feedback.
+        if not all(name in self.joint_state for name in self.body.joint_names):
+            return {}  # The regular body controller also requires a complete pose.
+        return {name: value for name, value in self.generic_aux_command.items()
+                if name not in self.arm_joint_names and (self.body.active or name not in self.body.joint_names)
+                and (name not in self.neck_joint_names or name in self.joint_state)}
+
+    def _flush_measured_arm_hold(self) -> None:
+        feedback = self.idle_holds.take(self._monotonic())
+        if feedback is None:
+            return
+        stamp = feedback.header.stamp
+        stamp_ns = stamp.sec * 1_000_000_000 + stamp.nanosec
+        with self._command_state_lock:
+            if not self._measured_hold_due(stamp_ns):
+                return
+            values = {name: self.joint_state[name] for name in self.arm_joint_names}
+            auxiliary = self._hold_auxiliary_targets()
+            values.update(auxiliary)
+            check_motion = any(n in self.body.joint_names or n in self.neck_joint_names for n in auxiliary)
+        # Use the same model guard as a solver target when an independent joint
+        # is moving. Model collision queries execute outside the command lock.
+        if check_motion and not self._collision_command_allowed(values, self._monotonic()):
+            return
+        with self._command_state_lock:
+            if not self._measured_hold_due(stamp_ns) or auxiliary != self._hold_auxiliary_targets():
+                return
+            target = JointState(name=list(values), position=list(values.values()))
+            target.header.stamp = stamp
+            self.command_pub.publish(target)
+            self.idle_holds.sent(self._monotonic())
+            self._last_arm_output_stamp_ns = stamp_ns
+            self.last_command.update(values)
+
+    def _publish_independent_body(self, values: dict[str, float], now: float) -> None:
+        # These are new waist/neck targets from this control tick. They retain
+        # the ordinary feedback window even when the arms have no 30 ms sample.
+        with self._command_state_lock:
+            if (not self._ordinary_vr_arm_output_allowed() or self._hold_sample_fresh(self.joint_state_source_ns)
+                    or not all(name in self.joint_state for name in values)):
+                return
+            if len(self._manual_arm_sides(now)) == len(self.arms) and now - self._manual_solver_seen < 0.020:
+                return  # The normal solver output already carries these joints.
+        if not self._collision_command_allowed(values, now):
+            return
+        with self._command_state_lock:
+            if not self._ordinary_vr_arm_output_allowed() or self._hold_sample_fresh(self.joint_state_source_ns):
+                return
+            target = JointState(name=list(values), position=list(values.values()))
+            target.header.stamp = self.get_clock().now().to_msg()
+            self.command_pub.publish(target)
+            self.last_command.update(values)
+
+    def _clutch_value_pressed(self, arm: ArmRuntime) -> bool:
         index = int(self.control["clutch_axis"])
-        if arm.joy is None or len(arm.joy.axes) <= index:
-            arm.clutch_latched = False
+        joy = arm.joy
+        if joy is None or len(joy.axes) <= index:
             return False
         press = float(self.control["clutch_threshold"])
         release = float(self.control.get("clutch_release_threshold", press))
-        value = float(arm.joy.axes[index])
+        value = float(joy.axes[index])
         if not math.isfinite(value):
-            arm.clutch_latched = False
-        elif arm.clutch_latched and release < press:
-            arm.clutch_latched = value > float(np.float32(release))
-        else:
-            arm.clutch_latched = value >= press
+            return False
+        if arm.clutch_latched and release < press:
+            return value > float(np.float32(release))
+        return value >= press
+
+    def _clutch_pressed(self, arm: ArmRuntime) -> bool:
+        arm.clutch_latched = self._clutch_value_pressed(arm)
         return arm.clutch_latched
 
     def _cancel_solver_clutch(self) -> None:
@@ -1589,8 +1692,8 @@ class RobotArmTeleopNode(Node):
     def _pose_from_tuple(position: Any, orientation: Any) -> Pose:
         return pose_from_tuple(position, orientation)
 
-    def _publish_hand_triggers(self, inputs: dict[str, Joy]) -> None:
-        publish_hand_triggers(self, inputs)
+    def _publish_hand_triggers(self, inputs: dict[str, Joy], present: frozenset[str]) -> None:
+        publish_hand_triggers(self, inputs, present)
 
     def _publish_target_poses(self) -> None:
         publish_target_poses(self)

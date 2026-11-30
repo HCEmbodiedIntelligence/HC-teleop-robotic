@@ -213,19 +213,30 @@ class RosRecordingExecutorTests(unittest.TestCase):
         }
         items = [dict(topic=state, type='sensor_msgs/msg/JointState'),
                  dict(topic=camera, type='sensor_msgs/msg/CompressedImage')]
+        statuses = queue.Queue()
+        def record_ingress(resources, event):
+            # Only one real ingress rejection in the second capture.
+            if event['_raw'] == raw_stamp(100.73):
+                return False
+            recorded.append({**event, '_test_capture': capture[0]})
+            return True
+
         with patch.dict(sys.modules, modules), \
              patch.object(recording_module, '_lower_recording_priority'), \
              patch.object(recording_module, '_health_snapshot', return_value={}), \
              patch('middleware.core.recording.topic_recorder.enqueue_record',
-                   side_effect=lambda resources, event: recorded.append(
-                       {**event, '_test_capture': capture[0]}) or True), \
+                   side_effect=record_ingress), \
              patch.object(recording_module.time, 'monotonic', side_effect=lambda: clock[0]), \
              patch.object(recording_module.time, 'monotonic_ns',
                           side_effect=lambda: round(clock[0] * 1_000_000_000)), \
              patch.object(recording_module.time, 'time_ns',
                           side_effect=lambda: round(clock[0] * 1_000_000_000)):
             recording_module._raw_recording_process(
-                {}, items, None, accepting, None, stop, reset, ready, queue.Queue(), None)
+                {}, items, None, accepting, None, stop, reset, ready, statuses, None)
+        snapshots = []
+        while not statuses.empty():
+            snapshots.append(statuses.get_nowait())
+        self.assertEqual(snapshots[-1]['rejected'], 1)
         state_events = [event for event in recorded if event['topic'] == state]
         def stamp(event):
             sec, nano = struct.unpack_from('<iI', event['_raw'], 4)

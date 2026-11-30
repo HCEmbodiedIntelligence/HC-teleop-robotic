@@ -14,13 +14,14 @@ from std_msgs.msg import Bool
 from .arm_teleop_config import _measure_clocks, _record_elapsed
 from .arm_teleop_math import (
     binary_trigger_state,
+    grip_target,
     clutch_base_axis_mapping,
     relative_target,
     stabilize_pose,
 )
 from .body_base_controller import clear_body_reference
 from .homing_controller import publish_homing_command
-from .teleop_state import ArmRuntime
+from .teleop_state import ArmRuntime, MEASURED_ARM_HOLD_MAX_AGE_NS
 
 
 def _compute_arm_target_local(
@@ -279,11 +280,26 @@ def gripper_position(node: Any, side: str, trigger: float) -> float:
 
 
 def update_grippers(node: Any, command: dict[str, float], now: float) -> None:
-    for side in ("right", "left"):
+    for side, controller in node.grip_controllers.items():
         cfg = node.config["grippers"][side]
-        trigger = (
-            node._trigger(side) if node._input_fresh(node.arms[side], now) else 0.0
-        )
+        arm = node.arms[controller]
+        axis = int(node.config["grippers"]["trigger_axis"])
+        trigger = None
+        if (node._input_fresh(arm, now) and arm.trigger_present
+                and 0 <= axis < len(arm.joy.axes) and 0 <= arm.joy.axes[axis] <= 1):
+            trigger = float(arm.joy.axes[axis])
+        motion_grip = node.motion_grips.get(side) if node.backend == "motion" else None
+        if motion_grip or node.backend == "v23" and node.config["grippers"].get("logical_grip_targets"):
+            if trigger is not None:
+                arm.grip_target = grip_target(trigger, arm.grip_target, node.config["grippers"])
+            trigger = arm.grip_target
+        if trigger is None:
+            continue
+        if motion_grip:
+            finger = JointState(name=[motion_grip.name], position=[trigger])
+            finger.header.stamp = node.get_clock().now().to_msg()
+            node.finger_pubs[side].publish(finger)
+            continue
         if node.config["grippers"].get("include_sim_joints", True):
             command[cfg["sim_joint"]] = node._gripper_position(side, trigger)
         finger = JointState()
@@ -431,44 +447,61 @@ def forward_generic_command(
     state_lock = getattr(node, "_command_state_lock", None) or nullcontext()
     with state_lock:
         if getattr(node, "intervention", None) and node.intervention.active:
-            return "intervention_active"
+            return 'intervention_active'
         if node.control_source != "vr":
-            return "source_not_vr"
+            return 'source_not_vr'
         if node.source_feedback_pending:
-            return "source_feedback_pending"
+            return 'source_feedback_pending'
         if node.backend == "motion":
-            return "motion_backend"  # Shared RTC output goes directly to the selected boundary.
+            return 'motion_backend'  # Shared RTC output goes directly to the selected boundary.
         if len(message.name) != len(message.position):
-            return "length_mismatch"
+            return 'length_mismatch'
         if not all(math.isfinite(float(value)) for value in message.position):
-            return "nonfinite_position"
+            return 'nonfinite_position'
+        measured_hold = node.backend == "v23"
+        if measured_hold:
+            stamp = message.header.stamp
+            stamp_ns = stamp.sec * 1_000_000_000 + stamp.nanosec
+            if stamp_ns <= 0 or not -50_000_000 <= node.get_clock().now().nanoseconds - stamp_ns <= 250_000_000:
+                return 'stale_solver_target'
         now = node._monotonic()
         node.generic_command_stamp = now
         node.generic_command_count += 1
         if not node.enabled:
-            return "disabled"
+            return 'disabled'
         if not node.hardware_ready:
-            return "hardware_not_ready"
+            return 'hardware_not_ready'
         if node.homing:
-            return "homing"
+            return 'homing'
         if not node._ensure_vr_feedback():
-            return "stale_feedback"
+            return 'stale_feedback'
         if node.solver_rearm.blocked:
             stamp_ns = (
                 int(message.header.stamp.sec) * 1_000_000_000
                 + int(message.header.stamp.nanosec)
             )
-            if (
-                node.hardware_ready
-                and message.header.frame_id != "solver_clutch_hold"
-                and node.solver_rearm.observe_solver_output(stamp_ns)
-            ):
+            if (node.hardware_ready and message.header.frame_id != "solver_clutch_hold"
+                    and node.solver_rearm.observe_solver_output(stamp_ns)):
                 node.get_logger().info(
                     "fresh post-reset IK output received; release and press right Grip to resume"
                 )
         merged = dict(zip(message.name, (float(value) for value in message.position)))
-        arms_active = not node.solver_rearm.blocked and any(
-            node.arms[side].active for side in ("right", "left")
+        if measured_hold:
+            manual_sides = node._manual_arm_sides(now)
+            if node.stop_reason or not manual_sides:
+                return 'measured_arm_hold'
+            # An independently tracked arm keeps its normal IK. Its untracked
+            # partner holds measured angles on the shared dual-arm command.
+            held_feedback_ns = None
+            for side, arm in node.arms.items():
+                if side not in manual_sides:
+                    held_feedback_ns = node.joint_state_source_ns
+                    if not all(name in node.joint_state for name in arm.joint_names):
+                        return 'stale_feedback'
+                    merged.update((name, node.joint_state[name]) for name in arm.joint_names)
+        arms_active = (
+            not node.solver_rearm.blocked
+            and any(node.arms[side].active for side in ("right", "left"))
         )
         body_active = node.body.active
         if not arms_active:
@@ -476,10 +509,7 @@ def forward_generic_command(
                 for name in arm.joint_names:
                     merged[name] = float(
                         node.last_command.get(
-                            name,
-                            node.joint_state.get(
-                                name, node.initial_joints.get(name, 0.0)
-                            ),
+                            name, node.joint_state.get(name, node.initial_joints.get(name, 0.0))
                         )
                     )
         merged.update(node.generic_aux_command)
@@ -488,47 +518,63 @@ def forward_generic_command(
                 merged.pop(name, None)
     if arms_active or body_active:
         if not node._collision_command_allowed(merged, now):
-            return "collision"
+            return 'collision'
     output = JointState()
     output.header = message.header
     output.name = list(merged)
     output.position = [merged[name] for name in output.name]
-    metrics = getattr(node, "generic_command_pipeline", None)
-    if metrics is None:
-        node.command_pub.publish(output)
-    else:
-        started = measure_clocks()
-        try:
+    with (state_lock if measured_hold else nullcontext()):
+        if measured_hold:
+            age_ns = node.get_clock().now().nanoseconds - stamp_ns
+            if not -50_000_000 <= age_ns <= 250_000_000:
+                return 'stale_solver_target'
+            now = node._monotonic()
+            if held_feedback_ns is not None and not node._hold_sample_fresh(held_feedback_ns):
+                return 'stale_feedback'
+            if not node._ordinary_vr_arm_output_allowed() or node._manual_arm_sides(now) != manual_sides:
+                return 'measured_arm_hold'
+            if stamp_ns <= node._manual_solver_stamp_ns:
+                return 'measured_arm_hold'
+            if stamp_ns <= node._last_arm_output_stamp_ns:
+                # A recovering solver can arrive just behind a feedback hold.
+                # Let its next fresh sample overtake that stamp without ever
+                # publishing a command out of order or extending stale input.
+                if age_ns <= MEASURED_ARM_HOLD_MAX_AGE_NS:
+                    node._manual_solver_stamp_ns = stamp_ns
+                    node._manual_solver_seen = now
+                return 'measured_arm_hold'
+        metrics = getattr(node, 'generic_command_pipeline', None)
+        if metrics is None:
             node.command_pub.publish(output)
-        except Exception:
+        else:
+            started = measure_clocks()
+            try:
+                node.command_pub.publish(output)
+            except Exception:
+                with state_lock:
+                    metrics['publish_errors'] += 1
+                raise
+            finally:
+                finished = measure_clocks()
+                with state_lock:
+                    _record_elapsed(metrics['publish'], finished[0]-started[0], finished[1]-started[1])
             with state_lock:
-                metrics["publish_errors"] += 1
-            raise
-        finally:
-            finished = measure_clocks()
-            with state_lock:
-                _record_elapsed(
-                    metrics["publish"],
-                    finished[0] - started[0],
-                    finished[1] - started[1],
-                )
+                previous = metrics['last_published_monotonic_ns']
+                if previous:
+                    gap = (started[0]-previous)/1e6
+                    metrics['last_publication_gap_ms'] = gap
+                    metrics['max_publication_gap_ms'] = max(metrics['max_publication_gap_ms'], gap)
+                    metrics['_publication_gaps'].append((started[0], gap))
+                metrics['published_total'] += 1
+                metrics['last_published_monotonic_ns'] = started[0]
+                metrics['last_published_source_stamp_ns'] = (
+                    int(message.header.stamp.sec)*1_000_000_000 + int(message.header.stamp.nanosec))
         with state_lock:
-            previous = metrics["last_published_monotonic_ns"]
-            if previous:
-                gap = (started[0] - previous) / 1e6
-                metrics["last_publication_gap_ms"] = gap
-                metrics["max_publication_gap_ms"] = max(
-                    metrics["max_publication_gap_ms"], gap
-                )
-                metrics["_publication_gaps"].append((started[0], gap))
-            metrics["published_total"] += 1
-            metrics["last_published_monotonic_ns"] = started[0]
-            metrics["last_published_source_stamp_ns"] = (
-                int(message.header.stamp.sec) * 1_000_000_000
-                + int(message.header.stamp.nanosec)
-            )
-    with state_lock:
-        node.last_command.update(merged)
+            node.last_command.update(merged)
+        if measured_hold:
+            node._last_arm_output_stamp_ns = stamp_ns
+            node._manual_solver_stamp_ns = stamp_ns
+            node._manual_solver_seen = node._monotonic()
     return None
 
 
@@ -543,8 +589,11 @@ def generic_control_tick(
             if node.backend == "motion":
                 node.motion_home_cancel_pub.publish(Bool(data=True))
             node.solver_rearm.homing_complete()
+        # A missing waist sample can release the body controller while a
+        # complete, fresh arm-only hold is waiting for the next tick.
+        node._release_all(send_base_zero=node.base_zero_pending,
+                          discard_pending_hold=not node.enabled or node.homing)
         node.homing = False
-        node._release_all(send_base_zero=node.base_zero_pending)
         node.base_zero_pending = False
         node._publish_status(now, feedback_fresh)
         return
@@ -645,6 +694,8 @@ def generic_control_tick(
 
     if node.backend == "motion":
         node._publish_motion_aux()
+    elif node.backend == "v23" and (body_command or neck_command):
+        node._publish_independent_body(body_command | neck_command, now)
 
     # Always publish all three finite tasks. The copied solver otherwise sees
     # an uninitialised target at startup and CasADi can produce NaN.
@@ -757,12 +808,9 @@ def control_tick_body(
         node._publish_status(now, feedback_fresh)
         return
     if node.external_ik:
-        if (
-            node.backend != "motion"
-            and node.enabled
-            and not node.homing
-            and not node._ensure_vr_feedback()
-        ):
+        if node.backend == "v23" and node.idle_holds.pending is not None:
+            node._flush_measured_arm_hold()
+        if node.backend != "motion" and node.enabled and not node.homing and not node._ensure_vr_feedback():
             return
         node._generic_control_tick(now, feedback_fresh, command)
         return

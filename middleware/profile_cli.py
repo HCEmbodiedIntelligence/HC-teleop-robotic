@@ -60,7 +60,7 @@ def main() -> None:
             import json
             api = RobotApiProfile(profile_dir)
             if arguments.field == "api":
-                info = api.describe() if unified_profile(profile_dir) else api.describe_servo_j()
+                info = api.describe_motion() if unified_profile(profile_dir) else api.describe_servo_j()
                 print(json.dumps(info, indent=2, allow_nan=False))
             elif not arguments.output:
                 raise RobotProfileError("generate requires --output")

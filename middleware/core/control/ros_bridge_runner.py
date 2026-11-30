@@ -215,6 +215,10 @@ class RosBridgeRunner:
                 hand_node=self.hand_node,
             )
             bridge._boundary = self.robot_api_boundary
+        elif bridge._public_api is not None and bridge._public_api.grip_sample_rate_hz is not None:
+            from .motion_grips import MotionGrips
+
+            bridge._motion_grips = MotionGrips(self.hand_node, self.control_node, bridge, bridge._public_api)
         bridge._setup_ownership_ros(
             self.control_node,
             self.publishers,
@@ -629,7 +633,7 @@ class RosBridgeRunner:
                 from ..robot.robot_api_boundary import RobotApiBoundary
 
                 self.robot_api_boundary = RobotApiBoundary(
-                    self.node, bridge._public_api, subscribe_commands=False
+                    self.node, bridge._public_api, subscribe_commands=False, ros_config=bridge.config
                 )
                 bridge._boundary = self.robot_api_boundary
 

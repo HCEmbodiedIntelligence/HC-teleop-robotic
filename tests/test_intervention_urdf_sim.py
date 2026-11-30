@@ -298,7 +298,7 @@ def test_pose_router_handles_missed_revoke_without_retagging_old_pose():
     old = ControlToken('controller', 'session', 4, 'motion', '').key()
     current = ControlToken('controller', 'session', 5, 'vr', 'segment').key()
     router = SimpleNamespace(times=lambda: (time.monotonic(), 100.2), stamp=Bridge.stamp,
-        permit_stamp=100., permit=old+'#grant#motion#teleop', ownership_key=old,
+        idle_holds=Mock(), permit_stamp=100., permit=old+'#grant#motion#teleop', ownership_key=old,
         ownership_phase='grant', intervention=True, cancel_home=Mock(), cache=Mock(),
         sides=('right', 'left'), base_frame='base', pose_pubs={'right': Mock(), 'left': Mock()})
     router.authorized = lambda: Bridge.authorized(router)

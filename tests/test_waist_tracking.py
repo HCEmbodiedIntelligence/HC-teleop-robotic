@@ -4,7 +4,7 @@ import tempfile
 import yaml
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 import pybullet as bullet
@@ -191,6 +191,14 @@ class WaistTrackingTests(unittest.TestCase):
         finally:
             node.destroy_node()
 
+    @staticmethod
+    def send_measured_joints(node):
+        # Advance the simulated input by one configured control period.
+        node._monotonic = Mock(return_value=node._monotonic() + 1.0 / node.control["rate_hz"])
+        feedback = JointState(name=list(node.initial_joints), position=list(node.initial_joints.values()))
+        feedback.header.stamp = node.get_clock().now().to_msg()
+        node._joint_state_callback(feedback)
+
     def test_post_homing_independent_waist_control_without_right_clutch(self):
         """Verify waist can be controlled after homing using left Grip alone while arms wait for rearm."""
         path = Path(__file__).resolve().parents[1] / "adapters/robots/x1/arm_teleop.yaml"
@@ -198,9 +206,8 @@ class WaistTrackingTests(unittest.TestCase):
             node = self.make_enabled_waist_node(path)
         try:
             node.hardware_ready = True
-            node.joint_state.update(node.initial_joints)
-            node.last_command.update(node.initial_joints)
-            node.joint_state_stamp = node._monotonic()
+            node.initial_homing_done = True
+            self.send_measured_joints(node)
             node._sync_model()
 
             # 1. Trigger homing and then complete it
@@ -210,9 +217,8 @@ class WaistTrackingTests(unittest.TestCase):
             self.assertEqual(node.solver_rearm.state, "wait_feedback")
 
             # 2. Feedback arrives and reset is published
-            cutoff_ns = int(node.get_clock().now().nanoseconds)
-            self.assertTrue(node.solver_rearm.observe_feedback())
-            node.solver_rearm.reset_published(cutoff_ns)
+            self.send_measured_joints(node)
+            cutoff_ns = node.solver_rearm.reset_cutoff_ns
 
             # 3. Solver reset ack arrives
             self.assertTrue(node.solver_rearm.observe_reset_ack(cutoff_ns + 10))
@@ -236,7 +242,9 @@ class WaistTrackingTests(unittest.TestCase):
             # Fresh solver output was observed -> state is WAIT_RELEASE
             self.assertEqual(node.solver_rearm.state, "wait_release")
             self.assertTrue(node.solver_rearm.blocked)
-            # Arm positions should NOT be 1.23, but held at initial_joints
+            self.assertEqual(published_commands, [])
+            self.send_measured_joints(node)
+            # The feedback callback supplies the measured target while Grip is released.
             self.assertTrue(len(published_commands) > 0)
             last_pub = dict(zip(published_commands[-1].name, published_commands[-1].position))
             for name in all_arm_names:
@@ -277,6 +285,8 @@ class WaistTrackingTests(unittest.TestCase):
             published_commands.clear()
             arm_msg.header.stamp = node.get_clock().now().to_msg()
             node._generic_command_callback(arm_msg)
+            self.assertEqual(published_commands, [])
+            self.send_measured_joints(node)
 
             self.assertTrue(len(published_commands) > 0)
             last_pub = dict(zip(published_commands[-1].name, published_commands[-1].position))
@@ -594,9 +604,8 @@ class WaistTrackingTests(unittest.TestCase):
             node = self.make_enabled_waist_node(path)
         try:
             node.hardware_ready = True
-            node.joint_state.update(node.initial_joints)
-            node.last_command.update(node.initial_joints)
-            node.joint_state_stamp = node._monotonic()
+            node.initial_homing_done = True
+            self.send_measured_joints(node)
             node._sync_model()
 
             waist_joint_set = set(node.body.joint_names)

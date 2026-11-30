@@ -35,18 +35,20 @@ class ReplayBridgeController:
     @staticmethod
     def begin_replay(bridge: Any) -> bool:
         with bridge._lock:
-            if bridge.ownership.active:
+            if bridge.ownership.active or bridge._replay_active:
                 return False
-            if not bridge.config.get("enabled", True):
-                bridge._replay_active = True
-                return True
-            if (
+            if bridge.config.get("enabled", True) and (
                 not bridge._command_output_enabled
                 or bridge._actor_output_blocked()
                 or not bridge._ready_locked(time.monotonic())
             ):
                 return False
             bridge._actor_targets.clear()
+            if bridge._grip_targets is not None:
+                bridge._grip_targets.reset()
+            bridge._replay_pending = 0
+            bridge._replay_error = None
+            bridge._replay_epoch = bridge._output_epoch
             bridge._replay_home_available = False
             bridge._replay_active = True
             return True
@@ -346,6 +348,14 @@ class ReplayBridgeController:
         epoch: int,
         convert_public: bool = True,
     ) -> bool:
+        motion_grips = bridge._motion_grips
+        if motion_grips is not None and topic in motion_grips.by_topic:
+            message.header.stamp = node.get_clock().now().to_msg()
+            bridge._actor_checkpoint(allow_snapshot=False)
+            with bridge._lock:
+                if not bridge._replay_allowed_locked(epoch) or not bridge._boundary.feedback_fresh():
+                    return False
+                return motion_grips.replay(motion_grips.by_topic[topic], message)
         if convert_public and bridge._public_api is not None:
             bridge._public_api.convert_message(message, to_model=True)
         boundary = bridge._boundary
@@ -373,12 +383,14 @@ class ReplayBridgeController:
         publisher = bridge._select_replay_publisher(
             node, publishers, topic, msg_type_name, message_type
         )
+        grip_intent = (bridge._grip_targets.intent(bridge._command_channel(message.name), message)
+                       if bridge._grip_targets is not None else None)
         prepared = boundary.prepare(message) if boundary else message
         out_msg = (
             (
                 prepared[0]
                 if (bridge._legacy_enabled and boundary is not None)
-                else prepared
+                else message
             )
             if prepared is not None
             else None
@@ -429,7 +441,11 @@ class ReplayBridgeController:
                     return False
                 if boundary and not boundary.commit(prepared):
                     return False
+                if motion_grips is not None and boundary is not None:
+                    motion_grips.note_model_command(prepared[0])
                 send(out_msg)
+                if grip_intent is not None:
+                    bridge._grip_targets.sent(grip_intent)
                 published = out_msg
                 publication_ns = time.time_ns()
                 publication_monotonic = time.monotonic()

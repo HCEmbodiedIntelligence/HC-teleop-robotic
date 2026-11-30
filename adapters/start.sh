@@ -76,6 +76,7 @@ fi
 export HC_ARM_TELEOP_CONFIG="${ARM_CONFIG}"
 MOTION_INSTALL="${HC_MOTION_INSTALL:-${PROJECT_ROOT}/install_motion}"
 MOTION_CPP_BIN="${HC_MOTION_CPP_BIN:-${MOTION_INSTALL}/humanoid_motion_server/lib/humanoid_motion_server/humanoid_motion_control_node}"
+V23_CPP_BIN="${PROJECT_ROOT}/adapters/v23/cpp/build/controller_v2_3_ros2_cpp"
 V23_SCRIPT="${PROJECT_ROOT}/adapters/v23/script/control_v2_3_ros2.py"
 CONTROLLER_PREFIX="${HC_CONTROLLER_PREFIX:-${HOME}/miniconda3/envs/hc-teleop-controller}"
 CONTROLLER_COMMAND=()
@@ -99,7 +100,7 @@ if [[ "${CONTROL_BACKEND}" == motion ]]; then
   CONTROLLER_COMMAND=("${PROJECT_ROOT}/tools/run_motion.sh" --profile "${PROFILE_DIR}")
 elif [[ "${CONTROL_BACKEND}" != v23 ]]; then
   err "HC_CONTROL_BACKEND 必须是 motion 或 v23"; exit 2
-elif [[ "${HC_V23_CPP:-1}" != "0" && -x "${MOTION_CPP_BIN}" ]]; then
+elif [[ "${HC_V23_CPP:-1}" != "0" && ( -x "${MOTION_CPP_BIN}" || -x "${V23_CPP_BIN}" ) ]]; then
   "${PROJECT_ROOT}/run_generic_controller.sh" --check
   CONTROLLER_COMMAND=("${PROJECT_ROOT}/run_generic_controller.sh" v23)
 elif [[ -x "${CONTROLLER_PREFIX}/bin/python" ]]; then

@@ -60,7 +60,7 @@ def load_session_profile_metadata(
         metadata.update(
             robot_api_schema="hc-robot-api/v1",
             robot_api_revision=api.revision,
-            robot_api_info=json.dumps(api.describe(), separators=(",", ":")),
+            robot_api_info=json.dumps(api.describe_motion(config.get('ros')), separators=(",", ":")),
             free_joints=json.dumps([j["public_name"] for j in api.joints.values()]),
         )
     elif (profile_dir / "robot_api.yaml").is_file():

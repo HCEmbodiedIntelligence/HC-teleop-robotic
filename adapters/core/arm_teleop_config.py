@@ -81,6 +81,8 @@ def _generic_pipeline_metrics() -> dict[str, Any]:
                 "intervention_active",
                 "source_not_vr",
                 "source_feedback_pending",
+                "measured_arm_hold",
+                "stale_solver_target",
                 "motion_backend",
                 "length_mismatch",
                 "nonfinite_position",

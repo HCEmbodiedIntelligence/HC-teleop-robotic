@@ -13,6 +13,8 @@ from xml.etree import ElementTree
 
 import yaml
 
+from ..robot.binary_grip import configured_grippers
+
 
 class LegacyTopicControl:
     FEEDBACK_MAX_AGE_S = .25
@@ -27,11 +29,21 @@ class LegacyTopicControl:
         self._clock = ControlClock(node.get_clock())
         from rclpy.publisher import Publisher
         from rclpy.serialization import serialize_message
-        from ..recording.recording_cdr import trim_joint_state_cdr
+        from ..recording.recording_cdr import serialize_joint_state
 
         def _serialize_joint_state(message):
-            raw = bytes(serialize_message(message))
-            return trim_joint_state_cdr(raw) if isinstance(message, JointState) else raw
+            if isinstance(message, JointState):
+                stamp = message.header.stamp
+                return serialize_joint_state(
+                    stamp.sec,
+                    stamp.nanosec,
+                    message.header.frame_id,
+                    message.name,
+                    message.position,
+                    message.velocity,
+                    message.effort,
+                )
+            return bytes(serialize_message(message))
 
         self._publisher_type, self._serialize_message = Publisher, _serialize_joint_state
         profile = Path(bridge.config['legacy_control_profile'])
@@ -53,11 +65,13 @@ class LegacyTopicControl:
         self.waist = tuple(self.teleop['body']['waist_joint_names'])
         self.feedback_order = self.arms + self.waist
         self.home_joints = self.feedback_order + tuple(self.teleop['body'].get('neck_joint_names', []))
-        self.hands = {side: tuple(self.teleop['grippers'][side]['finger_joint_names']) for side in ('right','left')}
+        physical_grippers = configured_grippers(self.teleop['grippers'])
+        self.hands = {side: tuple(cfg['finger_joint_names']) for side, cfg in physical_grippers.items()}
+        bridge.register_hand_channels(self.hands)
         self.hand_names = set().union(*map(set, self.hands.values()))
         self.hand_feedback_names = {side: tuple(self.teleop['grippers'][side].get('feedback_joint_names', names))
                                     for side, names in self.hands.items()}
-        self.right_gripper = self.teleop['grippers']['right']
+        self.right_gripper = physical_grippers.get('right')
         self.right_gripper_commands = {}
         self.right_gripper_position = None
         self.sim_joints = {self.teleop['grippers'][side]['sim_joint'] for side in self.hands
@@ -67,7 +81,7 @@ class LegacyTopicControl:
         self.arm_fields = (self.arms + tuple(n for n in self.teleop['robot']['initial_joints']
                                             if n not in self.arms)
                            + tuple(self.teleop['grippers'][s]['sim_joint'] for s in ('right', 'left')
-                                   if self.teleop['grippers'][s]['sim_joint'] in self.sim_joints))
+                                   if s in self.hands and self.teleop['grippers'][s].get('sim_joint') in self.sim_joints))
         self.model_only_joints = set(self.arm_fields) - set(self.home_joints) - self.sim_joints
         self.positions, self.sample_ns, self.received, self.speeds = {}, {}, {}, {}
         self.last_command_stamp, self.last_command, self.command_time = {}, {}, {}
@@ -129,6 +143,10 @@ class LegacyTopicControl:
             from .servo_j import ProfileServoJ
             self.servo_j = ProfileServoJ(node, self, bridge.config['servo_j_profile'], receiver)
         feedback_topics = [('/observation/joint_states', self.state)]
+        # Owned VR producers use the same internal name even in a legacy-only
+        # deployment that exposes no public ServoJ endpoints.
+        self.grip_action_markers = ({side: side + '_grip.action' for side in self.hands}
+                                    if self.teleop['grippers'].get('logical_grip_targets') else {})
         self.state_fields = self.limits.keys() - self.hand_names
         if self.teleop['grippers'].get('feedback_in_joint_state', False):
             self.state_fields = self.limits.keys()
@@ -163,6 +181,8 @@ class LegacyTopicControl:
         """Route the right trigger through the normal slew and final hand gate."""
         from sensor_msgs.msg import JointState
         cfg = self.right_gripper
+        if cfg is None:
+            return
         target = JointState(name=list(self.hand_fields('right')), position=[
             opened + trigger * (closed-opened)
             for opened, closed in zip(cfg['finger_open'], cfg['finger_closed'])
@@ -318,11 +338,18 @@ class LegacyTopicControl:
             names = set(values)
             home = frame_id == 'home'
             allowed = set(self.arm_fields) if home else set(self.arm_fields) | self.hand_names
+            markers = set(self.grip_action_markers.values()) & names
+            if any(values[m] not in (0., 1.) for m in markers):
+                raise ValueError('invalid logical grip target')
+            if any(marker in markers and (home or not names.intersection(self.hands[side]))
+                   for side, marker in self.grip_action_markers.items()):
+                raise ValueError('logical grip target requires a physical hand command')
+            allowed.update(markers)
             if token.source != 'vr':
                 return
             if not names <= allowed:
                 raise ValueError('unknown command joints')
-            physical = {n for n, value in values.items() if not math.isnan(value)} - self.sim_joints - self.model_only_joints
+            physical = {n for n, value in values.items() if not math.isnan(value)} - self.sim_joints - self.model_only_joints - markers
             if not physical:
                 raise ValueError('command has no physical joints')
             if physical.intersection(self.hand_names) and not physical.intersection(self.arms):
@@ -341,6 +368,9 @@ class LegacyTopicControl:
                            {self.teleop['grippers'][side]['binary_state_joint']
                             for side in self.hands if group == self.hands[side]
                             and self.teleop['grippers'][side].get('binary_state_joint')})
+                for side, marker in self.grip_action_markers.items():
+                    if group == self.hands[side]:
+                        markers = markers | {marker}
                 target = self.select(message, [n for n in message.name
                     if n in set(group) | markers and not math.isnan(values[n])])
                 if frame_id is not None:
@@ -352,6 +382,14 @@ class LegacyTopicControl:
     def prepare(self, message):
         try:
             original = self.values(message, allow_missing=set(message.name) == set(self.arm_fields))
+            # The owned sender carries its absolute decision alongside a slew-limited
+            # posture. Strip it before native validation, serialization and publication.
+            decision_fields = set(self.grip_action_markers.values()).intersection(original)
+            for side, marker in self.grip_action_markers.items():
+                if marker in decision_fields:
+                    if (original.pop(marker) not in (0., 1.) or
+                            not set(original) <= set(self.hand_fields(side))):
+                        raise ValueError('invalid projected grip decision')
             if not set(original) <= self.limits.keys() | self.sim_joints | self.model_only_joints:
                 raise ValueError('unknown command joints')
             values = {n:v for n,v in original.items() if not math.isnan(v)}
@@ -363,7 +401,7 @@ class LegacyTopicControl:
                 raise ValueError('command has no physical joints')
             hand = next((s for s in self.hands if set(values) <= set(self.hands[s])), None)
             for side, cfg in ((s, self.teleop['grippers'][s]) for s in self.hands):
-                marker = cfg['sim_joint']
+                marker = cfg.get('sim_joint')
                 if marker not in labels:
                     continue
                 if hand:
@@ -392,8 +430,8 @@ class LegacyTopicControl:
                 active = self.bridge.ownership.active
                 owner = self.bridge.ownership
                 hand_override = owner.state == 'AUTO' and owner.right_gripper_source != 'motion'
-                if hand_override and hand is None and self.right_gripper['sim_joint'] in labels:
-                    marker = self.right_gripper['sim_joint']
+                marker = (self.right_gripper or {}).get('sim_joint')
+                if hand_override and hand is None and marker in labels:
                     labels.pop(marker)
                     if self.right_gripper_position is not None:
                         labels[marker] = self.right_gripper_position
@@ -447,6 +485,8 @@ class LegacyTopicControl:
             values.update(labels)
             values.update(model)
             names = self.arm_fields if active and set(values).intersection(self.arms) else message.name
+            if decision_fields:
+                names = [name for name in names if name not in decision_fields]
             if self.driver_arm_groups and any(n in values for n in self.arms):
                 names = tuple(n for group in self.driver_arm_groups if any(j in values for j in group) for n in group)
             target = self.target_message(message, names, [values.get(n, math.nan) for n in names])
@@ -517,7 +557,7 @@ class LegacyTopicControl:
             publisher.publish(raw)
             if track_arm:
                 self._arm_published()
-            elif publisher is self.hand_pubs['right']:
+            elif publisher is self.hand_pubs.get('right'):
                 self._right_gripper_published(target)
         return send, raw
 
@@ -533,7 +573,7 @@ class LegacyTopicControl:
         publisher.publish(message)
         if track_arm:
             self._arm_published()
-        elif publisher is self.hand_pubs['right']:
+        elif publisher is self.hand_pubs.get('right'):
             self._right_gripper_published(message)
 
     def _right_gripper_published(self, message):
@@ -546,7 +586,7 @@ class LegacyTopicControl:
             for name, opened, closed in zip(right, self.right_gripper['finger_open'],
                                              self.right_gripper['finger_closed'])
             if closed != opened and name in self.right_gripper_commands]
-        if fractions:
+        if fractions and self.right_gripper.get('sim_closed_position') is not None:
             closure = min(1., max(0., sorted(fractions)[len(fractions)//2]))
             self.right_gripper_position = closure * self.right_gripper['sim_closed_position']
 

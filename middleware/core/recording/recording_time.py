@@ -1,8 +1,9 @@
 """Integer ROS epoch grid shared by simultaneous online and offline recordings."""
 
 NSEC = 1_000_000_000
-JOINT_MAX_AGE_NS = 200_000_000
-CAMERA_MAX_AGE_NS = 250_000_000
+JOINT_MAX_AGE_NS = 30_000_000
+CAMERA_MAX_AGE_NS = 40_000_000
+JOINT_TIMESTAMP_POLICY = "positive_header_or_receipt_if_unstamped"
 
 
 def epoch_grid(start_ns, end_ns, fps):

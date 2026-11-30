@@ -1,5 +1,6 @@
 import json
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -137,7 +138,9 @@ class TopicRecorderTests(unittest.TestCase):
                     "free_joints": '["openarmx_right_joint1"]',
                 },
             )
-            recorder.record({"kind": "event", "data": 1})
+            started = recorder.status()["capture_window"]["admission_start_ns"]
+            self.assertTrue(recorder.record({"kind": "event", "data": 1}))
+            stopped = recorder.request_capture_stop()["stop_requested_ns"]
             recorder.stop()
 
             item = recorder.list_recordings()[0]
@@ -171,11 +174,17 @@ class TopicRecorderTests(unittest.TestCase):
 
             with recorder.path.open("rb") as stream:
                 metadata = list(make_reader(stream).iter_metadata())
-            self.assertEqual(len(metadata), 2)
-            self.assertEqual(metadata[1].name, "hc_teleop.record_only")
-            self.assertEqual(metadata[1].metadata, {"topic": "/events"})
-            self.assertEqual(metadata[0].name, "hc_teleop.session")
-            self.assertEqual(metadata[0].metadata["profile_id"], "openarmx")
+            self.assertCountEqual([entry.name for entry in metadata], [
+                "hc_teleop.session", "hc_teleop.record_only",
+                "hc_teleop.capture_window", "hc_teleop.capture_audit",
+            ])
+            entries = {entry.name: entry.metadata for entry in metadata}
+            self.assertEqual(entries["hc_teleop.record_only"], {"topic": "/events"})
+            self.assertEqual(entries["hc_teleop.session"]["profile_id"], "openarmx")
+            window = entries["hc_teleop.capture_window"]
+            self.assertEqual(int(window["admission_start_ns"]), started)
+            self.assertEqual(int(window["stop_requested_ns"]), stopped)
+            self.assertGreaterEqual(int(window["raw_ingress_closed_ns"]), stopped)
 
     def test_dynamic_start_stop_recording(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -238,12 +247,12 @@ class TopicRecorderTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             recorder = TopicRecorder({"directory": "recordings"}, Path(directory))
             raw = bytes(serialize_message(String(data="original ROS payload")))
-            stamp = 1_790_000_000_123_456_789
-            event_payload = {"source": "feedback_hold", "sent_to_robot": False,
-                             "description": "重新授权", "source_stamp_ns": stamp-10}
             sample = {"role": "initial_observation", "topic": "/observation/joint_states"}
             try:
                 recorder.start("legacy_encoding.mcap")
+                stamp = time.time_ns()
+                event_payload = {"source": "feedback_hold", "sent_to_robot": False,
+                                 "description": "重新授权", "source_stamp_ns": stamp-10}
                 self.assertTrue(recorder.record({"kind": "ros_message", "topic": "/raw",
                     "msg_type": "std_msgs/msg/String", "_raw": raw, "stamp_ns": stamp,
                     "_provenance": sample}))
