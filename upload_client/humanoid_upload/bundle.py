@@ -91,6 +91,17 @@ def finalized_mp4(path):
         raise UploadError("MP4_INCOMPLETE")
 
 
+def finalized_mkv(path):
+    """Reject unclosed/corrupt Matroska/EBML containers (e.g. FFV1 depth MKV)."""
+    size = path.stat().st_size
+    if size < 16:
+        raise UploadError("MKV_INCOMPLETE")
+    with path.open("rb") as stream:
+        head = stream.read(256)
+    if not head.startswith(b"\x1a\x45\xdf\xa3") or b"\x18\x53\x80\x67" not in head:
+        raise UploadError("MKV_INCOMPLETE")
+
+
 def inspect(root, cfg):
     root = Path(root).absolute()
     if any(p.is_symlink() for p in [root, *root.parents]):
@@ -192,7 +203,11 @@ def manifest_for(root, cfg, client_id):
     cameras, assets = [], []
     for index, item in enumerate(inventory):
         a = {**item, "asset_id": f"asset-{index:03d}", "role": "RAW", "metadata": {},
-             "media_type": "video/mp4" if item["path"].endswith(".mp4") else "application/octet-stream"}
+             "media_type": (
+                 "video/mp4" if item["path"].endswith(".mp4")
+                 else "video/x-matroska" if item["path"].endswith(".mkv")
+                 else "application/octet-stream"
+             )}
         for camera in context["profile"]["cameras"]:
             if item["path"].startswith("videos/observation.images." + camera["id"] + "/"):
                 a["camera_id"] = camera["id"]

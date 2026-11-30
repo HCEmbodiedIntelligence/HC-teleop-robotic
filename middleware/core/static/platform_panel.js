@@ -169,7 +169,7 @@
       const target = state.upload_format === 'mcap' || state.upload_format === 'mcap_mp4' ? state.upload_format : 'mcap_mp4';
       formatField.value = target;
       syncUploadFormat(target);
-      if (hint) hint.textContent = '本地保存格式为 MCAP＋独立 MP4，可上传该原始包或 MCAP。';
+      if (hint) hint.textContent = '本地保存格式为 MCAP＋MP4＋MKV，可上传该原始包或 MCAP。';
     } else if (localFormat === 'lerobot') {
       if (lerobotOption) { lerobotOption.disabled = false; lerobotOption.textContent = 'LeRobot · 训练数据集'; }
       if (mcapOption) { mcapOption.disabled = true; mcapOption.textContent = 'MCAP · 原始话题（本地未保存）'; }
@@ -301,7 +301,7 @@
         const dataState = { READABLE: '可读', COMMITTED: '已提交', READY: '就绪', PENDING: '处理中', FAILED: '未完成' };
         const trainingState = { READY: '就绪', NOT_READY: '未就绪', BLOCKED: '待处理', PENDING: '准备中', NOT_REQUESTED: '尚未请求' };
         const receipt = job ? `数据：${dataState[job.data_status] || '状态未知'}；${annotation[job.annotation_status] || '标注状态未知'}；训练交付：${trainingState[job.training_status] || '状态未知'}` : '';
-        const formatLabel = { mcap: 'MCAP', lerobot: 'LeRobot v3', mcap_mp4: 'MCAP＋MP4 原始包' }[record.format];
+        const formatLabel = { mcap: 'MCAP', lerobot: 'LeRobot v3', mcap_mp4: 'MCAP＋MP4＋MKV 原始包' }[record.format];
         const values = [record.display_name || record.path.split('/').pop() || '启动中', record.binding?.task?.name || record.preparation?.checked?.task?.name || '未选择任务',
           formatLabel || (job?.kind === 'hc_lerobot' ? 'LeRobot v3' : 'MCAP'),
           uploaded ? '已上传' : labels[job?.state || record.state] || job?.state || record.state,

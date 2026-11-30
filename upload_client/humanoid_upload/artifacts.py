@@ -255,7 +255,9 @@ def manifest_for_ready(descriptor, cfg, client_id):
                     declared_episode_count=episode_count,
                     capture_started_at=descriptor['capture_started_at'], capture_ended_at=descriptor['capture_ended_at'],
                     cameras=[], assets=[dict(a, asset_id=f'asset-{i:03d}', role='RAW', metadata={},
-                        media_type='video/mp4' if a['path'].endswith('.mp4') else 'application/octet-stream')
+                        media_type=('video/mp4' if a['path'].endswith('.mp4')
+                                    else 'video/x-matroska' if a['path'].endswith('.mkv')
+                                    else 'application/octet-stream'))
                         for i, a in enumerate(inventory)],
                     format_metadata={'hc_artifact': {k: descriptor.get(k) for k in (
                         'schema_version', 'artifact_id', 'recording_id', 'kind', 'profile_id',

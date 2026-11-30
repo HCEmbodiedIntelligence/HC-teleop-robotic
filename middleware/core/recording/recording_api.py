@@ -314,7 +314,11 @@ def register_recording_routes(
             video = dataset_video(target, request.query.get("path", ""))
         except (ValueError, FileNotFoundError) as exc:
             raise web.HTTPNotFound(text=str(exc)) from exc
-        return web.FileResponse(video, headers={"Content-Type": "video/mp4"})
+        content_type = "video/x-matroska" if video.suffix == ".mkv" else "video/mp4"
+        headers = {"Content-Type": content_type}
+        if video.suffix == ".mkv":
+            headers["Content-Disposition"] = f"attachment; filename*=UTF-8''{quote(video.name)}"
+        return web.FileResponse(video, headers=headers)
 
     async def delete_recording(request: web.Request) -> web.Response:
         recorder = _require_recorder(runtime)

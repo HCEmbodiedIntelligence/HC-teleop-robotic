@@ -18,7 +18,7 @@ from uuid import uuid4
 from mcap.well_known import MessageEncoding, SchemaEncoding
 from mcap.writer import Writer as McapWriter
 from .background_process import background_environment
-from .takeover_log import takeover_path
+from .takeover_log import read_dagger_info, takeover_path
 from .recording_cdr import write_string
 from .x1_recording import ordinary_x1_capture
 from .capture_window import (
@@ -1329,6 +1329,7 @@ class TopicRecorder(CorrectionSupport):
                 "marked": bool(mark.get("marked", False)),
                 "marked_at": str(mark.get("marked_at", "")),
                 "mark_source": str(mark.get("mark_source", "")),
+                **read_dagger_info(p),
             }, p))
         from .recording_datasets import inspect_dataset
         datasets_dir = self.directory / "lerobot"
@@ -1360,8 +1361,10 @@ class TopicRecorder(CorrectionSupport):
                     try:
                         marker = bundle / 'session.json'
                         stat = marker.stat()
+                        tk = bundle / 'takeovers.json'
+                        tk_key = (tk.stat().st_size, tk.stat().st_mtime_ns) if tk.is_file() else (0, 0)
                         entry = dict(self._cached_inspection(
-                            'bundle:' + str(bundle.resolve()), (stat.st_size, stat.st_mtime_ns),
+                            'bundle:' + str(bundle.resolve()), (stat.st_size, stat.st_mtime_ns, tk_key),
                             lambda bundle=bundle: inspect_bundle(bundle),
                         ))
                         files.append(apply_dataset_metadata(entry, bundle))
