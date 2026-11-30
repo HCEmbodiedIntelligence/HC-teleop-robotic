@@ -73,11 +73,14 @@ def test_unified_profile_round_trip_keeps_main_middleware_settings(tmp_path):
 
 def test_video_bundle_preserves_depth_bytes_stamps_and_source(tmp_path):
     pytest.importorskip('av')
+    import numpy as np
     from mcap.writer import Writer
     from mcap.reader import make_reader
-    from middleware.core.recording.video_bundle import prepare, VERSION
+    from middleware.core.recording.video_bundle import iter_depth_mkv_frames, prepare, VERSION
     source = tmp_path/'source.mcap'
-    original_depth = []
+    original_32fc1 = []
+    original_16uc1_frames = []
+    original_16uc1_stamps = []
     with source.open('wb') as stream:
         writer = Writer(stream)
         writer.start()
@@ -88,19 +91,39 @@ def test_video_bundle_preserves_depth_bytes_stamps_and_source(tmp_path):
             stamp = 1_000_000_000 + index*100_000_000
             image = {'width': 4, 'height': 4, 'encoding': 'rgb8', 'step': 12, 'data': [index*60, 30, 100]*16}
             writer.add_message(rgb, stamp, json.dumps(image).encode(), stamp-100, index)
-            for channel, encoding, size in zip(depths, ('16UC1','32FC1'), (2,4)):
-                payload = json.dumps({'width':4, 'height':4, 'encoding':encoding, 'step':4*size,
-                                      'data':list(range(16*size))}).encode()
-                writer.add_message(channel, stamp, payload, stamp-100, index)
-                original_depth.append((f'/camera/depth/{encoding}', stamp, stamp-100, index, payload))
+            u16 = (np.arange(16, dtype='<u2').reshape(4, 4) * 300 + index * 17).astype('<u2')
+            u16_payload = json.dumps({'width': 4, 'height': 4, 'encoding': '16UC1', 'step': 8,
+                                      'data': list(u16.tobytes())}).encode()
+            writer.add_message(depths[0], stamp, u16_payload, stamp-100, index)
+            original_16uc1_frames.append(u16)
+            original_16uc1_stamps.append((stamp, stamp-100, index))
+            f32_payload = json.dumps({'width': 4, 'height': 4, 'encoding': '32FC1', 'step': 16,
+                                      'data': list(range(64))}).encode()
+            writer.add_message(depths[1], stamp, f32_payload, stamp-100, index)
+            original_32fc1.append(('/camera/depth/32FC1', stamp, stamp-100, index, f32_payload))
         writer.finish()
     before = hashlib.sha256(source.read_bytes()).hexdigest()
     target = prepare(source, tmp_path/'bundle', {'recording_id':'depth-check', 'started_at':'2026-10-22T00:00:00Z',
                                                'ended_at':'2026-10-22T00:00:01Z', 'video_fps':10})
     with (target/'raw.mcap').open('rb') as stream:
         messages = list(make_reader(stream, validate_crcs=True).iter_messages(log_time_order=False))
-    depth = [(c.topic,m.log_time,m.publish_time,m.sequence,m.data) for _,c,m in messages if '/depth/' in c.topic]
-    assert depth == original_depth
+    # 32FC1 float depth stays verbatim in raw.mcap
+    depth_f32 = [(c.topic,m.log_time,m.publish_time,m.sequence,m.data) for _,c,m in messages if c.topic == '/camera/depth/32FC1']
+    assert depth_f32 == original_32fc1
+    # 16UC1 depth is encoded losslessly to FFV1 MKV with preserved timestamps/sequence
+    depth_u16_msgs = [(c, m) for _, c, m in messages if c.topic == '/camera/depth/16UC1']
+    assert len(depth_u16_msgs) == 3
+    assert all(c.message_encoding == VERSION for c, _ in depth_u16_msgs)
+    assert [(m.log_time, m.publish_time, m.sequence) for _, m in depth_u16_msgs] == original_16uc1_stamps
+    pointers = [json.loads(m.data) for _, m in depth_u16_msgs]
+    assert all(p['kind'] == 'depth' and p['codec'] == 'ffv1' and p['pix_fmt'] == 'gray16le' for p in pointers)
+    assert [p['frame_index'] for p in pointers] == [0, 1, 2]
+    mkv_files = list((target/'videos').glob('*.mkv'))
+    assert len(mkv_files) == 1
+    decoded_u16 = list(iter_depth_mkv_frames(mkv_files[0]))
+    assert len(decoded_u16) == 3
+    for expected, actual in zip(original_16uc1_frames, decoded_u16):
+        assert np.array_equal(expected, actual)
     assert all(c.message_encoding == VERSION for _,c,_ in messages if c.topic == '/camera/color')
     assert list((target/'videos').glob('*.mp4'))
     assert hashlib.sha256(source.read_bytes()).hexdigest() == before

@@ -1,6 +1,7 @@
 """Record the intersection of confirmed VR control and each MCAP capture."""
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+import json
 import logging
 from pathlib import Path
 
@@ -16,6 +17,62 @@ def takeover_file(source):
     path = takeover_path(source)
     if Path(source).suffix == '.mcap' and path.is_file() and not path.is_symlink():
         return path
+
+
+def read_dagger_info(target) -> dict:
+    """Summarize DAgger takeover metadata for an MCAP file or CAPTURE_BUNDLE directory."""
+    path = Path(target)
+    takeovers_path = None
+    has_correction = False
+    if path.is_dir():
+        candidate = path / 'takeovers.json'
+        if candidate.is_file() and not candidate.is_symlink():
+            takeovers_path = candidate
+        has_correction = any(
+            (path / name).is_file() and not (path / name).is_symlink()
+            for name in ('correction.json', 'intervention-session.json')
+        )
+    elif path.suffix == '.mcap':
+        takeovers_path = takeover_file(path)
+        has_correction = any(
+            path.with_suffix(ext).is_file() and not path.with_suffix(ext).is_symlink()
+            for ext in ('.correction.json', '.session.json')
+        )
+
+    if takeovers_path is None and not has_correction:
+        return {
+            'is_dagger': False,
+            'dagger_takeover_count': 0,
+            'dagger_takeover_sec': 0.0,
+            'dagger_intervals': [],
+        }
+
+    intervals = []
+    takeover_sec = 0.0
+    if takeovers_path is not None:
+        try:
+            payload = json.loads(takeovers_path.read_text(encoding='utf-8'))
+            for item in payload.get('intervals') or []:
+                if not isinstance(item, dict):
+                    continue
+                start_s = item.get('start_offset_s')
+                end_s = item.get('end_offset_s')
+                if isinstance(start_s, (int, float)) and isinstance(end_s, (int, float)):
+                    takeover_sec += max(0.0, float(end_s) - float(start_s))
+                intervals.append({
+                    'start_offset_s': round(float(start_s), 2) if isinstance(start_s, (int, float)) else None,
+                    'end_offset_s': round(float(end_s), 2) if isinstance(end_s, (int, float)) else None,
+                    'end_reason': item.get('end_reason'),
+                })
+        except (OSError, ValueError, TypeError):
+            pass
+
+    return {
+        'is_dagger': True,
+        'dagger_takeover_count': len(intervals),
+        'dagger_takeover_sec': round(takeover_sec, 2),
+        'dagger_intervals': intervals,
+    }
 
 
 @dataclass

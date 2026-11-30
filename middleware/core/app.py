@@ -634,7 +634,10 @@ def create_app(store: ConfigStore) -> web.Application:
     static_dir = Path(__file__).parent / "static"
 
     async def index(_request: web.Request) -> web.FileResponse:
-        return web.FileResponse(static_dir / "index.html")
+        return web.FileResponse(
+            static_dir / "index.html",
+            headers={"Cache-Control": "no-cache"},
+        )
 
     async def get_status(_request: web.Request) -> web.Response:
         return web.json_response(runtime.status())

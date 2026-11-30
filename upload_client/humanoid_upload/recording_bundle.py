@@ -7,7 +7,7 @@ import stat
 from uuid import UUID
 
 from .common import UploadError, canonical, read_json, validate, Limiter
-from .bundle import checksum, finalized_mp4, safe_path
+from .bundle import checksum, finalized_mkv, finalized_mp4, safe_path
 
 MARKER='recording-complete.json'
 MAX_TOTAL_ASSETS=4096
@@ -58,7 +58,10 @@ def manifest_for_recording(root,cfg,client_id):
         facts=checksum(root/item['path'],limiter)
         if facts!={'size_bytes':item['size'],'sha256':item['sha256'],'crc64':str(item['crc64'])}:
             raise UploadError('ASSET_INTEGRITY')
-        if item['role']=='RAW_VIDEO' or item['path'].endswith('.mp4'):finalized_mp4(root/item['path'])
+        if item['path'].endswith('.mkv'):
+            finalized_mkv(root/item['path'])
+        elif item['role']=='RAW_VIDEO' or item['path'].endswith('.mp4'):
+            finalized_mp4(root/item['path'])
         assets.append({'asset_id':f'asset-{index:03d}','path':item['path'],**facts,
             'role':item['role'],'camera_id':item.get('camera_id'),'media_type':item['media_type'],'metadata':{}})
     config_assets=[a for a in entries if a['role']=='RECORDING_CONFIG']

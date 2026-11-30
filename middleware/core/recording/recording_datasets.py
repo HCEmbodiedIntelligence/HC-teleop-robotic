@@ -8,7 +8,7 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote
 
-from .takeover_log import takeover_file
+from .takeover_log import read_dagger_info, takeover_file
 
 
 MAX_BATCH_DOWNLOAD_SELECTION = 10_000
@@ -145,7 +145,7 @@ def archive_datasets(directory: Path, identifiers: list[str]) -> Path:
 
 def dataset_video(target: Path, relative: str) -> Path:
     candidate = target / relative
-    if candidate.suffix != '.mp4' or candidate not in dataset_files(target) or not candidate.resolve().is_relative_to((target / 'videos').resolve()):
+    if candidate.suffix not in ('.mp4', '.mkv') or candidate not in dataset_files(target) or not candidate.resolve().is_relative_to((target / 'videos').resolve()):
         raise FileNotFoundError('dataset video not found')
     return candidate
 
@@ -188,10 +188,14 @@ def inspect_bundle(target: Path) -> dict:
     stamp = max(p.stat().st_mtime for p in files)
     size = sum(p.stat().st_size for p in files)
     identifier = 'bundle:' + target.name
-    return {**_inspect_mcap_file(target / 'raw.mcap'), 'id': identifier, 'filename': target.name,
-            'format': 'CAPTURE_BUNDLE', 'timestamp': stamp, 'is_current': False,
+    has_depth_mkv = any(str(video.get('path', '')).endswith('.mkv') for video in session.get('videos', []))
+    return {**_inspect_mcap_file(target / 'raw.mcap'), **read_dagger_info(target), 'id': identifier, 'filename': target.name,
+            'format': 'CAPTURE_BUNDLE', 'has_depth_mkv': has_depth_mkv, 'timestamp': stamp, 'is_current': False,
             'size_bytes': size, 'size_human': human_size(size),
             'created_at': session['capture_started_at'], 'modified_at': session['capture_ended_at'],
             'videos': [{'feature': video.get('topic', video['path']), 'path': video['path'],
+                        'kind': video.get('kind', 'depth' if str(video['path']).endswith('.mkv') else 'rgb'),
+                        'codec': video.get('codec', 'ffv1' if str(video['path']).endswith('.mkv') else 'h264'),
+                        'playable': str(video['path']).endswith('.mp4'),
                         'url': f'/api/recordings/{quote(identifier, safe="")}/video?path={quote(video["path"], safe="")}'}
                        for video in session['videos']]}

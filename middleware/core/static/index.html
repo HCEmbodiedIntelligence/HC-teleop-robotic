@@ -127,7 +127,7 @@
         </div>
         <div class="recording-settings form-grid">
           <label>录制保存目录<input id="topicRecordingDirectory" placeholder="runtime/topic_recordings"><small>所有录制均先保存到本机；平台任务和上传开关不影响本地保存</small></label>
-          <label>本地保存格式<select id="topicRecordingFormat"><option value="mcap">MCAP · 图像保存在话题文件中</option><option value="mcap_mp4">MCAP＋独立 MP4 · 原始包</option><option value="lerobot">LeRobot v3 · MP4＋Parquet 数据集</option><option value="both">MCAP 与 LeRobot · 本地保存两份</option></select><small id="recordingFormatHelp">保存后对下一段录制生效；平台按所选格式保留原始文件。</small></label>
+          <label>本地保存格式<select id="topicRecordingFormat"><option value="mcap">MCAP · 图像保存在话题文件中</option><option value="mcap_mp4">MCAP＋MP4＋MKV · 原始包（彩色 MP4 + 无损深度 MKV）</option><option value="lerobot">LeRobot v3 · MP4＋Parquet 数据集</option><option value="both">MCAP 与 LeRobot · 本地保存两份</option></select><small id="recordingFormatHelp">保存后对下一段录制生效；平台按所选格式保留原始文件。</small></label>
           <label id="lerobotFpsField">LeRobot 帧率<input id="topicRecordingLerobotFps" type="number" min="1" max="60" step="1" value="15"><small>数据集采样帧率，不会提高相机实际帧率</small></label>
           <label id="lerobotTaskField">数据集动作描述<input id="topicRecordingLerobotTask" value="遥操作" placeholder="例如：双臂搬运箱子"><small>写入数据集的 task 描述</small></label>
         </div>
@@ -171,7 +171,7 @@
         <div class="dataset-format-tabs" id="datasetFormatTabs" role="tablist" aria-label="数据集格式">
           <button type="button" class="active" data-dataset-format="mcap" role="tab" aria-selected="true">MCAP <span id="datasetMcapCount">0</span></button>
           <button type="button" data-dataset-format="lerobot" role="tab" aria-selected="false">LeRobot <span id="datasetLerobotCount">0</span></button>
-          <button type="button" data-dataset-format="bundle" role="tab" aria-selected="false" hidden>MCAP＋MP4 <span id="datasetBundleCount">0</span></button>
+          <button type="button" data-dataset-format="bundle" role="tab" aria-selected="false" hidden>MCAP＋MP4＋MKV <span id="datasetBundleCount">0</span></button>
         </div>
 
         <div class="dataset-filter-bar" id="datasetFilterBar" role="search" aria-label="数据集搜索与筛选">
@@ -607,7 +607,7 @@
           </div>
         </div>
         <div class="platform-format-row">
-          <label>上传格式<select id="platformUploadFormat"><option value="mcap">MCAP · 内嵌图像</option><option value="mcap_mp4">MCAP＋独立 MP4 · 原始包</option><option value="lerobot">LeRobot v3 · MP4＋Parquet</option><option value="both">MCAP 与 LeRobot · 上传两份</option></select></label>
+          <label>上传格式<select id="platformUploadFormat"><option value="mcap">MCAP · 内嵌图像</option><option value="mcap_mp4">MCAP＋MP4＋MKV · 原始包</option><option value="lerobot">LeRobot v3 · MP4＋Parquet</option><option value="both">MCAP 与 LeRobot · 上传两份</option></select></label>
           <p id="platformFormatHint">与本地保存格式独立；录制开始后固定。平台保留所选原件。双份上传有独立进度；上传 LeRobot 时须在本地启用 LeRobot 保存。</p>
         </div>
         <p class="form-help">任务选择自动保存，网页与手柄录制共用，重启后保留。左手柄 X 开始录制，Y 结束录制；未选择平台任务时直接保存到本机。</p>
@@ -660,8 +660,8 @@
       </div>
     </form>
   </dialog>
-  <script src="/static/platform_panel.js?v=16-format-sync"></script>
+  <script src="/static/platform_panel.js?v=17-depth-mkv-20261130"></script>
   <script src="/static/diagnostic_logs.js?v=7-compact"></script>
-  <script src="/static/app.js?v=dataset-manage-20261126"></script>
+  <script src="/static/app.js?v=depth-mkv-dagger-20261130"></script>
 </body>
 </html>
