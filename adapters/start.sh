@@ -128,9 +128,37 @@ if [[ "${CONTROL_BACKEND}" == motion ]]; then
   PIDS+=("$!")
 fi
 
+_resolve_teleop_cpu() {
+  local cpu="${HC_TELEOP_CPU-off}"
+  case "${cpu,,}" in
+    off|none|false|auto|"")
+      return 0 ;;
+    1)
+      # CPU 1 is owned by the EtherCAT SCHED_FIFO 90 real-time task (ecat_task)
+      # under isolcpus/nohz_full=1-3. Pinning SCHED_OTHER Python onto CPU 1
+      # starves RCU grace periods and triggers a fatal rcu_preempt stall.
+      warn "拒绝将 VR 遥操作控制节点绑定到 CPU 1（被 EtherCAT 实时任务 ecat_task 独占），改用默认非隔离核" >&2
+      return 0 ;;
+  esac
+  printf '%s' "${cpu}"
+}
+
+TELEOP_COMMAND=(
+  /usr/bin/python3 -u "${PROJECT_ROOT}/adapters/nodes/arm_controller.py"
+  --config "${ARM_CONFIG}" --backend "${CONTROL_BACKEND}"
+)
+# Do NOT pin arm_controller.py to isolated CPU 1 (owned by EtherCAT SCHED_FIFO 90
+# ecat_task; sharing nohz_full CPU 1 with SCHED_OTHER Python triggers rcu_preempt
+# stalls that freeze the Jetson kernel). Heartbeat stability is guaranteed by the
+# 20 Hz heartbeat, 1.0 s timeout, and idle AUTO FK skip across normal CPUs.
+TELEOP_CPU="$(_resolve_teleop_cpu)"
+if [[ -n "${TELEOP_CPU}" ]]; then
+  log "将 VR 遥操作控制节点绑定到 CPU ${TELEOP_CPU}"
+  TELEOP_COMMAND=(taskset -c "${TELEOP_CPU}" "${TELEOP_COMMAND[@]}")
+fi
+
 log "启动 VR 到标准机器人接口控制节点..."
-setsid /usr/bin/python3 "${PROJECT_ROOT}/tools/runtime/process_supervisor.py" --parent "$$" -- /usr/bin/python3 -u "${PROJECT_ROOT}/adapters/nodes/arm_controller.py" \
-  --config "${ARM_CONFIG}" --backend "${CONTROL_BACKEND}" \
+setsid /usr/bin/python3 "${PROJECT_ROOT}/tools/runtime/process_supervisor.py" --parent "$$" -- "${TELEOP_COMMAND[@]}" \
   >"${LOG_DIR}/teleop_controller.log" 2>&1 &
 PIDS+=("$!")
 
