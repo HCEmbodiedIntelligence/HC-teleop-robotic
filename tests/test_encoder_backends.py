@@ -103,6 +103,66 @@ class EncoderBackendsTests(unittest.TestCase):
         self.assertEqual(encoder.actual_backend, "x264")
         self.assertIn("device disconnected", encoder.fallback_reason)
 
+    def test_nvenc_feedback_tracks_output_and_reopens_for_a_smaller_vbv(self):
+        token = encoder_backend.set("nvenc")
+        try:
+            encoder = FastH264Encoder()
+        finally:
+            encoder_backend.reset(token)
+        rng = np.random.default_rng(31)
+        sizes = []
+        with patch("middleware.core.fast_h264.time.monotonic") as clock:
+            self.addCleanup(encoder.close)
+            for index in range(320):
+                clock.return_value = index / 30
+                if index in (0, 80, 160, 240):
+                    encoder.target_bitrate = (1_000_000, 2_500_000, 1_000_000, 500_000)[index // 80]
+                image = rng.integers(0, 256, (360, 640, 3), dtype=np.uint8)
+                nalus = list(encoder._encode_frame(frame(image, index), index == 195))
+                self.assertTrue(nalus)
+                if index == 0 and encoder.actual_backend != "nvenc":
+                    self.skipTest("NVENC unavailable")
+                if index == 0:
+                    first_codec = encoder.codec
+                if index == 80 and encoder.dynamic_bitrate_updates == 0:
+                    self.skipTest("NVENC driver uses encoder rebuilds for bitrate changes")
+                if index in (80, 160):
+                    self.assertIs(encoder.codec, first_codec)
+                if index in (80, 160, 195, 240):
+                    self.assertTrue(any(unit[0] & 31 == 5 for unit in nalus))
+                sizes.append(encoder.last_payload_bytes)
+        rates = [sum(sizes[i+30:i+70]) * 8 * 30 / 40 for i in (0, 80, 160, 240)]
+        self.assertGreater(rates[1], rates[0] * 1.6)
+        self.assertLess(rates[2], rates[1] * 0.65)
+        self.assertLess(rates[3], rates[2] * 0.75)
+        self.assertEqual(encoder.dynamic_bitrate_updates, 2)
+        self.assertEqual(encoder.reconfigurations, 1)
+        self.assertIsNot(encoder.codec, first_codec)
+
+    def test_nvenc_without_update_idr_reopens_and_returns_replacement_frame(self):
+        encoder = FastH264Encoder()
+        self.addCleanup(encoder.close)
+        image = np.zeros((400, 640, 3), np.uint8)
+        list(encoder._encode_frame(frame(image, 0), False))
+        # Simulate a driver that silently ignores an in-place request.
+        old = encoder.codec
+
+        class IgnoresUpdate:
+            width, height, bit_rate = old.width, old.height, old.bit_rate
+
+            def encode(self, _frame):
+                return [av.Packet(b"ignored")]
+
+        encoder.codec = IgnoresUpdate()
+        encoder.actual_backend = "nvenc"
+        encoder._last_configuration = -100
+        encoder.target_bitrate = 2_500_000
+        nalus = list(encoder._encode_frame(frame(image, 1), False))
+        self.assertTrue(any(unit[0] & 31 == 5 for unit in nalus))
+        self.assertEqual(encoder.dynamic_bitrate_updates, 0)
+        self.assertEqual(encoder.reconfigurations, 1)
+        self.assertEqual(encoder.configured_bitrate, encoder.target_bitrate)
+
     def test_task_contexts_do_not_leak_backend_selection(self):
         async def create(backend):
             token = encoder_backend.set(backend)

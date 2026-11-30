@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from contextvars import ContextVar
 import fractions
+import logging
 import time
 
 import av
@@ -30,6 +31,8 @@ class FastH264Encoder(h264.H264Encoder):
         self._failed_backends = set()
         self.dynamic_bitrate_updates = 0
         self._configured_bitrate: int | None = None
+        self._opening_bitrate: int | None = None
+        self._nvenc_dynamic = True
         self._last_configuration = float("-inf")
         self.reconfigurations = 0
         self.average_encode_ms = 0.0
@@ -50,6 +53,7 @@ class FastH264Encoder(h264.H264Encoder):
         if codec is not None and callable(getattr(codec, "close", None)):
             codec.close()
         self._configured_bitrate = None
+        self._opening_bitrate = None
 
     def _create_codec(self, frame, backend):
         bitrate = int(self.target_bitrate)
@@ -116,9 +120,7 @@ class FastH264Encoder(h264.H264Encoder):
         dimensions_changed = bool(self.codec and (
             frame.width != self.codec.width or frame.height != self.codec.height
         ))
-        # Updating PyAV's bit_rate property alone does not reliably reconfigure
-        # libx264's live rate control. Apply real changes by rebuilding, bounded
-        # in frequency and size. Tight VBV bounds the resulting recovery burst.
+        # Preserve the original rate-control interval for every backend.
         bitrate_changed = bool(self._configured_bitrate and
             abs(int(self.target_bitrate) - self._configured_bitrate) / self._configured_bitrate >= self.reconfigure_threshold and
             now - self._last_configuration >= self.reconfigure_interval)
@@ -132,12 +134,34 @@ class FastH264Encoder(h264.H264Encoder):
             except Exception as exc:
                 self._hardware_failure("jetson", "bitrate update", exc)
                 self._close_codec()
+        frame.pict_type = av.video.frame.PictureType.I if force_keyframe else av.video.frame.PictureType.NONE
+        data_to_send = None
+        feedback_rate = int(self.target_bitrate)
+        if (bitrate_changed and not dimensions_changed and self.actual_backend == "nvenc"
+                and self._nvenc_dynamic and not force_keyframe
+                and feedback_rate >= self._opening_bitrate):
+            # PyAV exposes the average rate, but not a writable VBV size.
+            # Below the opening rate we must reopen to shrink the buffer.
+            # FFmpeg forces an IDR when NVENC applies an in-place rate change.
+            try:
+                self.codec.bit_rate = feedback_rate
+                packets = self.codec.encode(frame)
+                if any(packet.is_keyframe for packet in packets):
+                    data_to_send = b"".join(bytes(packet) for packet in packets)
+                    self._configured_bitrate = feedback_rate
+                    self._last_configuration = now
+                    self.dynamic_bitrate_updates += 1
+                    bitrate_changed = False
+                else:
+                    raise RuntimeError("no IDR after bitrate update")
+            except Exception as exc:
+                logging.getLogger(__name__).warning("NVENC bitrate update unavailable; reopening encoder: %s", exc)
+                self._nvenc_dynamic = False
         if dimensions_changed or bitrate_changed:
             self._close_codec()
             self.reconfigurations += 1
 
-        frame.pict_type = av.video.frame.PictureType.I if force_keyframe else av.video.frame.PictureType.NONE
-        if self.codec is not None:
+        if self.codec is not None and data_to_send is None:
             try:
                 data_to_send = b"".join(bytes(packet) for packet in self.codec.encode(frame))
             except Exception as exc:
@@ -168,6 +192,7 @@ class FastH264Encoder(h264.H264Encoder):
             self.codec = codec
             self.actual_backend = backend
             self._configured_bitrate = int(codec.bit_rate)
+            self._opening_bitrate = int(codec.bit_rate)
             self._last_configuration = now
         elapsed_ms = (time.perf_counter() - encode_started) * 1000.0
         self.average_encode_ms = elapsed_ms if not self.frames_encoded else self.average_encode_ms * 0.9 + elapsed_ms * 0.1
