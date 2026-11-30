@@ -561,3 +561,93 @@ def test_physical_gripper_that_shares_its_sim_name_reaches_hand_output(profile):
     assert prepared is not None and boundary.commit(prepared)
     boundary.publish_selected(prepared[0])
     assert rig.wire[-1][0] == '/action/left_hand/joint_states'
+
+
+@pytest.mark.parametrize('profile', ['HC_REALMAN', 'x1', 'openarmx'])
+def test_logical_grip_samples_follow_accepted_decisions_across_ramps_and_ownership(profile):
+    from middleware.core.grip_targets import GripTargets
+    from middleware.core.robot_api import GRIP_TARGETS, RobotApiProfile
+
+    rig = Rig(profile)
+    api = RobotApiProfile(ROOT / 'adapters/robots' / profile)
+    bridge, boundary = rig.bridge, rig.boundary
+    source = bridge._grip_targets = GripTargets(api.binary_grips)
+    info = api.describe_servo_j()
+    assert info['endpoints']['grip_targets'] == GRIP_TARGETS
+    assert info['servo']['grip_sample_rate_hz'] == 100
+    grip = api.binary_grips['left_hand']
+    topic = api.teleop['grippers']['left']['finger_topic']
+    def command(bit):
+        boundary.program(message(dict(zip(grip.command_names, grip.encode(bit)))), 'left')
+
+    assert source.sample() == {}
+    command(0.)
+    assert source.sample() == {'left_grip.action': 0.}
+    command(1.)
+    assert source.sample() == {'left_grip.state': 0., 'left_grip.action': 1.}
+    # AUTO slew just started: the physical target has not crossed the midpoint.
+    sent = [msg for dst, msg in rig.wire if dst == topic][-1]
+    assert grip.decode(sent.name, sent.position) == 0.
+    count = len(rig.wire)
+    for _ in range(100):
+        assert source.sample() == {'left_grip.state': 1., 'left_grip.action': 1.}
+    assert len(rig.wire) == count
+    rig.control.input(device_instance='vr', sequence=2, valid=True, gripped=True, stamp_ns=time.time_ns())
+    assert source.sample() == {}
+    rig.advance(); rig.advance()
+    assert rig.control.state == 'MANUAL'
+    # A human takeover can send an intermediate native posture plus the chosen target.
+    native = {name: (a+b)/2 for name, a, b in zip(grip.native_names, grip.opened, grip.closed)}
+    boundary.receive_owned(message({**native, grip.name+'.action': 1.}), rig.control.token)
+    assert source.sample() == {'left_grip.action': 1.}
+    sent = [msg for dst, msg in rig.wire if dst == topic][-1]
+    assert dict(zip(sent.name, sent.position)) == native
+    rig.control.hold()
+    assert source.sample() == {}
+    boundary.receive_owned(message({**native, grip.name+'.action': 0.}), rig.control.token)
+    assert source.sample() == {}
+
+
+def test_single_custom_gripper_with_its_own_rate_and_native_topic(tmp_path):
+    import shutil
+    import yaml
+    from middleware.core.grip_targets import GripTargets
+    from middleware.core.robot_api import RobotApiProfile
+
+    template = ROOT / 'adapters/robots/HC_REALMAN'
+    profile = tmp_path / 'one_tool'
+    profile.mkdir()
+    for config in template.rglob('*.yaml'):
+        dest = profile / config.relative_to(template)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(config, dest)
+    teleop = yaml.safe_load((profile / 'arm_teleop.yaml').read_text())
+    urdf = Path(teleop['robot']['urdf_path'])
+    (profile / urdf).parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(template / urdf, profile / urdf)
+    settings = teleop['grippers']
+    settings.pop('right')
+    settings['tool'] = settings.pop('left')
+    settings['tool']['finger_topic'] = '/test/tool/actuator'
+    settings['grip_sample_rate_hz'] = 80
+    settings['spare_options'] = {'enabled': True}
+    (profile / 'arm_teleop.yaml').write_text(yaml.safe_dump(teleop))
+    spec = yaml.safe_load((profile / 'robot_api.yaml').read_text())
+    spec['hand_servo_j'] = {'tool': spec['hand_servo_j']['left']}
+    (profile / 'robot_api.yaml').write_text(yaml.safe_dump(spec))
+
+    api = RobotApiProfile(profile)
+    rig = Rig(profile)
+    bridge, boundary = rig.bridge, rig.boundary
+    assert set(boundary.hands) == {'tool'}
+    grip = api.binary_grips['tool_hand']
+    info = api.describe_servo_j()
+    assert info['groups']['tool_hand']['joint_names'] == ['tool_grip']
+    assert info['recording']['hands'] == ['tool_hand']
+    assert info['recording']['grip_targets']['sample_rate_hz'] == 80
+    assert bridge._is_final_joint_command('/test/tool/actuator')
+    assert not bridge._is_final_joint_command('/action/right_hand/joint_states')
+    bridge._grip_targets = GripTargets(api.binary_grips)
+    boundary.program(message(dict(zip(grip.command_names, grip.encode(1)))), 'tool')
+    assert any(t == '/test/tool/actuator' for t, _ in rig.wire)
+    assert bridge._grip_targets.sample() == {'tool_grip.action': 1.}

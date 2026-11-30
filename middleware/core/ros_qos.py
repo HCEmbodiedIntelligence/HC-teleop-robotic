@@ -38,13 +38,19 @@ def recording_subscription_qos(item: dict[str, Any]):
         'geometry_msgs/msg/WrenchStamped', 'nav_msgs/msg/Odometry',
     }:
         return qos
+    # Across a 230 ms scheduling pause a 500 Hz state or a multiplexed
+    # commanded-state stream loses samples at depth 64. Only increase the
+    # archive history for the three high-rate joint streams used in alignment.
+    depth = 256 if item.get('type') == 'sensor_msgs/msg/JointState' and item.get('topic') in {
+        '/observation/joint_states', '/action/joint_states', '/status/motion/commanded_joint_states',
+    } else 64
     from rclpy.qos import QoSProfile
-    return QoSProfile(depth=max(64, qos.depth), history=qos.history,
+    return QoSProfile(depth=max(depth, qos.depth), history=qos.history,
                       reliability=qos.reliability, durability=qos.durability)
 
 
 def warm_recording_subscription_qos(item: dict[str, Any]):
-    """Persistent ordinary-X1 evidence readers must never back-pressure control.
+    """Persistent ordinary sensor readers avoid back-pressure on live camera and robot publishers.
 
     Keep the configured recording depth, but explicitly use BEST_EFFORT for
     this limited set of warm sensor streams. Snapshot/correction readers keep
@@ -52,5 +58,8 @@ def warm_recording_subscription_qos(item: dict[str, Any]):
     """
     from rclpy.qos import QoSProfile, ReliabilityPolicy
     qos = recording_subscription_qos(item)
+    if item.get('topic') == '/status/motion/grip_targets':
+        # This archive-only logical sampler is isolated from actuator command writes.
+        return qos
     return QoSProfile(depth=qos.depth, history=qos.history,
                       reliability=ReliabilityPolicy.BEST_EFFORT, durability=qos.durability)

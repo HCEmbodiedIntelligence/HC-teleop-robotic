@@ -1,0 +1,534 @@
+"""Exercise ordinary VR on all supported robot profiles in isolation with synthetic feedback and targets."""
+
+import json
+import os
+from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
+
+
+@pytest.fixture(params=["HC_REALMAN", "x1", "openarmx"])
+def teleop(monkeypatch, request, tmp_path):
+    import rclpy
+    from adapters.core.arm_teleop_node import RobotArmTeleopNode
+
+    # This node runs without a ROS executor, hardware driver, or solver.
+    monkeypatch.setenv("ROS_LOCALHOST_ONLY", "1")
+    domain = os.getenv("ROS_DOMAIN_ID", "")
+    if not domain.isdecimal() or not 200 <= int(domain) <= 232:
+        monkeypatch.setenv("ROS_DOMAIN_ID", "229")
+    custom = request.param == "tool"
+    profile = "HC_REALMAN" if custom else request.param
+    config = Path(__file__).resolve().parents[1] / "adapters/robots" / profile / "arm_teleop.yaml"
+    if custom:
+        import yaml
+        cfg = yaml.safe_load(config.read_text())
+        cfg["robot"]["urdf_path"] = str(config.parent / cfg["robot"]["urdf_path"])
+        hand = cfg["grippers"].pop("right")
+        del cfg["grippers"]["left"]
+        hand.update(vr_controller="right", finger_topic="/action/tool_hand/joint_states")
+        cfg["grippers"]["tool"] = hand
+        config = tmp_path / "single-tool.yaml"
+        config.write_text(yaml.safe_dump(cfg))
+    rclpy.init(args=[])
+    try:
+        node = RobotArmTeleopNode(str(config), backend="v23")
+        try:
+            node.initial_homing_done = True
+            node.enabled = node.hardware_ready = True
+            # Advance this clock explicitly when testing input or solver dropout.
+            node._monotonic = Mock(return_value=node._monotonic())
+            node.command_pub = Mock()
+            node.finger_pubs = {side: Mock() for side in node.finger_pubs}
+            yield node
+        finally:
+            node.destroy_node()
+    finally:
+        rclpy.shutdown()
+
+
+def arm_message(node, position, *, age_ns=0):
+    from rclpy.time import Time
+    from sensor_msgs.msg import JointState
+
+    names = [name for arm in node.arms.values() for name in arm.joint_names]
+    msg = JointState(name=names, position=[float(position)] * len(names))
+    msg.header.stamp = Time(nanoseconds=node.get_clock().now().nanoseconds - age_ns).to_msg()
+    return msg
+
+
+def feedback_message(node, position, *, age_ns=0):
+    msg = arm_message(node, position, age_ns=age_ns)
+    for name, value in node.initial_joints.items():
+        if name not in msg.name:
+            msg.name.append(name)
+            msg.position.append(float(value))
+    return msg
+
+
+def set_grip(node, pressed, *, trigger=0.0, left_grip=False):
+    from std_msgs.msg import String
+
+    pose = {"position": [.1, .2, .3], "quaternion": [0, 0, 0, 1]}
+    node._vr_data_callback(String(data=json.dumps({
+        "tracking": dict.fromkeys(("head", "left", "right"), True),
+        "poses": dict.fromkeys(("head", "left", "right"), pose),
+        "inputs": {
+            "right": {"grip": float(pressed), "trigger": trigger, "primary_axis": [0, 0]},
+            "left": {"grip": float(left_grip), "primary_axis": [0, 0]},
+        },
+    })))
+
+
+def assert_only_measured(node, feedback):
+    node.command_pub.publish.assert_called_once()
+    sent = node.command_pub.publish.call_args.args[0]
+    arms = {name for arm in node.arms.values() for name in arm.joint_names}
+    actual = dict(zip(sent.name, sent.position))
+    measured = dict(zip(feedback.name, feedback.position))
+    assert len(actual) == len(sent.name)
+    assert {name: actual[name] for name in arms} == {name: measured[name] for name in arms}
+    assert sent.header.stamp == feedback.header.stamp
+    node.command_pub.publish.reset_mock()
+
+
+def test_feedback_alone_drives_idle_without_replaying_solver_target(teleop):
+    for measured in (.08, .12, -.05):
+        teleop._monotonic.return_value += teleop.idle_holds.period
+        feedback = feedback_message(teleop, measured)
+        teleop._joint_state_callback(feedback)
+        assert_only_measured(teleop, feedback)
+        teleop._generic_command_callback(arm_message(teleop, .6))
+        teleop.command_pub.publish.assert_not_called()
+
+
+@pytest.mark.parametrize("idle_cause", ["released", "stale_input", "stale_tracking", "stalled_solver"])
+def test_idle_transitions_and_return_to_active_solver(teleop, idle_cause):
+    teleop._joint_state_callback(feedback_message(teleop, .08))
+    teleop.command_pub.publish.reset_mock()
+    set_grip(teleop, True)
+    teleop._control_tick()
+    assert teleop.arms["right"].active
+    target = arm_message(teleop, .2)
+    teleop._generic_command_callback(target)
+    sent = teleop.command_pub.publish.call_args.args[0]
+    assert dict(zip(sent.name, sent.position))[teleop.arms["right"].joint_names[0]] == .2
+    teleop.command_pub.publish.reset_mock()
+
+    teleop._joint_state_callback(feedback_message(teleop, .1))
+    teleop.command_pub.publish.assert_not_called()
+
+    if idle_cause == "released":
+        set_grip(teleop, False)
+    elif idle_cause == "stale_input":
+        teleop.arms["right"].joy_stamp -= 2.
+    elif idle_cause == "stale_tracking":
+        for arm in teleop.arms.values():
+            arm.pose_stamp -= 2.
+    else:
+        # The VR handset continues sending good poses, but the solver falls silent.
+        teleop._monotonic.return_value += .04
+        set_grip(teleop, True)
+    # The feedback callback may run before the next control tick changes active flags.
+    teleop._monotonic.return_value += teleop.idle_holds.period
+    feedback = feedback_message(teleop, -.06)
+    teleop._joint_state_callback(feedback)
+    assert_only_measured(teleop, feedback)
+    teleop._generic_command_callback(target)
+    teleop.command_pub.publish.assert_not_called()
+    set_grip(teleop, True)
+    teleop._control_tick()
+    teleop._generic_command_callback(arm_message(teleop, .15))
+    sent = teleop.command_pub.publish.call_args.args[0]
+    assert dict(zip(sent.name, sent.position))[teleop.arms["right"].joint_names[0]] == .15
+
+
+def test_recovering_solver_one_sample_behind_measured_hold(teleop):
+    from rclpy.time import Time
+
+    base = teleop.get_clock().now().nanoseconds
+    clock = Mock()
+    clock.now.return_value = Time(nanoseconds=base)
+    teleop.get_clock = Mock(return_value=clock)
+    initial = feedback_message(teleop, .12)
+    teleop._joint_state_callback(initial)
+    assert_only_measured(teleop, initial)
+    set_grip(teleop, True)
+    teleop._control_tick()
+
+    late = arm_message(teleop, .2, age_ns=3_000_000)
+    teleop._generic_command_callback(late)
+    teleop.command_pub.publish.assert_not_called()
+    clock.now.return_value = Time(nanoseconds=base + 10_000_000)
+    teleop._monotonic.return_value += .01
+    teleop._joint_state_callback(feedback_message(teleop, .13))
+    teleop.command_pub.publish.assert_not_called()
+    ready = arm_message(teleop, .22, age_ns=3_000_000)
+    teleop._generic_command_callback(ready)
+    teleop.command_pub.publish.assert_called_once()
+    sent = teleop.command_pub.publish.call_args.args[0]
+    assert sent.header.stamp == ready.header.stamp
+    assert dict(zip(sent.name, sent.position))[teleop.arms["right"].joint_names[0]] == .22
+
+
+@pytest.mark.parametrize(("age_ns", "valid"), [
+    (30_000_000, True), (30_000_001, False), (100_000_000, False),
+])
+def test_measured_hold_feedback_age_boundary(teleop, age_ns, valid):
+    # No earlier sample has been seen: rejection must come from age, not reordering.
+    clock = Mock()
+    clock.now.return_value = teleop.get_clock().now()
+    teleop.get_clock = Mock(return_value=clock)
+    feedback = feedback_message(teleop, -.1, age_ns=age_ns)
+    teleop._joint_state_callback(feedback)
+    if valid:
+        assert_only_measured(teleop, feedback)
+    else:
+        teleop.command_pub.publish.assert_not_called()
+
+
+def test_single_tracked_hand_cannot_reuse_100ms_feedback(teleop):
+    from rclpy.time import Time
+
+    base = teleop.get_clock().now().nanoseconds
+    clock = Mock()
+    clock.now.return_value = Time(nanoseconds=base)
+    teleop.get_clock = Mock(return_value=clock)
+    teleop._joint_state_callback(feedback_message(teleop, -.05))
+    teleop.command_pub.publish.reset_mock()
+    set_grip(teleop, True)
+    teleop._control_tick()
+    teleop.arms["left"].pose_stamp -= 2.0
+
+    clock.now.return_value = Time(nanoseconds=base + 200_000_000)
+    feedback = feedback_message(teleop, -.33, age_ns=100_000_000)
+    teleop._joint_state_callback(feedback)
+    teleop._generic_command_callback(arm_message(teleop, .18))
+    teleop.command_pub.publish.assert_not_called()
+
+
+def test_future_solver_stamp_does_not_block_subsequent_holds(teleop):
+    teleop._joint_state_callback(feedback_message(teleop, -.1))
+    teleop.command_pub.publish.reset_mock()
+    set_grip(teleop, True)
+    teleop._control_tick()
+    teleop._generic_command_callback(arm_message(teleop, .4, age_ns=-10_000_000_000))
+    teleop.command_pub.publish.assert_not_called()
+    set_grip(teleop, False)
+    for position in (.02, -.06):
+        teleop._monotonic.return_value += teleop.idle_holds.period
+        feedback = feedback_message(teleop, position)
+        teleop._joint_state_callback(feedback)
+        assert_only_measured(teleop, feedback)
+
+
+def test_single_tracked_hand_keeps_its_solver_target(teleop):
+    teleop._joint_state_callback(feedback_message(teleop, .08))
+    set_grip(teleop, True)
+    teleop._control_tick()
+    teleop.arms["left"].pose_stamp -= 2.0
+    teleop._joint_state_callback(feedback_message(teleop, -.12))
+    teleop.command_pub.publish.reset_mock()
+    teleop._generic_command_callback(arm_message(teleop, .22))
+    teleop.command_pub.publish.assert_called_once()
+    sent = teleop.command_pub.publish.call_args.args[0]
+    by_name = dict(zip(sent.name, sent.position))
+    for name in teleop.arms["right"].joint_names:
+        assert by_name[name] == .22
+    for name in teleop.arms["left"].joint_names:
+        assert by_name[name] == -.12
+
+
+@pytest.mark.parametrize(("attribute", "blocked"), [
+    ("control_source", "motion"), ("control_source", "exoskeleton"),
+    ("hardware_ready", False), ("enabled", False), ("homing", True),
+    ("collision_blocked", True), ("stop_reason", "emergency stop"), ("intervention", Mock(active=True)),
+])
+def test_hold_respects_other_control_states(teleop, attribute, blocked):
+    setattr(teleop, attribute, blocked)
+    teleop._joint_state_callback(feedback_message(teleop, .35))
+    teleop.command_pub.publish.assert_not_called()
+
+
+def test_invalid_feedback_cannot_refresh_hold(teleop):
+    feedback = feedback_message(teleop, .1)
+    teleop._joint_state_callback(feedback)
+    assert_only_measured(teleop, feedback)
+    partial = feedback_message(teleop, .22)
+    removed = partial.name.index(teleop.arms["left"].joint_names[0])
+    del partial.name[removed]
+    del partial.position[removed]
+    for bad in (feedback, feedback_message(teleop, .25, age_ns=1_000_000_000),
+                feedback_message(teleop, float("nan")), partial):
+        teleop._joint_state_callback(bad)
+        teleop.command_pub.publish.assert_not_called()
+    teleop._monotonic.return_value += teleop.idle_holds.period
+    fresh = feedback_message(teleop, .3)
+    teleop._joint_state_callback(fresh)
+    assert_only_measured(teleop, fresh)
+
+def test_independent_finger_trigger_during_idle_arm_hold(teleop):
+    teleop._joint_state_callback(feedback_message(teleop, .05))
+    set_grip(teleop, False, trigger=1.0)
+    teleop._control_tick()
+    hand = teleop.config["grippers"]["right"]
+    finger = teleop.finger_pubs["right"].publish.call_args.args[0]
+    positions = dict(zip(finger.name, finger.position))
+    for name, expected in zip(hand["finger_joint_names"], hand["finger_closed"]):
+        assert positions[name] == pytest.approx(expected)
+    if hand.get("binary_state_joint"):
+        assert positions[hand["binary_state_joint"]] == 1.0
+    teleop._monotonic.return_value += teleop.idle_holds.period
+    current = feedback_message(teleop, -.06)
+    teleop.command_pub.publish.reset_mock()
+    teleop._joint_state_callback(current)
+    assert_only_measured(teleop, current)
+
+
+def test_idle_v2_trigger_reaches_hand_with_no_buttons_or_clutch(teleop):
+    from middleware.core.protocol import LEGACY_PACKET_FORMAT, PACKET_FORMAT, decode_pose_packet
+    from std_msgs.msg import String
+    import struct
+
+    teleop.hand_trigger_pub = Mock()
+    teleop._joint_state_callback(feedback_message(teleop, .05))
+    def feed(sequence, *, version=2, left=0., right=0., drop_left=False):
+        pose = (0., 0., 0., 0., 0., 0., 1.)
+        fields = (b'PICO', version, sequence, sequence / 72., 7, *(pose * 3))
+        fmt = LEGACY_PACKET_FORMAT if version == 1 else PACKET_FORMAT
+        if version == 2:
+            fields += (0, 0, 0, left, 0., 0., 0., 0., 0., 0, 0, 0, right, 0., 0., 0., 0., 0.)
+        frame = decode_pose_packet(struct.pack(fmt, *fields)).as_dict()
+        if drop_left:
+            frame['inputs']['left']['trigger'] = None
+        frame['hc_received_ns'] = teleop.get_clock().now().nanoseconds
+        teleop._vr_data_callback(String(data=json.dumps(frame)))
+        teleop._control_tick()
+
+    feed(1, version=1)
+    for pub in teleop.finger_pubs.values():
+        pub.publish.assert_not_called()
+    observed = teleop.hand_trigger_pub.publish.call_args.args[0]
+    assert [(p.position.x, p.orientation.w) for p in observed.poses] == [(-1., 0.), (-1., 0.)]
+
+    feed(2, right=0., drop_left=True)
+    teleop.finger_pubs['left'].publish.assert_not_called()
+    def positions(side):
+        msg = teleop.finger_pubs[side].publish.call_args.args[0]
+        cfg = teleop.config['grippers'][side]
+        return [msg.position[msg.name.index(n)] for n in cfg['finger_joint_names']]
+
+    assert positions('right') == pytest.approx(teleop.config['grippers']['right']['finger_open'])
+    observed = teleop.hand_trigger_pub.publish.call_args.args[0]
+    assert [(p.position.x, p.position.y) for p in observed.poses] == [(-1., -1.), (0., 0.)]
+    feed(3, left=.8, right=.2)
+    assert positions('left') == pytest.approx(teleop.config['grippers']['left']['finger_closed'])
+    assert positions('right') == pytest.approx(teleop.config['grippers']['right']['finger_open'])
+    teleop._control_source_callback(String(data='motion'))
+    for pub in teleop.finger_pubs.values():
+        pub.publish.reset_mock()
+    feed(4)
+    for pub in teleop.finger_pubs.values():
+        pub.publish.assert_not_called()
+
+
+def test_logical_hand_target_requires_explicit_input_and_survives_loss(teleop):
+    from std_msgs.msg import String
+
+    cfg = teleop.config["grippers"]["right"]
+    output = teleop.finger_pubs["right"].publish
+    now = teleop._monotonic.return_value
+    def tick():
+        teleop._update_grippers({}, now)
+
+    tick()
+    output.assert_not_called()
+    set_grip(teleop, False, trigger=.5)  # First sample in the deadband.
+    tick()
+    output.assert_not_called()
+    set_grip(teleop, False, trigger=.6)
+    tick()
+    def native_position():
+        msg = output.call_args.args[0]
+        return [msg.position[msg.name.index(name)] for name in cfg["finger_joint_names"]]
+
+    assert native_position() == pytest.approx(cfg["finger_closed"])
+    set_grip(teleop, False, trigger=.5)
+    tick()
+    assert native_position() == pytest.approx(cfg["finger_closed"])
+    for payload in (
+        {"tracking": {"right": True}, "inputs": {"right": {"grip": 0}}},
+        {"tracking": {"right": False}, "inputs": {"right": {"trigger": 0}}},
+        {"protocol_version": 1, "tracking": {"right": True}, "inputs": {"right": {"trigger": 0}}},
+    ):
+        teleop._vr_data_callback(String(data=json.dumps(payload)))
+        tick()
+        assert native_position() == pytest.approx(cfg["finger_closed"])
+    teleop.arms["right"].joy_stamp -= 2
+    tick()
+    assert native_position() == pytest.approx(cfg["finger_closed"])
+    set_grip(teleop, False, trigger=.4)
+    tick()
+    assert native_position() == pytest.approx(cfg["finger_open"])
+    teleop._control_source_callback(String(data="motion"))
+    teleop._control_source_callback(String(data="vr"))
+    output.reset_mock()
+    tick()
+    output.assert_not_called()
+
+
+@pytest.mark.parametrize("teleop", ["tool"], indirect=True)
+def test_single_custom_gripper_bound_to_right_controller(teleop):
+    assert teleop.grip_controllers == {"tool": "right"}
+    assert list(teleop.finger_pubs) == ["tool"]
+    set_grip(teleop, False, trigger=.9)
+    teleop._update_grippers({}, teleop._monotonic())
+    command = teleop.finger_pubs["tool"].publish.call_args.args[0]
+    assert list(command.position) == pytest.approx(teleop.config["grippers"]["tool"]["finger_closed"])
+
+
+@pytest.mark.parametrize("teleop", ["x1"], indirect=True)
+def test_x1_waist_and_hand_markers_coexist_with_idle_arms(teleop):
+    set_grip(teleop, False, trigger=1.0)
+    waist = teleop.body.joint_names
+    assert set(waist) == {"leg_1", "leg_2", "zhi"}
+    auxiliary = {name: .025 * (i + 1) for i, name in enumerate(waist)}
+    auxiliary.update(R_ban=.04, L_ban=0.)
+    teleop.generic_aux_command.update(auxiliary)
+    for waist_active in (True, False):
+        teleop.body.active = waist_active
+        teleop._monotonic.return_value += teleop.idle_holds.period
+        current = feedback_message(teleop, -.04)
+        teleop._joint_state_callback(current)
+        sent = teleop.command_pub.publish.call_args.args[0]
+        by_name = dict(zip(sent.name, sent.position))
+        assert by_name["R_ban"] == .04 and by_name["L_ban"] == 0.
+        if waist_active:
+            assert {n: by_name[n] for n in waist} == {n: auxiliary[n] for n in waist}
+        else:
+            assert not set(waist).intersection(by_name)
+        assert_only_measured(teleop, current)
+
+
+@pytest.mark.parametrize("teleop", ["x1"], indirect=True)
+@pytest.mark.parametrize("feedback_problem", ["older_than_30ms", "missing_left_arm"])
+def test_x1_waist_output_uses_its_existing_complete_feedback_gate(teleop, feedback_problem):
+    from rclpy.time import Time
+
+    base = teleop.get_clock().now().nanoseconds
+    clock = Mock()
+    clock.now.return_value = Time(nanoseconds=base)
+    teleop.get_clock = Mock(return_value=clock)
+    teleop._joint_state_callback(feedback_message(teleop, .02))
+    set_grip(teleop, False)
+    teleop._control_tick()
+    set_grip(teleop, False, left_grip=True, trigger=1.0)
+    teleop._control_tick()
+    assert teleop.body.active
+    teleop.command_pub.publish.reset_mock()
+
+    clock.now.return_value = Time(nanoseconds=base + 200_000_000)
+    age_ns = 100_000_000 if feedback_problem == "older_than_30ms" else 0
+    feedback = feedback_message(teleop, -.05, age_ns=age_ns)
+    if feedback_problem == "missing_left_arm":
+        for name in teleop.arms["left"].joint_names:
+            index = feedback.name.index(name)
+            del feedback.name[index]
+            del feedback.position[index]
+    teleop._joint_state_callback(feedback)
+    teleop._control_tick()
+    if feedback_problem == "missing_left_arm":
+        assert not teleop.body.active
+        teleop.command_pub.publish.assert_not_called()
+        return
+    teleop.command_pub.publish.assert_called_once()
+    sent = teleop.command_pub.publish.call_args.args[0]
+    assert set(sent.name) == set(teleop.body.joint_names)
+    assert dict(zip(sent.name, sent.position)) == {n: teleop.generic_aux_command[n] for n in sent.name}
+
+    teleop.command_pub.publish.reset_mock()
+    set_grip(teleop, False, left_grip=False, trigger=1.0)
+    teleop._control_tick()
+    teleop.command_pub.publish.assert_not_called()
+
+
+@pytest.mark.parametrize("teleop", ["x1"], indirect=True)
+def test_x1_arm_only_feedback_cannot_republish_old_waist_or_hand_marker(teleop):
+    teleop.body.active = True
+    teleop.generic_aux_command.update(leg_1=.1, leg_2=.2, zhi=.3, R_ban=.1)
+    current = arm_message(teleop, .07)
+    teleop._joint_state_callback(current)
+    sent = teleop.command_pub.publish.call_args.args[0]
+    assert set(sent.name) == set(current.name)
+    assert_only_measured(teleop, current)
+
+
+@pytest.mark.parametrize("feedback_hz", [50, 100, 200, 500, 1000])
+def test_feedback_cadence_keeps_latest_stamp_without_catching_up(teleop, feedback_hz):
+    from rclpy.time import Time
+
+    base = teleop.get_clock().now().nanoseconds
+    clock = Mock()
+    teleop.get_clock = Mock(return_value=clock)
+
+    def at(ms):
+        clock.now.return_value = Time(nanoseconds=base + ms * 1_000_000)
+        teleop._monotonic.return_value = 100. + ms / 1000.
+
+    # This alternates short and long periods around nominal 100 Hz.
+    # A minimum-gap filter would throw away alternate observations.
+    times = [i * 1000 // feedback_hz + (1 if feedback_hz == 100 and i % 2 else 0)
+             for i in range(feedback_hz)]
+    for i, ms in enumerate(times):
+        at(ms)
+        feedback = feedback_message(teleop, .001 * i)
+        teleop._joint_state_callback(feedback)
+    sent = [c.args[0] for c in teleop.command_pub.publish.call_args_list]
+    assert min(feedback_hz, 100) - 1 <= len(sent) <= min(feedback_hz, 101)
+    stamps = [m.header.stamp.sec * 1_000_000_000 + m.header.stamp.nanosec for m in sent]
+    assert stamps == sorted(set(stamps))
+    for msg, stamp in zip(sent, stamps):
+        source_index = times.index((stamp - base) // 1_000_000)
+        assert msg.position[0] == pytest.approx(.001 * source_index)
+
+    # The next real tick can emit only the last pending sample. A second
+    # tick without fresh feedback cannot repeat or replay an older target.
+    at(1010)
+    teleop._control_tick()
+    assert teleop.command_pub.publish.call_args.args[0].header.stamp == feedback.header.stamp
+    count = teleop.command_pub.publish.call_count
+    at(1020)
+    teleop._control_tick()
+    assert teleop.command_pub.publish.call_count == count
+
+
+def test_pending_hold_cannot_cross_source_switch(teleop):
+    from std_msgs.msg import String
+
+    teleop._joint_state_callback(feedback_message(teleop, .1))
+    teleop._joint_state_callback(feedback_message(teleop, .2))
+    assert teleop.idle_holds.pending is not None
+    teleop.command_pub.publish.reset_mock()
+    teleop._control_source_callback(String(data="motion"))
+    teleop._control_source_callback(String(data="vr"))
+    teleop._monotonic.return_value += teleop.idle_holds.period
+    teleop._control_tick()
+    teleop.command_pub.publish.assert_not_called()
+    newest = feedback_message(teleop, .3)
+    teleop._joint_state_callback(newest)
+    assert_only_measured(teleop, newest)
+
+
+@pytest.mark.parametrize("teleop", ["x1"], indirect=True)
+def test_x1_arm_only_pending_sample_survives_an_early_body_tick(teleop):
+    teleop._joint_state_callback(arm_message(teleop, .1))
+    teleop.command_pub.publish.reset_mock()
+    teleop._monotonic.return_value += .001
+    latest = arm_message(teleop, .2)
+    teleop._joint_state_callback(latest)
+    teleop._control_tick()  # Waist is absent and the arm hold is not due yet.
+    teleop.command_pub.publish.assert_not_called()
+    teleop._monotonic.return_value += teleop.idle_holds.period
+    teleop._control_tick()
+    assert_only_measured(teleop, latest)

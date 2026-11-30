@@ -75,7 +75,9 @@ def test_warm_stream_selection_is_bounded_to_cameras_and_small_evidence_streams(
     assert buffered_sensor(dict(topic='/control/solver/joint_targets', type='sensor_msgs/msg/JointState'))
     assert buffered_sensor(dict(topic='/control/vr/joint_states', type='sensor_msgs/msg/JointState'))
     assert buffered_sensor(dict(topic='/observation/cameras/head/depth/compressed', type='sensor_msgs/msg/CompressedImage'))
-    assert not buffered_sensor(dict(topic='/action/joint_states', type='sensor_msgs/msg/JointState'))
+    for topic in ('/action/joint_states', '/status/motion/joint_states', '/status/motion/hand_joint_states',
+                  '/status/motion/commanded_joint_states', '/status/motion/grip_targets'):
+        assert buffered_sensor(dict(topic=topic, type='sensor_msgs/msg/JointState'))
     assert not buffered_sensor(dict(topic='/observation/ee_poses', type='geometry_msgs/msg/PoseArray'))
 
 

@@ -85,7 +85,7 @@ assert json.loads((root/'meta/teleop_sync.json').read_text())['session']['captur
 @pytest.mark.parametrize('long_gap', [False, True])
 def test_corrections_export_boolean_and_never_joins_across_long_gap(tmp_path, long_gap):
     recorder = TopicRecorder({'directory': str(tmp_path)}, tmp_path)
-    recorder.start('human.mcap')
+    recorder.start('human.mcap', {'capture_mode': 'corrections_only'})
     origin = 1_000_000_000
     offsets = [0, 100_000_000, 700_000_000, 800_000_000] if long_gap else [0, 50_000_000, 100_000_000, 150_000_000]
     end = origin+(900_000_000 if long_gap else 200_000_000)

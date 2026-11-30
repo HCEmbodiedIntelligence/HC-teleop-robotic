@@ -2,6 +2,12 @@
 from math import isfinite
 
 
+def configured_grippers(settings):
+    """Select physical gripper declarations, excluding global options and empty placeholders."""
+    return {side: cfg for side, cfg in settings.items()
+            if isinstance(cfg, dict) and cfg.get('finger_joint_names') and cfg.get('finger_topic')}
+
+
 class BinaryGrip:
     def __init__(self, name, native_names, opened, closed, *, native_unit, threshold=0.5, marker=None):
         self.name = name

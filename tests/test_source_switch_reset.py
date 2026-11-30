@@ -74,6 +74,8 @@ def test_resume_with_grip_after_replay_starts_at_measured_pose(rig, resume):
     home = feedback(*rig)
     teleop._joint_state_callback(home)
     solver._joint_callback(home)
+    teleop.command_pub.publish.assert_called_once()  # Normal VR held the pre-replay feedback.
+    teleop.command_pub.publish.reset_mock()
     teleop._enabled_callback(Bool(data=False))  # Replay pauses VR without switching source.
     moved = feedback(*rig, offset=.6)
     teleop._joint_state_callback(moved)
@@ -160,6 +162,8 @@ def test_program_mode_stops_shadow_ik_and_homing(rig):
     solver._joint_callback(msg)
     teleop._set_generic_home_targets()
     assert teleop.homing
+    teleop.command_pub.publish.assert_called_once()  # The last publish belonged to VR.
+    teleop.command_pub.publish.reset_mock()
     change(rig, 'motion')
     assert not teleop.homing
     teleop._home_topic_callback(Bool(data=True))
@@ -465,13 +469,9 @@ def test_dagger_targets_in_recording_and_replay(rig, tmp_path):
         until(lambda: teleop.record_actual_pub.get_subscription_count() >= 2)
         until(lambda: all(projections.publishers[k].get_subscription_count() for k in
                           (right, left, '/internal/recording' + fk_right, '/internal/recording' + fk_left)))
-        # DDS graph discovery can precede cross-process sample delivery.
-        def receiving():
-            if receiver.status()['received']:
-                return True
-            action_pub.publish(JointState())
-            return False
-        until(receiving)
+        # Confirm cross-process delivery on a channel outside the action pre-roll.
+        trigger_pub.publish(PoseArray())
+        until(lambda: receiver.get_topic_health().get(triggers, {}).get('messages', 0) > 0)
         path = Path(recorder.start('dagger_labels', {'profile_id': 'x1'}))
         conflicting_pose = PoseArray()
         conflicting_pose.header.frame_id = 'marvin_arm_base'
@@ -635,17 +635,20 @@ def test_reset_retry_stays_blocked_until_ack_and_new_grip(rig):
     teleop.command_pub.publish.reset_mock()
     teleop.solver_reset_pub.publish.reset_mock()
     teleop._last_solver_reset_retry_ns -= 500_000_000
-    teleop._joint_state_callback(feedback(*rig))
+    teleop._monotonic = Mock(return_value=teleop._monotonic() + teleop.idle_holds.period)
+    moved = feedback(*rig, offset=.15)
+    teleop._joint_state_callback(moved)
     teleop.solver_reset_pub.publish.assert_called_once()
     assert teleop.solver_rearm.reset_cutoff_ns == cutoff
     assert teleop.solver_rearm.state == teleop.solver_rearm.WAIT_ACK
-    before = dict(teleop.last_command)
-    teleop._generic_command_callback(feedback(*rig, offset=.6))
+    teleop.command_pub.publish.assert_called_once()
     output = teleop.command_pub.publish.call_args.args[0]
-    actual = dict(zip(output.name, output.position))
-    for arm in teleop.arms.values():
-        for name in arm.joint_names:
-            assert actual[name] == before[name]
+    measured = dict(zip(moved.name, moved.position))
+    assert output.header.stamp == moved.header.stamp
+    assert list(output.position) == [measured[n] for n in output.name]
+    teleop.command_pub.publish.reset_mock()
+    teleop._generic_command_callback(feedback(*rig, offset=.6))
+    teleop.command_pub.publish.assert_not_called()
     assert teleop.solver_rearm.state == teleop.solver_rearm.WAIT_ACK
 
 

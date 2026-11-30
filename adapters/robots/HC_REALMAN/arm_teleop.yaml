@@ -81,6 +81,10 @@ body:
   ik_damping: 0.05
   ik_max_update: 0.08
 grippers:
+  logical_grip_targets: true
+  grip_sample_rate_hz: 100
+  grip_open_threshold: 0.4
+  grip_close_threshold: 0.6
   trigger_axis: 0
   max_velocity: 1.5
   include_sim_joints: false

@@ -18,10 +18,10 @@ def clear_mode_override(monkeypatch):
 
 
 @pytest.mark.parametrize('profile,isolated,expected', [
-    ('x1', True, ['small', 'images']), ('x1', False, ['all']),
+    ('x1', True, ['small', 'images']), ('x1', False, ['small', 'images']),
     ('other', True, ['all']), ('', True, ['all']),
 ])
-def test_only_isolated_x1_separates_images_and_keeps_rgbd_together(profile, isolated, expected):
+def test_profile_readers_keep_rgbd_together(profile, isolated, expected):
     items = [SMALL, COLOR, DEPTH]
     groups = recording_reader_groups({'legacy_control_profile': profile,
         'isolated_control_process': isolated}, items)
@@ -34,7 +34,7 @@ def test_only_isolated_x1_separates_images_and_keeps_rgbd_together(profile, isol
 
 @pytest.mark.parametrize('profile,configured,override,expected', [
     ('x1', False, '1', ['small', 'images']),
-    ('x1', True, '0', ['all']),
+    ('x1', True, '0', ['small', 'images']),
     ('other', False, '1', ['all']),
     ('other', True, '0', ['all']),
     ('', False, '1', ['all']),
@@ -47,7 +47,18 @@ def test_reader_mode_uses_same_environment_resolution_as_control_bridge(monkeypa
     receiver = RosRecordingExecutor(config, SimpleNamespace())
     assert [worker['name'] for worker in receiver._workers] == expected
     assert receiver._isolated_readers is (expected != ['all'])
-    assert receiver.status()['priority'] == ('normal' if expected != ['all'] else 'low')
+    assert receiver.status()['priority'] == ('normal' if profile == 'x1' and override == '1' else 'low')
+
+
+@pytest.mark.parametrize('profile_key', ['legacy_control_profile', 'robot_api_profile'])
+@pytest.mark.parametrize('profile', ['HC_REALMAN', 'openarmx', 'x1'])
+def test_mixed_profile_readers_split_without_changing_priority_or_single_topic_captures(profile_key, profile):
+    config = {profile_key: '/profiles/' + profile, 'subscriptions': [SMALL, COLOR]}
+    reader = RosRecordingExecutor(config, SimpleNamespace())
+    assert [worker['name'] for worker in reader._workers] == ['small', 'images']
+    assert reader.status()['priority'] == 'low'
+    for items in ([SMALL], [COLOR, DEPTH], []):
+        assert recording_reader_groups(config, items) == [('all', items)]
 
 
 class FakeProcess:
@@ -60,10 +71,10 @@ class FakeProcess:
     def join(self, timeout=None): self.alive = False
 
 
-def reader():
+def reader(profile='x1'):
     resources = (object(), object(), object())
     recorder = SimpleNamespace(ipc_resources=lambda: resources, status=lambda:{})
-    config = dict(legacy_control_profile='x1', isolated_control_process=True,
+    config = dict(legacy_control_profile=profile, isolated_control_process=True,
         node_name='test_reader', subscriptions=[SMALL, COLOR, DEPTH])
     result = RosRecordingExecutor(config, recorder)
     result._mp = SimpleNamespace(Process=FakeProcess)
@@ -72,8 +83,9 @@ def reader():
     return result, resources
 
 
-def test_processes_have_independent_wait_sets_and_share_original_ingress_and_stop():
-    receiver, resources = reader()
+@pytest.mark.parametrize('profile', ['x1', 'HC_REALMAN', 'openarmx'])
+def test_processes_have_independent_wait_sets_and_share_original_ingress_and_stop(profile):
+    receiver, resources = reader(profile)
     receiver.start()
     small, images = receiver._workers
     assert small['process'] is receiver._process
@@ -81,7 +93,7 @@ def test_processes_have_independent_wait_sets_and_share_original_ingress_and_sto
     small_args, image_args = [worker['process'].kwargs['args'] for worker in receiver._workers]
     assert small_args[1] == [SMALL] and image_args[1] == [COLOR, DEPTH]
     assert small_args[0]['node_name'] != image_args[0]['node_name']
-    assert all(args[0]['_isolated_recording_reader'] for args in (small_args, image_args))
+    assert all(args[0]['_normal_recording_priority'] is (profile == 'x1') for args in (small_args, image_args))
     assert small_args[5] is image_args[5] is receiver._stop_event
     assert small_args[9] is image_args[9] is resources
     assert small_args[6] is not image_args[6]

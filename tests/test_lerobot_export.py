@@ -141,8 +141,8 @@ def test_prepare_real_mcap_keeps_full_recording_span_and_missing_masks(tmp_path)
             schema = writer.register_schema(kind, 'ros2msg', b'')
             channels[topic] = writer.register_channel(topic, 'cdr', schema)
 
-        def add(topic, milliseconds, message):
-            stamp = origin + milliseconds * 1_000_000
+        def add(topic, milliseconds, message, ns_offset=0):
+            stamp = origin + milliseconds * 1_000_000 + ns_offset
             writer.add_message(channels[topic], stamp, bytes(serialize_message(message)), stamp)
 
         add('/vrdata', 0, String(data='recording begins before robot data'))
@@ -150,9 +150,9 @@ def test_prepare_real_mcap_keeps_full_recording_span_and_missing_masks(tmp_path)
             add('/observation/joint_states', milliseconds, JointState(name=['a'], position=[value]))
         for milliseconds, value in [(300, 3.), (700, 4.)]:
             add('/action/joint_states', milliseconds, JointState(name=['a'], position=[value]))
-        for milliseconds, color in [(400, [255, 0, 0]), (800, [0, 255, 0])]:
+        for milliseconds, offset, color in [(360, 0, [255, 0, 0]), (760, -1, [0, 255, 0])]:
             image = Image(height=16, width=16, encoding='rgb8', step=48, data=bytes(color * 256))
-            add('/cameras/eye/color', milliseconds, image)
+            add('/cameras/eye/color', milliseconds, image, offset)
         velocity = TwistStamped()
         velocity.twist.linear.x = .5
         add('/action/base/velocity', 500, velocity)
@@ -171,6 +171,12 @@ def test_prepare_real_mcap_keeps_full_recording_span_and_missing_masks(tmp_path)
     assert rows[0]['source_available'] == rows[0]['source_valid'] == [0.] * 4
     assert rows[0]['source_age'] == rows[0]['source_times'] == [-1.] * 4
     camera = next(key for key in manifest['dimensions'])
+    camera_index = manifest['source_keys'].index(camera)
+    assert manifest['camera_max_age_ns'] == 40_000_000
+    assert rows[4]['source_valid'][camera_index] == 1  # Exactly 40 ms old.
+    assert rows[8]['source_valid'][camera_index] == 0  # 40 ms plus 1 ns.
+    assert rows[8]['source_available'][camera_index] == 1
+    assert cv2.imread(rows[8]['values'][camera])[0, 0].tolist() == [0, 255, 0]
     black = cv2.imread(rows[0]['values'][camera])
     assert black.shape == (16, 16, 3) and not black.any()
     assert cv2.imread(rows[4]['values'][camera])[0, 0].tolist() == [0, 0, 255]
@@ -733,22 +739,31 @@ def test_x1_snapshot_verifies_recorded_units(tmp_path, unit, valid):
             prepare_mcap(source, stage, 15, 'frozen', 'x1')
 
 
-@pytest.mark.parametrize(('robot', 'empty_wire'), [
-    ('HC_REALMAN', False), ('openarmx', False), ('x1', False), ('x1', True),
+@pytest.mark.parametrize(('robot', 'empty_wire', 'timing'), [
+    ('HC_REALMAN', False, 'current'), ('openarmx', False, 'current'),
+    ('x1', False, 'current'), ('x1', True, 'current'),
+    ('HC_REALMAN', False, 'legacy'), ('HC_REALMAN', False, 'unspecified'),
 ])
-def test_live_recording_uses_captured_body_and_command_source(tmp_path, robot, empty_wire):
+def test_live_recording_uses_captured_body_and_command_source(tmp_path, robot, empty_wire, timing):
     import json
     from pathlib import Path
     from mcap.writer import Writer
     from rclpy.serialization import serialize_message
-    from sensor_msgs.msg import JointState
+    from sensor_msgs.msg import Image, JointState
     from middleware.core.lerobot_export import prepare_mcap
     from middleware.core.robot_api import RobotApiProfile
 
     # Model names, public names and units in the archive are independent of the
     # currently active profile on the machine doing the off-line conversion.
     profile = RobotApiProfile(Path(__file__).resolve().parents[1] / 'adapters/robots' / robot)
-    info = profile.describe_servo_j()
+    topic = '/cameras/eye/color'
+    key = 'observation.images.cameras_eye_color'
+    info = profile.describe_servo_j({'subscriptions': [
+        {'topic': topic, 'type': 'sensor_msgs/msg/Image', 'outputs': ['record']}]})
+    if timing == 'legacy':
+        info['recording']['timing']['joint_max_age_ns'] = 200_000_000
+    elif timing == 'unspecified':
+        del info['recording']['timing']
     names = info['recording']['body']['model_names']
     finger = next(iter(profile.teleop['grippers']['left']['finger_joint_names']))
     source = tmp_path / 'recorded.mcap'
@@ -762,6 +777,10 @@ def test_live_recording_uses_captured_body_and_command_source(tmp_path, robot, e
         action = writer.register_channel('/action/joint_states', 'cdr', schema)
         wire = writer.register_channel(published, 'cdr', schema) if robot == 'x1' else None
 
+        image_schema = writer.register_schema('sensor_msgs/msg/Image', 'ros2msg', b'')
+        camera = writer.register_channel(topic, 'cdr', image_schema)
+        image = Image(height=4, width=4, encoding='rgb8', step=12, data=bytes([120, 0, 0] * 16))
+        writer.add_message(camera, 1_000_000_000, serialize_message(image), 1_000_000_000)
         for index in range(3):
             stamp = 1_000_000_000 + 100_000_000 * index
             commands = {n: float(j) / 10 for j, n in enumerate(names)}
@@ -787,22 +806,253 @@ def test_live_recording_uses_captured_body_and_command_source(tmp_path, robot, e
 
     stage = tmp_path / 'staging'
     stage.mkdir()
-    manifest = json.loads(prepare_mcap(source, stage, 10, 'record', 'x1').read_text())
+    if empty_wire:
+        with pytest.raises(ValueError, match='Missing real body samples in MCAP .*action:'):
+            prepare_mcap(source, stage, 100, 'record', 'x1')
+        return
+    manifest = json.loads(prepare_mcap(source, stage, 100, 'record', 'x1').read_text())
     assert manifest['robot_type'] == robot
     assert manifest['robot_api_info'] == info
     assert manifest['joint_names'] == manifest['action_joint_names'] == names
     assert manifest['joint_units']['action'] == info['recording']['body']['units']
     assert manifest['source_topics']['action'] == (published if robot == 'x1' else '/action/joint_states')
-    row = manifest['episodes'][0][1]
-    if empty_wire:
-        assert not any(row['action_valid'])
-        assert row['values']['action'] == [0.] * len(names)
-        assert manifest['action_semantics'] == 'no published target observed'
-    else:
-        assert row['values']['action'] == [float(j) / 10 for j in range(len(names))]
-        assert row['action_valid'] == [True] + [False] * (len(names)-2) + [True]
+    rows = manifest['episodes'][0]
+    assert manifest['joint_max_age_ns'] == (30_000_000 if timing == 'current' else 200_000_000)
+    assert len(rows) == 21
+    assert rows[5]['values'][key] == rows[0]['values'][key]
+    assert rows[5]['observation.camera_time_ns'] == [1_000_000_000]
+    assert all('observation.camera_valid' not in row for row in rows)
+    assert all(rows[3]['state_valid'])
+    assert all(rows[4]['state_valid']) == (timing != 'current')
+    assert rows[3]['action_valid'] == [not empty_wire] * len(names)
+    assert rows[4]['action_valid'] == [(not empty_wire and timing != 'current')] * len(names)
+    row = rows[10]
+    assert row['values']['action'] == [0.] + [None] * (len(names)-2) + [(len(names)-1)/10]
+    assert row['action_valid'] == [True] + [False] * (len(names)-2) + [True]
     assert row['values']['observation.state'] == [1. + float(j)/10 for j in range(len(names))]
     assert row['state_valid'] == [False] + [True] * (len(names)-1)
+
+
+@pytest.mark.parametrize('second_camera', ['late', 'missing'])
+def test_ordinary_selected_cameras_require_real_first_frame(tmp_path, second_camera):
+    import json
+    from pathlib import Path
+    import cv2
+    from mcap.writer import Writer
+    from rclpy.serialization import serialize_message
+    from sensor_msgs.msg import Image, JointState
+    from middleware.core.lerobot_export import prepare_mcap
+    from middleware.core.robot_api import RobotApiProfile
+
+    topics = ['/cameras/front/color', '/cameras/wrist/color']
+    profile = RobotApiProfile(Path(__file__).resolve().parents[1]/'adapters/robots/HC_REALMAN')
+    info = profile.describe_servo_j({'subscriptions': [
+        {'topic': t, 'type': 'sensor_msgs/msg/Image', 'outputs': ['record']} for t in topics]})
+    names = info['recording']['body']['model_names']
+    origin = 1_000_000_000
+    source = tmp_path/'camera.mcap'
+    with source.open('wb') as f:
+        w = Writer(f)
+        w.start(profile='ros2')
+        w.add_metadata('hc_teleop.session', {'profile_id':'HC_REALMAN', 'robot_api_info':json.dumps(info)})
+        schema = w.register_schema('sensor_msgs/msg/JointState','ros2msg',b'')
+        for t in ['/observation/joint_states','/action/joint_states']:
+            ch = w.register_channel(t,'cdr',schema)
+            for off in [0,200_000_000]:
+                stamp = origin+off
+                msg = JointState(name=names,position=[.5]*len(names))
+                msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(stamp,10**9)
+                w.add_message(ch,stamp,serialize_message(msg),stamp)
+        schema = w.register_schema('sensor_msgs/msg/Image','ros2msg',b'')
+        for i,t in enumerate(topics):
+            ch = w.register_channel(t,'cdr',schema)
+            if i == 1 and second_camera == 'missing':
+                continue
+            stamp = origin+[0,55_000_000][i]
+            img = Image(height=4,width=4,encoding='rgb8',step=12,data=bytes([70+i]*48))
+            img.header.stamp.sec, img.header.stamp.nanosec = divmod(stamp,10**9)
+            w.add_message(ch,stamp,serialize_message(img),stamp)
+        w.finish()
+    stage = tmp_path/'stage'
+    stage.mkdir()
+    if second_camera == 'missing':
+        with pytest.raises(ValueError, match='Missing selected camera samples.*cameras/wrist/color'):
+            prepare_mcap(source,stage,100,'camera','HC_REALMAN')
+        return
+    manifest = json.loads(prepare_mcap(source,stage,100,'camera','HC_REALMAN').read_text())
+    audit = manifest['sync_audit']
+    assert audit['startup_skipped_frames'] == audit['camera_startup_skipped_frames'] == 6
+    assert audit['body_startup_skipped_frames'] == 0 and audit['first_retained_grid_ns'] == origin+60_000_000
+    rows = manifest['episodes'][0]
+    assert len(rows) == 15 and not list(stage.rglob('missing.png'))
+    assert all(r['observation.camera_time_ns'] == [origin,origin+55_000_000] for r in rows)
+    for i,camera in enumerate(info['recording']['cameras']):
+        assert all((cv2.imread(r['values'][camera['feature']]) == 70+i).all() for r in rows)
+
+
+@pytest.mark.parametrize('case', ['ready', 'missing_state', 'partial_state', 'hand_only', 'partial_action'])
+def test_native_export_requires_observed_body_sources(tmp_path, case):
+    import json
+    from pathlib import Path
+    from mcap.writer import Writer
+    from rclpy.serialization import serialize_message
+    from sensor_msgs.msg import JointState
+    from middleware.core.lerobot_export import prepare_mcap
+    from middleware.core.robot_api import RobotApiProfile
+
+    robot = 'HC_REALMAN'
+    info = RobotApiProfile(Path(__file__).resolve().parents[1]/'adapters/robots'/robot).describe_servo_j()
+    names = info['recording']['body']['model_names']
+    public = info['recording']['body']['joint_names']
+    source = tmp_path/'body.mcap'
+    base = 1_000_000_000
+    with source.open('wb') as f:
+        w = Writer(f)
+        w.start(profile='ros2')
+        w.add_metadata('hc_teleop.session', {'profile_id':robot, 'robot_api_info':json.dumps(info)})
+        schema = w.register_schema('sensor_msgs/msg/JointState', 'ros2msg', b'')
+        def channel(topic):
+            return w.register_channel(topic, 'cdr', schema)
+        state = channel('/observation/joint_states')
+        wire = channel('/action/joint_states')
+        reports = channel(info['endpoints']['commanded_joint_states'])
+        def emit(ch, ms, axes, values):
+            stamp = base + ms*1_000_000
+            msg = JointState(name=list(axes), position=list(values))
+            msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(stamp, 10**9)
+            w.add_message(ch,stamp,serialize_message(msg),stamp)
+        emit(wire, 0, names, [9.] * len(names))
+        emit(reports, 0, ['left_grip'], [1.])
+        if case != 'hand_only':
+            emit(reports, 10, public[:-1], [0.]*(len(public)-1))
+            if case != 'partial_action':
+                emit(reports, 70, public[-1:], [.5])
+        if case != 'missing_state':
+            emit(state, 0, names[:-1], [.2]*(len(names)-1))
+            if case != 'partial_state':
+                emit(state, 100, names[-1:], [.4])
+        emit(wire, 160, names, [9.] * len(names))
+        w.finish()
+    stage = tmp_path/'stage'
+    stage.mkdir()
+    if case != 'ready':
+        role = 'action' if case in ('hand_only', 'partial_action') else 'observation.state'
+        with pytest.raises(ValueError, match='Missing real body samples in MCAP') as err:
+            prepare_mcap(source, stage, 100, 'test', robot)
+        assert role in str(err.value) and names[-1] in str(err.value)
+        return
+    m = json.loads(prepare_mcap(source, stage, 100, 'test', robot).read_text())
+    rows = m['episodes'][0]
+    assert [r['observation.timestamp_ns'][0] for r in rows] == [base+i*10**7 for i in range(10,17)]
+    assert m['sync_audit']['body_startup_skipped_frames'] == 10
+    assert m['sync_audit']['first_retained_grid_ns'] == base+100_000_000
+    assert m['sync_audit']['candidate_frames'] == 17 and m['sync_audit']['retained_frames'] == 7
+    assert rows[0]['values']['action'] == [None]*(len(names)-1)+[.5]
+    assert rows[0]['values']['observation.state'] == [.2]*(len(names)-1)+[.4]
+    assert rows[-1]['values']['action'] == [None] * len(names)
+    assert rows[0]['action_valid'] == [False]*(len(names)-1)+[True]
+    assert not any(rows[-1]['action_valid'])
+    assert rows[-1]['action.source_time_ns'] == [base+10**7]*(len(names)-1)+[base+70_000_000]
+
+    # Read back the official float32 action feature and both metadata stores.
+    import os
+    import subprocess
+    from middleware.core.lerobot_export import ROOT, writer_python
+    python = writer_python()
+    if not python.is_file():
+        pytest.skip('official LeRobot writer unavailable')
+    script = """
+import json, sys
+from pathlib import Path
+import numpy as np
+import pyarrow.parquet as pq
+from lerobot.datasets.lerobot_dataset import LeRobotDataset
+from middleware.core.lerobot_export import write_dataset
+stage = Path(sys.argv[1])
+out = stage/'official'
+def strict_constant(value):
+    raise AssertionError(f'Non-finite embedded JSON: {value}')
+def strict_json(path):
+    return json.loads(path.read_text(), parse_constant=strict_constant)
+strict_json(stage/'manifest.json')
+write_dataset(stage/'manifest.json', out)
+table = pq.read_table(next((out/'data').rglob('*.parquet')))
+actions = np.asarray(table['action'].to_pylist())
+valid = np.asarray(table['action.valid'].to_pylist())
+assert np.array_equal(np.isnan(actions), ~valid) and actions[0,-1] == .5
+assert np.isfinite(np.asarray(table['observation.state'].to_pylist())).all()
+assert table['action.source_time_ns'][-1].as_py() == [1_010_000_000]*(actions.shape[1]-1)+[1_070_000_000]
+stats = strict_json(out/'meta/stats.json')['action']
+assert stats['mean'][-1] == stats['min'][-1] == stats['max'][-1] == .5
+assert stats['std'][0] == 1 and stats['mean'][0] == 0
+episodes = pq.read_table(next((out/'meta/episodes').rglob('*.parquet')))
+assert episodes['stats/action/mean'][0].as_py() == stats['mean']
+sync = strict_json(out/'meta/teleop_sync.json')
+assert sum(sync['body_action_valid_counts'].values()) == valid.sum()
+dataset = LeRobotDataset('local/official',root=out,video_backend='pyav')
+assert np.isnan(dataset[-1]['action'].numpy()).all()
+"""
+    env = {k:v for k,v in os.environ.items() if k not in ('PYTHONHOME','PYTHONPATH')}
+    result = subprocess.run([str(python), '-c', script, str(stage)], cwd=ROOT, env=env,
+                            capture_output=True, text=True, timeout=120)
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize('captured_policy', [False, True])
+def test_delayed_and_invalid_joint_headers_in_ordinary_capture(tmp_path, captured_policy):
+    import json
+    from pathlib import Path
+    from mcap.writer import Writer
+    from rclpy.serialization import serialize_message
+    from sensor_msgs.msg import JointState
+    from middleware.core.lerobot_export import prepare_mcap
+    from middleware.core.robot_api import RobotApiProfile
+
+    info = RobotApiProfile(Path(__file__).resolve().parents[1] / 'adapters/robots/HC_REALMAN').describe_servo_j()
+    timing = info['recording']['timing']
+    if captured_policy:
+        assert timing['joint_timestamp_policy'] == 'positive_header_or_receipt_if_unstamped'
+    else:
+        timing.pop('joint_timestamp_policy', None)
+    names = info['recording']['body']['model_names']
+    source = tmp_path / 'backlogged.mcap'
+    base = 5_000_000_000
+    samples = [
+        (0, base - 2_500_000_000), (10, base + 10_000_000), (50, base - 3_000_000_000),
+        (100, base + 130_000_000),
+        (150, -1), (200, 0), (250, base + 270_000_000), (300, base + 300_000_000),
+    ]
+    with source.open('wb') as stream:
+        writer = Writer(stream)
+        writer.start(profile='ros2')
+        writer.add_metadata('hc_teleop.session', {'profile_id': 'HC_REALMAN', 'robot_api_info': json.dumps(info)})
+        schema = writer.register_schema('sensor_msgs/msg/JointState', 'ros2msg', b'')
+        channels = [writer.register_channel(topic, 'cdr', schema) for topic in
+                    ('/observation/joint_states', '/action/joint_states')]
+        for offset_ms, stamp in samples:
+            msg = JointState(name=names, position=[float(offset_ms)] * len(names))
+            msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(stamp, 10**9)
+            raw = serialize_message(msg)
+            received = base + offset_ms * 1_000_000
+            for channel in channels:
+                writer.add_message(channel, received, raw, received)
+        writer.finish()
+
+    staging = tmp_path / 'staging'
+    staging.mkdir()
+    manifest = json.loads(prepare_mcap(source, staging, 100, 'backlog', 'HC_REALMAN').read_text())
+    rows = manifest['episodes'][0]
+    for key, times in [('state_valid', 'observation.state_time_ns'), ('action_valid', 'action.source_time_ns')]:
+        assert rows[0][key] == [not captured_policy] * len(names)
+        assert rows[0][times] == [base - 2_500_000_000 if captured_policy else base] * len(names)
+        for index in (5, 10, 15):
+            assert rows[index][key] == [not captured_policy] * len(names)
+            stamp = base + (1 if captured_policy else index) * 10_000_000
+            assert rows[index][times] == [stamp] * len(names)
+        for index in (20, 27, 30):
+            assert all(rows[index][key])
+            assert rows[index][times] == [base + index * 10_000_000] * len(names)
+        assert not any(rows[25][key])  # The +20 ms lead is allowed, yet lies after this grid point.
 
 
 @pytest.mark.parametrize('robot', ['x1', 'openarmx', 'HC_REALMAN'])
@@ -819,6 +1069,8 @@ def test_record_optional_binary_grips_from_captured_evidence(tmp_path, robot, pu
     source = tmp_path / 'grips.mcap'
     profile = RobotApiProfile(Path(__file__).resolve().parents[1] / 'adapters/robots' / robot)
     info = profile.describe_servo_j()
+    # This fixture predates the sampled grip-state contract.
+    info['endpoints'].pop('grip_targets', None)
     left, right = (info['groups'][side+'_hand'] for side in ('left','right'))
     names = info['recording']['body']['model_names']
     public_names = info['recording']['body']['joint_names']
@@ -867,7 +1119,7 @@ def test_record_optional_binary_grips_from_captured_evidence(tmp_path, robot, pu
                 add(info['endpoints']['commanded_joint_states'], ['right_grip','left_grip'], [idx,1-idx])
                 add(left['joint_states'], ['left_grip'], [1-idx])
                 if idx:
-                    add(info['endpoints']['commanded_joint_states'], [public_names[-1]], [.27])
+                    add(info['endpoints']['commanded_joint_states'], public_names, [0.] * (len(public_names)-1) + [.27])
         writer.finish()
     dest=tmp_path/'stage'; dest.mkdir()
     manifest=json.loads(prepare_mcap(source,dest,10,'demo',robot, record_hands='both').read_text())
@@ -876,7 +1128,10 @@ def test_record_optional_binary_grips_from_captured_evidence(tmp_path, robot, pu
     assert manifest['live_source_keys'] == ['action','observation.state']
     assert not manifest['dimensions'] and not manifest['numeric_names']
     rows=manifest['episodes'][0]
-    for i,row in enumerate(rows):
+    assert len(rows) == (1 if public else 2)
+    assert manifest['sync_audit']['body_startup_skipped_frames'] == int(public)
+    assert manifest['sync_audit']['first_retained_grid_ns'] == 1_000_000_000 + int(public)*100_000_000
+    for i,row in enumerate(rows, start=int(public)):
         assert not {'source_available','source_valid','source_times','source_age','grid_time'} & row.keys()
         assert row['observation.source_timestamp_ns'] == [1_000_000_000+i*100_000_000]*2
         leftbit = 1-i if public else i
@@ -887,8 +1142,8 @@ def test_record_optional_binary_grips_from_captured_evidence(tmp_path, robot, pu
         assert row['observation.state_time_ns'][-2:]==[1_000_000_000+i*100_000_000,-1]
         assert row['action.source_time_ns'][-2:]==[1_000_000_000+i*100_000_000]*2
     if public:
-        assert not any(rows[0]['action_valid'][:-2])
-        assert rows[1]['values']['action'][-3] == .27
+        assert all(rows[0]['action_valid'][:-2])
+        assert rows[0]['values']['action'][:-2] == [0.] * (len(public_names)-1) + [.27]
     if robot == 'x1' and public:
         from middleware.core.lerobot_export import ROOT, writer_python
         import os, subprocess
@@ -920,3 +1175,149 @@ assert stats.field('stats/action.source_time_ns/count').type.value_type == pa.in
             result = subprocess.run([str(executable), '-c', script, str(dest/'manifest.json')], cwd=ROOT,
                                     env=env, capture_output=True, text=True, timeout=180)
             assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize('robot', ['x1', 'HC_REALMAN', 'openarmx'])
+@pytest.mark.parametrize('capture', ['ordinary', 'correction', 'session'])
+def test_raw_grip_sample_drives_offline_schema_and_causal_frames(tmp_path, robot, capture):
+    import json
+    from pathlib import Path
+    from mcap.writer import Writer
+    from rclpy.serialization import serialize_message
+    from sensor_msgs.msg import JointState
+    from middleware.core.lerobot_export import prepare_mcap
+    from middleware.core.robot_api import GRIP_TARGETS, RobotApiProfile
+
+    profile = RobotApiProfile(Path(__file__).resolve().parents[1]/'adapters/robots'/robot)
+    info = profile.describe_servo_j()
+    info['endpoints']['grip_targets'] = GRIP_TARGETS
+    extra_tool = robot == 'HC_REALMAN' and capture == 'ordinary'
+    if extra_tool:
+        info['groups']['tool_hand'] = dict(info['groups']['left_hand'], joint_names=['tool_grip'])
+        info['recording']['hands'].insert(0, 'tool_hand')
+    body = info['recording']['body']['model_names']
+    origin = 2_000_000_000
+    source = tmp_path/'grip-samples.mcap'
+    with source.open('wb') as stream:
+        writer = Writer(stream)
+        writer.start(profile='ros2')
+        writer.add_metadata('hc_teleop.session', dict(profile_id=robot, robot_api_info=json.dumps(info)))
+        schema = writer.register_schema('sensor_msgs/msg/JointState', 'ros2msg', b'')
+        channels = {}
+        def emit(topic, stamp, names, values, delay=0):
+            if topic not in channels:
+                channels[topic] = writer.register_channel(topic, 'cdr', schema)
+            msg = JointState(name=names, position=values)
+            msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(stamp, 10**9)
+            writer.add_message(channels[topic], stamp+delay, serialize_message(msg), stamp)
+        for frame in range(6 if capture == 'ordinary' else 4):
+            stamp = origin + frame*100_000_000
+            emit('/observation/joint_states', stamp, body, [0.] * len(body))
+            emit('/action/joint_states', stamp, body, [0.] * len(body))
+            emit(info['endpoints']['hand_joint_states'], stamp, ['left_grip'], [1.])
+        # Held action, unlike state, is known on the first tick. A later complete
+        # snapshot omits the hand entirely. Conflicting measured data never fills it.
+        first_fields = ['tool_grip.action', 'left_grip.action'] if extra_tool else ['left_grip.action']
+        emit(GRIP_TARGETS, origin, first_fields, [1.]*len(first_fields), 1_000_000)
+        emit(GRIP_TARGETS, origin + 100_000_000, ['left_grip.state','left_grip.action'], [1.,0.], 1_000_000)
+        emit(GRIP_TARGETS, origin + 200_000_000, [], [])
+        if capture == 'ordinary':
+            emit(GRIP_TARGETS, origin + 300_000_000,
+                 ['left_grip.state','left_grip.action','right_grip.state','right_grip.action'], [1.,0.,0.,.7])
+            emit(GRIP_TARGETS, origin + 490_000_000, ['left_grip.action','right_grip.action'], [1.,1.])
+            emit(GRIP_TARGETS, origin + 500_000_000,
+                 ['left_grip.action','left_grip.action','right_grip.action'], [0.,1.,0.])
+        writer.finish()
+    if capture != 'ordinary':
+        source.with_suffix('.'+capture+'.json').write_text(json.dumps({
+            'start_ns': origin, 'end_ns': origin + 300_000_001, 'quality': {'first_action_ns': origin}}))
+    stage = tmp_path/'stage'
+    stage.mkdir()
+    result = json.loads(prepare_mcap(source, stage, 10, 'test', robot).read_text())
+    if extra_tool:
+        assert result['joint_names'][-3:] == ['tool_grip','left_grip','right_grip']
+        tool = json.loads(prepare_mcap(source, stage, 10, 'test', robot, record_hands='tool_hand').read_text())
+        assert tool['joint_names'] == body + ['tool_grip']
+        assert tool['episodes'][0][0]['values']['action'][-1] == 1.
+        with pytest.raises(ValueError, match='not configured'):
+            prepare_mcap(source, stage, 10, 'test', robot, record_hands='absent_hand')
+    assert result['grip_contract_version'] == 1
+    assert result['joint_names'][-2:] == ['left_grip','right_grip']
+    rows = result['episodes'][0]
+    if capture != 'ordinary':
+        assert len(rows) == 4
+        assert [r['values']['action'][-2] for r in rows] == [1.,0.,0.,0.]
+        assert [r['values']['observation.state'][-2] for r in rows] == [0.,1.,0.,0.]
+        assert [r['action.source_time_ns'][-2:] for r in rows] == [
+            [origin,-1], [origin+100_000_000,-1], [-1,-1], [-1,-1]]
+        return
+    assert len(rows) == 6
+    assert [r['values']['action'][-2:] for r in rows] == [
+        [1., None], [0., None], [None, None], [0., None], [None, None], [None, 0.]]
+    assert [r['values']['observation.state'][-2:] for r in rows] == [
+        [None, None], [1., None], [None, None], [1., 0.], [None, None], [None, None]]
+    for row in rows:
+        for feature, mask in (('action','action_valid'), ('observation.state','state_valid')):
+            assert row[mask][-2:] == [v is not None for v in row['values'][feature][-2:]]
+    assert [r['action.source_time_ns'][-2:] for r in rows] == [
+        [origin,-1], [origin+100_000_000,-1], [origin+100_000_000,-1],
+        [origin+300_000_000,-1], [origin+300_000_000,-1], [origin+490_000_000,origin+500_000_000]]
+    if extra_tool:
+        # The official writer handles entirely absent grip state axes as well as
+        # the finite subset of mixed-validity state and action axes.
+        import os
+        import subprocess
+        from middleware.core.lerobot_export import ROOT, writer_python
+        executable = writer_python()
+        if not executable.is_file():
+            pytest.skip('official LeRobot writer unavailable')
+        manifest_path = stage/'logical.json'
+        manifest_path.write_text(json.dumps(result, allow_nan=False))
+        script = """
+import json, sys
+from pathlib import Path
+import numpy as np
+import pyarrow.parquet as pq
+from middleware.core.lerobot_export import write_dataset
+manifest = Path(sys.argv[1])
+out = manifest.parent/'official'
+write_dataset(manifest, out)
+table = pq.read_table(next((out/'data').rglob('*.parquet')))
+def reject_bad(v):
+    raise ValueError(v)
+stats = json.loads((out/'meta/stats.json').read_text(), parse_constant=reject_bad)
+sync = json.loads((out/'meta/teleop_sync.json').read_text(), parse_constant=reject_bad)
+es = pq.read_table(next((out/'meta/episodes').rglob('*.parquet')))
+for key,mask in [('action','action.valid'), ('observation.state','observation.state_valid')]:
+    a = np.asarray(table[key].to_pylist())[:,-3:]
+    valid = np.asarray(table[mask].to_pylist())[:,-3:]
+    assert np.array_equal(np.isnan(a), ~valid)
+    counts = sync['logical_grip_valid_counts'][key]
+    assert [counts[name] for name in ['tool_grip','left_grip','right_grip']] == valid.sum(axis=0).tolist()
+    for i in range(3):
+        col = a[valid[:,i],i]
+        assert np.isclose(stats[key]['mean'][i-3], col.mean() if len(col) else 0.)
+        if not len(col):
+            assert stats[key]['std'][i-3] == 1.
+    assert stats[key]['mean'] == es['stats/'+key+'/mean'][0].as_py()
+assert sync['logical_grip_valid_counts']['observation.state']['tool_grip'] == 0
+"""
+        env = {k:v for k,v in os.environ.items() if k not in ('PYTHONPATH','PYTHONHOME')}
+        r = subprocess.run([str(executable), '-c', script, str(manifest_path)], cwd=ROOT, env=env,
+                           capture_output=True, text=True, timeout=120)
+        assert r.returncode == 0, r.stderr
+
+
+def test_custom_grip_selection_roundtrip_and_profile_validation(tmp_path):
+    from middleware.core.recording_grips import hand_selection, hand_selection_label
+    from middleware.core.topic_recorder import TopicRecorder
+    groups = ['tool_hand', 'tail_hand']
+    recorder = TopicRecorder(dict(directory=str(tmp_path), record_hands=groups), tmp_path)
+    try:
+        assert recorder.record_hands == 'tool_hand,tail_hand'
+        assert hand_selection(recorder.record_hands) == ('tool', 'tail')
+        assert hand_selection_label(hand_selection('both')) == 'both'
+        with pytest.raises(ValueError, match='Duplicate'):
+            hand_selection('tool_hand,tool_hand')
+    finally:
+        recorder.shutdown()

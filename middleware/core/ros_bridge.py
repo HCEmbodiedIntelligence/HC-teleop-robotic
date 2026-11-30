@@ -12,8 +12,10 @@ import traceback
 from collections import Counter, deque
 from typing import Any, Callable
 
+from .binary_grip import configured_grippers
+from .motion_grips import MotionGripPublication
 from .protocol import envelope
-from .robot_api import SERVO_J_COMMANDED_STATE
+from .robot_api import GRIP_TARGETS, SERVO_J_COMMANDED_STATE
 
 
 EventCallback = Callable[[dict[str, Any], list[str]], None]
@@ -194,6 +196,9 @@ class RosBridge:
         self._actor_flush_commands = None
         self._actor_wake = None
         self._qos_event_observer = None
+        self._grip_targets = None
+        self._motion_grips = None
+        self._motion_hand_topics = frozenset()
         self._public_api = None
         self._legacy_enabled = bool(config.get("legacy_control_profile"))
         self._command_channels = self.COMMAND_CHANNELS
@@ -202,6 +207,14 @@ class RosBridge:
         if config.get("robot_api_profile"):
             from .robot_api import RobotApiProfile
             self._public_api = RobotApiProfile(config["robot_api_profile"])
+            if self._public_api.grip_sample_rate_hz is not None:
+                self._motion_hand_topics = frozenset(
+                    self._public_api.teleop['grippers'][group.removesuffix('_hand')]['finger_topic']
+                    for group in self._public_api.binary_grips)
+            self._public_arm_names = frozenset(
+                self._public_api.joints[name]["public_name"]
+                for group in ("left_arm", "right_arm") for name in self._public_api.groups.get(group, ())
+            )
         self.on_event = on_event
         self.on_frame = on_frame
         self.camera_topic = str(camera_topic)
@@ -251,6 +264,9 @@ class RosBridge:
         self._output_epoch = 0
         self._hardware_enable_sent_epoch = None
         self._replay_active = False
+        self._replay_pending = 0
+        self._replay_error = None
+        self._replay_epoch = None
         self._mux_received = {"vr": 0, "exoskeleton": 0, "motion": 0}
         self._mux_last_received = {"vr": 0.0, "exoskeleton": 0.0, "motion": 0.0}
         self._mux_received_times = {
@@ -408,7 +424,7 @@ class RosBridge:
         return {topic: tracker.status(now) for topic, tracker in trackers}
 
     def publish(self, topic: str, msg_type: str, data: dict[str, Any]) -> bool:
-        if str(topic) in ("/control/joint_cmd", SERVO_J_COMMANDED_STATE) or "/msg/" not in str(msg_type):
+        if str(topic) in ("/control/joint_cmd", SERVO_J_COMMANDED_STATE, GRIP_TARGETS) or "/msg/" not in str(msg_type):
             return False
         if self.ownership.active and self._ownership_control_topic(topic):
             return False
@@ -447,7 +463,10 @@ class RosBridge:
                 epoch = self._output_epoch
                 if not self._replay_allowed_locked(epoch):
                     return False
-            return self._enqueue("replay_raw", (topic, msg_type, raw_data, epoch))
+                if not self._enqueue("replay_raw", (topic, msg_type, raw_data, epoch)):
+                    return False
+                self._replay_pending += 1
+                return True
         return self._enqueue("publish_raw", (topic, msg_type, raw_data))
 
     def _replay_allowed_locked(self, epoch: int) -> bool:
@@ -459,17 +478,29 @@ class RosBridge:
     def begin_replay(self) -> bool:
         """Exclusively arm replay while retaining the normal safety gates."""
         with self._lock:
-            if self.ownership.active:
+            if self.ownership.active or self._replay_active:
                 return False
-            if not self.config.get("enabled", True):
-                self._replay_active = True
-                return True
-            if (not self._command_output_enabled or self._actor_output_blocked()
-                    or not self._ready_locked(time.monotonic())):
+            if (self.config.get("enabled", True) and
+                    (not self._command_output_enabled or self._actor_output_blocked()
+                     or not self._ready_locked(time.monotonic()))):
                 return False
             self._actor_targets.clear()
+            if self._grip_targets is not None:
+                self._grip_targets.reset()
+            self._replay_pending = 0
+            self._replay_error = None
+            self._replay_epoch = self._output_epoch
             self._replay_active = True
             return True
+
+    def replay_delivery_complete(self) -> bool:
+        """Report local DDS publication of the final actuator commands for this replay."""
+        with self._lock:
+            if not self._replay_active or self._replay_epoch != self._output_epoch:
+                raise RuntimeError("replay output was revoked before completion")
+            if self._replay_error:
+                raise RuntimeError(self._replay_error)
+            return self._replay_pending == 0
 
     def end_replay(self, require_reset: bool = True) -> None:
         with self._lock:
@@ -482,9 +513,11 @@ class RosBridge:
 
     def _is_final_joint_command(self, topic: str) -> bool:
         mux_config = self.config.get("command_mux", {})
+        if topic in self._motion_hand_topics:
+            return True
         if self._legacy_enabled and self._boundary:
             hands = self._boundary.teleop['grippers']
-            if str(topic) in {hands[s]['finger_topic'] for s in ('right', 'left')}:
+            if str(topic) in {cfg['finger_topic'] for cfg in configured_grippers(hands).values()}:
                 return True
         return str(topic) in {
             str(mux_config.get("output_topic", "/action/joint_states")),
@@ -531,6 +564,8 @@ class RosBridge:
     def _revoke_locked(self) -> None:
         self._source_cutoff = self._ros_now()
         self._output_epoch += 1
+        if self._grip_targets is not None:
+            self._grip_targets.reset()
         if self._control_actor_mode:
             self._actor_clear_targets()
 
@@ -738,7 +773,7 @@ class RosBridge:
         if source not in self._mux_received:
             return False
         now = time.monotonic()
-        channel = self._command_channel(getattr(message, 'name', ()))
+        channel, stream = self._live_command_route(source, getattr(message, 'name', ()), publish)
         with self._lock:
             self._count_live_input_locked(source, channel, now)
         try:
@@ -753,7 +788,6 @@ class RosBridge:
         except (AttributeError, TypeError, ValueError):
             return False
         key = source, channel
-        stream = (source, names) if self._legacy_enabled else source
         with self._lock:
             self._actor_counts['offered'] += 1
             pending = self._actor_targets.get(key)
@@ -859,6 +893,16 @@ class RosBridge:
         with self._telemetry_count_lock:
             self._telemetry_messages += 1
 
+    def register_hand_channels(self, hands):
+        with self._lock:
+            for side in hands:
+                channel = side + '_hand'
+                if channel not in self._command_channels:
+                    self._command_channels += (channel,)
+                    self._mux_channel_received[channel] = self._mux_channel_forwarded[channel] = 0
+                    self._mux_channel_received_times[channel] = deque(maxlen=300)
+                    self._mux_channel_forwarded_times[channel] = deque(maxlen=300)
+
     def _command_channel(self, names):
         """Classify a stable joint layout once, independently of control policy."""
         if self._command_channel_boundary is not self._boundary:
@@ -884,8 +928,7 @@ class RosBridge:
                             channel = arm
                             break
             else:
-                sides = [side for side in ('right', 'left')
-                         if any(name in hands.get(side, ()) for name in key)]
+                sides = [side for side, joints in hands.items() if any(name in joints for name in key)]
                 channel = sides[0]+'_hand' if len(sides) == 1 else 'other'
             # Command layouts are few and fixed. Unknown layouts must not
             # turn malformed traffic into an unbounded diagnostic cache.
@@ -895,29 +938,39 @@ class RosBridge:
         except (TypeError, ValueError):
             return 'other'
 
+    def _live_command_route(self, source, names, publish=None):
+        if isinstance(publish, MotionGripPublication):
+            return publish.group, (source, publish.group)
+        if self._public_api is not None and not self._legacy_enabled and source == 'vr' and not self.ownership.active:
+            # Ordinary Motion VR sends independent arm and auxiliary targets on one topic.
+            # Give each its own latest slot and clock. The boundary still orders overlapping joints.
+            channel = 'arms' if any(name in self._public_arm_names for name in names) else 'other'
+            return channel, (source, channel)
+        channel = self._command_channel(names)
+        return channel, (source, tuple(names)) if self._legacy_enabled else source
+
     def _forward_live_command(self, source: str, message: Any, publish: Callable, token=None, *, timing=None) -> bool:
         """Keep authority across slow conversion and recheck at actuator send."""
         self._actor_checkpoint(allow_snapshot=False)
         now = time.monotonic()
-        stream = source
+        channel, stream = 'other', source
+        motion_hand = isinstance(publish, MotionGripPublication)
         try:
             names, positions = message.name, message.position
-            stream = (source, tuple(names)) if self._legacy_enabled else source
+            channel, stream = self._live_command_route(source, names, publish)
             stamp = message.header.stamp.sec + message.header.stamp.nanosec * 1e-9
             valid = (bool(names) and len(names) == len(positions)
                      and len(set(names)) == len(names) and all(names)
                      and all(math.isfinite(float(v)) for v in positions)
                      and math.isfinite(stamp) and stamp > 0
                      and -.05 <= self._ros_now() - stamp <= .3)
-            if valid and self._public_api is not None:
+            if valid and self._public_api is not None and not motion_hand:
                 # Only validation is needed here; copying an entire ROS message
                 # just to discard the converted result adds control latency.
                 self._public_api.convert(message.name, message.position,
                                          message.velocity, message.effort, to_model=True)
         except (AttributeError, TypeError, ValueError):
             valid, stamp = False, 0.0
-        channel = self._command_channel(stream[1] if isinstance(stream, tuple)
-                                        else getattr(message, 'name', ()))
         initial_attempt = self._command_instant(timing)
         with self._lock:
             initial_acquired = self._command_instant(timing)
@@ -942,7 +995,11 @@ class RosBridge:
             epoch = self._output_epoch
         self._command_interval(timing, 'initial_lock_wait', initial_attempt, initial_acquired)
         self._command_checkpoint(timing, 'initial_gate')
-        prepared = self._boundary.prepare(message) if self._boundary else message
+        if motion_hand:
+            grip_intent, prepared = publish.intent, publish.target
+        else:
+            grip_intent = self._grip_targets.intent(channel, message) if self._grip_targets is not None else None
+            prepared = self._boundary.prepare(message) if self._boundary else message
         self._command_checkpoint(timing, 'prepare')
         send, wire_cdr = publish, None
         prepare_publication = getattr(self._boundary, 'prepare_publication', None)
@@ -978,21 +1035,32 @@ class RosBridge:
                     self._mux_rejected += 1
                     self._mux_rejection_reasons[source+(':boundary_rejected' if prepared is None else ':authority_changed_during_prepare')] += 1
                     return False
-                if self._boundary and not (self._boundary.commit(prepared, intervention=True)
-                        if self.ownership.active else self._boundary.commit(prepared)):
+                if motion_hand:
+                    committed = (self._boundary.feedback_fresh() and
+                                 (token is None or self.ownership.active and self.ownership.allows(token)))
+                else:
+                    committed = (not self._boundary or (self._boundary.commit(prepared, intervention=True)
+                                 if self.ownership.active else self._boundary.commit(prepared)))
+                if not committed:
                     self._mux_rejected += 1
                     self._mux_rejection_reasons[source+':commit_rejected'] += 1
                     return False
+                if self._motion_grips is not None and not motion_hand:
+                    self._motion_grips.note_model_command(prepared[0])
                 self._source_stamps[stream] = stamp
                 if self._legacy_enabled and self._boundary:
                     message = prepared[0]
                 commit_done = self._command_instant(timing)
                 send(message)
+                if grip_intent is not None:
+                    self._grip_targets.sent(grip_intent)
                 publish_done = self._command_instant(timing)
                 published, publication_ns = message, time.time_ns()
                 publication_monotonic = time.monotonic()
                 if self.ownership.active:
-                    evidence = self.ownership.sent(token, message, int(self._ros_now()*1e9))
+                    evidence = self.ownership.sent(token, prepared if motion_hand else message, int(self._ros_now()*1e9))
+                    if motion_hand and evidence is not None:
+                        evidence['command_topic'] = self._public_api.teleop['grippers'][channel.removesuffix('_hand')]['finger_topic']
                     if evidence is not None:
                         # This exact integer stamp links evidence to the original
                         # action in a continuous recording without guessing age.
@@ -1053,7 +1121,11 @@ class RosBridge:
                     return True
                 if command == 'replay_raw':
                     # Each final channel is a latest slot, never a replay FIFO.
-                    self._actor_replay[(data[0], data[1])] = item
+                    key = (data[0], data[1])
+                    if key in self._actor_replay:
+                        self._replay_pending -= 1
+                        self._replay_error = self._replay_error or f"pending replay command replaced on {data[0]}"
+                    self._actor_replay[key] = item
                     wake = self._actor_wake
                     if callable(wake):
                         wake()
@@ -1200,7 +1272,8 @@ class RosBridge:
 
             if self.config.get("robot_api_profile"):
                 from .robot_api_boundary import RobotApiBoundary
-                robot_api_boundary = RobotApiBoundary(node, self._public_api, subscribe_commands=False)
+                robot_api_boundary = RobotApiBoundary(node, self._public_api, subscribe_commands=False,
+                                                      ros_config=self.config)
                 self._boundary = robot_api_boundary
 
             dataset_config = self.config.get("dataset_topics", {})
@@ -1274,6 +1347,9 @@ class RosBridge:
                         command_node, self, output_publisher, feedback_node=control_node,
                         hand_node=hand_node)
                     self._boundary = robot_api_boundary
+                elif self._public_api is not None and self._public_api.grip_sample_rate_hz is not None:
+                    from .motion_grips import MotionGrips
+                    self._motion_grips = MotionGrips(hand_node, control_node, self, self._public_api)
                 self._setup_ownership_ros(control_node, publishers, permit_pub, output_publisher,
                                           subscriptions, command_node=command_node, status_node=telemetry_node)
                 # Actuator targets are overwriteable setpoints, not a FIFO.
@@ -1942,13 +2018,14 @@ class RosBridge:
                             raise
                         _, item = self._actor_replay.popitem()
                 command, args = item[:2]
-                if self._control_actor_mode:
-                    if not self._actor_queue_item_allowed(item):
-                        self._actor_counts['discarded_commands'] += 1
-                        continue
             except queue.Empty:
                 break
+            replay_published = False
+            replay_error = None
             try:
+                if self._control_actor_mode and not self._actor_queue_item_allowed(item):
+                    self._actor_counts['discarded_commands'] += 1
+                    continue
                 if command == '_actor_permit':
                     if self._permit_sender is not None:
                         self._permit_sender(*args)
@@ -1998,18 +2075,26 @@ class RosBridge:
                             if not self._replay_allowed_locked(args[3]):
                                 continue
                     message_type = get_message(msg_type_name)
-                    publisher = self._publisher(
-                        node, publishers, topic, msg_type_name, message_type
-                    )
                     from rclpy.serialization import deserialize_message
 
                     message = deserialize_message(raw_bytes, message_type)
+                    if command == "replay_raw" and self._motion_grips is not None and topic in self._motion_grips.by_topic:
+                        group = self._motion_grips.by_topic[topic]
+                        message.header.stamp = node.get_clock().now().to_msg()
+                        self._actor_checkpoint()
+                        with self._lock:
+                            if self._replay_allowed_locked(args[3]) and self._boundary.feedback_fresh():
+                                replay_published = self._motion_grips.replay(group, message)
+                        continue
+                    publisher = self._publisher(node, publishers, topic, msg_type_name, message_type)
                     if command == "replay_raw":
                         if self._public_api is not None:
                             self._public_api.convert_message(message, to_model=True)
                         # This is a new actuator command, even for a legacy MCAP.
                         message.header.stamp = node.get_clock().now().to_msg()
                         boundary = self._boundary
+                        grip_intent = (self._grip_targets.intent(self._command_channel(message.name), message)
+                                       if self._grip_targets is not None else None)
                         prepared = boundary.prepare(message) if boundary else message
                         self._actor_checkpoint()
                         with self._lock:
@@ -2020,7 +2105,12 @@ class RosBridge:
                                     continue
                                 if self._legacy_enabled:
                                     message = prepared[0]
+                                elif self._motion_grips is not None:
+                                    self._motion_grips.note_model_command(prepared[0])
                             publisher.publish(message)
+                            replay_published = True
+                            if grip_intent is not None:
+                                self._grip_targets.sent(grip_intent)
                         self._report_commanded(message)
                     else:
                         self._actor_checkpoint()
@@ -2072,6 +2162,15 @@ class RosBridge:
                         )
             except Exception as exc:
                 self._set_status(error=f"publish failed: {type(exc).__name__}: {exc}")
+                replay_error = str(exc)
+            finally:
+                if command == "replay_raw":
+                    with self._lock:
+                        if self._replay_epoch == args[3] and self._replay_active:
+                            self._replay_pending -= 1
+                            if not replay_published and not self._replay_error:
+                                reason = replay_error or "command rejected before publication"
+                                self._replay_error = f"replay output failed on {args[0]}: {reason}"
 
         # Source changes, ready loss and replay completion can revoke output
         # without a queued enable request. Propagate their stop to hardware.

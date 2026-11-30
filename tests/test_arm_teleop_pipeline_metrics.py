@@ -17,11 +17,13 @@ def command(value=.2):
     return message
 
 
-def node_for():
+def node_for(backend='v23'):
     return SimpleNamespace(generic_command_pipeline=teleop._generic_pipeline_metrics(),
-        intervention=None, control_source='vr', source_feedback_pending=False, backend='v23',
+        intervention=None, control_source='vr', source_feedback_pending=False, backend=backend,
         enabled=True, hardware_ready=True, homing=False, generic_command_stamp=0.,
-        generic_command_count=0, generic_aux_command={},
+        generic_command_count=0, generic_aux_command={}, stop_reason='',
+        _ordinary_vr_arm_output_allowed=lambda: True, _manual_arm_sides=lambda now: {'right', 'left'},
+        _last_arm_output_stamp_ns=0, _manual_solver_stamp_ns=0,
         solver_rearm=SimpleNamespace(blocked=False),
         arms={'right': SimpleNamespace(active=True, joint_names=['arm']),
               'left': SimpleNamespace(active=False, joint_names=[])},
@@ -67,7 +69,8 @@ def test_malformed_messages_keep_existing_rejection_and_legacy_counter(invalid, 
 
 
 def test_success_keeps_header_and_records_call_latency_cpu_and_gap(monkeypatch):
-    node = node_for()
+    # Isolate the common diagnostics from the v23 control path's own ROS-time freshness gate.
+    node = node_for(backend='generic')
     node.get_clock = Mock(side_effect=AssertionError('diagnostics must not read native ROS clock'))
     monkeypatch.setattr(teleop.time, 'time_ns', lambda: 1_010_000_000)
     instants = iter([(1_000_000, 100_000), (2_000_000, 200_000), (5_000_000, 700_000), (6_000_000, 800_000),
@@ -93,7 +96,8 @@ def test_success_keeps_header_and_records_call_latency_cpu_and_gap(monkeypatch):
 
 
 def test_simulated_epoch_is_not_reported_as_wall_clock_latency(monkeypatch):
-    node = node_for()
+    # Isolate the common diagnostics from the v23 control path's own ROS-time freshness gate.
+    node = node_for(backend='generic')
     node.get_clock = Mock(side_effect=AssertionError('diagnostics must not read native ROS clock'))
     monkeypatch.setattr(teleop.time, 'time_ns', lambda: 1_794_820_000_000_000_000)
     teleop.RobotArmTeleopNode._generic_command_callback(node, command())

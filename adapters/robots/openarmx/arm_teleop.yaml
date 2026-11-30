@@ -86,6 +86,10 @@ body:
   ik_damping: 0.05
   ik_max_update: 0.08
 grippers:
+  logical_grip_targets: true
+  grip_sample_rate_hz: 100
+  grip_open_threshold: 0.4
+  grip_close_threshold: 0.6
   feedback_in_joint_state: true
   # Joy.axes[0] 的 Trigger 连续控制夹爪；位置单位为米。
   trigger_axis: 0

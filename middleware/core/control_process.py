@@ -21,7 +21,7 @@ from types import SimpleNamespace
 
 _HOOKS = {'manual_changed', 'dagger_changed', 'open_segment', 'close_segment', 'capture_ready'}
 _BRIDGE_METHODS = {'publish', 'publish_raw', 'request_manual_home', 'begin_replay',
-                   'end_replay', 'emergency_stop', 'set_control_source',
+                   'end_replay', 'replay_delivery_complete', 'emergency_stop', 'set_control_source',
                    'set_command_output_enabled', 'recover_intervention', 'control_ready'}
 _OWNER_METHODS = {'enable', 'disable', 'start_model', 'set_dagger', 'start_auto',
                   'takeover', 'release', 'hold', 'fault', 'recover', 'input_lost',
@@ -1249,6 +1249,9 @@ class IsolatedRosBridge:
 
     def begin_replay(self):
         return self._client.call('begin_replay')
+
+    def replay_delivery_complete(self):
+        return self._client.call('replay_delivery_complete')
 
     def end_replay(self, require_reset=True):
         generation = self._client.revoke_intent()

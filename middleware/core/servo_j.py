@@ -8,6 +8,7 @@ from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import JointState
 from std_msgs.msg import String
 
+from .grip_targets import GripTargetPublisher
 from .robot_api import RobotApiProfile, SERVO_J_COMMANDED_STATE
 
 
@@ -31,6 +32,8 @@ class ProfileServoJ:
         self.hand_state = None
         if self.api.config.get('hand_servo_j') and self.api.hand_state_endpoint != self.server.state_topic:
             self.hand_state = node.create_publisher(JointState, self.api.hand_state_endpoint, 1)
+        if self.api.grip_sample_rate_hz is not None:
+            self.grip_sampler = GripTargetPublisher(feedback_node, boundary.bridge, self.api)
         self.layouts = {}
         self.command_layouts = {}
         qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,

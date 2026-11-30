@@ -39,6 +39,12 @@ camera:
   height: 400
   fps: 30
   codec: H264
+  encoder_backend: x264
+  dscp: null
+  fec:
+    enabled: false
+    group_size: 5
+    media_bitrate_ratio: 0.8
 safety:
   enabled: true
   stop_on_startup: true
@@ -69,6 +75,8 @@ ros:
     enabled: true
     outputs:
     - record
+    max_hz: 0.0
+    event_max_hz: 0.0
     qos_reliability: best_effort
   - topic: /observation/cameras/d405_left/color/compressed
     description: 左腕相机
@@ -76,6 +84,8 @@ ros:
     enabled: true
     outputs:
     - record
+    max_hz: 0.0
+    event_max_hz: 0.0
     qos_reliability: best_effort
   - topic: /observation/cameras/d405_right/color/compressed
     description: 右腕相机
@@ -83,6 +93,8 @@ ros:
     enabled: true
     outputs:
     - record
+    max_hz: 0.0
+    event_max_hz: 0.0
     qos_reliability: best_effort
   - topic: /observation/hands/joint_states
     description: 左右夹爪位置
@@ -91,6 +103,7 @@ ros:
     outputs:
     - websocket
     - record
+    max_hz: 0.0
     event_max_hz: 10.0
   command_mux:
     enabled: true

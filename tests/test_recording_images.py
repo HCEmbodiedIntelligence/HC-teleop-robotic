@@ -66,11 +66,12 @@ def test_live_selection_reuses_original_compressed_frames_and_header(tmp_path):
     assert manifest['source_frame_ids'][manifest['source_topics'][key]] == 'rgb_optical'
     rows, = manifest['episodes']
     values = [Path(row['values'][key]) for row in rows]
-    assert len(values) == 5 and values[0].exists()
-    assert values[1].read_bytes() == original[1]
-    assert values[2] == values[3] == values[4] and values[2].read_bytes() == original[2]
-    assert {p for p in (stage / key).glob('*.image')} == {values[1], values[2]}
-    assert rows[1]['observation.camera_time_ns'] == [1_700_000_000_025_000_000]
+    assert len(values) == 4 and manifest['sync_audit']['camera_startup_skipped_frames'] == 1
+    assert values[0].read_bytes() == original[1]
+    assert values[1] == values[2] == values[3] and values[1].read_bytes() == original[2]
+    assert {p for p in (stage / key).glob('*.image')} == {values[0], values[1]}
+    assert rows[0]['observation.camera_time_ns'] == [1_700_000_000_025_000_000]
+    assert not (stage / key / 'missing.png').exists()
 
 
 def test_resolution_change_is_detected_on_a_skipped_source_frame(tmp_path):

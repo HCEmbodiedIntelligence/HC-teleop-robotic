@@ -16,7 +16,7 @@ NUMERIC_TOPICS = {
 }
 
 
-def check_device(snapshot, config, recorder, health):
+def check_device(snapshot, config, recorder, health, *, motion=None):
     snapshot = validate_snapshot(snapshot)
     output, adapter = snapshot['output'], snapshot['effective_adapter']
     subscriptions = {item['topic']: item for item in config.get('ros', {}).get('subscriptions', [])
@@ -52,7 +52,8 @@ def check_device(snapshot, config, recorder, health):
                 elif name == 'observation' or name.startswith('observation.'):
                     observation_topics.add(source['topic'])
     else:
-        sources = {'observation.state': '/observation/joint_states', 'action': '/action/joint_states', **NUMERIC_TOPICS}
+        sources = {'observation.state': '/observation/joint_states',
+                   'action': motion.action_topic if motion else '/action/joint_states', **NUMERIC_TOPICS}
         sources.update({camera_feature(topic): topic for topic, item in subscriptions.items()
                         if item['type'] in ('sensor_msgs/msg/Image', 'sensor_msgs/msg/CompressedImage')
                         and 'depth' not in topic.lower()})
@@ -82,7 +83,14 @@ def check_device(snapshot, config, recorder, health):
                 observation_topics.add(topic)
         clock_topic = '/observation/joint_states'
         required.setdefault(clock_topic, 'sensor_msgs/msg/JointState')
-        required.setdefault('/action/joint_states', 'sensor_msgs/msg/JointState')
+        required.setdefault(sources['action'], 'sensor_msgs/msg/JointState')
+    if motion is not None:
+        from .ros_recording_executor import recording_subscriptions
+        subscriptions = {item['topic']: item for item in recording_subscriptions(config.get('ros', {}))}
+        for topic in (motion.state_topic, motion.action_topic, motion.grip_topic):
+            required[topic] = 'sensor_msgs/msg/JointState'
+        observation_topics.add(motion.state_topic)
+        action_topics.update((motion.action_topic, motion.grip_topic))
     for topic, message_type in required.items():
         item = subscriptions.get(topic)
         if item is None:

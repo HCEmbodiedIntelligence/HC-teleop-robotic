@@ -157,7 +157,7 @@ class MiddlewareRuntime:
         if unified_profile(profile_dir):
             api = RobotApiProfile(profile_dir)
             metadata.update(robot_api_schema="hc-robot-api/v1", robot_api_revision=api.revision,
-                            robot_api_info=json.dumps(api.describe(), separators=(",", ":")),
+                            robot_api_info=json.dumps(api.describe_motion(self.config.get("ros")), separators=(",", ":")),
                             free_joints=json.dumps([j["public_name"] for j in api.joints.values()]))
         elif (profile_dir / "robot_api.yaml").is_file():
             # Existing v23 recordings and replay continue to use model joint names.
@@ -193,6 +193,7 @@ class MiddlewareRuntime:
         self.config["ros"].pop("robot_api_profile", None)
         self.config["ros"].pop("legacy_control_profile", None)
         self.config["ros"].pop("servo_j_profile", None)
+        self.config["ros"].pop("grip_targets", None)
         if profile_dir is not None and unified_profile(profile_dir):
             RobotApiProfile(profile_dir)
             self.config["ros"]["robot_api_profile"] = str(profile_dir)
@@ -201,6 +202,10 @@ class MiddlewareRuntime:
             self.config["ros"]["legacy_control_profile"] = str(profile_dir)
         elif profile_dir is not None and self.config["ros"].get("intervention", {}).get("legacy_topics", False):
             self.config["ros"]["legacy_control_profile"] = str(profile_dir)
+        info = json.loads(self.session_profile_metadata.get('robot_api_info') or '{}')
+        grip_topic = info.get('endpoints', {}).get('grip_targets')
+        if grip_topic:
+            self.config['ros']['grip_targets'] = grip_topic
         recorder = TopicRecorder(self.config["ros"]["recording"], self.config_dir,
                                  topics=recording_subscriptions(self.config["ros"]))
         self.recorder = recorder

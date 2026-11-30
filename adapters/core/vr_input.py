@@ -4,6 +4,7 @@ import json
 import math
 from dataclasses import dataclass
 
+from middleware.core.protocol import observed_grip_axis
 from geometry_msgs.msg import PoseStamped
 from sensor_msgs.msg import Joy
 
@@ -13,10 +14,11 @@ class DecodedVrFrame:
     poses: dict[str, PoseStamped]
     inputs: dict[str, Joy]
     resume_requested: bool
+    trigger_present: frozenset[str]
     sample_time: float | None = None
 
 
-def decode_vr_frame(payload: str) -> DecodedVrFrame | None:
+def decode_vr_frame(payload: str, *, trigger_axis: int = 0) -> DecodedVrFrame | None:
     """Convert the unified /vrdata JSON envelope into typed ROS inputs."""
     try:
         value = json.loads(payload)
@@ -60,6 +62,7 @@ def decode_vr_frame(payload: str) -> DecodedVrFrame | None:
             decoded_poses[name] = result
 
         decoded_inputs: dict[str, Joy] = {}
+        trigger_present = set()
         resume_requested = False
         for side in ("left", "right"):
             source = inputs.get(side)
@@ -78,9 +81,11 @@ def decode_vr_frame(payload: str) -> DecodedVrFrame | None:
             )
             joy = Joy()
             joy.header.stamp.sec, joy.header.stamp.nanosec = divmod(received_ns, 1_000_000_000)
+            # Keep the Joy layout for other controls; availability below decides
+            # whether an axis may drive a gripper.
             joy.axes = [
-                float(source.get("trigger", 0.0)),
-                float(source.get("grip", 0.0)),
+                float(source["trigger"]) if type(source.get("trigger")) in (int, float) else 0.0,
+                float(source["grip"]) if type(source.get("grip")) in (int, float) else 0.0,
                 float(primary[0]),
                 float(primary[1]),
                 float(secondary[0]),
@@ -90,6 +95,9 @@ def decode_vr_frame(payload: str) -> DecodedVrFrame | None:
                 int(bool(held_mask & (1 << index))) for index in range(11)
             ]
             decoded_inputs[side] = joy
-        return DecodedVrFrame(decoded_poses, decoded_inputs, resume_requested, sample_time)
+            if observed_grip_axis(value, side, trigger_axis) is not None:
+                trigger_present.add(side)
+        return DecodedVrFrame(decoded_poses, decoded_inputs, resume_requested,
+                              frozenset(trigger_present), sample_time)
     except (TypeError, ValueError, OverflowError, json.JSONDecodeError):
         return None

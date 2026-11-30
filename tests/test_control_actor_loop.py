@@ -170,6 +170,43 @@ def test_replay_latest_slot_preserves_epoch_and_stop_wins_over_positive_queue():
     assert not [m for topic,m in rig.wire if topic == '/action/joint_states']
 
 
+@pytest.mark.parametrize('actor_mode', [False, True])
+def test_replay_delivery_waits_for_the_last_wire_publish(actor_mode):
+    rig = actor()
+    bridge = rig.bridge
+    bridge._control_actor_mode = actor_mode
+    node = rig.boundary.node
+    from rclpy.time import Time
+    node.get_clock.return_value.now.side_effect = lambda: Time(nanoseconds=time.time_ns())
+    assert bridge.begin_replay()
+    assert bridge.publish_raw('/action/joint_states', 'sensor_msgs/msg/JointState', serialize_message(arm_target(rig)))
+    assert not bridge.replay_delivery_complete()
+    assert not [msg for topic,msg in rig.wire if topic == '/action/joint_states']
+    bridge._drain_commands(node, {}, get_message, set_message_fields)
+    assert len([msg for topic,msg in rig.wire if topic == '/action/joint_states']) == 1
+    assert bridge.replay_delivery_complete()
+
+
+def test_replay_delivery_reports_coalesced_or_invalid_commands_and_resets_on_next_run():
+    rig = actor()
+    bridge = rig.bridge
+    assert bridge.begin_replay()
+    for _ in range(2):
+        assert bridge.publish_raw('/action/joint_states', 'sensor_msgs/msg/JointState', b'bad-cdr')
+    with pytest.raises(RuntimeError, match='replaced on /action/joint_states'):
+        bridge.replay_delivery_complete()
+    bridge.end_replay()
+    with pytest.raises(RuntimeError, match='revoked'):
+        bridge.replay_delivery_complete()
+    bridge.set_command_output_enabled(True)
+    assert bridge.begin_replay()
+    assert bridge.replay_delivery_complete()
+    assert bridge.publish_raw('/action/joint_states', 'sensor_msgs/msg/JointState', b'bad-cdr')
+    bridge._drain_commands(rig.boundary.node, {}, get_message, set_message_fields)
+    with pytest.raises(RuntimeError, match='failed on /action/joint_states'):
+        bridge.replay_delivery_complete()
+
+
 def test_host_fence_is_checked_after_generic_serialization():
     rig = actor()
     bridge, node = rig.bridge, rig.boundary.node
@@ -609,3 +646,34 @@ def test_actor_checkpoint_separates_hot_path_from_snapshot_and_copies_joint_stat
 
     ingress = _RecordingIngress(resources=(), finish=threading.Event())
     assert callable(ingress._enqueue_record)
+
+@pytest.mark.parametrize("use_actor", [False, True])
+def test_unified_vr_arm_hold_and_waist_are_independent(use_actor):
+    from pathlib import Path
+    from middleware.core.ros_bridge import RosBridge
+
+    profile = Path(__file__).resolve().parents[1] / 'adapters/robots/x1'
+    bridge = RosBridge(dict(_control_actor_mode=use_actor, robot_api_profile=str(profile)), lambda *_: None)
+    bridge.receive_hardware_ready(True)
+    bridge._actor_thread_ident = threading.get_ident()
+    sent = []
+    now = time.time_ns()
+    waist = message({'waist_joint_1': .12}, now)
+    arm = message({'right_joint_1': .18}, now - 1_000_000)
+    assert bridge.forward_live_command('vr', waist, sent.append)
+    assert bridge.forward_live_command('vr', arm, sent.append)
+    bridge._drain_actor_targets()
+    assert {tuple(m.name) for m in sent} == {('waist_joint_1',), ('right_joint_1',)}
+    assert not bridge.forward_live_command('vr', arm, sent.append)
+    assert not bridge.forward_live_command('vr', waist, sent.append)
+
+    # A fresh held-arm sample supersedes only an earlier arm sample in the same batch.
+    both_before = len(sent)
+    for target in (message({'right_joint_1': .2}, now + 1_000_000),
+                   message({'waist_joint_1': .13}, now + 2_000_000),
+                   message({'right_joint_1': .21}, now + 3_000_000)):
+        assert bridge.forward_live_command('vr', target, sent.append)
+    bridge._drain_actor_targets()
+    last = {m.name[0]: m.position[0] for m in sent[both_before:]}
+    assert last == {'right_joint_1': .21, 'waist_joint_1': .13}
+    assert len(sent[both_before:]) == (2 if use_actor else 3)

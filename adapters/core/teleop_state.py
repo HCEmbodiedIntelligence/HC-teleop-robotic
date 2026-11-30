@@ -3,9 +3,40 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 import numpy as np
-from sensor_msgs.msg import Joy
+from sensor_msgs.msg import JointState, Joy
 
 from .pose_prediction import BoundedPosePredictor
+
+
+MEASURED_ARM_HOLD_MAX_AGE_NS = 30_000_000
+
+
+def measured_arm_feedback_fresh(now_ns: int, stamp_ns: int) -> bool:
+    # Match the allowed ROS clock lead while preserving the original sample stamp.
+    return stamp_ns > 0 and -20_000_000 <= now_ns - stamp_ns <= MEASURED_ARM_HOLD_MAX_AGE_NS
+
+
+class MeasuredHoldCadence:
+    """One pending feedback sample; callbacks and control ticks run on the same executor."""
+    def __init__(self, rate_hz: float):
+        self.period = 1.0 / rate_hz
+        self.clear()
+
+    def clear(self) -> None:
+        self.pending: JointState | None = None
+        self.next_due = float("-inf")
+
+    def take(self, now: float) -> JointState | None:
+        # Allow normal arrival jitter near the deadline. An early send still
+        # spends its full period, so it cannot raise the sustained output rate.
+        if now + self.period * .25 < self.next_due:
+            return None
+        sample, self.pending = self.pending, None
+        return sample
+
+    def sent(self, now: float) -> None:
+        # A scheduling stall earns no credit to send a burst on recovery.
+        self.next_due = max(now, self.next_due) + self.period
 
 
 @dataclass
@@ -22,6 +53,8 @@ class ArmRuntime:
     pose_stamp: float = 0.0
     joy: Joy | None = None
     joy_stamp: float = 0.0
+    trigger_present: bool = False
+    grip_target: float | None = None
     active: bool = False
     clutch_latched: bool = False
     pose_source_ns: int = 0
