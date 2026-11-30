@@ -81,6 +81,8 @@ def test_warm_readers_survive_generation_and_late_rgbd_is_recorded_once(ordinary
         'rclpy.executors': SimpleNamespace(SingleThreadedExecutor=Executor),
         'rclpy.qos': SimpleNamespace(qos_profile_sensor_data=object()),
         'rosidl_runtime_py.utilities': SimpleNamespace(get_message=lambda kind:bytes),
+        'middleware.core.control.ros_executor': SimpleNamespace(
+            create_single_threaded_executor=lambda factory, **kw: factory(**kw)),
         'middleware.core.control.ros_qos': SimpleNamespace(recording_subscription_qos=lambda item:'configured',
             warm_recording_subscription_qos=lambda item:'best_effort'),
     }
