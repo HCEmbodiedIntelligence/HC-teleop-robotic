@@ -6,53 +6,15 @@ import logging
 import re
 import time
 
-from aioice import TransportPolicy
-from aioice.turn import TurnTransport
 from aiortc import MediaStreamError, MediaStreamTrack, RTCPeerConnection, RTCSessionDescription
 from aiortc.sdp import SessionDescription
 
 from .gateway_video import CAMERA_IDS, GatewayCamera, add_send_video
-from .ice import rtc_configuration
+from .ice import require_turn, rtc_configuration, selected_relay
 
 LOG = logging.getLogger("platform-device")
 REQUEST_ID = re.compile(r"[a-zA-Z0-9_-]{1,80}")
 MAX_MESSAGE = 131072
-
-
-def require_turn(ice):
-    # aiortc has no per-PC iceTransportPolicy. In aioice, RELAY alone hides host
-    # candidates from SDP but still opens host sockets, which accept prflx checks.
-    # Restrict only this connection's gatherer; the workstation and camera gateway
-    # PCs deliberately keep their own ordinary ICE transports.
-    if not (ice.turn_server and ice.turn_username and ice.turn_password):
-        raise ValueError("session has no TURN credentials")
-    original = ice.get_component_candidates
-
-    async def gather(component, addresses, timeout=5):
-        # aioice gathers the TURN allocation in a child task. Let it finish or
-        # time out before close() reclaims the allocation on a cancelled offer.
-        allocated = asyncio.create_task(original(component=component, addresses=[], timeout=timeout))
-        try:
-            candidates = await asyncio.shield(allocated)
-        except asyncio.CancelledError:
-            await asyncio.gather(allocated, return_exceptions=True)
-            raise
-        if (not candidates or any(c.type != "relay" for c in candidates)
-                or not ice._protocols or any(not isinstance(p.transport, TurnTransport)
-                                            for p in ice._protocols)):
-            raise RuntimeError("no dedicated TURN allocation")
-        return candidates
-
-    ice._transport_policy = TransportPolicy.RELAY
-    ice.get_component_candidates = gather
-
-
-def selected_relay(ice):
-    pair = ice._nominated.get(1)
-    if not pair or pair.local_candidate.type != "relay" or not isinstance(pair.protocol.transport, TurnTransport):
-        return None
-    return dict(local="relay", remote=pair.remote_candidate.type,
-                local_address=pair.local_addr, remote_address=pair.remote_addr)
 
 
 class PicoTrack(MediaStreamTrack):

@@ -9,6 +9,7 @@ from uuid import UUID, uuid4
 
 from aiortc import (
     MediaStreamTrack,
+    MediaStreamError,
     RTCBundlePolicy,
     RTCPeerConnection,
     RTCSessionDescription,
@@ -17,7 +18,8 @@ from aiortc import (
 from aiortc.sdp import SessionDescription
 
 from .gateway_video import CAMERA_IDS, GatewayCamera, add_send_video
-from .ice import rtc_configuration
+from .ice import (require_turn, rtc_configuration, selected_relay,
+                  workstation_relay_answer, workstation_relay_offer)
 from .input import InputWindow
 from .pico_signaling import PicoSignaling
 
@@ -32,14 +34,19 @@ def candidate_types(description):
 class WatchedVideo(MediaStreamTrack):
     kind = "video"
 
-    def __init__(self, source):
+    def __init__(self, source, route_ready):
         super().__init__()
         self.source = source
+        self.route_ready = route_ready
         self.frames = 0
         self.last = float("-inf")
 
     async def recv(self):
+        if not self.route_ready():
+            raise MediaStreamError
         frame = await self.source.recv()
+        if not self.route_ready():
+            raise MediaStreamError
         self.frames += 1
         self.last = time.monotonic()
         return frame
@@ -65,6 +72,8 @@ class Peer:
         self.pc = RTCPeerConnection(configuration)
         self.gateway_port = settings.get("gateway_port", 7876)
         self.gateway_source = settings.get("video_source") == "gateway"
+        self.remote_relays = None
+        self.workstation_ice = None
         self.tracks = {}
         self.track = None if self.gateway_source else self.add_camera("head", track_factory())
         self.sink = sink
@@ -89,7 +98,7 @@ class Peer:
         self.pc.on("connectionstatechange", self.connection_change)
 
     def add_camera(self, camera_id, source):
-        track = WatchedVideo(source)
+        track = WatchedVideo(source, self.route_ready)
         add_send_video(self.pc, track)
         self.tracks[camera_id] = track
         if camera_id == "head":
@@ -98,6 +107,9 @@ class Peer:
 
     async def answer(self, offer):
         remote = SessionDescription.parse(offer)
+        self.remote_relays = workstation_relay_offer(offer, remote)
+        if self.remote_relays is not None and not self.gateway_source:
+            raise ValueError("strict workstation requires the three-camera gateway")
         LOG.info("WAN offer candidates %s", candidate_types(remote))
         if self.gateway_source:
             videos = [m for m in remote.media if m.kind == "video"]
@@ -110,6 +122,22 @@ class Peer:
                 self.add_camera(camera_id, GatewayCamera(camera_id, self.gateway_port))
 
         await self.pc.setRemoteDescription(RTCSessionDescription(offer, "offer"))
+        if self.remote_relays is not None:
+            # setRemoteDescription has folded the BUNDLE onto its primary ICE
+            # transport. Local gathering/checks only start in setLocalDescription.
+            transports = {t.sender.transport.transport for t in self.pc.getTransceivers()}
+            if self.pc.sctp is None:
+                raise ValueError("strict workstation requires SCTP")
+            transports.add(self.pc.sctp.transport.transport)
+            if len(transports) != 1:
+                raise ValueError("workstation BUNDLE did not share a single transport")
+            transport, = transports
+            if transport.iceGatherer.state != "new" or transport.state != "new":
+                raise ValueError("strict workstation ICE already started")
+            self.workstation_ice = transport._connection
+            require_turn(self.workstation_ice, remote_relays=self.remote_relays)
+            # Verify the real allocation before joining the original camera workers.
+            await transport.iceGatherer.gather()
         # The platform accepts one offer per lease and has no trickle API.
         await self.pc.addIceCandidate(None)
         if self.gateway_source:
@@ -123,7 +151,13 @@ class Peer:
         await self.pc.setLocalDescription(await self.pc.createAnswer())
         answer = self.pc.localDescription.sdp
         LOG.info("WAN answer candidates %s", candidate_types(SessionDescription.parse(answer)))
-        return answer
+        return workstation_relay_answer(answer) if self.remote_relays is not None else answer
+
+    def route_ready(self):
+        if self.remote_relays is None:
+            return True
+        return self.workstation_ice is not None and selected_relay(
+            self.workstation_ice, self.remote_relays) is not None
 
     def ready(self):
         return self.readiness_reason() is None
@@ -131,6 +165,8 @@ class Peer:
     def readiness_reason(self):
         if not self.lease_valid():
             return "platform lease expired"
+        if not self.route_ready():
+            return "workstation TURN route unverified"
         if not self.sink.ready():
             return "local control sink unavailable"
         if self.headset_only and not (self.pico and self.pico.fresh()):
@@ -371,6 +407,9 @@ class Peer:
         pair = getattr(ice, "_nominated", {}).get(1)
         return dict(
             session=self.id,
+            **({"turn_policy": "relay-tcp-v1", "verified_relay_pair": self.route_ready(),
+                "turn_transport": self.workstation_ice.turn_transport if self.workstation_ice else None}
+               if self.remote_relays is not None else {}),
             selected_pair=(
                 dict(local=pair.local_candidate.type, remote=pair.remote_candidate.type,
                      local_address=pair.local_addr, remote_address=pair.remote_addr)
