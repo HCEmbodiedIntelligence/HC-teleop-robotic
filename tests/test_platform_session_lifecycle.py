@@ -67,3 +67,50 @@ class OperatorLeaseTests(unittest.IsolatedAsyncioTestCase):
         peer, _ = configure.call_args.args
         self.assertEqual(peer.connectionState, "closed")
         platform.release.assert_awaited_once_with("robot", "sid")
+
+
+class RobotUnixTransportTests(unittest.IsolatedAsyncioTestCase):
+    async def test_heartbeat_uses_only_configured_unix_socket(self):
+        import os
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        from aiohttp import web
+        from middleware.platform_device.agent import Agent
+        from middleware.platform_device.sink import Observe
+
+        received = []
+
+        async def sync(request):
+            self.assertEqual(request.headers["Authorization"], "Bearer unit-test-token")
+            received.append(await request.json())
+            return web.json_response({})
+
+        app = web.Application()
+        app.router.add_post("/api/v1/robot-ingest/teleoperation/sync", sync)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        try:
+            with TemporaryDirectory() as directory:
+                path = str(Path(directory) / "platform.sock")
+                await web.UnixSite(runner, path).start()
+                cfg = dict(name="robot", base_url="http://127.0.0.1:1", api_unix_socket=path)
+                with patch.dict(os.environ, HC_TELEOP_ROBOT_TOKEN="unit-test-token"):
+                    agent = Agent(cfg, None, Observe())
+                async with agent.platform:
+                    self.assertEqual(await agent.sync(), {})
+                self.assertEqual(received[0]["name"], "robot")
+        finally:
+            await runner.cleanup()
+
+    def test_socket_requires_absolute_path_and_loopback_http(self):
+        from middleware.platform_sessions import RobotPlatform
+
+        for base, path in [
+            ("https://platform.example", "/run/api.sock"),
+            ("https://127.0.0.1", "/run/api.sock"),
+            ("http://platform.example", "/run/api.sock"),
+            ("http://127.0.0.1", "api.sock"),
+        ]:
+            with self.subTest(base=base, path=path), self.assertRaises(ValueError):
+                RobotPlatform(base, "unit-test-token", api_unix_socket=path)

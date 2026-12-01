@@ -6,6 +6,7 @@ polls sync() within the platform lease until it releases the device in finally.
 Use the same request_id and revision when retrying a capture command.
 """
 
+from pathlib import Path
 from urllib.parse import quote, urlsplit
 
 import aiohttp
@@ -44,8 +45,15 @@ class PlatformHTTPError(RuntimeError):
 
 
 class _PlatformClient:
-    def __init__(self, base_url: str, token: str):
+    def __init__(self, base_url: str, token: str, *, api_unix_socket: str | None = None):
         self._base = platform_url(base_url) + "/api/v1"
+        if api_unix_socket is not None:
+            # platform_url already restricts plain HTTP to loopback.
+            if urlsplit(self._base).scheme != "http":
+                raise ValueError("api_unix_socket requires a loopback HTTP base_url")
+            if not isinstance(api_unix_socket, str) or not Path(api_unix_socket).is_absolute():
+                raise ValueError("api_unix_socket must be an absolute socket path")
+        self._socket = api_unix_socket
         if not token or not token.strip():
             raise ValueError("a platform bearer token is required")
         self._headers = {"Authorization": "Bearer " + token}
@@ -55,7 +63,8 @@ class _PlatformClient:
         if self._http is not None:
             raise RuntimeError("platform client is already open")
         self._http = aiohttp.ClientSession(
-            headers=self._headers, timeout=aiohttp.ClientTimeout(total=3)
+            headers=self._headers, timeout=aiohttp.ClientTimeout(total=3),
+            connector=aiohttp.UnixConnector(path=self._socket) if self._socket else None,
         )
         return self
 

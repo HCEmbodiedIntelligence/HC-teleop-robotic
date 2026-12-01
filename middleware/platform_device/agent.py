@@ -64,7 +64,9 @@ class Agent:
         self.status = {"state": "starting"}
         self.session_id = None
         self.ack_sent = False
-        self.platform = RobotPlatform(cfg["base_url"], credential(cfg))
+        self.platform = RobotPlatform(
+            cfg["base_url"], credential(cfg), api_unix_socket=cfg.get("api_unix_socket")
+        )
 
     async def sync(self, **fields):
         return await self.platform.sync(
