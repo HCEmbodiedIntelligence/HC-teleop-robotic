@@ -55,7 +55,7 @@ def main() -> None:
         print(f"WebSocket [{interface}]: ws://{address}:{port}/ws")
     print("请选择与 PICO 互通的网卡地址；VPN/TUN 地址不一定能被头显访问。")
     print(f"Config: {store.path}")
-    web.run_app(create_app(store), host=host, port=port)
+    web.run_app(create_app(store, listen_port=port), host=host, port=port)
 
 
 if __name__ == "__main__":

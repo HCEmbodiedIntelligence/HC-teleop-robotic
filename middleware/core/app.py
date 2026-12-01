@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import socket
+import sys
 import time
 import uuid
 from collections import deque
@@ -1067,7 +1068,7 @@ async def cors_middleware(request: web.Request, handler: Any) -> web.StreamRespo
     return response
 
 
-def create_app(store: ConfigStore) -> web.Application:
+def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.Application:
     config = store.load()
     runtime = MiddlewareRuntime(config, store.path.parent)
     # The HC_X1 hardware stack (arm bridge, smoother, cameras, hands, chassis)
@@ -1866,12 +1867,25 @@ def create_app(store: ConfigStore) -> web.Application:
 
     viewer_sender = None
 
-    platform_local = None
+    platform_local = platform_gateway = None
+
+    async def stop_gateway():
+        nonlocal platform_gateway
+        if platform_gateway is not None:
+            if platform_gateway.returncode is None:
+                try:
+                    platform_gateway.terminate()
+                except ProcessLookupError:
+                    pass
+            # The project supervisor terminates the owned group after its grace.
+            await platform_gateway.wait()
+            platform_gateway = None
 
     async def startup(_app: web.Application) -> None:
-        nonlocal platform_local, viewer_sender
+        nonlocal platform_gateway, platform_local, viewer_sender
         await asyncio.to_thread(diagnostics.start)
         logging.getLogger().addHandler(diagnostic_handler)
+        runtime_started = False
         try:
             platform_config = os.environ.get("HC_TELEOP_DEVICE_CONFIG")
             if platform_config:
@@ -1884,19 +1898,32 @@ def create_app(store: ConfigStore) -> web.Application:
                     platform_local = LocalServer(runtime, cfg)
                     await platform_local.start()
             await runtime.start()
+            runtime_started = True
             if platform_config:
                 from middleware.platform_device.gateway_video import CAMERA_IDS
 
                 required = CAMERA_IDS if cfg.get("video_source") == "gateway" else (cfg.get("camera_id", "main"),)
                 missing = [name for name in required if name not in runtime.cameras]
                 if missing:
-                    await runtime.stop()
                     raise ValueError(f"configured platform cameras are not active: {missing}")
+                if cfg.get("video_source") == "gateway":
+                    root = Path(__file__).resolve().parents[2]
+                    port = listen_port if listen_port is not None else config["server"]["port"]
+                    platform_gateway = await asyncio.create_subprocess_exec(
+                        sys.executable, str(root / "tools/runtime/process_supervisor.py"),
+                        "--parent", str(os.getpid()), "--grace", "8", "--",
+                        sys.executable, "-m", "middleware.platform_device",
+                        "--config", str(Path(platform_config).expanduser().resolve()),
+                        "--gateway-port", str(port), cwd=root, start_new_session=True,
+                    )
             viewer_sender = asyncio.create_task(stream_simulation_frames())
         except BaseException:
             # aiohttp does not complete normal startup/cleanup if a startup
             # signal raises. Do not leave a handler/worker attached to a failed
             # application (or duplicate them on the next launch).
+            await stop_gateway()
+            if runtime_started:
+                await runtime.stop()
             if platform_local is not None:
                 await platform_local.close()
             logging.getLogger(__name__).exception('middleware startup failed')
@@ -1905,6 +1932,8 @@ def create_app(store: ConfigStore) -> web.Application:
             raise
 
     async def shutdown(_app: web.Application) -> None:
+        # Keep cameras, VrGateway and the local interlock available during release.
+        await stop_gateway()
         if viewer_sender is not None:
             viewer_sender.cancel()
             await asyncio.gather(viewer_sender, return_exceptions=True)

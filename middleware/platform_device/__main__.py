@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import logging
 import os
+import signal
 
 import av
 from aiortc import VideoStreamTrack
@@ -75,12 +76,32 @@ def camera_task(camera):
     return task
 
 
+async def run_standalone(agent):
+    loop = asyncio.get_running_loop()
+    task = asyncio.current_task()
+    if os.name == "posix":
+        loop.add_signal_handler(signal.SIGTERM, task.cancel)
+    try:
+        await agent.run()
+    except asyncio.CancelledError:
+        # Agent.run has released the reservation and closed its sink.
+        pass
+    finally:
+        if os.name == "posix":
+            loop.remove_signal_handler(signal.SIGTERM)
+
+
 def main():
     p = argparse.ArgumentParser(description="Platform teleoperation device test")
     p.add_argument("--config", required=True, help="device JSON configuration")
+    p.add_argument("--gateway-port", type=int, help="local camera port of the owning middleware")
     args = p.parse_args()
     cfg = settings(args.config)
     gateway = cfg.get("video_source") == "gateway"
+    if args.gateway_port is not None:
+        if not gateway or not 1 <= args.gateway_port <= 65535:
+            p.error("--gateway-port requires gateway mode and a valid local port")
+        cfg["gateway_port"] = args.gateway_port
     live = cfg.get("mode") == "live"
     if live and not gateway:
         p.error("live mode requires the camera worker or video_source=gateway")
@@ -99,7 +120,7 @@ def main():
         from .original_gateway import OriginalGatewaySink
 
         sink = OriginalGatewaySink(cfg["observation_socket"])
-    asyncio.run(Agent(cfg, None if gateway else TestPattern, sink).run())
+    asyncio.run(run_standalone(Agent(cfg, None if gateway else TestPattern, sink)))
 
 
 if __name__ == "__main__":
