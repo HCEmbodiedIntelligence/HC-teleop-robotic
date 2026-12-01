@@ -171,13 +171,14 @@ class Agent:
                         }
                     except (
                         aiohttp.ClientError,
-                        TimeoutError,
+                        asyncio.TimeoutError,
                         ValueError,
                         RuntimeError,
                         OSError,
                     ) as exc:
-                        LOG.warning("rendezvous: %s", exc)
-                        self.status = {"state": "unavailable", "error": str(exc)[:240]}
+                        reason = str(exc) or type(exc).__name__
+                        LOG.warning("rendezvous: %s", reason)
+                        self.status = {"state": "unavailable", "error": reason[:240]}
                         if self.session_id and time.monotonic() - self.confirmed > 4:
                             await self.drop()
                     if self.peer and time.monotonic() - last_log > 2:
@@ -196,7 +197,7 @@ class Agent:
                         await self.sync(session_id=sid, release=True)
                     except (
                         aiohttp.ClientError,
-                        TimeoutError,
+                        asyncio.TimeoutError,
                         RuntimeError,
                         ValueError,
                         OSError,

@@ -3,6 +3,7 @@ import ssl
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 import aiohttp
@@ -178,3 +179,56 @@ class DeviceTLSIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     with self.assertRaises(asyncio.CancelledError):
                         await identity
                     await asyncio.wait_for(disconnected.wait(), 1)
+
+    async def test_device_agent_recovers_after_real_unix_tls_heartbeat_deadline(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            ca, tls = make_ip_certificate(root)
+            path = str(root / "device.sock")
+            calls = []
+            recovered = asyncio.Event()
+            finish_delayed = asyncio.Event()
+
+            async def heartbeat(request):
+                self.assertTrue(request.secure)
+                calls.append(await request.json())
+                if len(calls) == 1:
+                    await finish_delayed.wait()
+                else:
+                    recovered.set()
+                return web.json_response({})
+
+            app = web.Application()
+            app.router.add_post("/api/v1/robot-ingest/teleoperation/sync", heartbeat)
+            runner = web.AppRunner(app)
+            await runner.setup()
+            try:
+                await web.UnixSite(runner, path, ssl_context=tls).start()
+                cfg = dict(name="test", base_url="https://127.0.0.1:1",
+                           api_ca_file=str(ca), api_unix_socket=path)
+                with patch.dict("os.environ", HC_TELEOP_ROBOT_TOKEN="fixture"):
+                    agent = Agent(cfg, None, Observe())
+                job = asyncio.create_task(agent.run())
+                try:
+                    await asyncio.wait_for(recovered.wait(), 8)
+                    self.assertEqual({item["instance_id"] for item in calls}, {agent.instance})
+                    self.assertFalse(job.done())
+                finally:
+                    finish_delayed.set()
+                    job.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await job
+            finally:
+                await runner.cleanup()
+
+    async def test_cancellation_at_worker_completion_wins_over_response(self):
+        # Explicitly reproduce the Python 3.10 wait_for completion/cancel race.
+        async def finish(*args):
+            asyncio.get_running_loop().call_soon(request.cancel)
+            return 200, {"robot_id": "fixture"}
+
+        async with RobotPlatform("https://127.0.0.1:1", "fixture", api_unix_socket="/unused.sock") as robot:
+            with patch("middleware.platform_sessions.asyncio.to_thread", finish):
+                request = asyncio.create_task(robot.identity())
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(request, timeout=1)

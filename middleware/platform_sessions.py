@@ -123,11 +123,18 @@ async def api_json_session(base, unix_socket, tls, *, timeout, headers=None):
 
         async def request(method, path, *, body=None, params=None):
             conn = _UnixHTTPSConnection(origin, unix_socket, context, timeout)
+            job = asyncio.create_task(asyncio.to_thread(send, conn, method, path, body, params))
             try:
-                job = asyncio.to_thread(send, conn, method, path, body, params)
-                return await asyncio.wait_for(job, timeout)
+                # On Python 3.10 wait_for can swallow outer cancellation when the
+                # worker completes in the same event-loop turn (including shutdown).
+                done, _ = await asyncio.wait((job,), timeout=timeout)
+                if not done:
+                    raise asyncio.TimeoutError("device HTTPS request timed out")
+                return job.result()
             except (asyncio.CancelledError, asyncio.TimeoutError):
                 conn.cancel()
+                job.cancel()
+                await asyncio.gather(job, return_exceptions=True)
                 raise
             except HTTPException as exc:
                 raise aiohttp.ClientConnectionError("device HTTPS response interrupted") from exc
