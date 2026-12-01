@@ -42,7 +42,7 @@ class WorkstationInputStatusTests(unittest.TestCase):
         self.receiver.received = 10
         for age, locked, fresh in [(0.1, True, True), (FRESH_SECONDS+0.1, True, False),
                                    (DEVICE_LEASE+0.1, False, False)]:
-            with self.subTest(age=age), patch("windows_client.bridge.time.monotonic", return_value=10 + age):
+            with self.subTest(age=age), patch("windows_client.bridge.time.perf_counter", return_value=10 + age):
                 status, data = self.request()
                 self.assertEqual(status, 200)
                 self.assertEqual(data["scope"], "workstation_input")
@@ -55,6 +55,13 @@ class WorkstationInputStatusTests(unittest.TestCase):
         self.assertIs(self.bridge.active_stream, occupied)
         self.assertEqual(self.bridge.grant, "existing-grant")
 
+    def test_receipt_age_across_a_windows_tick_is_the_elapsed_two_milliseconds(self):
+        with patch("windows_client.bridge.decode_pose_packet", return_value=Frame()), \
+                patch("windows_client.bridge.time.monotonic", side_effect=[52.0, 52.015625]), \
+                patch("windows_client.bridge.time.perf_counter", side_effect=[17.014, 17.016]):
+            self.receiver.accept(b"pose", "192.0.2.7")
+            self.assertEqual(self.receiver.snapshot()["age_ms"], 2)
+
     def test_status_denies_browser_requests_and_wrong_authority(self):
         for headers in [{"Host": "evil.example"}, {"Origin": "https://fixture.example"},
                         {"Sec-Fetch-Site": "cross-site"}]:
@@ -65,7 +72,7 @@ class WorkstationInputStatusTests(unittest.TestCase):
     def test_closed_or_failed_receiver_cannot_report_an_active_lease(self):
         self.receiver.peer, self.receiver.frame = "192.0.2.7", Frame()
         self.receiver.received = 10
-        with patch("windows_client.bridge.time.monotonic", return_value=10.1):
+        with patch("windows_client.bridge.time.perf_counter", return_value=10.1):
             self.receiver.error = "socket unavailable"
             self.assertFalse(self.receiver.input_status()["vr"]["is_locked"])
             self.receiver.error = ""

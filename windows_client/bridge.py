@@ -98,7 +98,7 @@ class Receiver:
                                         self.changed.notify_all()
                             elif sock is inputs[1] and packet.strip() == DISCOVERY_REQUEST:
                                 with self.changed:
-                                    busy = self.peer and self.peer != sender[0] and time.monotonic() - self.received < DEVICE_LEASE
+                                    busy = self.peer and self.peer != sender[0] and time.perf_counter() - self.received < DEVICE_LEASE
                                     reply = (DISCOVERY_BUSY_PREFIX + f"{self.pose_port}|{self.peer}".encode()
                                              if busy else DISCOVERY_RESPONSE_PREFIX + str(self.pose_port).encode())
                                 sock.sendto(reply, sender)
@@ -111,11 +111,13 @@ class Receiver:
     def accept(self, data, peer):
         if self.headset and peer != self.headset:
             return
+        # Python 3.12 on Windows uses QPC for perf_counter and a 15.625 ms
+        # system tick for monotonic. Timestamp receipt before decoding the pose.
+        now = time.perf_counter()
         try:
             frame = decode_pose_packet(data)
         except PacketError:
             return
-        now = time.monotonic()
         with self.changed:
             if self.frame is not None and now - self.received < DEVICE_LEASE:
                 if peer != self.peer or not is_sequence_newer(frame.sequence, self.frame.sequence):
@@ -128,7 +130,7 @@ class Receiver:
 
     def snapshot(self):
         with self.changed:
-            age = time.monotonic() - self.received
+            age = time.perf_counter() - self.received
             fresh = self.frame is not None and age <= FRESH_SECONDS
             return {
                 "version": 1, "workstation": socket.gethostname(),
