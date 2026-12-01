@@ -9,8 +9,8 @@ import time
 import uuid
 
 from middleware.core.control_ownership import ControlToken
-from middleware.core.protocol import is_sequence_newer
-from .arm_teleop_math import binary_trigger_state
+from middleware.core.protocol import is_sequence_newer, observed_grip_axis
+from .arm_teleop_math import binary_trigger_state, grip_target
 
 
 class ClutchInput:
@@ -51,6 +51,33 @@ class ClutchInput:
             return False, self.pressed
 
 
+class RelativeGrip:
+    """A new grant anchors a relative trigger without changing the hand's target."""
+    def __init__(self, grip, positions, trigger, settings):
+        self.grip = grip
+        self.positions = positions
+        spans = [closed - opened for opened, closed in zip(grip.opened, grip.closed)]
+        # Project the actual starting posture onto the calibrated open-to-close travel.
+        self.fraction = sum((q - opened) * span for q, opened, span in zip(
+            positions, grip.opened, spans)) / sum(span * span for span in spans)
+        self.last_trigger = trigger
+        self.zone = grip_target(self.fraction, None, settings)
+        self.target = None
+
+    def advance(self, trigger, settings, step):
+        fraction = max(0., min(1., self.fraction + (trigger - self.last_trigger)))
+        reached_endpoint = fraction != self.fraction and fraction in (0., 1.)
+        self.fraction, self.last_trigger = fraction, trigger
+        zone = grip_target(fraction, self.zone, settings)
+        if zone != self.zone or reached_endpoint:
+            self.target = self.zone = zone
+        if self.target is None:
+            return None
+        endpoint = self.grip.closed if self.target else self.grip.opened
+        self.positions = [max(q-step, min(q+step, goal)) for q, goal in zip(self.positions, endpoint)]
+        return [self.target, *self.positions]
+
+
 class InterventionTeleop:
     def __init__(self, node):
         from std_msgs.msg import Header, String
@@ -61,6 +88,7 @@ class InterventionTeleop:
         self.input_instance = uuid.uuid4().hex
         self.input_sequence = 0
         self.input = ClutchInput(node.control)
+        self.trigger_axis = int(node.config['grippers']['trigger_axis'])
         self.active, self.granted, self.valid = False, False, False
         self.token = None
         self.phase = ''
@@ -72,6 +100,7 @@ class InterventionTeleop:
         self._pause_held = self._resume_held = self._resume_armed = False
         self.grippers = {}
         self.triggers = {}
+        self.grip_targets = {}
         self.ack_pub = node.create_publisher(String, '/status/control/ack', 100)
         self.input_pub = node.create_publisher(String, '/events/teleop/clutch', 100)
         if node.backend == 'v23':
@@ -86,10 +115,12 @@ class InterventionTeleop:
         self.hand_feedback = {}
         self.hand_commands = {}
         self.last_hand_step = 0.0
-        if node.backend == 'v23':
+        self.relative_grips = {}
+        if node.backend == 'v23' or node.motion_grips:
             from rclpy.qos import qos_profile_sensor_data
-            node.create_subscription(JointState, '/observation/hands/joint_states', self.hands, qos_profile_sensor_data)
-            for side in ('right', 'left'):
+            if not node.config['grippers'].get('feedback_in_joint_state', False):
+                node.create_subscription(JointState, '/observation/hands/joint_states', self.hands, qos_profile_sensor_data)
+            for side in (node.grip_controllers if node.backend == 'v23' else node.motion_grips):
                 topic = node.config['grippers'][side]['finger_topic']
                 node.create_subscription(JointState, topic,
                     lambda msg, side=side: self.hand_command(msg, side), qos_profile_sensor_data)
@@ -112,7 +143,10 @@ class InterventionTeleop:
                 or not all(math.isfinite(v) for v in message.position)
                 or not -.05 <= (self.node.get_clock().now().nanoseconds-stamp)*1e-9 <= .25):
             return
-        self.hand_feedback.update({name: (q, time.monotonic()) for name, q in zip(message.name, message.position)})
+        seen = time.monotonic()
+        if self.node.backend == 'motion':
+            seen -= max(0., (self.node.get_clock().now().nanoseconds-stamp)*1e-9)
+        self.hand_feedback.update({name: (q, seen) for name, q in zip(message.name, message.position)})
 
     def observe(self, payload):
         from std_msgs.msg import String
@@ -149,8 +183,12 @@ class InterventionTeleop:
                 self._resume_armed = False
             self.last_input = time.monotonic()
             self.input_sequence += 1
-            self.triggers = {side: fields['trigger'] for side, fields in value['inputs'].items()
-                if type(fields.get('trigger')) in (int, float) and math.isfinite(fields['trigger']) and 0 <= fields['trigger'] <= 1}
+            self.triggers = {}
+            if self.valid:
+                for side in ('left', 'right'):
+                    trigger = observed_grip_axis(value, side, self.trigger_axis)
+                    if trigger is not None:
+                        self.triggers[side] = trigger
             self.input_pub.publish(String(data=json.dumps(dict(
                 device_instance=self.input_instance, sequence=self.input_sequence, source_sequence=value['sequence'], stamp_ns=stamp,
                 valid=self.valid, gripped=sample[1],
@@ -211,6 +249,8 @@ class InterventionTeleop:
                 self.node._control_source_callback(String(data='vr'))
             self.ack_error = ''
             self.grippers = {}
+            self.grip_targets = {}
+            self.relative_grips = {}
             if phase == 'grant' and token.source == 'vr':
                 self.anchor()
                 self.granted = True
@@ -237,17 +277,23 @@ class InterventionTeleop:
                 raise ValueError('relative arm reference unavailable')
         # These actuators have measured feedback and a checked final routing
         # path. A hand without that capability stays held; no guessed position.
+        if node.backend == 'motion':
+            for side in node.motion_grips:
+                self._anchor_motion_grip(side, now)
         if node.backend == 'v23' or node.robot_api.driver['kind'] == 'openarmx_hc_robot_adapter':
-            for side, cfg in node.config['grippers'].items():
-                if side not in ('left', 'right'):
+            for side, controller in node.grip_controllers.items():
+                if node.backend == 'motion' and side in node.motion_grips:
                     continue
+                cfg = node.config['grippers'][side]
                 for index, name in enumerate(cfg['finger_joint_names']):
-                    if name not in node.joint_state or side not in self.triggers:
+                    # Absolute control can acquire a real trigger later in the
+                    # same grant. Relative control needs the trigger at handover.
+                    if name not in node.joint_state or (node.backend != 'v23' and controller not in self.triggers):
                         continue
                     q = node.joint_state[name]
                     opened, closed = cfg['finger_open'][index], cfg['finger_closed'][index]
                     previous = q
-                    if node.backend == 'v23':
+                    if node.backend == 'v23' and not node.config['grippers'].get('feedback_in_joint_state', False):
                         measured = self.hand_feedback.get(name)
                         if not measured or now-measured[1] > .25:
                             continue
@@ -261,7 +307,43 @@ class InterventionTeleop:
                             age = (node.get_clock().now().nanoseconds-sent[1])*1e-9
                             if -.05 <= age <= .25:
                                 previous = sent[0]
-                    self.grippers[name] = [side, self.triggers[side], q, previous, opened, closed]
+                    self.grippers[name] = [side, self.triggers.get(controller), q, previous, opened, closed]
+
+    def _anchor_motion_grip(self, side, now):
+        node = self.node
+        trigger = self.triggers.get(node.grip_controllers[side])
+        if trigger is None:
+            return
+        grip = node.motion_grips[side]
+        wall = node.get_clock().now().nanoseconds
+        sent = {n: q for n, (q, ns) in self.hand_commands.items() if -.05 <= (wall-ns)*1e-9 <= .25}
+        if node.config['grippers'].get('feedback_in_joint_state', False):
+            measured = (node.joint_state if -.05 <= (wall-node.joint_state_source_ns)*1e-9 <= .25 else {})
+        else:
+            measured = {n: q for n, (q, seen) in self.hand_feedback.items() if now-seen <= .25}
+        for posture in (sent, measured):
+            if all(n in posture and min(a,b) <= posture[n] <= max(a,b)
+                   for n,a,b in zip(grip.native_names, grip.opened, grip.closed)):
+                self.relative_grips[side] = RelativeGrip(
+                    grip, [posture[n] for n in grip.native_names], trigger, node.config['grippers'])
+                return
+
+    def _publish_motion_grips(self, now, step):
+        from sensor_msgs.msg import JointState
+        node = self.node
+        for side, grip in node.motion_grips.items():
+            trigger = self.triggers.get(node.grip_controllers[side])
+            if trigger is None:
+                continue
+            if side not in self.relative_grips:
+                self._anchor_motion_grip(side, now)
+                continue
+            positions = self.relative_grips[side].advance(trigger, node.config['grippers'], step)
+            if positions is not None:
+                msg = JointState(name=[grip.name, *grip.native_names], position=positions)
+                msg.header.stamp = node.get_clock().now().to_msg()
+                msg.header.frame_id = self.token.key()+'#'
+                node.finger_pubs[side].publish(msg)
 
     def can_home(self):
         now = time.monotonic()
@@ -283,7 +365,8 @@ class InterventionTeleop:
         """Dedicated intervention branch reuses arm mapping, holds body/base."""
         from sensor_msgs.msg import JointState
         node = self.node
-        if (not self.granted or not self.valid or not self.input.pressed or not feedback_fresh or
+        if (not self.granted or self.token is None or self.token.source != 'vr'
+                or not self.valid or not self.input.pressed or not feedback_fresh or
                 now-self.last_input > .3 or now-self.permit_time > .3):
             node._publish_status(now, feedback_fresh)
             return
@@ -315,35 +398,53 @@ class InterventionTeleop:
         if node.backend != 'v23':
             node._publish_target_poses()
         values = {}
-        if node.backend == 'v23':
+        if node.backend == 'v23' or node.motion_grips:
             # Use elapsed time: dropped control ticks must not slow a fresh
             # trigger indefinitely or allow a large step after a stall.
             dt = max(0., min(.05, now-self.last_hand_step))
             self.last_hand_step = now
         else:
             dt = 1./float(node.control['rate_hz'])
-        step = float(node.config['grippers']['max_velocity'])*dt
+        grip_config = node.config['grippers']
+        logical = node.backend == 'v23' and grip_config.get('logical_grip_targets', False)
+        triggers = {hand: self.triggers[controller] for hand, controller in node.grip_controllers.items()
+                    if controller in self.triggers}
+        if logical:
+            for side, trigger in triggers.items():
+                bit = grip_target(trigger, self.grip_targets.get(side), grip_config)
+                if bit is not None:
+                    self.grip_targets[side] = bit
+            # Only this grant's currently observed hands can issue a new
+            # destination. Keep hysteresis history across a missing sample.
+            triggers = {side: self.grip_targets[side] for side in triggers if side in self.grip_targets}
+        step = float(grip_config['max_velocity'])*dt
+        if node.backend == 'motion' and node.motion_grips:
+            self._publish_motion_grips(now, step)
         for name, reference in self.grippers.items():
             side, trigger, initial, previous, opened, closed = reference
-            if side not in self.triggers:
+            if side not in triggers:
                 continue
             # X1 uses the same absolute trigger mapping as ordinary VR teleop.
             # Preserve the relative mapping on other backends.
             if node.backend == 'v23':
-                desired = opened+self.triggers[side]*(closed-opened)
+                desired = opened+triggers[side]*(closed-opened)
             else:
-                desired = initial+(self.triggers[side]-trigger)*(closed-opened)
+                desired = initial+(triggers[side]-trigger)*(closed-opened)
             desired = max(min(opened, closed), min(max(opened, closed), desired))
             reference[3] = max(previous-step, min(previous+step, desired))
             values[name] = reference[3]
         if values:
             if node.backend == 'v23':
                 auxiliary = {}
-                for side in ('right', 'left'):
-                    cfg = node.config['grippers'][side]
-                    if side not in self.triggers or not set(values).intersection(cfg['finger_joint_names']):
+                for side in node.grip_controllers:
+                    cfg = grip_config[side]
+                    if side not in triggers or not set(values).intersection(cfg['finger_joint_names']):
                         continue
-                    trigger = self.triggers[side]
+                    trigger = triggers[side]
+                    if logical:
+                        # The native targets below are rate-limited. Carry the accepted
+                        # destination through the ownership gate independently of the ramp.
+                        values[side + '_grip.action'] = trigger
                     if cfg.get('binary_state_joint'):
                         values[cfg['binary_state_joint']] = binary_trigger_state(
                             trigger, node.config['grippers'].get('binary_trigger_threshold', .5))

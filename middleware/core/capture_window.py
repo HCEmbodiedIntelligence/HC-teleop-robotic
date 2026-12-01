@@ -5,6 +5,8 @@ import json
 import struct
 import time
 
+from .recording_time import JOINT_MAX_AGE_NS
+
 
 WINDOW_METADATA = 'hc_teleop.capture_window'
 AUDIT_METADATA = 'hc_teleop.capture_audit'
@@ -44,7 +46,10 @@ def buffered_sensor(item):
             and item.get('type') == 'std_msgs/msg/String'
             or item.get('type') in {'sensor_msgs/msg/Image', 'sensor_msgs/msg/CompressedImage'}
             or item.get('topic') in {'/observation/joint_states', '/observation/hands/joint_states',
-                '/control/joint_cmd', '/control/solver/joint_targets', '/control/vr/joint_states'}
+                '/action/joint_states', '/control/joint_cmd', '/control/solver/joint_targets',
+                '/control/vr/joint_states', '/status/motion/joint_states',
+                '/status/motion/commanded_joint_states', '/status/motion/hand_joint_states',
+                '/status/motion/grip_targets'}
             and item.get('type') in _HEADER_TYPES)
 
 
@@ -53,6 +58,7 @@ class CaptureWindow:
     def __init__(self, context):
         self._values = context.Array('q', 9, lock=True)
         self.buffered_topics = ()
+        self.motion_snapshot = context.Value('b', False)
 
     def reset(self, enabled, *, action_at_publication=False):
         with self._values.get_lock():
@@ -103,8 +109,10 @@ class CaptureWindow:
             admission_start_monotonic_ns=start_mono, stop_requested_monotonic_ns=stop_mono,
             action_at_publication='true' if action else 'false',
             buffered_topics=list(self.buffered_topics),
-            warm_sensor_qos='BEST_EFFORT; small stamped evidence depth=64 minimum; images use configured recording depth; persistent across ordinary idle/active transitions',
-            sample_clock=('action: publication_ns (MCAP log_time)' if action else 'action: DDS wall receive time (no publication proof)')
+            warm_sensor_qos=('BEST_EFFORT except configured logical grip reliability; small stamped evidence '
+                             'depth=64 minimum; images use configured recording depth; persistent across '
+                             'ordinary idle/active transitions'),
+            sample_clock=('action: publication_ns (MCAP log_time)' if action else 'action: DDS wall receive time in MCAP log_time; window uses sensor clock (no publication proof)')
                 + '; header-bearing sensors: unchanged ROS header.stamp; other/invalid-header: wall receive time (fallback counted)',
             action_reserved_before_stop='drained without new admission; may complete after stop')
 
@@ -139,6 +147,37 @@ class SensorPreroll:
     def snapshot(self, now):
         self._trim(now)
         return list(self.samples)
+
+
+class JointSourceIntervals:
+    """One pass over stored JointState headers in writer order, constant memory."""
+    def __init__(self):
+        self.last = None
+        self.valid = self.invalid = self.duplicates = self.reordered = 0
+        self.max_gap = self.long_gaps = 0
+
+    def observe(self, raw, received):
+        stamp = header_stamp_ns(raw, 'sensor_msgs/msg/JointState')
+        if stamp is None or stamp > received + 20_000_000:
+            self.invalid += 1
+            return
+        self.valid += 1
+        if self.last is not None:
+            gap = stamp - self.last
+            self.duplicates += gap == 0
+            self.reordered += gap < 0
+            self.max_gap = max(self.max_gap, gap)
+            self.long_gaps += gap > JOINT_MAX_AGE_NS
+        self.last = stamp
+
+    def snapshot(self):
+        # A late packet may fill an earlier gap. Withhold interval statistics
+        # when writer order cannot establish the adjacent source stamps.
+        ordered = self.reordered == 0
+        return dict(valid_headers=self.valid, invalid_headers=self.invalid,
+                    duplicate_headers=self.duplicates, out_of_order_headers=self.reordered,
+                    max_gap_ns=self.max_gap if ordered and self.valid > 1 else None,
+                    threshold_ns=JOINT_MAX_AGE_NS, gaps_over_threshold=self.long_gaps if ordered else None)
 
 
 class CaptureAudit:

@@ -6,7 +6,7 @@
     "schemas/openarm-recording-complete.schema.json": "4c2b2cc638ae91f53cffdf5ad170f80ed54f4d87ddc63f9f2b3d29d08c22793c",
     "schemas/processing-result-proposed.schema.json": "7886713ef90a57ea389e840b0057806806adfbd74020e931bad13266f342470c",
     "schemas/robot-ingest-manifest.schema.json": "4dce279efcf2dd71cf9c2228fb74c215bf5e78639e38a37d5a3258fc0ad21638",
-    "schemas/robot-ingest-upload-response.schema.json": "12c539211c481f0866b53edc8fe626f5cb71fe168055984ff50cca204bca739d",
+    "schemas/robot-ingest-upload-response.schema.json": "4ff3d2541d88390252f7c62743c6634c8538d99a343c4605bd94bd1051571309",
     "schemas/source-mapping.schema.json": "d9cffd8b6ff86e3fe5b8eeae26415eefa40bea8fce0cc7684b758429d1b61c4c"
   },
   "upstream_release": "g0-20260922.1",

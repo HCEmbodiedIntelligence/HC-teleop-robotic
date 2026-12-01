@@ -47,12 +47,12 @@ task:
       - right_hand_tcp
     - 5.0
     - 1.0
-    - 3.0
+    - 3.6
   - - - Z_base_arm_link
       - left_hand_tcp
     - 5.0
     - 1.0
-    - 3.0
+    - 3.6
   axis: []
   joint: []
 limit:

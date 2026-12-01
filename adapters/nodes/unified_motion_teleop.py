@@ -17,6 +17,7 @@ from std_msgs.msg import Bool, Header, String
 from humanoid_motion_interfaces.action import MoveJ
 
 from middleware.core.robot_api import RobotApiProfile, INTERNAL_STATE
+from adapters.core.teleop_state import MeasuredHoldCadence, measured_arm_feedback_fresh
 from adapters.nodes.motion_teleop_bridge import MotionCache, valid_stamp
 
 
@@ -46,6 +47,8 @@ class UnifiedMotionTeleopBridge(Node):
         self.ownership_key = ''
         self.ownership_phase = ''
         self.permit_stamp = 0.
+        self.idle_holds = MeasuredHoldCadence(float(self.api.teleop["control"]["rate_hz"]))
+        self.create_timer(self.idle_holds.period, self.flush_idle_arms)
         self.create_subscription(JointState,INTERNAL_STATE,self.feedback,qos_profile_sensor_data)
         self.create_subscription(PoseArray,self.api.teleop['control']['target_pose_topic'],self.pose,1)
         self.create_subscription(PoseArray, '/internal/vr/owned_poses', self.owned_pose, 1)
@@ -101,6 +104,7 @@ class UnifiedMotionTeleopBridge(Node):
             self.cancel_home()
             self.cache.clear(wall)
             self.cutoff=self.stamp(msg)
+            self.idle_holds.clear()
         self.permit,self.permit_time=msg.frame_id,now
 
     def feedback(self,msg):
@@ -113,6 +117,49 @@ class UnifiedMotionTeleopBridge(Node):
             self.ack_pub.publish(Header(stamp=self.get_clock().now().to_msg()))
         # Only measured, fresh model state is used to re-anchor the VR adapter.
         self.state_pub.publish(msg)
+        self.idle_holds.pending = msg
+        self.flush_idle_arms(now)
+
+    def flush_idle_arms(self, now=None):
+        if self.idle_holds.pending is None:
+            return
+        if now is None:
+            now, _ = self.times()
+        msg = self.idle_holds.take(now)
+        if msg is not None:
+            self.publish_idle_arms(msg, now)
+
+    def publish_idle_arms(self, feedback, now):
+        cache = self.cache
+        if (self.intervention or not self.authorized() or self.home_batch is not None
+                or cache.reset_pending or now < cache.guard_until or not cache.hardware
+                or now - cache.hardware_time > .5 or now - cache.status_time > .6):
+            return
+        status = cache.status
+        collision = status.get('collision_avoidance')
+        if (status.get('control_source') != 'vr' or status.get('enabled') is not True
+                or status.get('source_feedback_pending') is not False
+                or status.get('feedback_fresh') is not True or status.get('stop_reason') != ''
+                or not isinstance(collision, dict) or collision.get('blocked') is not False
+                or status.get('mode') not in {'hold', 'base_waist', 'ik_rearming', 'arms_grippers', 'both'}
+                or any(status.get('arms', {}).get(side, {}).get('active') is not False for side in self.sides)):
+            return
+        stamp = feedback.header.stamp
+        stamp_ns = stamp.sec * 1_000_000_000 + stamp.nanosec
+        if (self.stamp(feedback.header) <= self.cutoff
+                or not measured_arm_feedback_fresh(self.get_clock().now().nanoseconds, stamp_ns)):
+            return
+        # Both arms must come from this sample. Cached joints can belong to an older sample.
+        values = dict(zip(feedback.name, feedback.position))
+        names = [name for side in self.sides for name in cache.arm_names[side]]
+        if not all(name in values for name in names):
+            return
+        target = JointState(header=feedback.header, name=names, position=[values[name] for name in names])
+        try:
+            self.vr_pub.publish(self.api.convert_message(target))
+            self.idle_holds.sent(now)
+        except ValueError as exc:
+            self.get_logger().warning(str(exc), throttle_duration_sec=5.)
 
     def status(self,msg):
         now,wall=self.times()
@@ -124,6 +171,8 @@ class UnifiedMotionTeleopBridge(Node):
 
     def ready(self,msg):
         now,wall=self.times()
+        if self.cache.hardware != bool(msg.data):
+            self.idle_holds.clear()
         self.cache.hardware,self.cache.hardware_time=bool(msg.data),now
         if not msg.data:
             self.cache.clear(wall)
@@ -131,11 +180,14 @@ class UnifiedMotionTeleopBridge(Node):
 
     def stop(self,msg):
         if msg.data:
+            self.idle_holds.pending = None
             self.cache.estopped=True
             self.cache.clear(self.times()[1])
             self.cancel_home()
 
     def enable(self,msg):
+        if self.cache.estopped != (not msg.data):
+            self.idle_holds.clear()
         self.cache.estopped=not bool(msg.data)
         self.cache.clear(self.times()[1])
         if not msg.data:
@@ -143,6 +195,7 @@ class UnifiedMotionTeleopBridge(Node):
 
     def reset(self,msg):
         if msg.data:
+            self.idle_holds.clear()
             self.cache.reset(self.times()[1])
 
     def pose(self,msg):
@@ -180,9 +233,14 @@ class UnifiedMotionTeleopBridge(Node):
             self.cache.allowed(side, now) and now-self.cache.lease.get(side,(-math.inf,False))[0] <= .2
             for side in self.sides)
         if active and self.authorized() and self.stamp(msg.header)>self.cutoff and valid_stamp(self.stamp(msg.header),wall,.1):
-            # Already public and fully processed by the shared final RTC.
-            # No post-RTC arm filtering, interpolation or held-target replay.
-            self.vr_pub.publish(msg)
+            # Motion's private VR result uses model names and units. Publish the
+            # same RTC sample in the public JointState convention.
+            try:
+                target = self.api.convert_message(msg)
+            except ValueError as exc:
+                self.get_logger().warning(str(exc), throttle_duration_sec=5.)
+                return
+            self.vr_pub.publish(target)
 
     def aux(self,msg):
         _,wall=self.times()

@@ -19,6 +19,7 @@ import time
 import uuid
 
 from .topic_recorder import TopicRecorder, enqueue_record
+from .x1_recording import X1_JOINT_CONTRACT_KEY
 from .ros_recording_executor import recording_inputs, recording_subscriptions, _put_latest
 
 
@@ -64,8 +65,8 @@ class SessionRouter:
         self.rejected += not accepted
 
     def action(self, evidence, _make_action):
-        # /action/joint_states already contains both program and human output.
-        # Keep human command evidence without duplicating that action stream.
+        # Full sessions subscribe to the actual outputs, including native hands.
+        # A human receipt is evidence, not a second published command.
         accepted = self.sink(dict(topic='/events/control/action_evidence',
             stamp_ns=evidence['stamp_ns'], payload=evidence))
         self.rejected += not accepted
@@ -240,13 +241,35 @@ class WindowRouter:
         return completed
 
 
+def correction_action_event(evidence, hand_names):
+    from rclpy.serialization import serialize_message
+    from sensor_msgs.msg import JointState
+    topic = evidence.get('command_topic', '/action/joint_states')
+    if 'command_topic' in evidence:
+        import math
+        positions = evidence.get('positions') or ()
+        names = tuple(evidence.get('names') or ())
+        if (not isinstance(topic, str) or topic not in hand_names or names != hand_names[topic]
+                or len(positions) != len(names) or not all(type(x) in (float, int) and math.isfinite(x) for x in positions)
+                or type(evidence.get('command_stamp_ns')) is not int or evidence['command_stamp_ns'] <= 0):
+            return None
+    # Admission uses the ownership event time. A hand payload retains the source
+    # header that was actually passed to its driver.
+    stamp = evidence['command_stamp_ns'] if topic in hand_names else evidence['stamp_ns']
+    msg = JointState(name=evidence['names'], position=evidence['positions'])
+    msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(stamp, 10**9)
+    return dict(topic=topic, msg_type='sensor_msgs/msg/JointState', _raw=bytes(serialize_message(msg)),
+                stamp_ns=evidence['stamp_ns'], _provenance=dict(key=evidence['key'],
+                command_seq=evidence['command_seq'], action_boundary='hc_final'))
+
+
 def _capture_process(config, resources, shared_bounds, boundaries, actions, completed, health, stopped):
     import rclpy
     from rclpy.context import Context
     from rclpy.executors import SingleThreadedExecutor
-    from rclpy.serialization import deserialize_message, serialize_message
+    from rclpy.serialization import deserialize_message
     from rosidl_runtime_py.utilities import get_message
-    from sensor_msgs.msg import JointState
+    from .robot_api import RobotApiProfile, SERVO_J_COMMANDED_STATE
     from .ros_qos import recording_subscription_qos
     context = Context()
     node = executor = None
@@ -267,10 +290,26 @@ def _capture_process(config, resources, shared_bounds, boundaries, actions, comp
                 late_ns=int(options.get('late_message_sec', .2)*1e9),
                 cache_bytes=int(options.get('observation_cache_bytes', 64*1024**2)),
                 long_gap_ns=int(options.get('long_gap_sec', .2)*1e9))
-        observations = [item for item in recording_subscriptions(config)
+        observations = [item for item in recording_subscriptions(config, include_public=False)
                          if not item['topic'].startswith(('/action/', '/control/', '/events/', '/status/'))
                          and item['type'].startswith(('sensor_msgs/', 'geometry_msgs/'))]
-        subscriptions = recording_subscriptions(config) if full_session else observations
+        subscriptions = recording_subscriptions(config, include_public=False) if full_session else observations
+        grip_topic = config.get('grip_targets')
+        if grip_topic:
+            logical = next((item for item in recording_subscriptions(config) if item['topic'] == grip_topic), None)
+            if logical and not any(item['topic'] == grip_topic for item in subscriptions):
+                subscriptions.append(logical)
+        hand_names = {}
+        if config.get('robot_api_profile') and grip_topic:
+            profile = RobotApiProfile(config['robot_api_profile'])
+            for group, grip in profile.binary_grips.items():
+                topic = profile.teleop['grippers'][group.removesuffix('_hand')]['finger_topic']
+                hand_names[topic] = grip.command_names
+            if full_session:
+                existing = {item['topic'] for item in subscriptions}
+                for topic in (*hand_names, SERVO_J_COMMANDED_STATE):
+                    if topic not in existing:
+                        subscriptions.append(dict(topic=topic, type='sensor_msgs/msg/JointState'))
         if full_session:
             for topic in ('/status/control/ownership', '/events/control/intervention'):
                 if not any(item['topic'] == topic for item in subscriptions):
@@ -309,11 +348,8 @@ def _capture_process(config, resources, shared_bounds, boundaries, actions, comp
                 handles.append(node.create_subscription(cls, source, callback, recording_subscription_qos(item), raw=True))
 
         def make_action(slot, evidence):
-            msg = JointState(name=evidence['names'], position=evidence['positions'])
-            msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(evidence['stamp_ns'], 1_000_000_000)
-            return enqueue_record(resources[slot], dict(topic='/action/joint_states', msg_type='sensor_msgs/msg/JointState',
-                _raw=bytes(serialize_message(msg)), stamp_ns=evidence['stamp_ns'],
-                _provenance=dict(key=evidence['key'], command_seq=evidence['command_seq'], action_boundary='hc_final')))
+            event = correction_action_event(evidence, hand_names)
+            return event is not None and enqueue_record(resources[slot], event)
 
         last_health = 0.
         while not stopped.is_set() or router.windows:
@@ -352,6 +388,8 @@ class CorrectionSession:
         self.capture_mode = capture_mode
         self.full_session = capture_mode == 'full_session'
         self.service, self.metadata = service, copy.deepcopy(metadata)
+        # DAgger records ownership-selected commands under its own capture mode.
+        self.metadata.pop(X1_JOINT_CONTRACT_KEY, None)
         self.task_managed = hasattr(service, 'platform')
         self.jobs = {}
         self.selection = copy.deepcopy(service.platform.recording_selection()) if self.task_managed else None

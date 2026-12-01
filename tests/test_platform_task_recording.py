@@ -122,6 +122,68 @@ def test_single_link_saved_secret_and_retry_request_survive_restart(tmp_path, mo
     assert restored.state['current'] == first
 
 
+def test_relocated_queue_resolves_managed_credential_for_verification_and_new_bindings(tmp_path, monkeypatch):
+    cfg, service = create_service(tmp_path / 'old', monkeypatch)
+    service.connect('http://platform.invalid/#robot-connect=' + 'c' * 48)
+    old_ref = service.connection()['credential_ref']
+    old_binding = service.freeze(choice(service, 'A'))['binding_id']
+    queue = tmp_path / 'new' / 'queue'
+    queue.parent.mkdir()
+    service.directory.rename(queue)
+    cfg['uploads']['queue_directory'] = str(queue)
+    restored = PlatformConnection(cfg, queue.parent, tmp_path / 'data', identity_provider=lambda: dict(LOCAL))
+    current_ref = 'file:' + str(queue / 'credentials' / Path(old_ref[5:]).name)
+
+    def request(connection, *args, **kwargs):
+        assert connection['credential_ref'] == current_ref
+        return service.request(connection, *args, **kwargs)
+
+    monkeypatch.setattr(restored, 'request', request)
+    assert restored.verify()['connection']['verified']
+    binding = restored.freeze(choice(restored, 'A'))['binding_id']
+    assert restored.upload.bindings[binding]['credential_ref'] == current_ref
+    assert restored.upload.bindings[old_binding]['credential_ref'] == old_ref
+    saved = read_json(restored.path)
+    assert saved['connections'][saved['current']]['credential_ref'] == old_ref
+
+
+@pytest.mark.parametrize('case', ['different_platform', 'different_identity', 'external', 'existing',
+                                  'env', 'unsafe_file', 'symlink', 'directory_symlink'])
+def test_relocated_credentials_require_matching_identity_and_private_slot(tmp_path, monkeypatch, case):
+    _, service = create_service(tmp_path, monkeypatch)
+    service.connect('http://platform.invalid/#robot-connect=' + 'c' * 48)
+    saved = service.state['connections'][service.state['current']]
+    slot = Path(saved['credential_ref'][5:])
+    old = tmp_path / 'old' / 'queue' / 'credentials' / slot.name
+    saved['credential_ref'] = 'file:' + str(old)
+    if case == 'different_platform':
+        saved['platform_base_url'] = 'https://another.invalid'
+    elif case == 'different_identity':
+        saved['ingest_identity_id'] = 'other'
+    elif case == 'external':
+        saved['credential_ref'] = 'file:' + str(old.parent.parent / slot.name)
+    elif case == 'env':
+        saved['credential_ref'] = 'env:EXTERNAL_UPLOAD_TOKEN'
+    elif case == 'existing':
+        old.parent.mkdir(parents=True)
+        old.touch(mode=0o600)
+    elif case == 'unsafe_file':
+        slot.chmod(0o644)
+    elif case == 'symlink':
+        target = slot.with_suffix('.original')
+        slot.rename(target)
+        slot.symlink_to(target)
+    elif case == 'directory_symlink':
+        target = slot.parent.with_name('real-credentials')
+        slot.parent.rename(target)
+        slot.parent.symlink_to(target, target_is_directory=True)
+    if case in ('unsafe_file', 'symlink', 'directory_symlink'):
+        with pytest.raises(UploadError, match='CREDENTIAL_FILE_PERMISSIONS'):
+            service.connection()
+    else:
+        assert service.connection()['credential_ref'] == saved['credential_ref']
+
+
 @pytest.mark.parametrize('code', ['NETWORK_TIMEOUT', 'ROBOT_CREDENTIAL_REVOKED'])
 def test_saved_connection_reverifies_after_failure_and_restart_without_a_link(tmp_path, monkeypatch, code):
     cfg, service = create_service(tmp_path, monkeypatch)

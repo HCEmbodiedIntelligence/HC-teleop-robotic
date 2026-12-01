@@ -15,7 +15,7 @@ def task_document(task='A', source_format='MCAP', *, version=1, revision=1, sche
         'names': ['height', 'width', 'channels'], 'units': [], 'role': 'rgb',
         'required': False, 'missing': 'presence_and_validity', 'validity_feature': None, 'media': {}}
     output = {'algorithm': 'capture-structure/v1', 'frequency_policy': 'PRESERVE',
-              'frequency_hz': 15.0, 'time_source': 'STATE_LOG_TIME' if source_format == 'MCAP' else 'FRAME_TIMESTAMP',
+              'frequency_hz': 15.0, 'time_source': 'FRAME_TIMESTAMP' if source_format == 'LEROBOT_V3' else 'STATE_LOG_TIME',
               'features': features}
     plan = {'revision': revision, 'plan_sha256': digest([task, revision, version, source_format]),
             'scheme': {'scheme_id': scheme or 'scheme-'+task, 'version': version,
@@ -30,10 +30,11 @@ def task_document(task='A', source_format='MCAP', *, version=1, revision=1, sche
 
 def snapshot_document(task, command, robot_id='robot'):
     plan = task['capture_plan']
-    adapter = ({'source_format': 'MCAP', 'parser_version': 'native-mcap-recording/2',
+    fmt = command['source_format']
+    adapter = ({'source_format': fmt, 'parser_version': 'capture-bundle/1' if fmt == 'CAPTURE_BUNDLE' else 'native-mcap-recording/2',
                 'configuration': {'state_topic': '/test', 'action_topic': '/test', 'cameras': [],
                                   'time_source': 'STATE_LOG_TIME', 'fps': 15}}
-               if command['source_format'] == 'MCAP' else
+               if fmt in ('MCAP', 'CAPTURE_BUNDLE') else
                {'source_format': 'LEROBOT_V3', 'parser_version': 'lerobot-v3/1',
                 'codebase_version': 'v3.0', 'feature_sources': {}})
     content = {'schema_version': 'capture-recording-snapshot/v1', **task['ownership'],
@@ -42,5 +43,6 @@ def snapshot_document(task, command, robot_id='robot'):
                **{key: copy.deepcopy(plan[key]) for key in ('plan_sha256', 'scheme', 'mapping_version', 'mapping_sha256', 'output')},
                'source_format': command['source_format'], 'effective_adapter': adapter,
                'output_contract_sha256': digest(plan['output']), 'source': 'TASK_PLAN',
+               'quality_policy': {}, 'task_instruction': task['name'],
                'prepared_at': '2026-10-21T00:00:00+00:00'}
     return {**content, 'snapshot_sha256': digest(content)}

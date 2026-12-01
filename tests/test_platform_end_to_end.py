@@ -150,8 +150,8 @@ def test_single_link_real_http_a_b_offline_restart_and_scope(tmp_path, monkeypat
         # Reconcile the lost commit response, never resend committed bytes.
         for _ in range(4):
             for job in platform.upload.queue.jobs():
-                if not job['terminal']:
-                    job['next_at'] = 0; platform.upload.queue.save(job)
+                if job['state'] == 'retry_wait':
+                    platform.upload.queue.retry(job['id'])
             platform.upload.step(scan=False)
         jobs = platform.upload.queue.jobs()
         assert not protocol_errors, protocol_errors

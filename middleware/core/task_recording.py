@@ -86,7 +86,7 @@ class TaskRecorder(CorrectionSupport):
     def upload_format(job):
         return job.get('upload_format') or ('mcap' if job['format'] == 'both' else job['format'])
 
-    def prepare_and_check(self, snapshots, writer):
+    def prepare_and_check(self, snapshots, writer, motion=None):
         """Wake recorder-owned ROS inputs before validating their live data."""
         warmup = self.prepare_recording is not None
         if warmup:
@@ -97,7 +97,7 @@ class TaskRecorder(CorrectionSupport):
             try:
                 health = self.capture_health() if self.capture_health else {}
                 for snapshot in snapshots:
-                    check_device(snapshot, self.platform.config, writer, health)
+                    check_device(snapshot, self.platform.config, writer, health, motion=motion)
                 return
             except UploadError as error:
                 if error.code != 'CAPTURE_REQUIRED_DATA_MISSING' or time.monotonic() >= deadline:
@@ -155,11 +155,16 @@ class TaskRecorder(CorrectionSupport):
                            state='preparing', error=None, binding=None, started_at=None, ended_at=None,
                            format=writer.save_format, upload_format=upload_format, video_fps=writer.lerobot_fps, metadata=copy.deepcopy(metadata or {}),
                            local_robot=None, upload_requested=False)
+                if intent['mode'] == 'platform':
+                    from .capture_formats import prepare_motion_metadata
+                    if prepare_motion_metadata(job['metadata'], self.platform.config.get('ros', {})):
+                        job['motion_capture_candidate'] = True
                 # fsync before preflight/prepare: no network request can precede identity.
                 self.save(job)
                 self.jobs[identity] = job
             identity = job['recording_id']
             inputs_prepared = False
+            motion = None
             try:
                 if job['format'] != writer.save_format:
                     raise UploadError('CAPTURE_FORMAT_MISMATCH', '准备重试期间录制格式已变化，请恢复原格式')
@@ -204,7 +209,17 @@ class TaskRecorder(CorrectionSupport):
                             snapshots['LEROBOT_V3'] = self.platform.prepare(other['checked'], other['command'])
                             self.save(job)
                         snapshots_to_check.append(snapshots['LEROBOT_V3'])
-                    self.prepare_and_check(snapshots_to_check, writer)
+                    if job.get('motion_capture_candidate'):
+                        from .motion_capture_projection import (
+                            MOTION_CAPTURE_KEY, MOTION_CAPTURE_VERSION, projection_for_capture, standard_motion_mapping)
+                        if all(standard_motion_mapping(item) for item in snapshots_to_check):
+                            try:
+                                motion = projection_for_capture(
+                                    {**job['metadata'], 'recording_id': identity, MOTION_CAPTURE_KEY: MOTION_CAPTURE_VERSION},
+                                    snapshots_to_check[0], snapshots_to_check[-1] if len(snapshots_to_check) > 1 else None)
+                            except (KeyError, TypeError, ValueError) as exc:
+                                raise UploadError('CAPTURE_STRUCTURE_MISMATCH', str(exc)) from exc
+                    self.prepare_and_check(snapshots_to_check, writer, motion)
                     inputs_prepared = True
                     if not job['binding']:
                         job['binding'] = self.platform.bind(preparation['checked'])
@@ -223,6 +238,10 @@ class TaskRecorder(CorrectionSupport):
             binding = job['binding']
             capture_metadata = {**job['metadata'], 'recording_id': identity,
                                 'platform_task': json.dumps(binding, ensure_ascii=False) if binding else ''}
+            from .motion_capture_projection import MOTION_CAPTURE_KEY, MOTION_CAPTURE_VERSION
+            capture_metadata.pop(MOTION_CAPTURE_KEY, None)
+            if motion is not None:
+                capture_metadata[MOTION_CAPTURE_KEY] = MOTION_CAPTURE_VERSION
             capture_metadata.pop('capture_snapshot', None)
             capture_metadata.pop('capture_snapshots', None)
             if job.get('capture_snapshot'):

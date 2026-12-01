@@ -6,6 +6,7 @@ import time
 
 from mcap.reader import make_reader
 
+from middleware.core.recording_cdr import read_string
 from middleware.core.topic_recorder import TopicRecorder
 
 
@@ -40,7 +41,7 @@ def test_full_queue_slow_writer_stop_keeps_all_accepted_messages(tmp_path):
     assert result[0]['messages'] == 2 and result[0]['dropped'] == 0
     with recorder.path.open('rb') as stream:
         messages = list(make_reader(stream).iter_messages())
-    assert [m.data for _, _, m in messages] == [b'{"seq":1}', b'{"seq":2}']
+    assert [read_string(m.data) for _, _, m in messages] == ['{"seq":1}', '{"seq":2}']
 
 
 def test_ingress_distinguishes_message_limit_from_byte_limit(tmp_path):

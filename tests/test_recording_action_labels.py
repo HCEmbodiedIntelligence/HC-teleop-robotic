@@ -345,3 +345,27 @@ def test_action_label_buffer_holds_ahead_stream_within_skew_window():
     assert action_stamps == sorted(action_stamps)
     assert BASE + 790_000_000 in action_stamps
     assert BASE + 940_000_000 in action_stamps
+
+@pytest.mark.parametrize('owner_state', ['OFF', 'MANUAL', 'HOLD'])
+def test_actual_idle_hold_is_the_ordinary_x1_action_during_rearm(owner_state):
+    labels = policy_ready()
+    labels.process(owner(BASE, state=owner_state))
+    labels.process(status(BASE, generic_controller=dict(
+        hardware_ready=True, rearm_state='wait_press', emits_measured_arm_holds=True)))
+    topics = {}
+    for index in range(1, 201):
+        stamp = BASE + index * 1_000_000
+        event = joint(FEEDBACK_TOPIC, stamp)
+        out = labels.process(event, output_allowed=labels.output_allowed(stamp))
+        if index % 10 == 0:
+            published = joint(ACTION_TOPIC, stamp + 100)
+            out += labels.process(published, output_allowed=labels.output_allowed(stamp + 100))
+        for row in out:
+            topics.setdefault(row['topic'], []).append(row)
+    assert len(topics[FEEDBACK_TOPIC]) == 200
+    assert len(topics[PUBLISHED_TOPIC]) == 20
+    if owner_state == 'OFF':
+        assert [r['_raw'] for r in topics[ACTION_TOPIC]] == [r['_raw'] for r in topics[PUBLISHED_TOPIC]]
+        assert labels.feedback_frames == 0
+    else:
+        assert len(topics[ACTION_TOPIC]) == labels.feedback_frames == 200

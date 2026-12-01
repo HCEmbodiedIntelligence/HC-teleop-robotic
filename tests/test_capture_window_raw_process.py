@@ -12,13 +12,22 @@ from middleware.core import ros_recording_executor as module
 from middleware.core.capture_window import CaptureWindow, header_stamp_ns
 
 
-@pytest.mark.parametrize('ordinary', [True, False])
-def test_warm_readers_survive_generation_and_late_rgbd_is_recorded_once(ordinary):
+@pytest.mark.parametrize(('profile','ordinary','at_publication'), [
+    ('x1', True, True), ('HC_REALMAN', True, False), ('openarmx', True, False),
+    ('custom_bimanual', True, False), ('custom_bimanual', True, True),
+    ('x1', False, True), ('custom_bimanual', False, False),
+])
+def test_warm_readers_survive_generation_and_late_rgbd_is_recorded_once(profile, ordinary, at_publication):
     color = '/observation/cameras/head/color/compressed'
     depth = color.replace('/color/', '/depth/')
     state = '/observation/joint_states'
+    command = '/status/motion/commanded_joint_states'
+    action = '/action/joint_states'
+    idle_action_subscribed = []
     items = [dict(topic=t, type='sensor_msgs/msg/CompressedImage') for t in (color, depth)]
     items += [dict(topic=state, type='sensor_msgs/msg/JointState'),
+              dict(topic=command, type='sensor_msgs/msg/JointState'),
+              dict(topic=action, type='sensor_msgs/msg/JointState'),
               dict(topic='/other', type='std_msgs/msg/String')]
     accepting, stop, reset, ready = [threading.Event() for _ in range(4)]
     window = CaptureWindow(mp.get_context('spawn'))
@@ -50,6 +59,8 @@ def test_warm_readers_survive_generation_and_late_rgbd_is_recorded_once(ordinary
         def spin_once(self, **kwargs):
             n = phase[0]
             clock[0] = 100+n*.01
+            if n == 11:
+                idle_action_subscribed.append(action in callbacks)
             if n in (18, 25, 30):
                 reset.set()
             if n == 31:
@@ -57,6 +68,9 @@ def test_warm_readers_survive_generation_and_late_rgbd_is_recorded_once(ordinary
                 accepting.set()
             if n <= 35:
                 callbacks[state](raw(clock[0]))
+                for topic in (command, action):
+                    if topic in callbacks:
+                        callbacks[topic](raw(clock[0]))
                 if n % 3 == 2 or n == 31:
                     callbacks[color](raw(clock[0]-.04))
                     if n != 35:
@@ -81,6 +95,8 @@ def test_warm_readers_survive_generation_and_late_rgbd_is_recorded_once(ordinary
         'rclpy.executors': SimpleNamespace(SingleThreadedExecutor=Executor),
         'rclpy.qos': SimpleNamespace(qos_profile_sensor_data=object()),
         'rosidl_runtime_py.utilities': SimpleNamespace(get_message=lambda kind:bytes),
+        'middleware.core.ros_executor': SimpleNamespace(
+            create_single_threaded_executor=lambda factory, **kwargs: factory(**kwargs)),
         'middleware.core.ros_qos': SimpleNamespace(recording_subscription_qos=lambda item:'configured',
             warm_recording_subscription_qos=lambda item:'best_effort'),
     }
@@ -89,9 +105,12 @@ def test_warm_readers_survive_generation_and_late_rgbd_is_recorded_once(ordinary
          patch.object(module, '_health_snapshot', return_value={}), \
          patch('middleware.core.topic_recorder.enqueue_record', side_effect=lambda resources,event,**kw:recorded.append(event) or True), \
          patch.object(module.time, 'monotonic', side_effect=lambda:clock[0]), \
+         patch.object(module.time, 'monotonic_ns', side_effect=lambda:round(clock[0]*1e9)), \
          patch.object(module.time, 'time_ns', side_effect=lambda:round(clock[0]*1e9)):
-        module._raw_recording_process({'legacy_control_profile':'x1'}, items, None,
+        config = {'legacy_control_profile':profile, 'record_action_at_publication':at_publication}
+        module._raw_recording_process(config, items, None,
             accepting, None, stop, reset, ready, queue.Queue(), None, window)
+    assert idle_action_subscribed == [not at_publication]
     if not ordinary:
         # Snapshot/correction mode still replaces idle readers with configured
         # recording QoS, then returns to idle after close. No override is
@@ -102,9 +121,13 @@ def test_warm_readers_survive_generation_and_late_rgbd_is_recorded_once(ordinary
         return
     assert {topic:creations[topic] for topic in (state,color,depth)} == {state:1,color:1,depth:1}
     keys = [(event['topic'], event['_raw']) for event in recorded]
+    assert (command, raw(100.11)) in keys  # The raw command arrived 200 ms before admission.
+    assert ((action, raw(100.11)) in keys) == (not at_publication)
+    if at_publication:
+        assert all(topic != action for topic, _ in keys)
     assert len(keys) == len(set(keys))  # First live packet never duplicated by flush.
     first_source = min(header_stamp_ns(e['_raw'], e['msg_type']) for e in recorded)
-    assert first_source >= 100_060_000_000  # start(100.31)-250ms.
+    assert 100_060_000_000 <= first_source < 100_310_000_000  # Original sample buffered before admission.
     colors = [header_stamp_ns(e['_raw'],e['msg_type']) for e in recorded if e['topic']==color]
     depths = [header_stamp_ns(e['_raw'],e['msg_type']) for e in recorded if e['topic']==depth]
     assert 100_310_000_000 in colors and 100_310_000_000 in depths

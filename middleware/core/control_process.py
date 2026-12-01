@@ -21,7 +21,7 @@ from types import SimpleNamespace
 
 _HOOKS = {'manual_changed', 'dagger_changed', 'open_segment', 'close_segment', 'capture_ready'}
 _BRIDGE_METHODS = {'publish', 'publish_raw', 'request_manual_home', 'begin_replay',
-                   'end_replay', 'emergency_stop', 'set_control_source',
+                   'end_replay', 'replay_delivery_complete', 'emergency_stop', 'set_control_source',
                    'set_command_output_enabled', 'recover_intervention', 'control_ready'}
 _OWNER_METHODS = {'enable', 'disable', 'start_model', 'set_dagger', 'start_auto',
                   'takeover', 'release', 'hold', 'fault', 'recover', 'input_lost',
@@ -162,7 +162,9 @@ def _control_worker(config, channels, capture_spec, bridge_factory=None):
     from .ros_bridge import RosBridge
     bridge_factory = bridge_factory or RosBridge
     core_config = copy.deepcopy(config)
-    core_config.update(_control_actor_mode=True, subscriptions=[])
+    # Keep recording discovery available while isolating the control node from camera payloads.
+    from .recording_cameras import recording_cameras
+    core_config.update(_control_actor_mode=True, subscriptions=[], _recording_cameras=recording_cameras(config))
     core_config['node_name'] = config.get('node_name', 'hc_teleop_middleware')+'_control_owner'
     core_config['dataset_topics'] = {'enabled': False}
     counters = {'observer_dropped': 0, 'observer_ros_dropped': 0,
@@ -1139,6 +1141,7 @@ class IsolatedRosBridge:
         self._legacy_enabled = bool(config.get('legacy_control_profile'))
         telemetry_config = copy.deepcopy(config)
         telemetry_config.pop('legacy_control_profile', None)
+        telemetry_config.pop('servo_j_profile', None)
         telemetry_config.pop('robot_api_profile', None)
         telemetry_config['command_mux'] = {**telemetry_config.get('command_mux', {}), 'enabled': False}
         self._telemetry = RosBridge(telemetry_config, on_event, on_frame, camera_topic, camera_topics)
@@ -1246,6 +1249,9 @@ class IsolatedRosBridge:
 
     def begin_replay(self):
         return self._client.call('begin_replay')
+
+    def replay_delivery_complete(self):
+        return self._client.call('replay_delivery_complete')
 
     def end_replay(self, require_reset=True):
         generation = self._client.revoke_intent()

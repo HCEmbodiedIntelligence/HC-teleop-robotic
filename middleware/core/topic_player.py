@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import hashlib
+import json
+import re
 import logging
+import math
 import threading
 import time
 from pathlib import Path
@@ -8,10 +12,160 @@ from typing import Any, Callable
 
 from mcap.reader import make_reader
 
-from .topic_recorder import read_recording_metadata
+from .binary_grip import BinaryGrip
+from .recording_cdr import position_label, read_joint_state
+from .robot_api import GRIP_TARGETS, SERVO_J_COMMANDED_STATE
+from .topic_recorder import PUBLISHED_WIRE_METADATA, RECORDING_METADATA_NAME, read_recording_metadata
 
 
 logger = logging.getLogger("hc_teleop_middleware.player")
+
+
+# The eight x1 profile inputs at dbdee2498e50f0efba069fea998111a02348203b
+# hash to this revision. Both arm chains and the waist have identity SI scales.
+_X1_MOTION_REVISION = '0098e3161b52f196aabbaa869067e770fd9e61b4775fbc120c3e0fc75b9bc16c'
+_X1_MOTION_JOINTS = {
+    f'{side}_joint_{i}': f'Joint{i}_{suffix}'
+    for side, suffix in (('left', 'L'), ('right', 'R')) for i in range(1, 8)
+}
+_X1_MOTION_JOINTS.update(zip(('waist_joint_1', 'waist_joint_2', 'waist_joint_3'),
+                             ('leg_1', 'leg_2', 'zhi')))
+_ARM_ACTION = '/action/joint_states'
+_PUBLISHED_ACTION = '/internal/recording/published_action'
+
+
+_PUBLICATION_RECEIPTS = Path(__file__).resolve().parents[2] / 'runtime' / 'publication_receipts'
+
+
+def _published_native_arm(stream, reader, active_profile, active_api):
+    """Accept a writer proof or a local receipt issued against the driver publication log."""
+    proof = None
+    session = {}
+    for record in reader.iter_metadata():
+        if record.name == PUBLISHED_WIRE_METADATA:
+            if proof is not None:
+                raise ValueError('ambiguous native arm publication evidence')
+            proof = record.metadata
+        elif record.name == RECORDING_METADATA_NAME:
+            session = record.metadata
+    receipt = None
+    recording_id = session.get('recording_id', '')
+    if re.fullmatch('[0-9a-f]{32}', recording_id):
+        try:
+            receipt = json.loads((_PUBLICATION_RECEIPTS / (recording_id + '.json')).read_text())
+        except FileNotFoundError:
+            pass
+    if receipt is None and proof is None:
+        return False
+    recorded = json.loads(session.get('robot_api_info') or '{}')
+    current = json.loads(active_api.get('robot_api_info') or '{}')
+    if (not active_profile or active_profile == 'x1' or session.get('profile_id') != active_profile
+            or session.get('capture_mode') or session.get('capture_snapshot') or session.get('capture_snapshots')
+            or session.get('robot_api_schema') or active_api.get('robot_api_schema')
+            or recorded.get('profile_id') != active_profile or current.get('profile_id') != active_profile
+            or not recorded.get('revision') or recorded['revision'] != current.get('revision')):
+        raise ValueError('native arm replay requires the matching recorded driver profile revision')
+    summary = reader.get_summary()
+    arm_channels = [c for c in summary.channels.values() if c.topic == _ARM_ACTION]
+    if len(arm_channels) == 1:
+        channel = arm_channels[0]
+        count = summary.statistics.channel_message_counts.get(channel.id, 0)
+        schema = summary.schemas.get(channel.schema_id)
+        if channel.message_encoding == 'cdr' and schema and schema.name == 'sensor_msgs/msg/JointState' and count > 0:
+            if receipt is not None:
+                # Verify the same open stream the reader will consume. The receipt
+                # lives outside the upload directory and cannot be supplied by an MCAP.
+                position = stream.tell()
+                try:
+                    stream.seek(0)
+                    digest = hashlib.sha256()
+                    for block in iter(lambda: stream.read(1024 * 1024), b''):
+                        digest.update(block)
+                finally:
+                    stream.seek(position)
+                expected = dict(schema='hc-verified-driver-publication/v1', recording_id=recording_id,
+                                sha256=digest.hexdigest(), profile_id=active_profile,
+                                profile_revision=current['revision'], topic=_ARM_ACTION, message_count=count)
+                if receipt != expected:
+                    raise ValueError('recording does not match the local driver publication receipt')
+                return expected['sha256']
+            if proof == {'topic': _ARM_ACTION, 'source': 'driver_publish_cdr', 'message_count': str(count)}:
+                return True
+    raise ValueError('incomplete native arm publication evidence')
+
+
+class _GripReplay:
+    """Replace native hand commands independently where the MCAP contains published public bits."""
+
+    def __init__(self, groups, topic):
+        self.topic = topic
+        self.sides = {}
+        for group in groups.values():
+            if group.get('command_semantics') == 'binary_grasp':
+                name = group['joint_names'][0]
+                self.sides[name] = (group['native_command_topic'],
+                                    BinaryGrip.from_description(name, group['grip_calibration']))
+        suffix = '.action' if self.topic == GRIP_TARGETS else ''
+        self.fields = {name + suffix: name for name in self.sides}
+        self.signatures = [field.encode() + bytes(1) for field in self.fields]
+
+    def bits(self, data):
+        # Most legacy public messages contain arms only.
+        if not any(marker in data for marker in self.signatures):
+            return
+        fields = read_joint_state(data)
+        if len(fields.name) != len(fields.position) or len(set(fields.name)) != len(fields.name):
+            raise ValueError('malformed public commanded JointState')
+        for field, bit in zip(fields.name, fields.position):
+            if field in self.fields:
+                if bit not in (0.0, 1.0):
+                    raise ValueError(f'invalid recorded {field}: expected 0 or 1')
+                yield self.fields[field], bit, fields.header_prefix
+
+    def native_topics_to_replace(self, reader, available, needs_hand_evidence):
+        # Only scan for a side if an alternative recorded source actually competes.
+        # If no arm command exists, also confirm that the file contains a hand command.
+        needed = {name for name, (topic, _) in self.sides.items()
+                  if topic in available or '/io_teleop/joint_cmd_finger_' + name.split('_')[0] in available}
+        found = set()
+        if needed or needs_hand_evidence:
+            for schema, channel, message in reader.iter_messages(topics=[self.topic]):
+                if schema and schema.name == 'sensor_msgs/msg/JointState' and channel.message_encoding == 'cdr':
+                    found.update(name for name, _, _ in self.bits(message.data))
+                    if found and needed <= found:
+                        break
+        return {self.sides[name][0] for name in found}
+
+
+class _X1MotionReplay:
+    """Translate verified, public-name X1 movements to the v23 model at playback."""
+
+    def __init__(self, recording, active):
+        if (recording.get('robot_api_schema') != 'hc-robot-api/v1'
+                or recording.get('robot_api_revision') != _X1_MOTION_REVISION):
+            raise ValueError('X1 drive replay needs a verified historical joint mapping revision')
+        current = json.loads(active.get('robot_api_info') or '{}')
+        joints = {j['public_name']: j for j in current.get('joints', [])}
+        for public, model in _X1_MOTION_JOINTS.items():
+            joint = joints.get(public, {})
+            if (joint.get('model_name'), joint.get('unit'), joint.get('scale'), joint.get('offset')) != (
+                    model, 'rad', 1., 0.):
+                raise ValueError(f'active X1 joint mapping differs for {public}')
+        self.layout = None
+
+    def command(self, data):
+        from rclpy.serialization import deserialize_message, serialize_message
+        from sensor_msgs.msg import JointState
+        msg = deserialize_message(data, JointState)
+        if (not msg.name or len(msg.position) != len(msg.name)
+                or not all(math.isfinite(q) for q in msg.position)):
+            raise ValueError('X1 public drive replay requires finite recorded action positions')
+        if self.layout is None or msg.name != self.layout[0]:
+            if len(set(msg.name)) != len(msg.name) or any(n not in _X1_MOTION_JOINTS for n in msg.name):
+                raise ValueError(f'unverified or duplicate X1 actuator names: {msg.name}')
+            self.layout = (msg.name, [_X1_MOTION_JOINTS[n] for n in msg.name])
+        msg.name = self.layout[1]
+        return serialize_message(msg)
 
 
 class TopicPlayer:
@@ -123,11 +277,19 @@ class TopicPlayer:
                     f"{recorded_profile}, active={active_profile}"
                 )
 
+            public_replay = None
+            if mode == 'drive' and active_profile == 'x1' and not active_api.get('robot_api_schema'):
+                schema = recording_metadata.get('robot_api_schema')
+                revision = recording_metadata.get('robot_api_revision')
+                if schema or revision:
+                    if recorded_profile != 'x1':
+                        raise ValueError('public X1 drive replay requires the recorded profile_id')
+                    public_replay = _X1MotionReplay(recording_metadata, active_api)
+
             self._filename = filename
             self._recorded_profile_id = recorded_profile
             self._speed = max(0.1, min(10.0, float(speed)))
             self._loop = bool(loop)
-            self._state = "playing"
             self._requires_reset = False
             self._error = None
             self._current_time_sec = 0.0
@@ -146,6 +308,106 @@ class TopicPlayer:
                 self._duration_sec = (end_ns - start_ns) / 1e9 if end_ns > start_ns else 0.0
 
                 avail_topics = {c.topic for c in summary.channels.values()}
+                motion_source = None
+                native_projection = None
+                correction_hands = {}
+                if mode == 'drive':
+                    from .capture_formats import frozen_motion_projection
+                    frozen_motion = frozen_motion_projection(recording_metadata)
+                    if frozen_motion and frozen_motion.native_state:
+                        current = json.loads(active_api.get('robot_api_info') or '{}')
+                        if (active_api.get('robot_api_schema') or active_profile != recorded_profile
+                                or current.get('profile_id') != recorded_profile
+                                or current.get('revision') != recording_metadata.get('hc_capture_driver_revision')
+                                or current.get('endpoints', {}).get('commanded_joint_states') != SERVO_J_COMMANDED_STATE
+                                or current.get('endpoints', {}).get('grip_targets') != GRIP_TARGETS):
+                            raise ValueError('Frozen v23 drive replay requires the matching native profile revision')
+                        motion_source, native_projection = SERVO_J_COMMANDED_STATE, frozen_motion
+                    elif frozen_motion and not active_api.get('robot_api_schema'):
+                        raise ValueError('Frozen Motion replay requires the matching Motion mapping revision')
+                if mode == 'drive' and active_api.get('robot_api_schema'):
+                    recorded_info = json.loads(recording_metadata.get('robot_api_info') or '{}')
+                    if recorded_info.get('endpoints', {}).get('grip_targets') == GRIP_TARGETS:
+                        # Correction slots rebuild /action from the owner's final evidence.
+                        # Ordinary and full-session archives also contain candidate requests.
+                        mode_tag = recording_metadata.get('capture_mode')
+                        if mode_tag == 'corrections_only':
+                            motion_source = _ARM_ACTION
+                            current = json.loads(active_api.get('robot_api_info') or '{}')
+                            for group in current.get('groups', {}).values():
+                                if group.get('command_semantics') == 'binary_grasp':
+                                    grip = BinaryGrip.from_description(group['joint_names'][0], group['grip_calibration'])
+                                    correction_hands[group['native_command_topic']] = grip.command_names
+                        elif mode_tag == 'full_session' or frozen_motion or not (recording_metadata.get('capture_snapshot')
+                                                               or recording_metadata.get('capture_snapshots')):
+                            motion_source = SERVO_J_COMMANDED_STATE
+                x1_default = (not motion_source and mode == 'drive' and selected_topics is None
+                              and 'x1' in {recorded_profile, active_profile})
+                native_replay = (mode == 'drive' and (selected_topics is None or _ARM_ACTION in selected_topics)
+                                 and not native_projection and _published_native_arm(stream, reader, active_profile, active_api))
+                grips = None
+                replaced_hands = set()
+                hand_only = False
+                public_topic = GRIP_TARGETS if motion_source or GRIP_TARGETS in avail_topics else SERVO_J_COMMANDED_STATE
+                wants_public = selected_topics is None or public_topic in selected_topics
+                if (mode == 'drive' and wants_public and not public_replay and not correction_hands
+                        and (motion_source or not active_api.get('robot_api_schema')) and public_topic in avail_topics):
+                    info = json.loads(active_api.get('robot_api_info') or '{}')
+                    if info.get('recording', {}).get('name_domain') == 'public_name':
+                        grips = _GripReplay(info['groups'], public_topic)
+                if public_replay or x1_default or grips or motion_source:
+                    counts = stats.channel_message_counts
+                    action_topics = {c.topic for c in summary.channels.values() if counts.get(c.id, 0)
+                                     and c.message_encoding == 'cdr' and c.schema_id in summary.schemas
+                                     and summary.schemas[c.schema_id].name == 'sensor_msgs/msg/JointState'}
+
+                    record_only = {m.metadata.get('topic') for m in reader.iter_metadata()
+                                   if m.name == 'hc_teleop.record_only'}
+                if x1_default or grips or motion_source:
+                    source = motion_source or next((t for t in (_PUBLISHED_ACTION, '/io_teleop/joint_cmd')
+                                   if t in avail_topics), _ARM_ACTION)
+                    has_arm = source in action_topics and (source not in record_only or
+                              source == _ARM_ACTION and native_replay) and not (
+                        x1_default and source == _ARM_ACTION and '/events/recording/action_provenance' in avail_topics)
+                    if has_arm and native_projection:
+                        has_arm = any(native_projection.native_command(msg.name, msg.position)
+                                      for schema, chan, packet in reader.iter_messages(topics=[motion_source])
+                                      if chan.message_encoding == 'cdr' and schema and schema.name == 'sensor_msgs/msg/JointState'
+                                      for msg in (read_joint_state(packet.data),))
+                    if (not has_arm and not x1_default and selected_topics is None
+                            and source == _ARM_ACTION and source in action_topics and source in record_only):
+                        raise ValueError('recorded arm actions lack driver publication evidence; '
+                                         'select the grip topic explicitly for hand-only replay')
+                if correction_hands:
+                    correction_hands = {t: names for t, names in correction_hands.items()
+                                        if t in action_topics and t not in record_only
+                                        and (selected_topics is None or t in selected_topics)}
+                    hand_only = bool(correction_hands) and not has_arm
+                if grips:
+                    if public_topic not in record_only and (public_topic == GRIP_TARGETS or public_topic in action_topics):
+                        replaced_hands = grips.native_topics_to_replace(reader, action_topics, not has_arm)
+                        hand_only = not has_arm and bool(replaced_hands)
+                        if public_topic == GRIP_TARGETS:
+                            # A missing logical axis means unknown; competing native/legacy
+                            # commands must not bypass the recorded logical contract.
+                            replaced_hands = {topic for topic, _ in grips.sides.values()}
+                            if not has_arm and not hand_only:
+                                raise ValueError('No valid recorded grip or arm actions to drive')
+                    else:
+                        grips = None
+                if x1_default and not hand_only:
+                    if not has_arm:
+                        raise ValueError('X1 drive replay needs recorded final actions; '
+                                         'observations and training labels can be inspected without driving')
+                    if (not recording_metadata.get('robot_api_schema')
+                            and not active_api.get('robot_api_schema')):
+                        # Platform-selected MCAPs can omit the session metadata.
+                        # Model-name CDR stays on the normal fast path after this check.
+                        first = next(reader.iter_messages(topics=[source]), None)
+                        if first is None:
+                            raise ValueError('X1 drive replay command stream is empty')
+                        if any(n in _X1_MOTION_JOINTS for n in read_joint_state(first[2].data).name):
+                            raise ValueError('public X1 command names require a verified historical mapping revision')
 
             if selected_topics is not None:
                 self._selected_topics = list(selected_topics)
@@ -171,7 +433,10 @@ class TopicPlayer:
                     "/io_teleop/joint_cmd_finger_right": "/action/right_hand/joint_states",
                 }
                 drive_passthrough.update(legacy_drive_remap)
-                if "/internal/recording/published_action" in avail_topics:
+                if hand_only:
+                    self._selected_topics = [t for t in avail_topics if t in drive_passthrough]
+                    self._topic_remap = dict(legacy_drive_remap)
+                elif "/internal/recording/published_action" in avail_topics:
                     self._selected_topics = [t for t in avail_topics if t in drive_passthrough
                                              or t == '/internal/recording/published_action']
                     self._topic_remap = dict(legacy_drive_remap)
@@ -225,6 +490,46 @@ class TopicPlayer:
                 ):
                     self._topic_remap["/internal/recording/published_action"] = "/action/joint_states"
 
+            if grips:
+                self._selected_topics = [t for t in self._selected_topics
+                                         if self._topic_remap.get(t, t) not in replaced_hands]
+                if not motion_source and grips.topic != SERVO_J_COMMANDED_STATE and SERVO_J_COMMANDED_STATE in self._selected_topics:
+                    self._selected_topics.remove(SERVO_J_COMMANDED_STATE)
+                if grips.topic not in self._selected_topics:
+                    self._selected_topics.append(grips.topic)
+            if motion_source:
+                include_body = selected_topics is None or any(
+                    t in selected_topics for t in (_ARM_ACTION, motion_source))
+                # Only the declared command streams can drive Motion. In a correction
+                # slot, a cached initial logical grip may precede manual ownership.
+                self._selected_topics = list(correction_hands)
+                self._topic_remap = {}
+                if grips:
+                    self._selected_topics.append(grips.topic)
+                if include_body and has_arm:
+                    self._selected_topics.append(motion_source)
+                    self._topic_remap[motion_source] = _ARM_ACTION
+                elif include_body and not hand_only:
+                    raise ValueError('Motion replay has no recorded final arm command')
+                if not self._selected_topics:
+                    raise ValueError('No selected Motion replay source')
+            if public_replay:
+                # Old DAgger public recordings use /action for final commands.
+                # Ordinary X1 captures may also store feedback/NaN training labels there.
+                source = (_PUBLISHED_ACTION if _PUBLISHED_ACTION in avail_topics else _ARM_ACTION)
+                if (source not in action_topics or source in record_only
+                        or (source == _ARM_ACTION and (
+                            '/events/recording/action_provenance' in avail_topics
+                            or recording_metadata.get('capture_mode') not in {'full_session', 'corrections_only'}))):
+                    raise ValueError('X1 drive replay needs recorded final actions; this file has no verified command stream')
+                if (source not in self._selected_topics or self._topic_remap.get(source, source) != _ARM_ACTION
+                        or any(self._topic_remap.get(t, t) == _ARM_ACTION
+                               for t in self._selected_topics if t != source)):
+                    raise ValueError('public X1 drive replay requires the original final command stream')
+                if any(self._topic_remap.get(t, t) in {'/action/left_hand/joint_states',
+                           '/action/right_hand/joint_states', '/action/hands/joint_targets'}
+                       for t in self._selected_topics):
+                    raise ValueError('public X1 drive replay has no verified historical hand mapping')
             # Pause live teleop controller to prevent conflict over /action/joint_states
             ros = self._get_ros()
             if ros is not None and hasattr(ros, "begin_replay"):
@@ -243,9 +548,12 @@ class TopicPlayer:
             self._pause_event = threading.Event()
             self._pause_event.set()
             generation = self._play_generation
+            self._state = "playing"
             self._thread = threading.Thread(
                 target=self._run,
-                args=(target, self._stop_event, self._pause_event, generation),
+                args=(target, self._stop_event, self._pause_event, generation,
+                      frozenset(self._selected_topics), self._topic_remap, public_replay, grips, correction_hands, native_projection,
+                      native_replay),
                 name=f"TopicPlayer-{filename}",
                 daemon=True,
             )
@@ -328,9 +636,11 @@ class TopicPlayer:
         with self._lock:
             return generation == self._play_generation and not stop_event.is_set()
 
-    def _run(self, target_path: Path, stop_event, pause_event, generation) -> None:
+    def _run(self, target_path: Path, stop_event, pause_event, generation,
+             selected, remap, public_replay, grips, correction_hands, native_projection, native_replay) -> None:
         try:
             while not stop_event.is_set():
+                last_grip = {}
                 with target_path.open("rb") as stream:
                     reader = make_reader(stream)
                     summary = reader.get_summary()
@@ -384,16 +694,34 @@ class TopicPlayer:
                             '/status/base',
                             '/vrdata',
                         ))
-                    channels = {
-                        c_id: (c.topic, schemas.get(c.schema_id, "std_msgs/msg/String"))
-                        for c_id, c in summary.channels.items()
-                        if (c.topic not in record_only or (
-                            c.topic == "/observation/joint_states"
-                            and self._topic_remap.get(c.topic) == "/action/joint_states"
-                        ))
-                        and "/msg/" in schemas.get(c.schema_id, "std_msgs/msg/String")
-                        and (not getattr(c, "message_encoding", "") or c.message_encoding == "cdr")
-                    }
+                    if native_replay and _published_native_arm(
+                            stream, reader, str(self._get_active_profile() or '').strip(),
+                            self._get_active_api_metadata()) != native_replay:
+                        raise ValueError('native arm publication evidence changed before replay')
+                    channels = {}
+                    for channel_id, c in summary.channels.items():
+                        dst = remap.get(c.topic, c.topic)
+                        if c.topic in record_only:
+                            verified_arm = native_replay and c.topic == dst == _ARM_ACTION
+                            remapped_state = c.topic == "/observation/joint_states" and dst == _ARM_ACTION
+                            if not (verified_arm or remapped_state):
+                                continue
+                        if selected and c.topic not in selected and dst not in selected:
+                            continue
+                        if c.topic == GRIP_TARGETS and not (grips and c.topic == grips.topic):
+                            continue  # Only the live control sampler may originate this status.
+                        if grips and c.topic == grips.topic:
+                            if schemas.get(c.schema_id) == 'sensor_msgs/msg/JointState' and c.message_encoding == 'cdr':
+                                channels[channel_id] = (grips.topic, schemas[c.schema_id])
+                            continue
+                        if live_x1 and dst not in correction_hands and dst not in {
+                            _ARM_ACTION, "/action/base/command", "/action/hands/joint_targets",
+                            "/action/left_hand/joint_states", "/action/right_hand/joint_states",
+                        }:
+                            continue
+                        msg_type = schemas.get(c.schema_id, "std_msgs/msg/String")
+                        if "/msg/" in msg_type and (not c.message_encoding or c.message_encoding == "cdr"):
+                            channels[channel_id] = (dst, msg_type)
 
                     with self._lock:
                         if not self._replay_current(generation, stop_event):
@@ -438,31 +766,55 @@ class TopicPlayer:
                             break
 
                         chan_info = channels.get(channel.id)
-                        if chan_info:
-                            orig_topic, msg_type = chan_info
-                            with self._lock:
-                                remap = dict(self._topic_remap)
-                                selected = set(self._selected_topics)
-
-                            target_topic = remap.get(orig_topic, orig_topic)
-                            # Check the destination after remapping: a bag must
-                            # never impersonate feedback, safety or solver nodes.
-                            if live_x1 and target_topic not in {
-                                "/action/joint_states", "/action/base/command",
-                                "/action/hands/joint_targets",
-                                "/action/left_hand/joint_states",
-                                "/action/right_hand/joint_states",
-                            }:
-                                continue
-                            if not selected or (orig_topic in selected) or (target_topic in selected):
+                        if chan_info and grips and channel.topic == grips.topic:
+                            bits = list(grips.bits(message.data))
+                            if grips.topic == GRIP_TARGETS:
+                                current = {name: bit for name, bit, _ in bits}
+                                bits = [(name, bit, header) for name, bit, header in bits
+                                        if last_grip.get(name) != bit]
+                                last_grip = current
+                            for name, bit, header in bits:
+                                hand_topic, grip = grips.sides[name]
+                                raw = position_label(header, grip.command_names, grip.encode(bit))
                                 ros = self._get_ros()
-                                # The provider may have waited while stop/reset
-                                # revoked this producer. Recheck its own lease,
-                                # never acquire a new replay's current fence.
                                 if not self._replay_current(generation, stop_event):
                                     return
-                                if ros is not None and hasattr(ros, "publish_raw"):
-                                    ros.publish_raw(target_topic, msg_type, message.data)
+                                if ros is None or ros.publish_raw(hand_topic, chan_info[1], raw) is False:
+                                    raise RuntimeError(f'control bridge refused replay of {name}')
+                        elif chan_info:
+                            target_topic, msg_type = chan_info
+                            ros = self._get_ros()
+                            # The provider may have waited while stop/reset
+                            # revoked this producer. Recheck its own lease,
+                            # never acquire a new replay's current fence.
+                            if not self._replay_current(generation, stop_event):
+                                return
+                            if ros is not None and hasattr(ros, "publish_raw"):
+                                data = message.data
+                                if target_topic in correction_hands:
+                                    sample = read_joint_state(data)
+                                    if (tuple(sample.name) != correction_hands[target_topic]
+                                            or len(sample.position) != len(sample.name)
+                                            or not all(math.isfinite(value) for value in sample.position)):
+                                        raise ValueError(f'invalid recorded hand command on {target_topic}')
+                                if native_projection and target_topic == _ARM_ACTION:
+                                    sample = read_joint_state(data)
+                                    target = native_projection.native_command(sample.name, sample.position)
+                                    if not target:
+                                        continue
+                                    data = position_label(sample.header_prefix, *target)
+                                if public_replay and target_topic == _ARM_ACTION:
+                                    if msg_type != 'sensor_msgs/msg/JointState':
+                                        raise ValueError('invalid X1 drive action message type')
+                                    data = public_replay.command(data)
+                                accepted = ros.publish_raw(target_topic, msg_type, data)
+                                if accepted is False and (target_topic in correction_hands or target_topic in {
+                                        _ARM_ACTION, '/io_teleop/joint_cmd', '/action/base/command',
+                                        '/action/hands/joint_targets', '/action/left_hand/joint_states',
+                                        '/action/right_hand/joint_states'}):
+                                    raise RuntimeError(f'replay command was refused by the control bridge: {target_topic}')
+                            elif target_topic == _ARM_ACTION or target_topic in correction_hands:
+                                raise RuntimeError(f'control bridge unavailable for {target_topic}')
 
                         msg_idx += 1
                         cur_time = log_offset
@@ -476,6 +828,16 @@ class TopicPlayer:
                                 self._current_time_sec = cur_time
                                 self._progress = progress
 
+                # publish_raw queues final outputs. Leave ownership armed until the
+                # ROS executor confirms every accepted actuator publication.
+                ros = self._get_ros()
+                delivered = getattr(ros, 'replay_delivery_complete', None)
+                if callable(delivered) and self._replay_interlock_armed:
+                    deadline = time.monotonic() + 3.
+                    while self._replay_current(generation, stop_event) and not delivered():
+                        if time.monotonic() >= deadline:
+                            raise RuntimeError('timed out waiting for queued replay commands to publish')
+                        stop_event.wait(.005)
                 with self._lock:
                     if not self._loop or not self._replay_current(generation, stop_event):
                         break

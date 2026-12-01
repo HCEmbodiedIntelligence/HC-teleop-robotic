@@ -288,9 +288,10 @@
       const processingLabels = { UNKNOWN: '未知', NOT_STARTED: '尚未开始', PENDING: '等待处理',
         PROCESSING: '处理中', DISCOVERING_EPISODES: '识别片段中', READY: '处理完成', FAILED: '处理失败',
         PARTIALLY_FAILED: '部分处理失败', AWAITING_CONFIGURATION: '采集方案待配置', STRUCTURE_MISMATCH: '实际结构与方案不一致',
+        PENDING_QC: '录制已登记', QC_RUNNING: '录制已登记', QC_FAILED: '录制已登记', QC_ERROR: '录制已登记',
         AWAITING_SLICE: '等待切片', SLICED: '已切片' };
       const qualityLabels = { UNKNOWN: '未知', PENDING: '等待质检', NOT_EVALUATED: '尚未质检',
-        PASS: '通过', RISK: '存在风险', REJECT: '未通过' };
+        QC_RUNNING: '质检中', QC_ERROR: '质检异常', PASS: '通过', RISK: '存在风险', REJECT: '未通过' };
       const body = el('platformRecordings'); body.replaceChildren();
       for (const record of rows) {
         const job = record.legacy_job || result.jobs.find(j => j.local_recording_id === record.recording_id);

@@ -137,6 +137,8 @@ def test_manual_producer_uses_standard_mapping_without_changing_fingers():
     owner.node=node; owner.token=r.control.token; owner.granted=owner.valid=True
     owner.input=SimpleNamespace(pressed=True); owner.last_input=owner.permit_time=now
     owner.last_hand_step=now-.01; owner.triggers={'right':.8, 'left':.2}
+    owner.grip_targets={}
+    node.grip_controllers = {'right': 'right', 'left': 'left'}
     owner.grippers={}
     for side in b.hands:
         cfg=b.teleop['grippers'][side]
@@ -145,14 +147,33 @@ def test_manual_producer_uses_standard_mapping_without_changing_fingers():
     owner.aux_pub=Mock(); owner.owned_pub=Mock()
     owner.tick(now, True)
     aux=owner.aux_pub.publish.call_args.args[0]
-    assert aux.name == ['R_ban','L_ban'] and list(aux.position) == pytest.approx([.035,.035])
+    assert aux.name == ['R_ban','L_ban'] and list(aux.position) == pytest.approx([.035,0.])
     hand=owner.owned_pub.publish.call_args.args[0]
     values=dict(zip(hand.name,hand.position))
     assert values['R_ban']==1. and values['L_ban']==0.
     for n, (side, trigger, initial, previous, opened, closed) in owner.grippers.items():
-        assert values[n] == pytest.approx(np.clip(opened+trigger*(closed-opened), opened-.035, opened+.035))
+        bit = values[side + '_grip.action']
+        assert bit == float(side == 'right')
+        assert values[n] == pytest.approx(np.clip(closed if bit else opened, opened-.035, opened+.035))
     b.receive_owned(hand, owner.token, frame_id='')
     assert [len(m.name) for _,m in r.wire] == [11,11]
+
+    # A missing left-hand trigger does not resend a stale manual decision.
+    # The observed zero on the right still requests open during the takeover.
+    owner.triggers = {'right': 0.}
+    owner.tick(now + .01, True)
+    hand = owner.owned_pub.publish.call_args.args[0]
+    values = dict(zip(hand.name, hand.position))
+    assert values['right_grip.action'] == 0.
+    assert 'left_grip.action' not in values
+    assert not set(values).intersection(b.hands['left'])
+    from middleware.core.control_ownership import ControlToken
+    owner.token = ControlToken('controller', 'session', 2, 'motion')
+    owner.owned_pub.publish.reset_mock()
+    owner.aux_pub.publish.reset_mock()
+    owner.tick(now + .02, True)
+    owner.owned_pub.publish.assert_not_called()
+    owner.aux_pub.publish.assert_not_called()
 
 
 def test_hardware_smoother_excludes_only_virtual_grippers(monkeypatch):

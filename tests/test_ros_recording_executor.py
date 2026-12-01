@@ -44,6 +44,20 @@ class RosRecordingExecutorTests(unittest.TestCase):
         )
         self.assertEqual([item["topic"] for item in selected], ["/keep"])
 
+    def test_public_grip_and_command_evidence_is_scoped_to_ordinary_body_capture(self):
+        body = [dict(topic='/'+kind+'/joint_states', type='sensor_msgs/msg/JointState', outputs=['record'])
+                for kind in ('observation', 'action')]
+        cfg = dict(servo_j_profile='x1', subscriptions=body)
+        command = '/status/motion/commanded_joint_states'
+        hand = '/status/motion/hand_joint_states'
+        self.assertEqual([x['topic'] for x in recording_subscriptions(cfg) if x.get('ordinary_public')],
+                         [command, hand])
+        self.assertEqual(recording_subscriptions(cfg, include_public=False), body)
+        cfg['subscriptions'] = body[:1]
+        self.assertEqual(recording_subscriptions(cfg), body[:1])
+        cfg['subscriptions'] = [*body, dict(body[0], topic=command), dict(body[0], topic=hand, enabled=False)]
+        self.assertEqual([x['topic'] for x in recording_subscriptions(cfg)], [x['topic'] for x in body]+[command])
+
     def test_idle_monitor_keeps_only_dashboard_and_proprioception(self):
         subscriptions = [
             {
@@ -192,24 +206,37 @@ class RosRecordingExecutorTests(unittest.TestCase):
             'rclpy.executors': SimpleNamespace(SingleThreadedExecutor=Executor),
             'rclpy.qos': SimpleNamespace(qos_profile_sensor_data=object()),
             'rosidl_runtime_py.utilities': SimpleNamespace(get_message=lambda x: bytes),
+            'middleware.core.ros_executor': SimpleNamespace(
+                create_single_threaded_executor=lambda factory, **kw: factory(**kw)),
             'middleware.core.ros_qos': SimpleNamespace(
                 recording_subscription_qos=lambda item: object()),
         }
         items = [dict(topic=state, type='sensor_msgs/msg/JointState'),
                  dict(topic=camera, type='sensor_msgs/msg/CompressedImage')]
+        statuses = queue.Queue()
+        def record_ingress(resources, event):
+            # Only one real ingress rejection in the second capture.
+            if event['_raw'] == raw_stamp(100.73):
+                return False
+            recorded.append({**event, '_test_capture': capture[0]})
+            return True
+
         with patch.dict(sys.modules, modules), \
              patch.object(recording_module, '_lower_recording_priority'), \
              patch.object(recording_module, '_health_snapshot', return_value={}), \
              patch('middleware.core.topic_recorder.enqueue_record',
-                   side_effect=lambda resources, event: recorded.append(
-                       {**event, '_test_capture': capture[0]}) or True), \
+                   side_effect=record_ingress), \
              patch.object(recording_module.time, 'monotonic', side_effect=lambda: clock[0]), \
              patch.object(recording_module.time, 'monotonic_ns',
                           side_effect=lambda: round(clock[0] * 1_000_000_000)), \
              patch.object(recording_module.time, 'time_ns',
                           side_effect=lambda: round(clock[0] * 1_000_000_000)):
             recording_module._raw_recording_process(
-                {}, items, None, accepting, None, stop, reset, ready, queue.Queue(), None)
+                {}, items, None, accepting, None, stop, reset, ready, statuses, None)
+        snapshots = []
+        while not statuses.empty():
+            snapshots.append(statuses.get_nowait())
+        self.assertEqual(snapshots[-1]['rejected'], 1)
         state_events = [event for event in recorded if event['topic'] == state]
         def stamp(event):
             sec, nano = struct.unpack_from('<iI', event['_raw'], 4)

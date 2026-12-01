@@ -236,6 +236,10 @@ body:
   ik_posture_gain: 0.5
   ik_forward_weight: 0.3
 grippers:
+  logical_grip_targets: true
+  grip_sample_rate_hz: 100
+  grip_open_threshold: 0.4
+  grip_close_threshold: 0.6
   # Trigger 连续量控制夹爪；axes[0] 是 Trigger，阈值用于生成二值抓握状态。
   trigger_axis: 0
   binary_trigger_threshold: 0.5

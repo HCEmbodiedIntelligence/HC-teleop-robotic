@@ -15,11 +15,12 @@ LEROBOT_GENERATED_FEATURES = {
     key: {'dtype': 'float32' if key == 'timestamp' else 'int64', 'shape': [1], 'names': None}
     for key in ('timestamp', 'frame_index', 'episode_index', 'index', 'task_index')
 }
-SNAPSHOT_FIELDS = set(OWNERSHIP_FIELDS) | {
+REQUIRED_SNAPSHOT_FIELDS = set(OWNERSHIP_FIELDS) | {
     'schema_version', 'robot_id', 'recording_id', 'plan_revision', 'plan_sha256',
     'scheme', 'mapping_version', 'mapping_sha256', 'source_format', 'effective_adapter',
     'output', 'output_contract_sha256', 'source', 'prepared_at', 'snapshot_sha256',
 }
+OPTIONAL_SNAPSHOT_FIELDS = {'quality_policy', 'task_instruction'}
 
 
 def digest(value):
@@ -34,7 +35,10 @@ def require(condition):
 def validate_snapshot(value, **expected):
     """Validate transport integrity and frozen identity, not server authorization."""
     try:
-        require(isinstance(value, dict) and set(value) == SNAPSHOT_FIELDS)
+        require(isinstance(value, dict))
+        require(REQUIRED_SNAPSHOT_FIELDS <= value.keys() <= REQUIRED_SNAPSHOT_FIELDS | OPTIONAL_SNAPSHOT_FIELDS)
+        require(value.get('quality_policy') is None or isinstance(value['quality_policy'], dict))
+        require(value.get('task_instruction') is None or isinstance(value['task_instruction'], str))
         require(value['schema_version'] == 'capture-recording-snapshot/v1')
         for key in (*OWNERSHIP_FIELDS, 'robot_id', 'recording_id', 'source'):
             require(isinstance(value[key], str) and value[key].strip())

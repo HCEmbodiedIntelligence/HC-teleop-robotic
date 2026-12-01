@@ -87,6 +87,43 @@ def test_recording_receipt_is_not_training_ready(recording,cfg,queue):
         Worker(queue,cfg).processing(job,InvalidAPI(),'/uploads/upload')
 
 
+@pytest.mark.parametrize('status, state', [
+    ('PENDING_QC', 'raw_committed'),
+    ('QC_RUNNING', 'raw_committed'),
+    ('QC_FAILED', 'quality_rejected'),
+    ('QC_ERROR', 'needs_attention'),
+    ('AWAITING_SLICE', 'awaiting_slice'),
+    ('SLICED', 'sliced'),
+])
+def test_registered_receipts_preserve_committed_upload(status, state, recording, cfg, queue):
+    job = queue.enqueue(recording, cfg)
+    job.update(upload_id='upload', raw_source_id='raw', server_state='COMMITTED')
+    recording_id = 'recording-test'
+    page = '/recordings/recording-test/slice'
+    receipt = dict(upload_id='upload', raw_source_id='raw', status=status, terminal=True,
+                   recording_id=recording_id, page_path=page, poll_after_seconds=0)
+    Worker(queue, cfg).recording_receipt(job, receipt)
+    saved, = queue.jobs()
+    assert saved['server_state'] == 'COMMITTED' and saved['terminal']
+    assert (saved['state'], saved['recording_status'], saved['page_path']) == (state, status, page)
+    assert saved['code'] is None
+
+
+@pytest.mark.parametrize('change', [
+    {'recording_id': '../foreign', 'page_path': '/recordings/../foreign/slice'},
+    {'recording_id': None, 'page_path': 'https://other.example/recordings'},
+    {'recording_id': None, 'page_path': '/recordings'},
+    {'page_path': '/recordings/foreign/slice'},
+    {'terminal': False},
+    {'raw_source_id': 'foreign'},
+])
+def test_qc_receipts_reject_invalid_identity_or_page(change):
+    receipt = dict(upload_id='upload', raw_source_id='raw', status='QC_RUNNING', terminal=True,
+                   recording_id='recording-test', page_path='/recordings/recording-test/slice', poll_after_seconds=0)
+    with pytest.raises(UploadError, match='PROCESSING_(IDENTITY_MISMATCH|RESULT_INCONSISTENT)'):
+        Worker(None, {}).recording_receipt({'upload_id': 'upload', 'raw_source_id': 'raw'}, {**receipt, **change})
+
+
 def test_confirmed_slices_stay_terminal_and_can_be_explicitly_refreshed(recording,cfg,queue):
     job=queue.enqueue(recording,cfg)
     job.update(upload_id='upload',raw_source_id='raw',server_state='COMMITTED')
