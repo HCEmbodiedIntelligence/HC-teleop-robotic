@@ -102,7 +102,7 @@ def main():
             link = getpass.getpass("粘贴平台接入详情中的一次性连接链接（输入隐藏），然后回车：")
         robot_id = asyncio.run(enroll(cfg, profile, link))
         print(f"已绑定机器人 {robot_id}。可以启动设备心跳。")
-    except (ValueError, OSError, UploadError, aiohttp.ClientError, EOFError, getpass.GetPassWarning) as exc:
+    except (ValueError, OSError, asyncio.TimeoutError, UploadError, aiohttp.ClientError, EOFError, getpass.GetPassWarning) as exc:
         # Network responses and clipboard contents may contain credentials.
         parser.exit(1, f"Enrollment failed: {exc}\n" if isinstance(exc, ValueError)
                     else f"Enrollment failed ({type(exc).__name__}).\n")

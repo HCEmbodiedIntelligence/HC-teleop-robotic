@@ -116,7 +116,7 @@ class Live:
                     r.raise_for_status()
                     self.state = await r.json()
                 self.checked = requested
-            except (OSError, aiohttp.ClientError, TimeoutError, ValueError):
+            except (OSError, aiohttp.ClientError, asyncio.TimeoutError, ValueError):
                 self.state = {}
             await asyncio.sleep(0.1)
 
@@ -145,7 +145,7 @@ class Live:
         try:
             async with self.http.post("http://localhost/halt") as r:
                 r.raise_for_status()
-        except (OSError, aiohttp.ClientError, TimeoutError):
+        except (OSError, aiohttp.ClientError, asyncio.TimeoutError):
             LOG.warning("local halt unconfirmed; native pose watchdog remains active")
         finally:
             # An outstanding status read may still describe pre-halt readiness.
@@ -171,7 +171,7 @@ class Live:
                         item = await r.json()
                     if item and self.result is None:
                         self.result = tuple(item)
-                except (OSError, aiohttp.ClientError, TimeoutError, ValueError):
+                except (OSError, aiohttp.ClientError, asyncio.TimeoutError, ValueError):
                     pass
             await asyncio.sleep(1)
 
@@ -187,7 +187,7 @@ class Live:
                 "http://localhost/end", json={"session_id": sid}
             ) as r:
                 r.raise_for_status()
-        except (OSError, aiohttp.ClientError, TimeoutError):
+        except (OSError, aiohttp.ClientError, asyncio.TimeoutError):
             LOG.warning("session close receipt unconfirmed for %s", sid)
 
     def command(self, cmd):
@@ -205,7 +205,7 @@ class Live:
                 r.raise_for_status()
                 receipt = await r.json()
             self.result = (cmd["session_id"], receipt)
-        except (OSError, aiohttp.ClientError, TimeoutError, ValueError):
+        except (OSError, aiohttp.ClientError, asyncio.TimeoutError, ValueError):
             LOG.warning(
                 "capture result unavailable; request %s can be retried",
                 cmd.get("request_id"),

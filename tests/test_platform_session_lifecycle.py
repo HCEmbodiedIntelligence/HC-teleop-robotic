@@ -1,9 +1,12 @@
+import asyncio
+import time
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 from uuid import uuid4
 
 from middleware.platform_device.agent import Agent
 from middleware.platform_device.operator import operator_peer
+from middleware.platform_device.peer import Peer
 from middleware.platform_device.sink import Observe
 from middleware.platform_sessions import (
     OperatorPlatform,
@@ -54,6 +57,91 @@ class DeviceAssignmentTests(unittest.IsolatedAsyncioTestCase):
         await self.agent.poll()
         self.sink.ack.assert_awaited_once_with(receipt)
         self.assertEqual(self.agent.session_id, sid)
+
+    async def test_negotiation_timeout_releases_peer_and_keeps_polling(self):
+        sid = str(uuid4())
+        recovered = asyncio.Event()
+        requests = []
+
+        async def sync(instance, name, **fields):
+            requests.append(fields)
+            if len(requests) == 1:
+                return {"session_id": sid, "offer": "fixture"}
+            if not fields:
+                recovered.set()
+            return {}
+
+        async def timeout_answer(peer, offer):
+            await asyncio.wait_for(asyncio.Future(), timeout=0)
+
+        self.agent.cfg.update(video_source="gateway", max_lag_ms=100, watchdog_ms=180)
+        self.agent.platform.sync.side_effect = sync
+        with patch.object(Peer, "answer", timeout_answer):
+            job = asyncio.create_task(self.agent.run())
+            try:
+                await asyncio.wait_for(recovered.wait(), 4)
+                self.assertFalse(job.done())
+                self.assertIn({"session_id": sid, "release": True}, requests)
+                self.sink.end.assert_awaited_once_with(sid)
+            finally:
+                job.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await job
+
+    async def test_brief_timeout_preserves_recent_lease_and_release_timeout_still_closes_sink(self):
+        sid = str(uuid4())
+        self.agent.session_id = sid
+        self.agent.confirmed = time.monotonic()
+        recovered = asyncio.Event()
+
+        async def sync(instance, name, **fields):
+            if self.agent.platform.sync.await_count == 1 or fields.get("release"):
+                await asyncio.wait_for(asyncio.Future(), timeout=0)
+            recovered.set()
+            return {"session_id": sid}
+
+        self.agent.platform.sync.side_effect = sync
+        job = asyncio.create_task(self.agent.run())
+        try:
+            await asyncio.wait_for(recovered.wait(), 4)
+            self.assertEqual(self.agent.session_id, sid)
+            self.sink.end.assert_not_awaited()
+        finally:
+            job.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await job
+        self.sink.end.assert_awaited_once_with(sid)
+        self.sink.close.assert_awaited_once()
+        self.assertTrue(self.agent.platform.sync.call_args.kwargs["release"])
+
+    async def test_expired_lease_on_async_timeout_stops_enabled_peer_and_recovers(self):
+        sid = str(uuid4())
+        self.agent.cfg.update(video_source="gateway", max_lag_ms=100, watchdog_ms=180)
+        peer = Peer(sid, [], None, self.sink, self.agent.cfg)
+        peer.window.arm()
+        self.agent.session_id, self.agent.peer = sid, peer
+        self.agent.confirmed = time.monotonic() - 5
+        recovered = asyncio.Event()
+
+        async def sync(instance, name, **fields):
+            if self.agent.platform.sync.await_count == 1:
+                await asyncio.wait_for(asyncio.Future(), timeout=0)
+            recovered.set()
+            return {}
+
+        self.agent.platform.sync.side_effect = sync
+        job = asyncio.create_task(self.agent.run())
+        try:
+            await asyncio.wait_for(recovered.wait(), 4)
+            self.assertTrue(peer.closed)
+            self.assertFalse(peer.window.enabled)
+            self.sink.stop.assert_called_once()
+            self.sink.end.assert_awaited_once_with(sid)
+            self.assertFalse(job.done())
+        finally:
+            job.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await job
 
 
 class OperatorLeaseTests(unittest.IsolatedAsyncioTestCase):
