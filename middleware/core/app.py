@@ -1884,9 +1884,14 @@ def create_app(store: ConfigStore) -> web.Application:
                     platform_local = LocalServer(runtime, cfg)
                     await platform_local.start()
             await runtime.start()
-            if platform_config and cfg.get("camera_id", "main") not in runtime.cameras:
-                await runtime.stop()
-                raise ValueError("configured platform camera_id is not active")
+            if platform_config:
+                from middleware.platform_device.gateway_video import CAMERA_IDS
+
+                required = CAMERA_IDS if cfg.get("video_source") == "gateway" else (cfg.get("camera_id", "main"),)
+                missing = [name for name in required if name not in runtime.cameras]
+                if missing:
+                    await runtime.stop()
+                    raise ValueError(f"configured platform cameras are not active: {missing}")
             viewer_sender = asyncio.create_task(stream_simulation_frames())
         except BaseException:
             # aiohttp does not complete normal startup/cleanup if a startup

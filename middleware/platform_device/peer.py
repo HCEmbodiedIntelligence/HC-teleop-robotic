@@ -9,13 +9,15 @@ from uuid import UUID
 
 from aiortc import (
     MediaStreamTrack,
-    RTCConfiguration,
-    RTCIceServer,
     RTCPeerConnection,
     RTCSessionDescription,
     RTCRtpSender,
 )
 
+from aiortc.sdp import SessionDescription
+
+from .gateway_video import CAMERA_IDS, GatewayCamera
+from .ice import rtc_configuration
 from .input import InputWindow
 
 LOG = logging.getLogger("platform-device")
@@ -27,10 +29,12 @@ class WatchedVideo(MediaStreamTrack):
     def __init__(self, source):
         super().__init__()
         self.source = source
+        self.frames = 0
         self.last = float("-inf")
 
     async def recv(self):
         frame = await self.source.recv()
+        self.frames += 1
         self.last = time.monotonic()
         return frame
 
@@ -43,16 +47,12 @@ class Peer:
     def __init__(self, session_id, servers, track_factory, sink, settings):
         self.id = session_id
         self.lease_valid = lambda: True
-        self.pc = RTCPeerConnection(
-            RTCConfiguration([RTCIceServer(**s) for s in servers])
-        )
-        self.track = WatchedVideo(track_factory())
-        self.sender = self.pc.addTrack(self.track)
-        video = next(t for t in self.pc.getTransceivers() if t.sender == self.sender)
-        codecs = RTCRtpSender.getCapabilities("video").codecs
-        h264 = [c for c in codecs if c.mimeType.lower() == "video/h264"]
-        if h264:
-            video.setCodecPreferences(h264 + [c for c in codecs if c not in h264])
+        self.pc = RTCPeerConnection(rtc_configuration(servers))
+        self.gateway_port = settings.get("gateway_port", 7876)
+        self.gateway_source = settings.get("video_source") == "gateway"
+        self.tracks = {}
+        head = GatewayCamera("head", self.gateway_port) if self.gateway_source else track_factory()
+        self.track = self.add_camera("head", head)
         self.sink = sink
         self.window = InputWindow(settings["max_lag_ms"], settings["watchdog_ms"])
         self.events = self.motion = self.profile = None
@@ -67,8 +67,35 @@ class Peer:
         self.pc.on("datachannel", self.channel)
         self.pc.on("connectionstatechange", self.connection_change)
 
+    def add_camera(self, camera_id, source):
+        track = WatchedVideo(source)
+        video = self.pc.addTransceiver(track, direction="sendonly")
+        codecs = RTCRtpSender.getCapabilities("video").codecs
+        h264 = [codec for codec in codecs if codec.mimeType.lower() == "video/h264"]
+        if h264:
+            video.setCodecPreferences(h264 + [codec for codec in codecs if codec not in h264])
+        self.tracks[camera_id] = track
+        return track
+
     async def answer(self, offer):
+        if self.gateway_source:
+            videos = [m for m in SessionDescription.parse(offer).media if m.kind == "video"]
+            if len(videos) not in (1, 3) or any(
+                m.port == 0 or m.direction not in ("recvonly", "sendrecv") for m in videos
+            ):
+                raise ValueError("expected one or three active receive video sections")
+            for camera_id in CAMERA_IDS[1:len(videos)]:
+                self.add_camera(camera_id, GatewayCamera(camera_id, self.gateway_port))
+
         await self.pc.setRemoteDescription(RTCSessionDescription(offer, "offer"))
+        if self.gateway_source:
+            connections = [asyncio.create_task(t.source.connect()) for t in self.tracks.values()]
+            try:
+                await asyncio.gather(*connections)
+            finally:
+                for task in connections:
+                    task.cancel()
+                await asyncio.gather(*connections, return_exceptions=True)
         await self.pc.setLocalDescription(await self.pc.createAnswer())
         return self.pc.localDescription.sdp
 
@@ -76,7 +103,7 @@ class Peer:
         return (
             self.lease_valid()
             and self.sink.ready()
-            and time.monotonic() - self.track.last < 0.5
+            and all(time.monotonic() - video.last < 0.5 for video in self.tracks.values())
         )
 
     def connection_change(self):
@@ -236,8 +263,19 @@ class Peer:
 
     def metrics(self):
         w = self.window
+        # aiortc's public getStats has no selected-candidate-pair report yet.
+        transport = self.pc.getTransceivers()[0].sender.transport.transport
+        ice = getattr(transport, "_connection", None)
+        pair = getattr(ice, "_nominated", {}).get(1)
         return dict(
             session=self.id,
+            selected_pair=(
+                dict(local=pair.local_candidate.type, remote=pair.remote_candidate.type,
+                     local_address=pair.local_addr, remote_address=pair.remote_addr)
+                if pair else None
+            ),
+            camera_frames={name: video.frames for name, video in self.tracks.items()},
+            **({"observation": self.sink.observation_metrics()} if hasattr(self.sink, "observation_metrics") else {}),
             peer=self.pc.connectionState,
             enabled=w.enabled,
             accepted=w.accepted,
@@ -257,5 +295,8 @@ class Peer:
         self.stop("session released")
         self.monitor.cancel()
         await asyncio.gather(self.monitor, return_exceptions=True)
-        self.track.stop()
+        for video in self.tracks.values():
+            video.stop()
         await self.pc.close()
+        if self.gateway_source:
+            await asyncio.gather(*(video.source.close() for video in self.tracks.values()))

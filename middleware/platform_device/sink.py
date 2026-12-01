@@ -28,6 +28,19 @@ def local_directory():
     return directory
 
 
+def native_packet(packet, sequence):
+    native = bytearray(packet)
+    struct.pack_into("<Id", native, 5, sequence, time.monotonic())
+    # Local A/stick-click shortcuts resume safety or mark a recording in the
+    # legacy gateway. Those actions have separate, acknowledged controls here.
+    for offset in (102, 132):
+        held, pressed, released = struct.unpack_from("<3H", native, offset)
+        struct.pack_into(
+            "<3H", native, offset, held & 12, pressed & 12, released & 12
+        )
+    return native
+
+
 class Observe:
     profiles = ("hc-pico-v2", "webxr")
 
@@ -116,16 +129,8 @@ class Live:
         )
 
     def send(self, packet):
-        native = bytearray(packet)
         self.wire_seq = (self.wire_seq + 1) & 0xFFFFFFFF
-        struct.pack_into("<Id", native, 5, self.wire_seq, time.monotonic())
-        # Local A/stick-click shortcuts resume safety or mark a recording in the
-        # legacy gateway. Those actions have separate, acknowledged controls here.
-        for offset in (102, 132):
-            held, pressed, released = struct.unpack_from("<3H", native, offset)
-            struct.pack_into(
-                "<3H", native, offset, held & 12, pressed & 12, released & 12
-            )
+        native = native_packet(packet, self.wire_seq)
         self.udp.sendto(native, ("127.0.0.1", self.state["pose_port"]))
 
     def stop(self):

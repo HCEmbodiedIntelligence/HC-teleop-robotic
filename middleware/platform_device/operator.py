@@ -4,13 +4,13 @@ import asyncio
 from contextlib import asynccontextmanager, suppress
 
 from aiortc import (
-    RTCConfiguration,
-    RTCIceServer,
     RTCPeerConnection,
     RTCSessionDescription,
 )
 
 from middleware.platform_sessions import OperatorPlatform, PlatformHTTPError
+
+from .ice import rtc_configuration
 
 
 @asynccontextmanager
@@ -26,8 +26,7 @@ async def operator_peer(platform: OperatorPlatform, robot_id: str, configure):
     peer = None
     renewer = None
     try:
-        ice = [RTCIceServer(**item) for item in assignment.get("ice_servers", [])]
-        peer = RTCPeerConnection(RTCConfiguration(ice))
+        peer = RTCPeerConnection(rtc_configuration(assignment.get("ice_servers", [])))
         configure(peer, sid)
 
         async def negotiate():

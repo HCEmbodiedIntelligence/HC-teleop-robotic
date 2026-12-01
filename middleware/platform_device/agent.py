@@ -29,6 +29,16 @@ def settings(path):
         raise ValueError("set the device display name")
     if cfg.get("mode", "observe") not in ("observe", "live"):
         raise ValueError("mode must be observe or live")
+    if cfg.get("video_source", "camera") not in ("camera", "gateway"):
+        raise ValueError("video_source must be camera or gateway")
+    port = cfg.get("gateway_port", 7876)
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError("invalid loopback gateway_port")
+    if "observation_domain" in cfg:
+        domain = cfg["observation_domain"]
+        if (cfg.get("mode", "observe") != "observe" or cfg.get("video_source") != "gateway"
+                or type(domain) is not int or not 200 <= domain <= 232):
+            raise ValueError("observation_domain requires gateway observe mode and an isolated domain (200-232)")
     return cfg
 
 

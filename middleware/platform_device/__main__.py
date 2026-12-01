@@ -51,7 +51,7 @@ def camera_task(camera):
     if not path:
         return None
     cfg = settings(path)
-    if cfg.get("camera_id", "main") != camera.config.get("id", "main"):
+    if cfg.get("video_source") == "gateway" or cfg.get("camera_id", "main") != camera.config.get("id", "main"):
         return None
     logger = logging.getLogger("platform-device")
     logger.setLevel(logging.INFO)
@@ -80,10 +80,22 @@ def main():
     p.add_argument("--config", required=True, help="device JSON configuration")
     args = p.parse_args()
     cfg = settings(args.config)
-    if cfg.get("mode") == "live":
-        p.error("hardware mode must run in the selected middleware camera worker")
+    gateway = cfg.get("video_source") == "gateway"
+    live = cfg.get("mode") == "live"
+    if live and not gateway:
+        p.error("live mode requires the camera worker or video_source=gateway")
+    if gateway:
+        from middleware.core.fast_h264 import encoder_backend, install_fast_h264_encoder
+
+        install_fast_h264_encoder()
+        encoder_backend.set(cfg.get("encoder_backend", "x264"))
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
-    asyncio.run(Agent(cfg, TestPattern, Observe()).run())
+    sink = Live(cfg) if live else Observe()
+    if "observation_domain" in cfg:
+        from .observation import GatewayObservation
+
+        sink = GatewayObservation(cfg["observation_domain"], cfg["watchdog_ms"])
+    asyncio.run(Agent(cfg, None if gateway else TestPattern, sink).run())
 
 
 if __name__ == "__main__":
