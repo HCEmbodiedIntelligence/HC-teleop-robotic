@@ -1,0 +1,112 @@
+#!/usr/bin/env python3
+"""Run the RealMan cameras and the existing VrGateway on an isolated ROS domain."""
+import argparse
+import os
+from pathlib import Path
+import signal
+import socket
+import subprocess
+import tempfile
+import time
+
+import yaml
+
+
+def main():
+    workspace = Path(__file__).resolve().parents[2]
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--teleop", type=Path, default=workspace / "HC-teleop-robotic")
+    parser.add_argument("--hardware", type=Path, default=workspace / "HC_REALMAN")
+    args = parser.parse_args()
+    teleop, hardware = args.teleop.resolve(), args.hardware.resolve()
+    launch = Path("src/hc_realman_driver/launch/orbbec_three.launch.py")
+    for path in (teleop / "middleware/config.yaml", teleop / "middleware/start.sh",
+                 hardware / "install/setup.bash", hardware / launch):
+        if not path.is_file():
+            parser.error(f"missing {path}")
+
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as lock:
+        try:
+            lock.bind(f"\0hc-realman-camera-observation-{os.getuid()}")
+        except OSError as exc:
+            parser.exit(1, f"Observation already running: {exc}\n")
+        for port, kind in ((5005, socket.SOCK_DGRAM), (5006, socket.SOCK_DGRAM),
+                           (7876, socket.SOCK_STREAM)):
+            with socket.socket(socket.AF_INET, kind) as probe:
+                try:
+                    probe.bind(("0.0.0.0", port))
+                except OSError as exc:
+                    parser.exit(1, f"Gateway port {port} unavailable: {exc}\n")
+        for item in Path("/proc").glob("[0-9]*/exe"):
+            try:
+                camera_in_use = item.readlink().name == "orbbec_camera_node"
+            except OSError:
+                continue
+            if camera_in_use:
+                parser.exit(1, f"Camera driver already running (PID {item.parent.name})\n")
+
+        env = dict(os.environ, ROS_DOMAIN_ID="108", ROS_LOCALHOST_ONLY="1",
+                   PYTHONDONTWRITEBYTECODE="1", HC_RUNTIME_MODE="teleop",
+                   HC_MANAGED_CONTROL="0", HC_CONTROL_START_DISABLED="1")
+        for key in ("HC_ROBOT_NAME", "HC_ROBOT_CONFIG_ROOT", "HC_SIMULATION_DOMAIN_ID",
+                    "ROS_DISCOVERY_SERVER", "ROS_STATIC_PEERS"):
+            env.pop(key, None)
+        ros_setup = "source /opt/ros/humble/setup.bash && "
+        check = subprocess.run(["bash", "-c", ros_setup + "exec ros2 node list --no-daemon --spin-time 2"],
+                               env=env, check=True, text=True, stdout=subprocess.PIPE, timeout=12)
+        if check.stdout.strip():
+            parser.exit(1, "ROS domain 108 already has nodes.\n")
+
+        work = Path(tempfile.mkdtemp(prefix="hc-pico-observe-"))
+        env["ROS_LOG_DIR"] = str(work / "ros-logs")
+        print(f"Observation logs and configuration: {work}", flush=True)
+        config = yaml.safe_load((teleop / "middleware/config.yaml").read_text())
+        config["robot_profiles"].update(root=str(teleop / "adapters/robots"), active="HC_REALMAN")
+        config["ros"]["domain_id"] = 108
+        for key in ("directory", "artifact_state_dir", "upload_job_state_dir"):
+            config["ros"]["recording"][key] = str(work / key)
+        config["uploads"].update(enabled=False, auto_enqueue=False, queue_directory=str(work / "queue"))
+        config["server"].update(host="127.0.0.1", port=7876)
+        config["vr"].update(pose_port=5005, discovery_port=5006, exclusive_mode=True,
+                            data_topic="/vrdata", publish_to_ros=True)
+        config_path = work / "config.yaml"
+        config_path.write_text(yaml.safe_dump(config, allow_unicode=True))
+        jobs = [
+            (hardware, ["bash", "-c", ros_setup + 'source install/setup.bash && exec ros2 launch "$1"',
+                        "bash", str(launch)], "cameras.log"),
+            (teleop, ["./middleware/start.sh", "--no-monitor", "--config", str(config_path),
+                      "--host", "127.0.0.1", "--log-dir", str(work / "middleware")], "gateway.log"),
+        ]
+        stopping = False
+
+        def stop(signum, frame):
+            nonlocal stopping
+            stopping = True
+
+        signal.signal(signal.SIGTERM, stop)
+        signal.signal(signal.SIGINT, stop)
+        processes = []
+        try:
+            for cwd, command, log in jobs:
+                with (work / log).open("w") as output:
+                    processes.append(subprocess.Popen(command, cwd=cwd, env=env, stdout=output,
+                                                      stderr=subprocess.STDOUT, start_new_session=True))
+            while not stopping and all(proc.poll() is None for proc in processes):
+                time.sleep(0.25)
+            if not stopping:
+                raise SystemExit(f"An observation process exited. Inspect {work}.")
+        finally:
+            for proc in reversed(processes):
+                if proc.poll() is None:
+                    # Let the ROS launcher stop its camera nodes and close each device.
+                    proc.send_signal(signal.SIGINT if proc is processes[0] else signal.SIGTERM)
+            for proc in processes:
+                try:
+                    proc.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                    proc.wait()
+
+
+if __name__ == "__main__":
+    main()
