@@ -10,19 +10,21 @@ import webbrowser
 
 from windows_client.lan import LanRelay, read_lan_config
 from windows_client.platform_video import PlatformVideo
-from windows_client.bridge import BrowserBridge, DEFAULT_SITE, Receiver, site_origin
+from windows_client.preferences import connection_defaults, save_connection
+from windows_client.bridge import BrowserBridge, Receiver, site_origin
 
 TITLE = "HC 遥操作 · 设备连接"
 
 
-def choose_connection(root, config, site):
+def choose_connection(root, config, defaults):
     dialog = tk.Toplevel(root)
     dialog.title("HC 遥操作 · 连接方式")
     frame = ttk.Frame(dialog, padding=20)
     frame.pack(fill="both", expand=True)
-    mode = tk.StringVar(value="lan" if config else "platform")
-    headset = tk.StringVar(value=config["headset"] if config else "")
-    address = tk.StringVar(value=site)
+    last_mode, last_headset, last_site = defaults
+    mode = tk.StringVar(value=last_mode)
+    headset = tk.StringVar(value=last_headset)
+    address = tk.StringVar(value=last_site)
     ttk.Radiobutton(frame, text="局域网直连", value="lan", variable=mode,
                     state="normal" if config else "disabled").grid(row=0, column=0, sticky="w")
     ttk.Radiobutton(frame, text="正式数据平台", value="platform", variable=mode).grid(row=0, column=1, sticky="w")
@@ -68,12 +70,13 @@ def main():
         return
     lan = video = bridge = None
     try:
-        site = args.site or DEFAULT_SITE
         mode = args.mode
         config = read_lan_config() if mode == "lan" or not args.site or mode == "platform" and not args.headset else None
-        headset = args.headset or (config or {}).get("headset")
+        defaults = connection_defaults(config)
+        site = args.site or defaults[2]
+        headset = args.headset or defaults[1]
         if mode is None and args.site is None:
-            selection = choose_connection(root, config, site)
+            selection = choose_connection(root, config, defaults)
             if not selection:
                 root.destroy()
                 return
@@ -101,6 +104,12 @@ def main():
         return
     receiver.start()
     threading.Thread(target=bridge.serve_forever, daemon=True).start()
+    preference_warning = ""
+    if lan or video:
+        try:
+            save_connection(mode, (lan or video).headset, site)
+        except OSError:
+            preference_warning = "本次连接已启动，但未能保存连接偏好。"
     root.title(TITLE)
     root.minsize(505, 362)
     root.configure(bg="#f4f6fa")
@@ -135,6 +144,9 @@ def main():
         ttk.Button(buttons, text="复制配对码", command=copy_code).pack(side="left")
     else:
         note.set(f"在 PICO 选择本工位 {lan.local_ip}。视频和手柄连接到机器人 {lan.robot}。")
+
+    if preference_warning:
+        note.set(note.get() + " " + preference_warning)
 
     def update():
         view = receiver.snapshot()
