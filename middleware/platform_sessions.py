@@ -32,6 +32,15 @@ def platform_url(value: str) -> str:
     return base
 
 
+def check_device_socket(base_url, api_unix_socket):
+    if api_unix_socket is not None:
+        # platform_url already restricts plain HTTP to loopback.
+        if urlsplit(base_url).scheme != "http":
+            raise ValueError("api_unix_socket requires a loopback HTTP base_url")
+        if not isinstance(api_unix_socket, str) or not Path(api_unix_socket).is_absolute():
+            raise ValueError("api_unix_socket must be an absolute socket path")
+
+
 def _segment(value: str) -> str:
     if not value or value in {".", ".."} or "/" in value or "\\" in value:
         raise ValueError("expected one non-empty platform identifier")
@@ -47,12 +56,7 @@ class PlatformHTTPError(RuntimeError):
 class _PlatformClient:
     def __init__(self, base_url: str, token: str, *, api_unix_socket: str | None = None):
         self._base = platform_url(base_url) + "/api/v1"
-        if api_unix_socket is not None:
-            # platform_url already restricts plain HTTP to loopback.
-            if urlsplit(self._base).scheme != "http":
-                raise ValueError("api_unix_socket requires a loopback HTTP base_url")
-            if not isinstance(api_unix_socket, str) or not Path(api_unix_socket).is_absolute():
-                raise ValueError("api_unix_socket must be an absolute socket path")
+        check_device_socket(self._base, api_unix_socket)
         self._socket = api_unix_socket
         if not token or not token.strip():
             raise ValueError("a platform bearer token is required")
