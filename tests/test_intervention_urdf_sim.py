@@ -21,6 +21,7 @@ from rclpy.serialization import deserialize_message
 from sensor_msgs.msg import Image, JointState
 from std_msgs.msg import String
 from mcap.reader import make_reader
+from middleware.core.app import MiddlewareRuntime
 from middleware.core.recording.recording_cdr import read_event
 
 from tests.correction_recording_support import service as RecordingService
@@ -30,6 +31,10 @@ from tests.correction_recording_support import config as recording_config
 
 ROOT = Path(__file__).resolve().parents[1]
 CAMERA = '/test/urdf_sim/color/image'
+# Both hands overlap the OpenArmX torso at the URDF zero pose. Start the simulated
+# plant with its shoulders clear; production limits, profile and collision guard stay active.
+OPENARMX_START = {'openarmx_left_joint2': -.30, 'openarmx_right_joint2': .30}
+
 
 
 def run_simulator(profile, report):
@@ -46,6 +51,10 @@ def run_simulator(profile, report):
     rclpy.init(args=['--ros-args', '-r', '/io_teleop/hardware_ready:=/status/hardware/ready',
         '-r', '/io_teleop/target_ee_poses:=/action/ee_poses'])
     simulator = SimRobotController(str(profile/'arm_teleop.yaml'), init_debug=False, headless=True)
+    if api.profile_id == 'openarmx':
+        with simulator.bullet_lock:
+            for name, position in OPENARMX_START.items():
+                simulator.reset_j([simulator.joint_name2id_dict[name]], [position])
     camera = simulator.create_publisher(Image, CAMERA, 1)
     phase = 'initial'
     saved = set()
@@ -69,6 +78,7 @@ def run_simulator(profile, report):
         simulator='simulation/general_sim_robot_control_node_ros2.py',
         command_application='resetJointState; kinematic simulation',
         camera=dict(width=320, height=240, requested_fps=15, renderer='PyBullet TinyRenderer'),
+        starting_joint_offsets=OPENARMX_START if api.profile_id == 'openarmx' else {},
         joint_count=len(simulator.joint_name2id_dict)), indent=2))
 
     def render():
@@ -111,15 +121,37 @@ class UrdfSimRig(FakeRig):
 
 
 @pytest.mark.parametrize('profile_name', ['x1', 'openarmx'])
-def test_urdf_simulation_interventions_and_correction_capture(profile_name, tmp_path):
+def test_urdf_simulation_interventions_and_correction_capture(profile_name, tmp_path, monkeypatch):
+    # The simulator selects its ROS command/state topics from the same backend as the gateway.
+    monkeypatch.setenv('HC_CONTROL_BACKEND', 'motion')
+    monkeypatch.setenv('HC_ROBOT_NAME', profile_name)
+    monkeypatch.setenv('HC_ROBOT_CONFIG_ROOT', str(ROOT/'adapters/robots'))
     report = Path(os.environ.get('HC_URDF_SIM_REPORT', str(tmp_path)))/profile_name
     with UrdfSimRig(ROOT/'adapters/robots'/profile_name, report, with_teleop=True) as rig:
         control = rig.bridge.ownership
         vr = rig.node.create_publisher(String, '/vrdata', 1)
         old_targets = rig.node.create_publisher(JointState, '/internal/control/joint_targets', 1)
+        owned_targets = []
+        rig.node.create_subscription(JointState, '/internal/control/joint_targets', owned_targets.append, 10)
+
+        def auto_command_published():
+            # Match the program owner's original stamp to the command on the simulated driver DDS input.
+            key = control.token.key() + '#'
+            originals = {(m.header.stamp.sec, m.header.stamp.nanosec): m for m in owned_targets
+                         if m.header.frame_id.startswith(key)}
+            for message in reversed(rig.received.get('/internal/robot/joint_commands', ())):
+                source = originals.get((message.header.stamp.sec, message.header.stamp.nanosec))
+                if source is not None:
+                    model = rig.api.convert_message(source, to_model=True)
+                    if list(message.name) == list(model.name) and list(message.position) == list(model.position):
+                        return True
+            return False
+
         groups = rig.api.describe()['groups']
         programs = {side: rig.node.create_publisher(JointState, groups[side+'_arm']['endpoints']['servo_j'], 1)
                     for side in ('left', 'right')}
+        if profile_name == 'openarmx':
+            rig.until(lambda: all(abs(rig.positions[name]-q) < 1e-6 for name,q in OPENARMX_START.items()))
         homes = {side: [rig.positions[name] for name in rig.api.groups[side+'_arm']] for side in programs}
         frame = dict(protocol_version=3, sequence=0, vr_timestamp=0.,
             tracking=dict(head=True, left=True, right=True), poses={
@@ -127,6 +159,12 @@ def test_urdf_simulation_interventions_and_correction_capture(profile_name, tmp_
                 'left': dict(position=[-.2, 1.3, -.4], quaternion=[0., 0., 0., 1.]),
                 'right': dict(position=[.2, 1.3, -.4], quaternion=[0., 0., 0., 1.])},
             inputs=dict(left=dict(grip=0., trigger=.5), right=dict(grip=0., trigger=.5)))
+        if profile_name == 'openarmx':
+            for side in ('left', 'right'):
+                grip = rig.api.binary_grips[side + '_hand']
+                q = rig.positions[grip.native_names[0]]
+                frac = (q-grip.opened[0])/(grip.closed[0]-grip.opened[0])
+                frame['inputs'][side]['trigger'] = float(frac >= .5)
         program_poison = False
         human_actions = []
 
@@ -144,16 +182,21 @@ def test_urdf_simulation_interventions_and_correction_capture(profile_name, tmp_
         cfg = recording_config(report/'capture'/str(time.time_ns()))
         cfg['max_pending_jobs'] = 8
         cfg['corrections'] = dict(prepared_slots=4, late_message_sec=.05)
-        recorder = RecordingService(cfg, report, dict(enabled=True, domain_id=rig.domain, subscriptions=[
+        runtime = MiddlewareRuntime(dict(ros=dict(enabled=True, domain_id=rig.domain, subscriptions=[
             dict(topic='/observation/joint_states', type='sensor_msgs/msg/JointState', outputs=['record']),
-            dict(topic=CAMERA, type='sensor_msgs/msg/Image', outputs=['record'])]))
+            dict(topic=CAMERA, type='sensor_msgs/msg/Image', outputs=['record'])]),
+            robot_profiles=dict(root=str(rig.api.directory.parent), active=profile_name)), report)
+        runtime.session_profile_metadata = runtime._load_session_profile_metadata()
+        runtime._configure_profile_on_ros_config()
+        recorder = RecordingService(cfg, report, runtime.config['ros'])
         control.open_segment = recorder.correction_open
         control.close_segment = recorder.correction_close
         def sent(event):
             human_actions.append(event)
             recorder.correction_action(event)
         rig.bridge._action_sink = sent
-        intervals, motion, gripper_direction = [], [], {}
+        intervals, motion = [], []
+        intervention_ids = set()
         try:
             control.enable()
             with ThreadPoolExecutor(max_workers=1) as preparing:
@@ -164,21 +207,22 @@ def test_urdf_simulation_interventions_and_correction_capture(profile_name, tmp_
             rig.until(rig.bridge.control_ready)
             control.start_auto(recording_ready=True, control_ready=rig.bridge.control_ready())
             rig.until(lambda: control.state == 'AUTO')
+            assert control.token.source == 'motion'
+            rig.until(auto_command_published)
             rig.pump(.3)
             durations = [.6]+[.1, .2, .3]*4
             for index, duration in enumerate(durations):
                 frame['inputs']['right']['grip'] = 1.
                 rig.until(lambda: control.state == 'MANUAL')
                 token = control.token
+                intervention_ids.add(token.intervention_id)
                 before = rig.positions.copy()
                 program_poison = True
                 frame['poses']['left']['position'][2] -= .004
                 frame['poses']['right']['position'][2] -= .003
                 if profile_name == 'openarmx':
-                    for side, _, initial, _, opened, closed in rig.teleop.intervention.grippers.values():
-                        if index == 0:
-                            gripper_direction[side] = .04 if initial > (opened+closed)/2 else -.04
-                        frame['inputs'][side]['trigger'] += gripper_direction[side] * (-1 if index % 2 else 1)
+                    for side in ('left', 'right'):
+                        frame['inputs'][side]['trigger'] = 1. - frame['inputs'][side]['trigger']
                 rig.pump(duration)
                 (report/'last-cycle.json').write_text(json.dumps(dict(cycle=index,
                     control=control.snapshot(), bridge=rig.bridge.status()['command_mux'],
@@ -207,18 +251,20 @@ def test_urdf_simulation_interventions_and_correction_capture(profile_name, tmp_
                     assert abs(rig.positions[names[0]]-homes[side][0]) < .1, 'program goal leaked into manual control'
                 allowed = {name for side in programs for name in rig.api.groups[side+'_arm']}
                 if profile_name == 'openarmx':
-                    references = rig.teleop.intervention.grippers
-                    assert len(references) == 2
-                    for name, reference in references.items():
-                        allowed.add(name)
+                    for side in ('left', 'right'):
+                        names = rig.api.binary_grips[side + '_hand'].native_names
+                        allowed.update(names)
                         if index == 0:
-                            assert abs(rig.positions[name]-reference[2]) > 1e-5, 'gripper did not follow relative trigger'
+                            assert all(abs(rig.positions[n]-before[n]) > 1e-5 for n in names), (
+                                side, 'gripper did not follow relative trigger')
                 assert all(abs(rig.positions[name]-value) < 1e-6 for name, value in before.items()
                            if name not in allowed), 'passive body or unsupported gripper moved'
                 intervals.append(duration)
                 program_poison = False
                 frame['inputs']['right']['grip'] = 0.
                 rig.until(lambda: control.state == 'AUTO')
+                assert control.token.source == 'motion'
+                rig.until(auto_command_published)
                 stale = JointState(name=groups['left_arm']['joint_names'], position=[value+.15 for value in homes['left']])
                 stale.header.stamp = rig.node.get_clock().now().to_msg()
                 stale.header.frame_id = token.key()+'#'
@@ -227,14 +273,17 @@ def test_urdf_simulation_interventions_and_correction_capture(profile_name, tmp_
                 assert abs(rig.positions[rig.api.groups['left_arm'][0]]-homes['left'][0]) < .1
 
             control.hold()
+            rig.until(lambda: control.state == 'HOLD' and control.input_armed)
             frame['inputs']['right']['grip'] = 1.
             rig.until(lambda: control.state == 'MANUAL')
+            intervention_ids.add(control.token.intervention_id)
             rig.pump(.15)
             frame['inputs']['right']['grip'] = 0.
             rig.until(lambda: control.state == 'HOLD')
             assert not rig.bridge._command_output_enabled
             frame['inputs']['right']['grip'] = 1.
             rig.until(lambda: control.state == 'MANUAL')
+            intervention_ids.add(control.token.intervention_id)
             rig.pump(.15)
             frame['tracking']['right'] = False
             frame['inputs']['right']['grip'] = 0.
@@ -250,6 +299,7 @@ def test_urdf_simulation_interventions_and_correction_capture(profile_name, tmp_
                       all(job['capture_state'] == 'source_complete' for job in recorder.corrections.jobs.values()), 20)
 
             files = []
+            saved_interventions = set()
             for job in recorder.corrections.jobs.values():
                 with open(job['path'], 'rb') as stream:
                     entries = list(make_reader(stream).iter_messages())
@@ -258,10 +308,27 @@ def test_urdf_simulation_interventions_and_correction_capture(profile_name, tmp_
                             if channel.topic == '/events/control/action_evidence']
                 frames = [deserialize_message(message.data, Image) for _, channel, message in entries if channel.topic == CAMERA]
                 assert evidence and all(event['source'] == 'vr' and event['intervention'] for event in evidence)
-                assert len({event['intervention_id'] for event in evidence}) == 1
+                segment_id = job['metadata']['intervention_id']
+                assert {event['intervention_id'] for event in evidence} == {segment_id}
+                assert segment_id not in saved_interventions
+                saved_interventions.add(segment_id)
+                assert any(channel.topic == '/observation/joint_states' for _, channel, _ in entries)
+                # Check the actual action payload of each final publication, including native hand commands.
+                expected = {(event.get('command_topic', '/action/joint_states'), event['stamp_ns']):
+                            (list(event['names']), list(event['positions'])) for event in evidence}
+                action_topics = {topic for topic, _ in expected}
+                recorded = {}
+                for _, channel, raw in entries:
+                    if channel.topic in action_topics:
+                        action = deserialize_message(raw.data, JointState)
+                        key = (channel.topic, raw.log_time)
+                        assert key not in recorded
+                        recorded[key] = (list(action.name), list(action.position))
+                assert recorded == expected
                 assert frames and all(image.width == 320 and image.height == 240 for image in frames)
                 assert job['quality']['missing_actions'] == 0 and not job['quality']['missing_topics']
                 files.append(dict(path=job['path'], frames=len(frames), actions=len(evidence), quality=job['quality']))
+            assert len(intervention_ids) == len(durations)+2 and saved_interventions == intervention_ids
             assert (report/'manual.png').is_file()
             metrics = list(control.metrics)
             def summary(field):
