@@ -30,9 +30,9 @@ camera:
     name: 左腕相机
     enabled: false
     topic: /observation/cameras/d405_left/color/compressed
-    width: 640
-    height: 400
-    fps: 30
+    width: 320
+    height: 240
+    fps: 15
     codec: H264
     type: sensor_msgs/msg/CompressedImage
     custom_topic: ''
@@ -40,9 +40,9 @@ camera:
     name: 右腕相机
     enabled: false
     topic: /observation/cameras/d405_right/color/compressed
-    width: 640
-    height: 400
-    fps: 30
+    width: 320
+    height: 240
+    fps: 15
     codec: H264
     type: sensor_msgs/msg/CompressedImage
     custom_topic: ''
