@@ -1,6 +1,6 @@
-<?xml version='1.0' encoding='UTF-8'?>
+<?xml version='1.0' encoding='utf-8'?>
 <robot name="x1l">
-  <!-- Adapted from the supplied SolidWorks export. The fixed joint rotates the CAD Y-up frame to the ROS Z-up frame. -->
+  <!-- Imported from the repaired X1L export. The exported Z-up root is named base_link for the simulator. -->
   <material name="cad_white">
     <color rgba="1 1 1 1" />
   </material>
@@ -23,7 +23,7 @@
     </inertial>
   </link>
   <joint name="base_link_to_cad_base" type="fixed">
-    <origin xyz="0 0 0" rpy="1.5707963267948966 0 0" />
+    <origin xyz="0 0 0" rpy="1.57079632679 0 0" />
     <parent link="base_link" />
     <child link="cad_base_link" />
   </joint>
@@ -39,7 +39,8 @@
         <mesh filename="../meshes/base_link.STL" />
       </geometry>
       <material name="cad_gray">
-        </material>
+        <color rgba="0.75294 0.75294 0.75294 1" />
+      </material>
     </visual>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -60,7 +61,8 @@
         <mesh filename="../meshes/ZDLZX_Link.STL" />
       </geometry>
       <material name="cad_gray">
-        </material>
+        <color rgba="0.75294 0.75294 0.75294 1" />
+      </material>
     </visual>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -88,7 +90,8 @@
         <mesh filename="../meshes/ZDLQD_Link.STL" />
       </geometry>
       <material name="cad_gray">
-        </material>
+        <color rgba="0.75294 0.75294 0.75294 1" />
+      </material>
     </visual>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -116,7 +119,8 @@
         <mesh filename="../meshes/YDLZX_Link.STL" />
       </geometry>
       <material name="cad_gray">
-        </material>
+        <color rgba="0.75294 0.75294 0.75294 1" />
+      </material>
     </visual>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -144,7 +148,8 @@
         <mesh filename="../meshes/YDLQD_Link.STL" />
       </geometry>
       <material name="cad_gray">
-        </material>
+        <color rgba="0.75294 0.75294 0.75294 1" />
+      </material>
     </visual>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -172,7 +177,8 @@
         <mesh filename="../meshes/ZQZX_Link.STL" />
       </geometry>
       <material name="cad_gray">
-        </material>
+        <color rgba="0.75294 0.75294 0.75294 1" />
+      </material>
     </visual>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -200,7 +206,8 @@
         <mesh filename="../meshes/ZQQH_Link.STL" />
       </geometry>
       <material name="cad_gray">
-        </material>
+        <color rgba="0.75294 0.75294 0.75294 1" />
+      </material>
     </visual>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -228,7 +235,8 @@
         <mesh filename="../meshes/ZHZX_Link.STL" />
       </geometry>
       <material name="cad_gray">
-        </material>
+        <color rgba="0.75294 0.75294 0.75294 1" />
+      </material>
     </visual>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -256,7 +264,8 @@
         <mesh filename="../meshes/ZHQH_Link.STL" />
       </geometry>
       <material name="cad_gray">
-        </material>
+        <color rgba="0.75294 0.75294 0.75294 1" />
+      </material>
     </visual>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -284,7 +293,8 @@
         <mesh filename="../meshes/YQZX_Link.STL" />
       </geometry>
       <material name="cad_gray">
-        </material>
+        <color rgba="0.75294 0.75294 0.75294 1" />
+      </material>
     </visual>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -312,7 +322,8 @@
         <mesh filename="../meshes/YQQH_Link.STL" />
       </geometry>
       <material name="cad_gray">
-        </material>
+        <color rgba="0.75294 0.75294 0.75294 1" />
+      </material>
     </visual>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -340,7 +351,8 @@
         <mesh filename="../meshes/YHZX_Link.STL" />
       </geometry>
       <material name="cad_gray">
-        </material>
+        <color rgba="0.75294 0.75294 0.75294 1" />
+      </material>
     </visual>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -368,7 +380,8 @@
         <mesh filename="../meshes/YHQH_Link.STL" />
       </geometry>
       <material name="cad_gray">
-        </material>
+        <color rgba="0.75294 0.75294 0.75294 1" />
+      </material>
     </visual>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -396,7 +409,8 @@
         <mesh filename="../meshes/DZQXJ_Link.STL" />
       </geometry>
       <material name="cad_gray">
-        </material>
+        <color rgba="0.75294 0.75294 0.75294 1" />
+      </material>
     </visual>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -423,7 +437,8 @@
         <mesh filename="../meshes/DZHXJ_Link.STL" />
       </geometry>
       <material name="cad_gray">
-        </material>
+        <color rgba="0.75294 0.75294 0.75294 1" />
+      </material>
     </visual>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -450,7 +465,8 @@
         <mesh filename="../meshes/DZZXJ_Link.STL" />
       </geometry>
       <material name="cad_gray">
-        </material>
+        <color rgba="0.75294 0.75294 0.75294 1" />
+      </material>
     </visual>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -477,7 +493,8 @@
         <mesh filename="../meshes/DZYXJ_Link.STL" />
       </geometry>
       <material name="cad_gray">
-        </material>
+        <color rgba="0.75294 0.75294 0.75294 1" />
+      </material>
     </visual>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -504,7 +521,8 @@
         <mesh filename="../meshes/DZYQLD_Link.STL" />
       </geometry>
       <material name="cad_gray">
-        </material>
+        <color rgba="0.75294 0.75294 0.75294 1" />
+      </material>
     </visual>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -531,7 +549,8 @@
         <mesh filename="../meshes/DZZHLD_Link.STL" />
       </geometry>
       <material name="cad_gray">
-        </material>
+        <color rgba="0.75294 0.75294 0.75294 1" />
+      </material>
     </visual>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -558,7 +577,8 @@
         <mesh filename="../meshes/JGJ_Link.STL" />
       </geometry>
       <material name="cad_gray">
-        </material>
+        <color rgba="0.75294 0.75294 0.75294 1" />
+      </material>
     </visual>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -586,7 +606,8 @@
         <mesh filename="../meshes/QGJ_Link.STL" />
       </geometry>
       <material name="cad_gray">
-        </material>
+        <color rgba="0.75294 0.75294 0.75294 1" />
+      </material>
     </visual>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -614,7 +635,8 @@
         <mesh filename="../meshes/YGJ_Link.STL" />
       </geometry>
       <material name="cad_gray">
-        </material>
+        <color rgba="0.75294 0.75294 0.75294 1" />
+      </material>
     </visual>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -642,7 +664,8 @@
         <mesh filename="../meshes/QG_Link.STL" />
       </geometry>
       <material name="cad_gray">
-        </material>
+        <color rgba="0.75294 0.75294 0.75294 1" />
+      </material>
     </visual>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -670,7 +693,8 @@
         <mesh filename="../meshes/JB_Link.STL" />
       </geometry>
       <material name="cad_gray">
-        </material>
+        <color rgba="0.75294 0.75294 0.75294 1" />
+      </material>
     </visual>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -698,7 +722,8 @@
         <mesh filename="../meshes/TB_Link.STL" />
       </geometry>
       <material name="cad_gray">
-        </material>
+        <color rgba="0.75294 0.75294 0.75294 1" />
+      </material>
     </visual>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -726,7 +751,8 @@
         <mesh filename="../meshes/TBXJ_Link.STL" />
       </geometry>
       <material name="cad_gray">
-        </material>
+        <color rgba="0.75294 0.75294 0.75294 1" />
+      </material>
     </visual>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -753,7 +779,8 @@
         <mesh filename="../meshes/Base_L.STL" />
       </geometry>
       <material name="cad_red">
-        </material>
+        <color rgba="1 0 0 1" />
+      </material>
     </visual>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -774,7 +801,8 @@
         <mesh filename="../meshes/Link1_L.STL" />
       </geometry>
       <material name="cad_green">
-        </material>
+        <color rgba="0 1 0 1" />
+      </material>
     </visual>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -802,7 +830,8 @@
         <mesh filename="../meshes/Link2_L.STL" />
       </geometry>
       <material name="cad_blue">
-        </material>
+        <color rgba="0 0 1 1" />
+      </material>
     </visual>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -830,7 +859,8 @@
         <mesh filename="../meshes/Link3_L.STL" />
       </geometry>
       <material name="cad_red">
-        </material>
+        <color rgba="1 0 0 1" />
+      </material>
     </visual>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -858,7 +888,8 @@
         <mesh filename="../meshes/Link4_L.STL" />
       </geometry>
       <material name="cad_green">
-        </material>
+        <color rgba="0 1 0 1" />
+      </material>
     </visual>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -886,7 +917,8 @@
         <mesh filename="../meshes/Link5_L.STL" />
       </geometry>
       <material name="cad_blue">
-        </material>
+        <color rgba="0 0 1 1" />
+      </material>
     </visual>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -914,7 +946,8 @@
         <mesh filename="../meshes/Link6_L.STL" />
       </geometry>
       <material name="cad_red">
-        </material>
+        <color rgba="1 0 0 1" />
+      </material>
     </visual>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -942,7 +975,8 @@
         <mesh filename="../meshes/Link7_L.STL" />
       </geometry>
       <material name="cad_green">
-        </material>
+        <color rgba="0 1 0 1" />
+      </material>
     </visual>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -970,7 +1004,8 @@
         <mesh filename="../meshes/TCP_Link_L.STL" />
       </geometry>
       <material name="cad_white">
-        </material>
+        <color rgba="1 1 1 1" />
+      </material>
     </visual>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -1003,7 +1038,8 @@
         <mesh filename="../meshes/ZBXJZJ_Link.STL" />
       </geometry>
       <material name="cad_gray">
-        </material>
+        <color rgba="0.75294 0.75294 0.75294 1" />
+      </material>
     </visual>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -1030,7 +1066,8 @@
         <mesh filename="../meshes/ZBXJ_Link.STL" />
       </geometry>
       <material name="cad_gray">
-        </material>
+        <color rgba="0.75294 0.75294 0.75294 1" />
+      </material>
     </visual>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -1074,16 +1111,16 @@
     <color rgba="1.0 1.0 1.0 1.0" />
   </material>
   <link name="base_ZS_link">
+    <inertial>
+      <mass value="0" />
+      <inertia ixx="0" ixy="0" ixz="0" iyy="0" iyz="0" izz="0" />
+    </inertial>
     <visual>
       <origin rpy="0.0 0.0 0.0" xyz="0.0 0.0 0.0" />
       <geometry>
         <box size="0.001 0.001 0.001" />
       </geometry>
     </visual>
-    <inertial>
-      <mass value="0" />
-      <inertia ixx="0" ixy="0" ixz="0" iyy="0" iyz="0" izz="0" />
-    </inertial>
   </link>
   <joint name="L_palm_joint" type="fixed">
     <origin rpy="0.0 0.0 0.0" xyz="0.0 0.0 0.0" />
@@ -1248,6 +1285,10 @@
     <child link="L_thumb_tip" />
   </joint>
   <link name="L_thumb_tip">
+    <inertial>
+      <mass value="0" />
+      <inertia ixx="0" ixy="0" ixz="0" iyy="0" iyz="0" izz="0" />
+    </inertial>
     <visual>
       <origin rpy="0 0 0" xyz="0 0 0" />
       <geometry>
@@ -1255,10 +1296,6 @@
       </geometry>
       <material name="white" />
     </visual>
-    <inertial>
-      <mass value="0" />
-      <inertia ixx="0" ixy="0" ixz="0" iyy="0" iyz="0" izz="0" />
-    </inertial>
   </link>
   <!-- finger  -->
   <joint name="L_index_abad_joint" type="revolute">
@@ -1343,6 +1380,10 @@
     <child link="L_index_tip" />
   </joint>
   <link name="L_index_tip">
+    <inertial>
+      <mass value="0" />
+      <inertia ixx="0" ixy="0" ixz="0" iyy="0" iyz="0" izz="0" />
+    </inertial>
     <visual>
       <origin rpy="0 0 0" xyz="0 0 0" />
       <geometry>
@@ -1350,10 +1391,6 @@
       </geometry>
       <material name="white" />
     </visual>
-    <inertial>
-      <mass value="0" />
-      <inertia ixx="0" ixy="0" ixz="0" iyy="0" iyz="0" izz="0" />
-    </inertial>
   </link>
   <joint name="L_middle_abad_joint" type="fixed">
     <origin rpy="0 0 0" xyz="-0.0031978 -0.0079501 0.096423" />
@@ -1435,6 +1472,10 @@
     <child link="L_middle_tip" />
   </joint>
   <link name="L_middle_tip">
+    <inertial>
+      <mass value="0" />
+      <inertia ixx="0" ixy="0" ixz="0" iyy="0" iyz="0" izz="0" />
+    </inertial>
     <visual>
       <origin rpy="0 0 0" xyz="0 0 0" />
       <geometry>
@@ -1442,10 +1483,6 @@
       </geometry>
       <material name="white" />
     </visual>
-    <inertial>
-      <mass value="0" />
-      <inertia ixx="0" ixy="0" ixz="0" iyy="0" iyz="0" izz="0" />
-    </inertial>
   </link>
   <joint name="L_ring_abad_joint" type="revolute">
     <origin rpy="0 0 0" xyz="-0.0021978 0.01105 0.094423" />
@@ -1529,6 +1566,10 @@
     <child link="L_ring_tip" />
   </joint>
   <link name="L_ring_tip">
+    <inertial>
+      <mass value="0" />
+      <inertia ixx="0" ixy="0" ixz="0" iyy="0" iyz="0" izz="0" />
+    </inertial>
     <visual>
       <origin rpy="0 0 0" xyz="0 0 0" />
       <geometry>
@@ -1536,10 +1577,6 @@
       </geometry>
       <material name="white" />
     </visual>
-    <inertial>
-      <mass value="0" />
-      <inertia ixx="0" ixy="0" ixz="0" iyy="0" iyz="0" izz="0" />
-    </inertial>
   </link>
   <joint name="L_pinky_abad_joint" type="revolute">
     <origin rpy="0 0 0" xyz="-0.00069782 0.03005 0.089423" />
@@ -1623,6 +1660,10 @@
     <child link="L_pinky_tip" />
   </joint>
   <link name="L_pinky_tip">
+    <inertial>
+      <mass value="0" />
+      <inertia ixx="0" ixy="0" ixz="0" iyy="0" iyz="0" izz="0" />
+    </inertial>
     <visual>
       <origin rpy="0 0 0" xyz="0 0 0" />
       <geometry>
@@ -1630,10 +1671,6 @@
       </geometry>
       <material name="white" />
     </visual>
-    <inertial>
-      <mass value="0" />
-      <inertia ixx="0" ixy="0" ixz="0" iyy="0" iyz="0" izz="0" />
-    </inertial>
   </link>
   <joint name="ZS_Joint" type="fixed">
     <origin xyz="0 -0.0989999999996787 0" rpy="1.5707 -1.5707 0" />
@@ -1653,7 +1690,8 @@
         <mesh filename="../meshes/Base_R.STL" />
       </geometry>
       <material name="cad_red">
-        </material>
+        <color rgba="1 0 0 1" />
+      </material>
     </visual>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -1674,7 +1712,8 @@
         <mesh filename="../meshes/Link1_R.STL" />
       </geometry>
       <material name="cad_green">
-        </material>
+        <color rgba="0 1 0 1" />
+      </material>
     </visual>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -1702,7 +1741,8 @@
         <mesh filename="../meshes/Link2_R.STL" />
       </geometry>
       <material name="cad_blue">
-        </material>
+        <color rgba="0 0 1 1" />
+      </material>
     </visual>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -1730,7 +1770,8 @@
         <mesh filename="../meshes/Link3_R.STL" />
       </geometry>
       <material name="cad_red">
-        </material>
+        <color rgba="1 0 0 1" />
+      </material>
     </visual>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -1758,7 +1799,8 @@
         <mesh filename="../meshes/Link4_R.STL" />
       </geometry>
       <material name="cad_green">
-        </material>
+        <color rgba="0 1 0 1" />
+      </material>
     </visual>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -1786,7 +1828,8 @@
         <mesh filename="../meshes/Link5_R.STL" />
       </geometry>
       <material name="cad_blue">
-        </material>
+        <color rgba="0 0 1 1" />
+      </material>
     </visual>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -1814,7 +1857,8 @@
         <mesh filename="../meshes/Link6_R.STL" />
       </geometry>
       <material name="cad_red">
-        </material>
+        <color rgba="1 0 0 1" />
+      </material>
     </visual>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -1842,7 +1886,8 @@
         <mesh filename="../meshes/Link7_R.STL" />
       </geometry>
       <material name="cad_green">
-        </material>
+        <color rgba="0 1 0 1" />
+      </material>
     </visual>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -1870,7 +1915,8 @@
         <mesh filename="../meshes/TCP_Link_R.STL" />
       </geometry>
       <material name="cad_white">
-        </material>
+        <color rgba="1 1 1 1" />
+      </material>
     </visual>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -1903,7 +1949,8 @@
         <mesh filename="../meshes/YBXJZJ_Link.STL" />
       </geometry>
       <material name="cad_gray">
-        </material>
+        <color rgba="0.75294 0.75294 0.75294 1" />
+      </material>
     </visual>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -1930,7 +1977,8 @@
         <mesh filename="../meshes/YBXJ_Link.STL" />
       </geometry>
       <material name="cad_gray">
-        </material>
+        <color rgba="0.75294 0.75294 0.75294 1" />
+      </material>
     </visual>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -1947,16 +1995,16 @@
   </joint>
   <!-- joint position value -->
   <link name="base_YS_link">
+    <inertial>
+      <mass value="0" />
+      <inertia ixx="0" ixy="0" ixz="0" iyy="0" iyz="0" izz="0" />
+    </inertial>
     <visual>
       <origin rpy="0.0 0.0 0.0" xyz="0.0 0.0 0.0" />
       <geometry>
         <box size="0.001 0.001 0.001" />
       </geometry>
     </visual>
-    <inertial>
-      <mass value="0" />
-      <inertia ixx="0" ixy="0" ixz="0" iyy="0" iyz="0" izz="0" />
-    </inertial>
   </link>
   <joint name="R_palm_joint" type="fixed">
     <origin rpy="0.0 0.0 0.0" xyz="0.0 0.0 0.0" />
@@ -2121,6 +2169,10 @@
     <child link="R_thumb_tip" />
   </joint>
   <link name="R_thumb_tip">
+    <inertial>
+      <mass value="0" />
+      <inertia ixx="0" ixy="0" ixz="0" iyy="0" iyz="0" izz="0" />
+    </inertial>
     <visual>
       <origin rpy="0 0 0" xyz="0 0 0" />
       <geometry>
@@ -2128,10 +2180,6 @@
       </geometry>
       <material name="white" />
     </visual>
-    <inertial>
-      <mass value="0" />
-      <inertia ixx="0" ixy="0" ixz="0" iyy="0" iyz="0" izz="0" />
-    </inertial>
   </link>
   <!-- finger  -->
   <joint name="R_index_abad_joint" type="revolute">
@@ -2216,6 +2264,10 @@
     <child link="R_index_tip" />
   </joint>
   <link name="R_index_tip">
+    <inertial>
+      <mass value="0" />
+      <inertia ixx="0" ixy="0" ixz="0" iyy="0" iyz="0" izz="0" />
+    </inertial>
     <visual>
       <origin rpy="0 0 0" xyz="0 0 0" />
       <geometry>
@@ -2223,10 +2275,6 @@
       </geometry>
       <material name="white" />
     </visual>
-    <inertial>
-      <mass value="0" />
-      <inertia ixx="0" ixy="0" ixz="0" iyy="0" iyz="0" izz="0" />
-    </inertial>
   </link>
   <joint name="R_middle_abad_joint" type="fixed">
     <origin rpy="0 0 0" xyz="-0.0031978 0.0079501 0.096423" />
@@ -2308,6 +2356,10 @@
     <child link="R_middle_tip" />
   </joint>
   <link name="R_middle_tip">
+    <inertial>
+      <mass value="0" />
+      <inertia ixx="0" ixy="0" ixz="0" iyy="0" iyz="0" izz="0" />
+    </inertial>
     <visual>
       <origin rpy="0 0 0" xyz="0 0 0" />
       <geometry>
@@ -2315,10 +2367,6 @@
       </geometry>
       <material name="white" />
     </visual>
-    <inertial>
-      <mass value="0" />
-      <inertia ixx="0" ixy="0" ixz="0" iyy="0" iyz="0" izz="0" />
-    </inertial>
   </link>
   <joint name="R_ring_abad_joint" type="revolute">
     <origin rpy="0 0 0" xyz="-0.0021978 -0.01105 0.094423" />
@@ -2402,6 +2450,10 @@
     <child link="R_ring_tip" />
   </joint>
   <link name="R_ring_tip">
+    <inertial>
+      <mass value="0" />
+      <inertia ixx="0" ixy="0" ixz="0" iyy="0" iyz="0" izz="0" />
+    </inertial>
     <visual>
       <origin rpy="0 0 0" xyz="0 0 0" />
       <geometry>
@@ -2409,10 +2461,6 @@
       </geometry>
       <material name="white" />
     </visual>
-    <inertial>
-      <mass value="0" />
-      <inertia ixx="0" ixy="0" ixz="0" iyy="0" iyz="0" izz="0" />
-    </inertial>
   </link>
   <joint name="R_pinky_abad_joint" type="revolute">
     <origin rpy="0 0 0" xyz="-0.00069782 -0.03005 0.089423" />
@@ -2496,6 +2544,10 @@
     <child link="R_pinky_tip" />
   </joint>
   <link name="R_pinky_tip">
+    <inertial>
+      <mass value="0" />
+      <inertia ixx="0" ixy="0" ixz="0" iyy="0" iyz="0" izz="0" />
+    </inertial>
     <visual>
       <origin rpy="0 0 0" xyz="0 0 0" />
       <geometry>
@@ -2503,10 +2555,6 @@
       </geometry>
       <material name="white" />
     </visual>
-    <inertial>
-      <mass value="0" />
-      <inertia ixx="0" ixy="0" ixz="0" iyy="0" iyz="0" izz="0" />
-    </inertial>
   </link>
   <joint name="YS_Joint" type="fixed">
     <origin xyz="0 -0.099 0" rpy="0 1.5708 -1.5708" />
@@ -2527,7 +2575,8 @@
         <mesh filename="../meshes/QGYBXJ_Link.STL" />
       </geometry>
       <material name="cad_gray">
-        </material>
+        <color rgba="0.75294 0.75294 0.75294 1" />
+      </material>
     </visual>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
