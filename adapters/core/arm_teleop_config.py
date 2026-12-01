@@ -209,6 +209,11 @@ def _validate_collision_section(control: dict[str, Any]) -> None:
 
 
 def _validate_body_section(body: dict[str, Any]) -> None:
+    for key in ("max_downward_height_delta", "min_torso_height"):
+        if key in body:
+            value = float(body[key])
+            if not math.isfinite(value) or value <= 0.0:
+                raise ValueError(f"body.{key} must be finite and positive")
     yaw_joint = body.get("waist_yaw_joint")
     if yaw_joint is not None:
         names = body["waist_joint_names"]
@@ -299,6 +304,11 @@ def _validate_homing_and_urdf(config: dict[str, Any], config_path: Path) -> None
             "control.home_gesture_release_threshold must be non-negative "
             "and below home_gesture_threshold"
         )
+    if not isinstance(control.get("home_gesture_requires_grips_released", False), bool):
+        raise ValueError("control.home_gesture_requires_grips_released must be boolean")
+    home_hold = float(control.get("home_gesture_hold_seconds", 0.0))
+    if not math.isfinite(home_hold) or home_hold < 0.0:
+        raise ValueError("control.home_gesture_hold_seconds must be finite and non-negative")
     home_defaults = {
         "home_joint_velocity": 0.0,
         "home_joint_acceleration": 2.0 * float(control.get("home_joint_velocity", 0.0)),

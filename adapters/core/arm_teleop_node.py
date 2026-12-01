@@ -202,6 +202,8 @@ class RobotArmTeleopNode(Node):
         self.last_status_publish = 0.0
         self.base_zero_pending = False
         self.home_gesture_latched = False
+        self.home_gesture_armed = False
+        self.home_gesture_started_at: float | None = None
         self.homing = False
         self.homing_velocity: dict[str, float] = {}
         self.homing_last_time = 0.0
@@ -1186,6 +1188,8 @@ class RobotArmTeleopNode(Node):
     def _release_all(self, *, send_base_zero: bool, discard_pending_hold: bool = True) -> None:
         if discard_pending_hold:
             self.idle_holds.pending = None
+        self.home_gesture_armed = False
+        self.home_gesture_started_at = None
         self.head_velocity_reference = None
         self.last_head_velocity_time = None
         self.head_base_state = "idle"

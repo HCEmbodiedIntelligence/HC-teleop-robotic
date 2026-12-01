@@ -230,8 +230,13 @@ def update_body_target(node: Any) -> None:
         * float(node.body_config["height_scale"])
     )
     max_height = float(node.body_config.get("max_height_delta", 0.18))
+    max_downward_height = float(
+        node.body_config.get("max_downward_height_delta", max_height)
+    )
     if max_height > 0.0:
-        lift = float(np.clip(lift, -max_height, max_height))
+        lift = min(lift, max_height)
+    if max_downward_height > 0.0:
+        lift = max(lift, -max_downward_height)
 
     pitch = (
         delta_pitch
@@ -251,11 +256,12 @@ def update_body_target(node: Any) -> None:
     if max_fwd > 0.0:
         forward = float(np.clip(forward, -max_fwd, max_fwd))
 
+    root_pose = node._root_pose()
     if "forward_axis_world" in node.body_config:
         forward_axis = np.asarray(node.body_config["forward_axis_world"], dtype=float)
     else:
         base_rotation = np.asarray(
-            bullet.getMatrixFromQuaternion(node._root_pose()[1]), dtype=float
+            bullet.getMatrixFromQuaternion(root_pose[1]), dtype=float
         ).reshape(3, 3)
         forward_axis = base_rotation[:, 0]
     norm = float(np.linalg.norm(forward_axis))
@@ -265,12 +271,18 @@ def update_body_target(node: Any) -> None:
     target_position = np.array(body.reference_torso[0], dtype=float, copy=True)
     target_position += forward_axis * forward
     target_position[2] += lift
+    min_torso_height = node.body_config.get("min_torso_height")
+    if min_torso_height is not None:
+        floor = root_pose[0][2] + float(min_torso_height)
+        # A clutch grab below the configured floor should not lift the torso.
+        floor = min(floor, body.reference_torso[0][2])
+        target_position[2] = max(target_position[2], floor)
     target_orientation = quaternion_multiply(
         quaternion_from_axis_angle(node.body_config["pitch_axis_world"], pitch),
         body.reference_torso[1],
     )
     body.target_base = node._relative_pose(
-        node._root_pose(), (target_position, target_orientation)
+        root_pose, (target_position, target_orientation)
     )
     head_link = node.body_config.get("visualization_head_link")
     if head_link in node.link_by_name:
@@ -467,6 +479,10 @@ def compute_user_base_velocity(
     stick_yaw = 0.0
     if (
         bool(node.body_config.get("right_stick_yaw_enabled", True))
+        and (
+            left_clutch_active
+            or bool(node.body_config.get("right_stick_independent_base", True))
+        )
         and right_input_fresh
         and right.joy is not None
     ):

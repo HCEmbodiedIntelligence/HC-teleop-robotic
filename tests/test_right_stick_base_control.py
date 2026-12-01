@@ -1,4 +1,4 @@
-"""Unit tests for right hand controller joystick chassis yaw rotation."""
+"""Regression tests for joystick chassis and homing controls."""
 import os
 import unittest
 import tempfile
@@ -187,3 +187,84 @@ class RightStickBaseControlTests(unittest.TestCase):
         finally:
             node.destroy_node()
 
+    def test_x1l_chassis_requires_left_grip_and_stops_on_release(self):
+        path = Path(__file__).resolve().parents[1] / "adapters/robots/x1l/arm_teleop.yaml"
+        node = RobotArmTeleopNode(str(path), backend="v23")
+        try:
+            node.hardware_ready = True
+            node.joint_state.update(node.initial_joints)
+            node.last_command.update(node.initial_joints)
+            left, right = node.arms["left"], node.arms["right"]
+            left.joy = Joy(axes=[0.0, 0.0, -1.0, 1.0])
+            right.joy = Joy(axes=[0.0, 0.0, 1.0, 0.0])
+            published = []
+            node.base_pub.publish = lambda message: published.append(list(message.data))
+
+            def tick(now, left_grip):
+                left.joy.axes[1] = left_grip
+                left.joy_stamp = right.joy_stamp = now
+                node._generic_control_tick(now, feedback_fresh=True, command=node._command_seed())
+                self.assertFalse(node.homing)
+
+            tick(100.0, 0.0)
+            self.assertEqual(published, [])
+
+            tick(100.01, 1.0)
+            self.assertEqual(len(published), 1)
+            yaw, forward, lateral = published[0]
+            self.assertAlmostEqual(yaw, -node.body_config["max_angular_velocity"], places=6)
+            self.assertAlmostEqual(forward, node.body_config["max_linear_velocity"], places=6)
+            self.assertAlmostEqual(lateral, node.body_config["max_lateral_velocity"], places=6)
+            self.assertTrue(node.base_zero_pending)
+
+            tick(100.02, 0.0)
+            tick(100.03, 0.0)
+            self.assertEqual(published[1:], [[0.0, 0.0, 0.0]])
+            self.assertFalse(node.base_zero_pending)
+        finally:
+            node.destroy_node()
+
+    def test_x1l_home_gesture_requires_release_and_recenter_then_triggers_on_brief_flick(self):
+        path = Path(__file__).resolve().parents[1] / "adapters/robots/x1l/arm_teleop.yaml"
+        node = RobotArmTeleopNode(str(path), backend="v23")
+        try:
+            left, right = node.arms["left"], node.arms["right"]
+
+            def sample(now, left_x, right_x, left_grip=0.0, right_grip=0.0, left_y=0.0, right_y=0.0):
+                left.joy = Joy(axes=[0.0, left_grip, left_x, left_y])
+                right.joy = Joy(axes=[0.0, right_grip, right_x, right_y])
+                left.joy_stamp = right.joy_stamp = now
+                return node._home_gesture_triggered(now)
+
+            # Outward sticks cannot home while either Grip is down or before recentering.
+            for tick in range(10):
+                self.assertFalse(sample(100.0 + tick / 10, -1.0, 1.0, left_grip=1.0))
+            for tick in range(10):
+                self.assertFalse(sample(101.0 + tick / 10, -1.0, 1.0, right_grip=1.0))
+            for tick in range(10):
+                self.assertFalse(sample(102.0 + tick / 10, -1.0, 1.0))
+
+            # Centering X while Y is still deflected must not arm homing.
+            self.assertFalse(sample(102.95, 0.0, 0.0, left_y=0.8))
+            self.assertFalse(node.home_gesture_armed)
+
+            # Centering with a partially held Grip (> release threshold) must not arm homing.
+            self.assertFalse(sample(102.98, 0.0, 0.0, left_grip=0.4))
+            self.assertFalse(node.home_gesture_armed)
+
+            # Once both Grips are released and sticks recentered, a brief outward flick triggers once.
+            self.assertFalse(sample(103.0, 0.0, 0.0))
+            self.assertTrue(node.home_gesture_armed)
+            self.assertTrue(sample(103.05, -1.0, 1.0))
+            self.assertFalse(sample(103.10, -1.0, 1.0))
+
+            # Optional hold duration still requires fresh continuous input when configured.
+            node.control["home_gesture_hold_seconds"] = 0.75
+            self.assertFalse(sample(103.8, 0.0, 0.0))
+            for tick in range(8):
+                self.assertFalse(sample(103.9 + tick / 10, -1.0, 1.0))
+            self.assertFalse(node._home_gesture_triggered(104.7))
+            self.assertTrue(sample(104.7, -1.0, 1.0))
+            self.assertFalse(sample(104.8, -1.0, 1.0))
+        finally:
+            node.destroy_node()

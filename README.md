@@ -136,9 +136,9 @@ kill <PID>
   - 松离合冻结积分器，重新按 Grip / 回零 / 切源 / 碰撞恢复时走 `SolverRearmGate`（`reset` → 新鲜反馈对齐 → `reset_ack` → 新解）握手闭环，杜绝跨分支跳变。
 - **腰部、颈部、底盘、灵巧手与安全守卫（`adapters/core`）**：
   - **腰部**（如 X1 `leg_1`/`leg_2`/`zhi`）：由 `pybullet_kinematics.py` 基于同一份 URDF 独立求解 2DOF/3DOF 雅可比 IK，响应头显相对高度与俯仰；
-  - **底盘**：仿真模式使用 `/observation/base/pose` 闭环跟随（`pose`），X1 真机使用 `planar_velocity` 命令积分估计；左/右摇杆手动输入随时优先并清除头显目标；
+  - **底盘**：仿真模式使用 `/observation/base/pose` 闭环跟随（`pose`），X1 真机使用 `planar_velocity` 命令积分估计；手动摇杆输入优先并清除头显目标。X1L 按住左 Grip 才允许左摇杆平移和右摇杆横向转向，松开立即停止；
   - **灵巧手 / 夹爪**：食指 Trigger 实时线性映射开合；
-  - **回零手势**：松开 Grip，同时向外拨到底双主摇杆（左向左、右向右），按梯形加减速平滑回到 `initial_joints`；
+  - **回零手势**：松开 Grip，同时向外拨到底双主摇杆（左向左、右向右），按梯形加减速平滑回到 `initial_joints`。X1L 需先松开双 Grip 并让双摇杆回中，再同时向外拨动双摇杆触发；
   - **自碰撞守卫**：基于 PyBullet 碰撞体检查臂间/臂身最小安全距离，拦截危险命令并锁存直至松开 Grip 或沿增大间隙方向安全逃逸。
 
 ### 2. 机器人配置包（Profile）管理

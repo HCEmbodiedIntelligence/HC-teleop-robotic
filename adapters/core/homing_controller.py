@@ -31,21 +31,50 @@ def home_allowed(node: Any) -> bool:
 
 
 def home_gesture_triggered(node: Any, now: float) -> bool:
-    if not all(node._input_fresh(node.arms[side], now) for side in ("left", "right")):
+    left, right = node.arms["left"], node.arms["right"]
+    if not (node._input_fresh(left, now) and node._input_fresh(right, now)):
+        node.home_gesture_armed = False
+        node.home_gesture_started_at = None
         return False
     axis = int(node.control.get("home_gesture_axis", 2))
-    left_x = node._axis(node.arms["left"], axis)
-    right_x = node._axis(node.arms["right"], axis)
+    left_x = node._axis(left, axis)
+    right_x = node._axis(right, axis)
     threshold = float(node.control.get("home_gesture_threshold", 0.8))
     release = float(node.control.get("home_gesture_release_threshold", 0.35))
+    centered = abs(left_x) <= release and abs(right_x) <= release
+    if node.control.get("home_gesture_requires_grips_released", False):
+        grip_axis = int(node.control["clutch_axis"])
+        grip_press = float(node.control["clutch_threshold"])
+        grip_release = float(node.control.get("clutch_release_threshold", grip_press))
+        grips_released = all(
+            (grip := node._axis(hand, grip_axis)) < grip_press and grip <= grip_release
+            for hand in (left, right)
+        )
+        if node.homing or not grips_released:
+            node.home_gesture_armed = False
+        elif centered and all(abs(node._axis(hand, axis + 1)) <= release for hand in (left, right)):
+            node.home_gesture_armed = True
+        if not node.home_gesture_armed:
+            node.home_gesture_started_at = None
+            return False
     if node.home_gesture_latched:
-        if abs(left_x) <= release and abs(right_x) <= release:
+        if centered:
             node.home_gesture_latched = False
         return False
-    if sticks_outward(left_x, right_x, threshold):
-        node.home_gesture_latched = True
-        return True
-    return False
+    if not sticks_outward(left_x, right_x, threshold):
+        node.home_gesture_started_at = None
+        return False
+    hold_seconds = float(node.control.get("home_gesture_hold_seconds", 0.0))
+    if hold_seconds > 0.0:
+        # Repeating a cached input on control ticks must not complete the hold.
+        sample_stamp = min(left.joy_stamp, right.joy_stamp)
+        if node.home_gesture_started_at is None:
+            node.home_gesture_started_at = sample_stamp
+        if sample_stamp - node.home_gesture_started_at < hold_seconds:
+            return False
+    node.home_gesture_started_at = None
+    node.home_gesture_latched = True
+    return True
 
 
 def homing_joint_names(node: Any) -> list[str]:

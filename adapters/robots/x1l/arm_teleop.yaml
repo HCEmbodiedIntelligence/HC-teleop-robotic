@@ -48,13 +48,16 @@ body:
   head_height_axis: 1
   height_scale: 0.5
   pitch_scale: 1.0
+  # 每次抓合最多上升 5 cm、下降 21 cm。最低目标相对底座为 0.95 m。
   max_height_delta: 0.05
+  max_downward_height_delta: 0.21
+  min_torso_height: 0.95
   max_pitch_delta: 0.22
   target_position_deadband: 0.01
   target_orientation_deadband: 0.03
   target_filter_alpha: 0.45
-  joint_lower: [-0.75, 0.20, -1.0, -1.5707963267948966]
-  joint_upper: [-0.08, 1.45, 0.30, 1.5707963267948966]
+  joint_lower: [-1.03, 0.20, -1.20, -1.5707963267948966]
+  joint_upper: [-0.08, 1.92, 0.30, 1.5707963267948966]
   max_joint_velocity: 0.55
   ik_iterations: 15
   ik_damping: 0.05
@@ -64,7 +67,7 @@ body:
   neck_joint_names: []
   torso_link: QG_Link
   visualization_head_link: TB_Link
-  # 左摇杆平移，右摇杆横轴转向。方向以底盘为准。
+  # 按住左 Grip 后，左摇杆平移，右摇杆横轴转向。方向以底盘为准。
   base_command_topic: /action/base/command
   base_command_mode: velocity
   stick_x_axis: 2
@@ -73,9 +76,9 @@ body:
   max_linear_velocity: 0.30
   max_lateral_velocity: 0.22
   max_angular_velocity: 0.65
-  left_stick_independent_base: true
+  left_stick_independent_base: false
   right_stick_yaw_enabled: true
-  right_stick_independent_base: true
+  right_stick_independent_base: false
   camera_heading_relative_base: false
   head_orientation_assist_enabled: false
   reach_assist_enabled: false
@@ -140,6 +143,9 @@ control:
   home_gesture_axis: 2
   home_gesture_threshold: 0.70
   home_gesture_release_threshold: 0.25
+  # 松开双 Grip 且双摇杆回中后，同时向外拨动双摇杆即可触发回零。
+  home_gesture_requires_grips_released: true
+  home_gesture_hold_seconds: 0.0
   home_joint_velocity: 0.5
   home_tolerance: 0.015
   pose_timeout: 0.5
