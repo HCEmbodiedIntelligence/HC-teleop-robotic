@@ -1,14 +1,20 @@
 """Async clients for the HC v1 robot/session API, independent of ROS, VR and WebRTC.
 
-Both clients own their HTTP connection pool inside an async context manager.
+Both clients manage their request transport inside an async context manager.
 An operator (GUI or policy actor) reserves a device, posts its SDP offer and
 polls sync() within the platform lease until it releases the device in finally.
 Use the same request_id and revision when retrying a capture command.
 """
 
+import asyncio
+from contextlib import asynccontextmanager, closing, suppress
+from http.client import HTTPSConnection, HTTPException
+import json
+import socket
 import ssl
+from threading import Event
 from pathlib import Path
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 
 import aiohttp
 
@@ -35,9 +41,9 @@ def platform_url(value: str) -> str:
 
 def check_device_socket(base_url, api_unix_socket):
     if api_unix_socket is not None:
-        # platform_url already restricts plain HTTP to loopback.
-        if urlsplit(base_url).scheme != "http":
-            raise ValueError("api_unix_socket requires a loopback HTTP base_url")
+        # Plain HTTP is still restricted to loopback by platform_url. HTTPS
+        # verifies the URL host even though the transport is a local socket.
+        platform_url(base_url)
         if not isinstance(api_unix_socket, str) or not Path(api_unix_socket).is_absolute():
             raise ValueError("api_unix_socket must be an absolute socket path")
 
@@ -52,6 +58,93 @@ def device_api_tls(base_url: str, api_ca_file: str | None):
     context = ssl.create_default_context()
     context.load_verify_locations(cafile=str(Path(api_ca_file).expanduser()))
     return context
+
+
+class _UnixHTTPSConnection(HTTPSConnection):
+    """Use HTTP/1.1 over verified TLS to a single configured Unix endpoint."""
+
+    def __init__(self, url, path, context, timeout):
+        super().__init__(url.hostname, port=url.port, timeout=timeout, context=context)
+        self.socket_path = path
+        self.tls_context = context
+        self.cancelled = Event()
+        self.tls_socket = None
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            if self.cancelled.is_set():
+                raise OSError("device HTTPS request cancelled")
+            self.sock.settimeout(self.timeout)
+            self.sock.connect(self.socket_path)
+            self.sock = self.tls_context.wrap_socket(
+                self.sock, server_hostname=self.host, do_handshake_on_connect=False
+            )
+            if self.cancelled.is_set():
+                raise OSError("device HTTPS request cancelled")
+            self.tls_socket = self.sock
+            self.sock.do_handshake()
+        except BaseException:
+            self.close()
+            raise
+
+    def cancel(self):
+        # Stop a queued worker before it connects and interrupt a live TLS read.
+        self.cancelled.set()
+        # HTTPConnection may transfer ownership to the response for a close-delimited body.
+        sock = self.tls_socket or self.sock
+        if sock is not None:
+            with suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+
+
+@asynccontextmanager
+async def api_json_session(base, unix_socket, tls, *, timeout, headers=None):
+    """Yield a JSON request function pinned to the API origin, with no redirects."""
+    origin = urlsplit(base)
+    if unix_socket and origin.scheme == "https":
+        # stdlib connections are confined to one request/thread. The poll loop
+        # never replays a POST to recover a stale or interrupted connection.
+        context = ssl.create_default_context() if tls is True else tls
+
+        def send(conn, method, path, body, params):
+            url = urlsplit(base + path)
+            target = url.path + ("?" + urlencode(params, doseq=True) if params else "")
+            content = None if body is None else json.dumps(body).encode()
+            request_headers = dict(headers or {})
+            if body is not None:
+                request_headers["Content-Type"] = "application/json"
+            with closing(conn):
+                conn.request(method, target, body=content, headers=request_headers)
+                with conn.getresponse() as response:
+                    status = response.status
+                    value = json.load(response) if 200 <= status < 300 and status != 204 else None
+                    return status, value
+
+        async def request(method, path, *, body=None, params=None):
+            conn = _UnixHTTPSConnection(origin, unix_socket, context, timeout)
+            try:
+                job = asyncio.to_thread(send, conn, method, path, body, params)
+                return await asyncio.wait_for(job, timeout)
+            except (asyncio.CancelledError, asyncio.TimeoutError):
+                conn.cancel()
+                raise
+            except HTTPException as exc:
+                raise aiohttp.ClientConnectionError("device HTTPS response interrupted") from exc
+
+        yield request
+    else:
+        connector = aiohttp.UnixConnector(path=unix_socket) if unix_socket else None
+        async with aiohttp.ClientSession(headers=headers, timeout=aiohttp.ClientTimeout(total=timeout),
+                                         connector=connector) as http:
+            async def request(method, path, *, body=None, params=None):
+                async with http.request(method, base + path, json=body, params=params,
+                                        allow_redirects=False, ssl=tls) as response:
+                    status = response.status
+                    value = await response.json() if 200 <= status < 300 and status != 204 else None
+                    return status, value
+
+            yield request
 
 
 def _segment(value: str) -> str:
@@ -81,26 +174,22 @@ class _PlatformClient:
     async def __aenter__(self):
         if self._http is not None:
             raise RuntimeError("platform client is already open")
-        self._http = aiohttp.ClientSession(
-            headers=self._headers, timeout=aiohttp.ClientTimeout(total=3),
-            connector=aiohttp.UnixConnector(path=self._socket) if self._socket else None,
-        )
+        self._session = api_json_session(self._base, self._socket, self._tls,
+                                         timeout=3, headers=self._headers)
+        self._http = await self._session.__aenter__()
         return self
 
     async def __aexit__(self, *exc):
-        await self._http.close()
+        await self._session.__aexit__(*exc)
         self._http = None
 
     async def _request(self, method, path, *, body=None, params=None):
         if self._http is None:
             raise RuntimeError("open the platform client with async with")
-        async with self._http.request(
-            method, self._base + path, json=body, params=params, allow_redirects=False, ssl=self._tls
-        ) as response:
-            if not 200 <= response.status < 300:
-                raise PlatformHTTPError(response.status)
-            if response.status != 204:
-                return await response.json()
+        status, value = await self._http(method, path, body=body, params=params)
+        if not 200 <= status < 300:
+            raise PlatformHTTPError(status)
+        return value
 
 
 class RobotPlatform(_PlatformClient):

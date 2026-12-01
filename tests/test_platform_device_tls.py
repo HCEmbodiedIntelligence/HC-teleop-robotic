@@ -1,3 +1,4 @@
+import asyncio
 import ssl
 import subprocess
 import tempfile
@@ -34,6 +35,12 @@ def make_ip_certificate(directory):
 
 class DeviceTLSIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def test_ip_san_enrollment_identity_and_lease_use_only_device_trust(self):
+        await self.exercise_device_api(unix_socket=False)
+
+    async def test_enrollment_identity_and_lease_over_verified_tls_on_unix_socket(self):
+        await self.exercise_device_api(unix_socket=True)
+
+    async def exercise_device_api(self, unix_socket):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             ca_file, server_tls = make_ip_certificate(root)
@@ -43,13 +50,23 @@ class DeviceTLSIntegrationTests(unittest.IsolatedAsyncioTestCase):
             redirect = False
 
             async def device(request):
+                self.assertTrue(request.secure)
+                self.assertEqual(request.host, base.removeprefix("https://"))
                 calls.append(request.path)
                 if redirect:
                     return web.Response(status=307, headers={"Location": "/unexpected"})
                 if request.path.endswith(":redeem"):
                     self.assertNotIn("Authorization", request.headers)
+                    payload = await request.json()
+                    self.assertEqual(payload["local_robot"], local)
+                    self.assertEqual(payload["ticket"], "a" * 48)
                     return web.json_response(dict(local_robot=local, token=token, robot_id="id"))
                 self.assertEqual(request.headers["Authorization"], "Bearer " + token)
+                if request.path.endswith("/sync"):
+                    payload = await request.json()
+                    self.assertEqual(payload["name"], "test")
+                    if payload.get("release"):
+                        self.assertEqual(payload["session_id"], "fixture")
                 return web.json_response({"robot_id": "id"})
 
             app = web.Application()
@@ -57,11 +74,20 @@ class DeviceTLSIntegrationTests(unittest.IsolatedAsyncioTestCase):
             runner = web.AppRunner(app)
             await runner.setup()
             try:
-                await web.TCPSite(runner, "127.0.0.1", 0, ssl_context=server_tls).start()
-                port = runner.addresses[0][1]
+                transport = {}
+                if unix_socket:
+                    path = str(root / "device.sock")
+                    await web.UnixSite(runner, path, ssl_context=server_tls).start()
+                    port = 1  # The logical HTTPS origin has no TCP listener.
+                    transport["api_unix_socket"] = path
+                    cert_error = ssl.SSLCertVerificationError
+                else:
+                    await web.TCPSite(runner, "127.0.0.1", 0, ssl_context=server_tls).start()
+                    port = runner.addresses[0][1]
+                    cert_error = aiohttp.ClientConnectorCertificateError
                 base = f"https://127.0.0.1:{port}"
                 cfg = dict(name="test", base_url=base, api_ca_file=str(ca_file),
-                           token_file=str(root / "device.token"))
+                           token_file=str(root / "device.token"), **transport)
                 link = base + "/#robot-connect=" + "a" * 48
                 secure = device_api_tls(base, str(ca_file))
                 self.assertTrue(secure.check_hostname)
@@ -71,13 +97,24 @@ class DeviceTLSIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(ValueError):
                     device_api_tls("http://127.0.0.1", str(ca_file))
 
-                async with RobotPlatform(base, token) as untrusted:
-                    with self.assertRaises(aiohttp.ClientConnectorCertificateError):
+                async with RobotPlatform(base, token, **transport) as untrusted:
+                    with self.assertRaises(cert_error):
                         await untrusted.identity()
                 async with RobotPlatform(f"https://localhost:{port}", token,
-                                         api_ca_file=str(ca_file)) as mismatched:
-                    with self.assertRaises(aiohttp.ClientConnectorCertificateError):
+                                         api_ca_file=str(ca_file), **transport) as mismatched:
+                    with self.assertRaises(cert_error):
                         await mismatched.identity()
+                if unix_socket:
+                    other = root / "other"
+                    other.mkdir()
+                    other_ca, _ = make_ip_certificate(other)
+                    with self.assertRaises(cert_error):
+                        await enroll({**cfg, "api_ca_file": str(other_ca)}, local, link)
+                    wrong_base = f"https://127.0.0.2:{port}"
+                    wrong_link = link.replace(base, wrong_base)
+                    with self.assertRaises(cert_error):
+                        await enroll({**cfg, "base_url": wrong_base}, local, wrong_link)
+                    self.assertFalse(Path(cfg["token_file"]).exists())
                 self.assertFalse(calls)
                 self.assertEqual(await enroll(cfg, local, link), "id")
                 agent = Agent(cfg, None, Observe())
@@ -94,3 +131,50 @@ class DeviceTLSIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("/unexpected", calls)
             finally:
                 await runner.cleanup()
+
+    async def test_plain_unix_listener_only_receives_a_tls_client_hello(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = str(root / "plain.sock")
+            messages = []
+
+            async def plain(reader, writer):
+                messages.append(await reader.read(8192))
+                writer.close()
+                await writer.wait_closed()
+
+            server = await asyncio.start_unix_server(plain, path)
+            async with server:
+                token = "hcri_must_remain_encrypted"
+                async with RobotPlatform("https://127.0.0.1:1", token, api_unix_socket=path) as robot:
+                    with self.assertRaises((ssl.SSLError, ConnectionError)):
+                        await robot.sync("sample", "test")
+            self.assertEqual(len(messages), 1)
+            self.assertTrue(messages[0].startswith(b"\x16\x03"))
+            self.assertNotIn(token.encode(), messages[0])
+
+    async def test_cancel_interrupts_pending_unix_tls_handshake(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / "wait.sock")
+            client_hello = asyncio.Event()
+            disconnected = asyncio.Event()
+
+            async def wait_for_close(reader, writer):
+                await reader.read(8192)
+                client_hello.set()
+                try:
+                    await reader.read()
+                finally:
+                    writer.close()
+                    await writer.wait_closed()
+                    disconnected.set()
+
+            server = await asyncio.start_unix_server(wait_for_close, path)
+            async with server:
+                async with RobotPlatform("https://127.0.0.1:1", "test", api_unix_socket=path) as robot:
+                    identity = asyncio.create_task(robot.identity())
+                    await asyncio.wait_for(client_hello.wait(), 1)
+                    identity.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await identity
+                    await asyncio.wait_for(disconnected.wait(), 1)

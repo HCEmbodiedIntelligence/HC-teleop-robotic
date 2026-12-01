@@ -17,7 +17,7 @@ import aiohttp
 from humanoid_upload.common import UploadError, atomic_json, read_json
 from middleware.core.config import ConfigStore
 from middleware.core.platform_connection import local_robot
-from middleware.platform_sessions import check_device_socket, device_api_tls, platform_url
+from middleware.platform_sessions import api_json_session, check_device_socket, device_api_tls, platform_url
 from .agent import settings
 
 
@@ -62,17 +62,11 @@ async def enroll(cfg, local, link):
         pending = read_json(attempt)
         if pending["local_robot"] != local:
             raise ValueError("robot profile changed since this enrollment attempt")
-        async with aiohttp.ClientSession(
-            connector=aiohttp.UnixConnector(path=sock) if sock else None,
-            timeout=aiohttp.ClientTimeout(total=10),
-        ) as http:
-            async with http.post(
-                base + "/api/v1/robot-ingest/connections:redeem",
-                json={**pending, "ticket": ticket}, allow_redirects=False, ssl=tls,
-            ) as response:
-                if response.status != 200:
-                    raise ValueError(f"platform rejected enrollment (HTTP {response.status})")
-                result = await response.json()
+        async with api_json_session(base, sock, tls, timeout=10) as request:
+            status, result = await request("POST", "/api/v1/robot-ingest/connections:redeem",
+                                           body={**pending, "ticket": ticket})
+            if status != 200:
+                raise ValueError(f"platform rejected enrollment (HTTP {status})")
         token = result.get("token")
         if (not isinstance(token, str) or not token.startswith("hcri_")
                 or result.get("local_robot") != local or not result.get("robot_id")):

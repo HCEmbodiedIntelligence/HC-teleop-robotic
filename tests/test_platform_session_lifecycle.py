@@ -103,12 +103,11 @@ class RobotUnixTransportTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await runner.cleanup()
 
-    def test_socket_requires_absolute_path_and_loopback_http(self):
+    def test_socket_requires_absolute_path_and_disallows_public_plain_http(self):
         from middleware.platform_sessions import RobotPlatform
 
         for base, path in [
-            ("https://platform.example", "/run/api.sock"),
-            ("https://127.0.0.1", "/run/api.sock"),
+            ("https://platform.example", "api.sock"),
             ("http://platform.example", "/run/api.sock"),
             ("http://127.0.0.1", "api.sock"),
         ]:
