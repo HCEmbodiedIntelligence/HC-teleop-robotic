@@ -10,7 +10,7 @@ import av
 from aiortc import VideoStreamTrack
 
 from .agent import Agent, settings
-from .sink import Live, Observe
+from .sink import Observe, live_sink
 
 
 class TestPattern(VideoStreamTrack):
@@ -39,7 +39,7 @@ async def run_camera(camera, cfg):
     install_fast_h264_encoder()
     token = encoder_backend.set(camera.config.get("encoder_backend", "x264"))
     try:
-        sink = Live(cfg) if cfg.get("mode") == "live" else Observe()
+        sink = live_sink(cfg) if cfg.get("mode") == "live" else Observe()
         agent = Agent(cfg, camera.platform_video_track, sink)
         camera.platform_status = lambda: agent.status
         await agent.run()
@@ -111,7 +111,7 @@ def main():
         install_fast_h264_encoder()
         encoder_backend.set(cfg.get("encoder_backend", "x264"))
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
-    sink = Live(cfg) if live else Observe()
+    sink = live_sink(cfg) if live else Observe()
     if "observation_domain" in cfg:
         from .observation import GatewayObservation
 

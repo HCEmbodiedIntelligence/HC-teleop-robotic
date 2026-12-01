@@ -129,9 +129,13 @@ class Live:
         )
 
     def send(self, packet):
+        self._send_native(packet)
+
+    def _send_native(self, packet):
         self.wire_seq = (self.wire_seq + 1) & 0xFFFFFFFF
         native = native_packet(packet, self.wire_seq)
         self.udp.sendto(native, ("127.0.0.1", self.state["pose_port"]))
+        return native
 
     def stop(self):
         if self.notify is None:
@@ -218,3 +222,62 @@ class Live:
             await self.notify
         self.udp.close()
         await self.http.close()
+
+
+class RightGripperLive(Live):
+    """Authorized live inputs follow the regular gateway; only matched native hand results leave DDS."""
+    requires_bounded_timing = True
+
+    def __init__(self, cfg):
+        super().__init__(cfg)
+        from .right_gripper import GrantWindow, RightGripperBridge, output_domains
+        self.profiles = ("hc-pico-v2",)
+        self.domains = output_domains(cfg)
+        self.window = GrantWindow()
+        self.bridge = RightGripperBridge(*self.domains, self.action)
+
+    def action(self, message):
+        self.window.deliver(message, self.bridge.publish_right)
+
+    async def open(self):
+        if os.environ.get("ROS_DOMAIN_ID") != str(self.domains[0]):
+            raise ValueError("start the right-hand live agent in its isolated control domain")
+        await self.bridge.open()
+        try:
+            await super().open()
+        except BaseException:
+            await self.bridge.close()
+            raise
+
+    def ready(self):
+        return (super().ready() and self.state.get("right_gripper_domains") == list(self.domains)
+                and self.bridge.fresh())
+
+    def send(self, packet):
+        raise RuntimeError("right-hand output requires a bounded, authorized input sample")
+
+    def send_accepted(self, packet, deadline, allowed):
+        from .right_gripper import sample_tag
+        if not allowed() or time.monotonic() >= deadline:
+            return
+        native = self._send_native(packet)
+        sequence, stamp = struct.unpack_from("<Id", native, 5)
+        self.window.accept(sample_tag(sequence, stamp), deadline, allowed)
+
+    def stop(self):
+        self.window.stop()
+        super().stop()
+
+    def observation_metrics(self):
+        return {"scope": "process_lifetime", "right_gripper_writes": self.window.writes}
+
+    async def close(self):
+        self.window.stop()
+        try:
+            await super().close()
+        finally:
+            await self.bridge.close()
+
+
+def live_sink(cfg):
+    return RightGripperLive(cfg) if "right_gripper_output" in cfg else Live(cfg)

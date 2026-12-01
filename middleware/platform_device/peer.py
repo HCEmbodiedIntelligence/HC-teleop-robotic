@@ -285,6 +285,9 @@ class Peer:
                 if reason:
                     self.reply("disabled", rid, reason)
                     return
+                if getattr(self.sink, "requires_bounded_timing", False) and not self.timing:
+                    self.reply("disabled", rid, "right-hand output requires bounded input timing")
+                    return
                 if self.timing and not self.window.clock.fresh(time.monotonic()):
                     self.reply("disabled", rid, "input clock proof unavailable")
                     return
@@ -347,7 +350,17 @@ class Peer:
                 msg, self.profile, getattr(self.sink, "reflect_z", False)
             )
             if packet:
-                self.sink.send(packet)
+                if getattr(self.sink, "requires_bounded_timing", False):
+                    generation = self.enable_id
+
+                    def authorized():
+                        return (generation is not None and self.enable_id == generation
+                                and self.window.enabled and not self.closed and not self.window.expire()
+                                and self.ready())
+
+                    self.sink.send_accepted(packet, self.window.sample_deadline, authorized)
+                else:
+                    self.sink.send(packet)
                 self.window.handling.add((time.monotonic() - arrived) * 1000)
         except (
             TypeError,

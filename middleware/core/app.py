@@ -1903,12 +1903,15 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
                 from middleware.platform_device.gateway_video import CAMERA_IDS
 
                 required = CAMERA_IDS if cfg.get("video_source") == "gateway" else (cfg.get("camera_id", "main"),)
-                missing = [name for name in required if name not in runtime.cameras]
+                # A scoped acceptance stack can consume the running loopback camera
+                # gateway while its native controls remain isolated in another DDS domain.
+                external_port = cfg.get("gateway_port") if "right_gripper_output" in cfg else None
+                missing = [] if external_port else [name for name in required if name not in runtime.cameras]
                 if missing:
                     raise ValueError(f"configured platform cameras are not active: {missing}")
                 if cfg.get("video_source") == "gateway":
                     root = Path(__file__).resolve().parents[2]
-                    port = listen_port if listen_port is not None else config["server"]["port"]
+                    port = external_port or (listen_port if listen_port is not None else config["server"]["port"])
                     platform_gateway = await asyncio.create_subprocess_exec(
                         sys.executable, str(root / "tools/runtime/process_supervisor.py"),
                         "--parent", str(os.getpid()), "--grace", "8", "--",

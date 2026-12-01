@@ -236,6 +236,7 @@ class InputWindow:
             "left_trigger": controls[0][1],
             "right_trigger": controls[1][1],
         }
+        self.sample_deadline = min(now + self.watchdog, now + (self.limit - upper) / 1000)
         self.accepted += 1
         self.age.add(max(0, upper))
         return data

@@ -333,6 +333,15 @@ class Recording:
 class LocalServer:
     def __init__(self, rt, cfg):
         self.rt = rt
+        from .right_gripper import output_domains
+        self.right_gripper_domains = output_domains(cfg)
+        if self.right_gripper_domains:
+            import os
+            source = self.right_gripper_domains[0]
+            if (rt.config.get("robot_profiles", {}).get("active") != "HC_REALMAN"
+                    or int(rt.config["ros"]["domain_id"]) != source or os.getenv("ROS_DOMAIN_ID") != str(source)
+                    or os.getenv("ROS_LOCALHOST_ONLY") != "1" or os.getenv("HC_PLATFORM_RIGHT_GRIPPER_ONLY") != "1"):
+                raise ValueError("right-hand output requires an isolated, localhost-only control stack")
         self.capture = Recording(rt, cfg.get("capture_project", ""))
         self.runner = None
         self.lock = None
@@ -357,6 +366,8 @@ class LocalServer:
             ready=bool(ready),
             pose_port=self.rt.config["vr"]["pose_port"],
             capture=self.capture.capability(),
+            **({"right_gripper_domains": list(self.right_gripper_domains)}
+               if getattr(self, "right_gripper_domains", None) else {}),
         )
 
     async def status(self, request):

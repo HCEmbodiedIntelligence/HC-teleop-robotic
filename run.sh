@@ -191,7 +191,22 @@ export PYTHONPATH="${PROJECT_ROOT}:${PROJECT_ROOT}/upload_client:${PROJECT_ROOT}
 DOMAIN_VALUES="$(/usr/bin/python3 -m middleware.core.runtime_mode "${MIDDLEWARE_CONFIG}" --shell-values)"
 read -r ROS_DOMAIN_ID HC_HARDWARE_DOMAIN_ID <<< "${DOMAIN_VALUES}"
 export ROS_DOMAIN_ID HC_HARDWARE_DOMAIN_ID
-if [[ "${HC_RUNTIME_MODE}" == simulation ]]; then
+# Select the isolated actuator boundary before launching any ROS process.
+unset HC_PLATFORM_RIGHT_GRIPPER_ONLY
+if [[ "${MODE}" == teleop && -n "${HC_TELEOP_DEVICE_CONFIG:-}" ]]; then
+  RIGHT_CONTROL="$(/usr/bin/python3 -m middleware.platform_device.right_gripper "${HC_TELEOP_DEVICE_CONFIG}")"
+  if [[ -n "${RIGHT_CONTROL}" ]]; then
+    [[ "${RIGHT_CONTROL}" == "${ROS_DOMAIN_ID}" ]] || {
+      echo "Right-gripper isolation requires ROS_DOMAIN_ID=${RIGHT_CONTROL}." >&2
+      exit 2
+    }
+    export HC_PLATFORM_RIGHT_GRIPPER_ONLY=1 HC_CONTROL_START_DISABLED=1
+  fi
+fi
+if [[ "${HC_PLATFORM_RIGHT_GRIPPER_ONLY:-}" == 1 ]]; then
+  unset HC_SIMULATION_DOMAIN_ID FASTRTPS_DEFAULT_PROFILES_FILE FASTDDS_DEFAULT_PROFILES_FILE ROS_DISCOVERY_SERVER ROS_STATIC_PEERS
+  export ROS_LOCALHOST_ONLY=1
+elif [[ "${HC_RUNTIME_MODE}" == simulation ]]; then
   export HC_SIMULATION_DOMAIN_ID="${ROS_DOMAIN_ID}" ROS_LOCALHOST_ONLY=1
 else
   unset HC_SIMULATION_DOMAIN_ID
@@ -216,6 +231,10 @@ fi
 PROFILE_DIR="$(/usr/bin/python3 -m middleware.profile_cli profile-dir --config "${MIDDLEWARE_CONFIG}")"
 ROBOT_CONFIG_ROOT="$(dirname -- "${PROFILE_DIR}")"
 ROBOT_NAME="$(basename -- "${PROFILE_DIR}")"
+if [[ "${HC_PLATFORM_RIGHT_GRIPPER_ONLY:-}" == 1 && "${ROBOT_NAME}" != HC_REALMAN ]]; then
+  echo "Right-gripper isolation requires the HC_REALMAN profile." >&2
+  exit 2
+fi
 if [[ "${MODE}" == teleop && "${HEADLESS}" == true ]]; then
   echo "--headless is only valid in sim mode." >&2
   exit 2

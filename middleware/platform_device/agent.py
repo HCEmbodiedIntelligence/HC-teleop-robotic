@@ -44,6 +44,8 @@ def settings(path):
                 or "observation_domain" in cfg or not isinstance(cfg["observation_socket"], str)
                 or not Path(cfg["observation_socket"]).is_absolute()):
             raise ValueError("observation_socket requires gateway observe mode and an absolute private socket")
+    from .right_gripper import output_domains
+    output_domains(cfg)
     return cfg
 
 

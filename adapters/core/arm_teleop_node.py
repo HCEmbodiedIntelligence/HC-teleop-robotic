@@ -195,6 +195,11 @@ class RobotArmTeleopNode(Node):
             for k, v in LEGACY_IK_DEFAULTS.items():
                 self.control.setdefault(k, v)
         self._validate_config()
+        self.tag_right_grip = os.getenv("HC_PLATFORM_RIGHT_GRIPPER_ONLY") == "1"
+        if self.tag_right_grip and (self.config_path.parent.name != "HC_REALMAN" or self.backend != "v23"
+                                    or not self.config["grippers"].get("logical_grip_targets")
+                                    or not self.control.get("legacy_intervention")):
+            raise ValueError("right-gripper output requires the native HC_REALMAN v23 logical gripper profile")
         grips = self.config["grippers"]
         self.grip_controllers = {}
         for hand, cfg in configured_grippers(grips).items():
@@ -1013,7 +1018,8 @@ class RobotArmTeleopNode(Node):
     def _vr_data_callback(self, message: String) -> None:
         if getattr(self, 'intervention', None):
             self.intervention.observe(message.data)
-        frame = decode_vr_frame(message.data, trigger_axis=int(self.config["grippers"]["trigger_axis"]))
+        frame = decode_vr_frame(message.data, trigger_axis=int(self.config["grippers"]["trigger_axis"]),
+                                tag_right_grip=getattr(self, "tag_right_grip", False))
         if frame is None:
             return
         head = frame.poses.get("head")
@@ -3632,9 +3638,16 @@ class RobotArmTeleopNode(Node):
             arm = self.arms[controller]
             axis = int(self.config["grippers"]["trigger_axis"])
             trigger = None
-            if (self._input_fresh(arm, now) and arm.trigger_present
-                    and 0 <= axis < len(arm.joy.axes) and 0 <= arm.joy.axes[axis] <= 1):
-                trigger = float(arm.joy.axes[axis])
+            joy = getattr(arm, "joy", None)
+            if (self._input_fresh(arm, now) and arm.trigger_present and joy is not None
+                    and 0 <= axis < len(joy.axes) and 0 <= joy.axes[axis] <= 1):
+                trigger = float(joy.axes[axis])
+            proof = ""
+            if (getattr(self, "tag_right_grip", False) and side == "right" and trigger is not None
+                    and grip_target(trigger, None, self.config["grippers"]) is not None):
+                # Only a decisive current sample can authorize the hardware-domain transfer.
+                # Cached/deadband targets remain valid only inside the control domain.
+                proof = joy.header.frame_id
             motion_grip = self.motion_grips.get(side) if self.backend == "motion" else None
             if motion_grip or self.backend == "v23" and self.config["grippers"].get("logical_grip_targets"):
                 if trigger is not None:
@@ -3651,6 +3664,7 @@ class RobotArmTeleopNode(Node):
                 command[cfg['sim_joint']] = self._gripper_position(side, trigger)
             finger = JointState()
             finger.header.stamp = self.get_clock().now().to_msg()
+            finger.header.frame_id = proof
             finger.name = list(cfg["finger_joint_names"])
             cached = getattr(self, "_gripper_open_closed", None)
             if cached is not None and side in cached:
