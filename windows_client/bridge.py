@@ -121,6 +121,24 @@ class Receiver:
             }
 
 
+    def input_status(self):
+        view = self.snapshot()
+        available = not self.closed.is_set() and not view["error"]
+        peer = view["peer"] if available else None
+        frame = view["frame"] if available else None
+        return {
+            "version": 1,
+            "scope": "workstation_input",
+            "vr": {
+                "active_peer": peer or None,
+                "is_locked": bool(peer),
+                "fresh": frame is not None,
+                "age_ms": view["age_ms"],
+                "tracking": frame["tracking"] if frame else dict.fromkeys(("head", "left", "right"), False),
+            },
+        }
+
+
 class BrowserBridge(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = False
@@ -205,6 +223,12 @@ class BrowserRequest(BaseHTTPRequestHandler):
         self._json(200 if grant else 401, {"grant": grant} if grant else {})
 
     def do_GET(self):
+        if self.path == "/workstation/input-status":
+            expected = f"127.0.0.1:{self.server.server_port}"
+            if (self.client_address[0] != "127.0.0.1" or self.headers.get_all("Host") != [expected]
+                    or "Origin" in self.headers or "Sec-Fetch-Site" in self.headers):
+                return self._json(403, {})
+            return self._json(200, self.server.receiver.input_status())
         if not self._allowed() or self.path != "/stream":
             return self._json(403, {})
         server = self.server
