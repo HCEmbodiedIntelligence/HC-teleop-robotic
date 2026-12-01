@@ -6,6 +6,7 @@
   <title>HC Teleop Middleware</title>
   <link rel="stylesheet" href="/static/styles.css?v=31-dataset-manage">
   <link rel="stylesheet" href="/static/diagnostic_logs.css?v=4-compact">
+  <link rel="stylesheet" href="/static/storage_panel.css?v=3">
 </head>
 <body>
   <div class="app-topbar"><div class="brand"><span class="brand-mark">HC</span><div>Teleop<small>机器人遥操作</small></div></div><div class="topbar-meta"><span>机器人遥操作</span><span>HC Teleop</span></div></div>
@@ -576,44 +577,80 @@
       </form>
     </dialog>
     <section class="page hidden" id="uploads">
-      <article class="panel" id="platformPanel">
-        <div class="panel-title"><div><h2>平台连接与上传设置</h2><p>所有录制都会先保存到本机，再根据任务和自动上传设置上传到平台。</p></div><a class="platform-page-link" href="#topics">配置本地保存格式 →</a></div>
-        <div class="platform-connection-row">
-          <p class="platform-connection-status" id="platformConnection" role="status">正在读取连接…</p>
-          <button id="platformReconnect" type="button" hidden disabled>重新连接</button>
-        </div>
-        <div class="platform-master-control">
-          <div><strong>平台上传总开关</strong><small>关闭时不扫描、不重试、不发送心跳；本地录制继续可用。</small></div>
-          <label class="toggle"><input id="platformEnabled" type="checkbox"><span></span><b id="platformEnabledLabel">启用上传</b></label>
-        </div>
-        <p id="platformReconnectHint" class="form-help" hidden>已保存连接信息。断网或服务重启后，可直接重新连接，无需再次粘贴链接。</p>
-        <p id="platformConnectMessage" role="alert"></p>
-        <details><summary>连接设置</summary>
-          <p>首次连接、更换平台或凭据失效时，在平台“数据源 → 机器人接入 → 接入详情”复制新的连接链接。</p>
-          <label>连接链接<input id="platformLink" type="password" autocomplete="off" placeholder="粘贴连接链接"></label>
-          <button class="primary" id="platformConnect" type="button">连接</button>
-        </details>
-        <div class="form-grid">
-          <label>搜索任务<input id="platformSearch" type="search" placeholder="任务名称或编号"></label>
-          <label>项目<select id="platformProject"><option value="">全部项目</option></select></label>
-          <label>平台采集任务<select id="platformTasks"><option value="">请选择采集任务</option></select></label>
-        </div>
-        <div class="recording-actions"><button id="platformRefresh">刷新</button><button id="platformPrev" disabled>上一页</button><span id="platformPage"></span><button id="platformNext" disabled>下一页</button></div>
-        <p id="platformDescription"></p>
-        <div class="form-grid">
+      <article class="panel" id="storageSettingsPanel">
+        <div class="panel-title">
           <div>
-            <label class="toggle"><input id="platformAuto" type="checkbox"><span></span>录制结束后自动上传</label>
-            <p class="form-help">仅对已选择平台任务的录制生效。关闭后仍保存到本机，可在下方记录中手动上传。</p>
+            <h2>通用上传管理</h2>
+            <p>支持常见网盘（百度网盘 / 阿里云盘 / OneDrive）、S3 对象存储、WebDAV / OpenList、SFTP 与 Hugging Face Hub。</p>
+          </div>
+          <div class="storage-hero-actions">
+            <button class="primary" id="storageOpenUploadBtn" type="button">选择本地数据集上传</button>
           </div>
         </div>
-        <div class="platform-format-row">
-          <label>上传格式<select id="platformUploadFormat"><option value="mcap">MCAP · 内嵌图像</option><option value="mcap_mp4">MCAP＋MP4＋MKV · 原始包</option><option value="lerobot">LeRobot v3 · MP4＋Parquet</option><option value="both">MCAP 与 LeRobot · 上传两份</option></select></label>
-          <p id="platformFormatHint">与本地保存格式独立；录制开始后固定。平台保留所选原件。双份上传有独立进度；上传 LeRobot 时须在本地启用 LeRobot 保存。</p>
+        <div class="storage-settings-bar">
+          <div class="storage-setting-inline">
+            <label class="toggle"><input id="storageEnabled" type="checkbox"><span></span>上传总开关</label>
+            <label class="toggle"><input id="storageAutoUpload" type="checkbox"><span></span>录制后自动上传</label>
+          </div>
+          <div class="storage-setting-selects">
+            <label id="storageDefaultTargetWrap" hidden>默认目标
+              <select id="storageDefaultTarget"><option value="">未设置默认目标</option></select>
+            </label>
+            <label>上传方式
+              <select id="storageUploadMode">
+                <option value="preserve_tree">保留目录结构（推荐）</option>
+                <option value="zip_archive">目录打包为 ZIP</option>
+              </select>
+            </label>
+          </div>
         </div>
-        <p class="form-help">任务选择自动保存，网页与手柄录制共用，重启后保留。左手柄 X 开始录制，Y 结束录制；未选择平台任务时直接保存到本机。</p>
-        <p id="platformMessage" role="status"></p><p id="platformActive" role="status"></p>
+        <p id="storageBanner" class="storage-banner" role="status"></p>
       </article>
-      <article class="panel"><div class="panel-title"><div><h2>录制上传记录</h2><p>各段录制使用开始时固定的任务和上传格式。</p></div></div><div class="table-wrap"><table><thead><tr><th>录制</th><th>固定任务</th><th>上传格式</th><th>上传</th><th>平台处理</th><th>质检</th><th>说明</th><th>操作</th></tr></thead><tbody id="platformRecordings"></tbody></table></div></article>
+
+      <article class="panel" id="storageTargetsPanel">
+        <div class="panel-title">
+          <div>
+            <h2>存储目标与网盘账号</h2>
+            <p>所有密钥、密码与 OAuth 令牌均在本机加密保存（0600 密钥），绝不明文回传浏览器。</p>
+          </div>
+          <div class="storage-hero-actions">
+            <button class="primary" id="storageAddTargetBtn" type="button">+ 添加存储目标</button>
+          </div>
+        </div>
+        <div class="storage-filter-row" id="storageFilterRow" hidden>
+          <div class="storage-tabs" id="storageCategoryTabs"></div>
+        </div>
+        <div class="storage-target-grid" id="storageTargetGrid"></div>
+      </article>
+
+      <article class="panel" id="storageJobsPanel">
+        <div class="panel-title">
+          <div>
+            <h2>上传任务队列与历史</h2>
+            <p>支持大文件分片上传、断点续传、暂停/继续、失败重试与多格式批量上传。</p>
+          </div>
+          <div class="storage-job-counts">
+            <div id="storageJobCounts" class="storage-job-counts"></div>
+            <button id="storageRefreshJobsBtn" type="button">刷新</button>
+            <button id="storageClearJobsBtn" type="button">清理已结束记录</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table id="storageJobsTable">
+            <thead>
+              <tr>
+                <th>数据集 / 格式</th>
+                <th>存储目标 / 远端路径</th>
+                <th>状态</th>
+                <th>进度与速率</th>
+                <th>说明</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="storageJobRows"></tbody>
+          </table>
+        </div>
+      </article>
     </section>
     <section class="page hidden" id="logs">
       <article class="panel" id="diagnosticLogsPanel"></article>
@@ -621,47 +658,191 @@
     <div id="toast" role="status"></div>
   </main>
   <script src="/static/table_columns.js?v=3"></script>
-  <dialog id="platformHistoryDialog">
-    <form id="platformHistoryForm" method="dialog" style="max-width:580px;" onsubmit="event.preventDefault();">
+
+  <!-- 添加/编辑通用存储目标弹窗 -->
+  <dialog id="storageTargetDialog" class="storage-dialog-wide">
+    <form id="storageTargetForm" method="dialog">
       <div class="dialog-title">
         <div>
-          <h2>为历史录制选择任务</h2>
-          <p id="platformHistoryName" style="font-family:ui-monospace,Consolas,monospace;color:var(--muted);word-break:break-all;"></p>
+          <h2 id="storageTargetDialogTitle">添加存储目标 / 网盘</h2>
+          <p id="storageProviderDesc" style="margin:4px 0 0;font-size:12px;"></p>
         </div>
-        <button class="dialog-close" type="button" id="platformHistoryTitleClose" onclick="document.getElementById('platformHistoryDialog').close()">×</button>
+        <button class="dialog-close" type="button" id="storageTargetCloseX">×</button>
       </div>
-      <div style="margin-top:16px;">
-        <p id="platformHistoryFormat" class="platform-format-badge" style="display:inline-block;margin:0 0 12px;padding:3px 10px;background:var(--bg);border:1px solid var(--line);border-radius:4px;font-size:12px;color:var(--text);"></p>
-        <div class="form-grid">
-          <label>搜索任务
-            <input id="platformHistorySearch" type="search" placeholder="输入任务名称或编号搜索">
-          </label>
-        </div>
-        <div style="margin-top:12px;">
-          <label>目标采集任务
-            <select id="platformHistoryTask">
-              <option value="">为此录制选择任务</option>
-            </select>
-          </label>
-          <div style="display:flex;justify-content:space-between;align-items:center;margin-top:8px;">
-            <span id="platformHistoryPage" style="font-size:12px;color:var(--muted);"></span>
-            <div style="display:flex;gap:6px;">
-              <button type="button" id="platformHistoryPrev" class="btn-sm">上一页</button>
-              <button type="button" id="platformHistoryNext" class="btn-sm">下一页</button>
-            </div>
+      <div style="margin-top:14px;">
+        <div class="storage-provider-grid" id="storageProviderPicker"></div>
+        <div class="storage-presets-row" id="storagePresetPicker" hidden></div>
+        <div class="storage-form-grid" style="margin-bottom:12px;">
+          <div class="storage-field">
+            <label>目标显示名称 *<input id="storageTargetName" type="text" required placeholder="例如：阿里云 OSS / 百度网盘"></label>
+          </div>
+          <div class="storage-field storage-field-check" style="align-self:end;padding-bottom:8px;">
+            <label><input id="storageTargetDefault" type="checkbox"> 设为默认上传目标</label>
           </div>
         </div>
-        <p class="form-help" style="margin-top:14px;">选择本次上传的目标任务。已有上传记录和原任务归属保持不变。</p>
-        <div id="platformHistoryError" class="dialog-error" role="alert" style="margin-top:10px;"></div>
+        <div class="storage-form-grid" id="storageBasicFields"></div>
+
+        <!-- 网页登录 / 扫码 / 设备码工作区（用于 OAuth / Access Token 类网盘与社区） -->
+        <section id="storageWebLoginSection" class="storage-weblogin-section" hidden>
+          <div class="storage-weblogin-bar">
+            <div class="storage-weblogin-meta">
+              <strong>网页登录（获取 Access Token）</strong>
+              <span id="storageWebLoginBadge" class="storage-badge">未登录</span>
+            </div>
+            <div class="storage-weblogin-triggers">
+              <button type="button" class="primary btn-sm" id="storageWebLoginOpenBtn">弹出登录窗口</button>
+              <button type="button" class="btn-sm" id="storageWebLoginFirefoxBtn" hidden>从本机 Firefox 读取登录态</button>
+              <button type="button" class="btn-sm" id="storageWebLoginQrBtn" hidden>弹窗内扫码登录</button>
+              <button type="button" class="btn-sm" id="storageWebLoginDeviceBtn" hidden>设备码登录</button>
+            </div>
+          </div>
+          <div id="storageWebLoginWindow" class="storage-embedded-window" hidden>
+            <div class="storage-embedded-head">
+              <span id="storageWebLoginWindowTitle" class="storage-embedded-title">登录授权</span>
+              <span id="storageWebLoginUrlDisplay" class="storage-embedded-url"></span>
+              <div class="storage-embedded-tools">
+                <button type="button" class="btn-sm" id="storageWebLoginPopoutBtn">重新打开/聚焦登录窗</button>
+                <button type="button" class="btn-sm" id="storageWebLoginCopyBtn">复制链接</button>
+                <button type="button" class="btn-sm" id="storageWebLoginCloseBtn">收起</button>
+              </div>
+            </div>
+            <div class="storage-embedded-body">
+              <div id="storageWebLoginAltArea" class="storage-weblogin-alt"></div>
+            </div>
+            <p id="storageWebLoginHint" class="storage-embedded-hint"></p>
+            <div class="storage-embedded-foot">
+              <input id="storageWebLoginManualInput" type="text" autocomplete="off" placeholder="登录完成后直接点右侧保存；如需手动可粘贴回调链接 / 授权码 / Access Token">
+              <button type="button" class="primary" id="storageWebLoginSaveBtn">保存登录（获取 Access Token）</button>
+            </div>
+          </div>
+        </section>
+
+        <details class="storage-advanced" id="storageAdvancedWrap">
+          <summary>高级设置（分片、回调地址、私钥或手动 Token 等）</summary>
+          <div class="storage-form-grid" id="storageAdvancedFields"></div>
+        </details>
+        <p id="storageTargetDialogMsg" class="storage-banner" role="alert"></p>
       </div>
       <div class="dialog-actions">
-        <button type="button" id="platformHistoryClose">取消</button>
-        <button type="button" id="platformHistoryUpload" class="primary" disabled>选择并上传</button>
+        <button type="button" id="storageTargetCancel">取消</button>
+        <button type="button" id="storageTargetTestBtn">测试连接</button>
+        <button type="submit" class="primary">保存目标</button>
       </div>
     </form>
   </dialog>
-  <script src="/static/platform_panel.js?v=17-depth-mkv-20261130"></script>
+
+  <!-- 网盘 OAuth2 / 扫码 / 设备码登录弹窗（内置登录窗口） -->
+  <dialog id="storageOAuthDialog" class="storage-dialog-wide">
+    <form method="dialog" onsubmit="event.preventDefault();">
+      <div class="dialog-title">
+        <div>
+          <h2 id="storageOAuthTitle">网盘登录授权</h2>
+          <p id="storageOAuthHelp" style="margin:4px 0 0;font-size:12px;"></p>
+        </div>
+        <button class="dialog-close" type="button" id="storageOAuthClose">×</button>
+      </div>
+      <div style="margin-top:14px;">
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;">
+          <button type="button" class="primary" id="storageOAuthStartBrowser">网页登录</button>
+          <button type="button" class="primary" id="storageOAuthFirefoxBtn" hidden>从本机 Firefox 读取登录态</button>
+          <button type="button" class="primary" id="storageOAuthStartDevice">设备码登录（免回调）</button>
+          <button type="button" class="primary" id="storageOAuthStartQr">手机 App 扫码登录</button>
+          <button type="button" class="danger" id="storageOAuthDisconnect">退出授权</button>
+        </div>
+        <div id="storageOAuthWindow" class="storage-embedded-window" hidden>
+          <div class="storage-embedded-head">
+            <span id="storageOAuthWindowTitle" class="storage-embedded-title">登录授权</span>
+            <span id="storageOAuthUrlDisplay" class="storage-embedded-url"></span>
+            <div class="storage-embedded-tools">
+              <button type="button" class="btn-sm" id="storageOAuthPopoutBtn">重新打开/聚焦登录窗</button>
+              <button type="button" class="btn-sm" id="storageOAuthCopyBtn">复制链接</button>
+            </div>
+          </div>
+          <div class="storage-embedded-body">
+            <div id="storageOAuthArea" class="storage-weblogin-alt"></div>
+          </div>
+          <p id="storageOAuthHint" class="storage-embedded-hint"></p>
+          <div class="storage-embedded-foot">
+            <input id="storageOAuthManualCode" type="text" autocomplete="off" placeholder="登录完成后直接点右侧保存；如需手动可粘贴回调链接 / 授权码 / Access Token">
+            <button type="button" class="primary" id="storageOAuthExchangeBtn">保存登录（获取 Access Token）</button>
+          </div>
+        </div>
+        <p id="storageOAuthMsg" class="storage-banner" role="status"></p>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- 远端目录浏览器弹窗 -->
+  <dialog id="storageBrowseDialog" style="width:min(600px,92vw);max-width:600px;">
+    <form method="dialog" onsubmit="event.preventDefault();">
+      <div class="dialog-title">
+        <div>
+          <h2>浏览远端目录</h2>
+          <p id="storageBrowseMsg" style="margin:4px 0 0;font-size:12px;"></p>
+        </div>
+        <button class="dialog-close" type="button" id="storageBrowseClose">×</button>
+      </div>
+      <div style="margin-top:12px;">
+        <div id="storageBrowseCrumbs" class="storage-breadcrumbs"></div>
+        <div id="storageBrowseList" class="storage-dir-list"></div>
+        <div class="storage-path-input-row" style="margin-top:10px;">
+          <input id="storageBrowseNewFolder" type="text" placeholder="新建子目录名称">
+          <button type="button" id="storageBrowseMkdirBtn">新建文件夹</button>
+        </div>
+      </div>
+      <div class="dialog-actions">
+        <button type="button" onclick="document.getElementById('storageBrowseDialog').close()">取消</button>
+        <button type="button" class="primary" id="storageBrowsePickBtn">选择当前目录</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- 选择目标并上传数据集弹窗 -->
+  <dialog id="storageUploadDialog" style="width:min(580px,92vw);max-width:580px;">
+    <form id="storageUploadForm" method="dialog">
+      <div class="dialog-title">
+        <div>
+          <h2>上传数据集到云存储 / 网盘</h2>
+          <p id="storageUploadSelectedSummary" style="margin:4px 0 0;font-size:12px;"></p>
+        </div>
+        <button class="dialog-close" type="button" onclick="document.getElementById('storageUploadDialog').close()">×</button>
+      </div>
+      <div style="margin-top:14px;display:flex;flex-direction:column;gap:12px;">
+        <div id="storageUploadDatasetPickerWrap" hidden>
+          <label style="font-size:12px;color:var(--muted);display:block;margin-bottom:6px;">勾选要上传的本地数据集（支持混合格式批量上传）</label>
+          <div id="storageUploadDatasetPicker" class="storage-dataset-picker"></div>
+        </div>
+        <div class="storage-field">
+          <label>上传目标（对象存储 / 网盘）
+            <select id="storageUploadTarget" required></select>
+          </label>
+        </div>
+        <div class="storage-field">
+          <label>远端保存目录</label>
+          <div class="storage-path-input-row">
+            <input id="storageUploadRemoteDir" type="text" placeholder="/teleop_datasets">
+            <button type="button" id="storageUploadBrowseBtn">浏览</button>
+          </div>
+        </div>
+        <div class="storage-field">
+          <label>上传方式
+            <select id="storageUploadModeSelect">
+              <option value="preserve_tree">保留目录结构（推荐，适用于 LeRobot / S3 / SFTP / HF / WebDAV）</option>
+              <option value="zip_archive">目录打包为单个 ZIP 文件上传</option>
+            </select>
+          </label>
+        </div>
+        <div id="storageUploadError" class="dialog-error" role="alert"></div>
+      </div>
+      <div class="dialog-actions">
+        <button type="button" id="storageUploadCancel">取消</button>
+        <button type="submit" class="primary" id="storageUploadSubmit">开始上传</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="/static/storage_panel.js?v=8"></script>
   <script src="/static/diagnostic_logs.js?v=7-compact"></script>
-  <script src="/static/app.js?v=depth-mkv-dagger-20261130"></script>
+  <script src="/static/app.js?v=storage-generic-20261201"></script>
 </body>
 </html>

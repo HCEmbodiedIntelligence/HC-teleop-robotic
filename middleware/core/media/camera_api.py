@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 import traceback
 from typing import Any
 
@@ -53,6 +54,8 @@ def build_camera_services(
 
 def register_camera_routes(app: web.Application, runtime: Any) -> None:
     """注册 WebRTC 信令、接收端质量报告、相机状态、快照与 MJPEG 视频流路由。"""
+    unavailable_log_cooldown_sec = 60.0
+    unavailable_log_state: dict[tuple[str, str, str], tuple[float, int]] = {}
 
     def camera_for_request(request: web.Request) -> tuple[str, CameraService | None]:
         camera_id = str(request.match_info.get("camera_id", "")).strip()
@@ -61,13 +64,66 @@ def register_camera_routes(app: web.Application, runtime: Any) -> None:
         default_id = next(iter(runtime.cameras), "")
         return default_id, runtime.cameras.get(default_id)
 
+    def log_rejected_offer(
+        peer_ip: str, target: str, reason: str, level: str, message: str
+    ) -> None:
+        now = time.monotonic()
+        key = (peer_ip, target, reason)
+        previous = unavailable_log_state.get(key)
+        if previous is not None and (now - previous[0]) < unavailable_log_cooldown_sec:
+            unavailable_log_state[key] = (previous[0], previous[1] + 1)
+            return
+        suppressed = previous[1] if previous is not None else 0
+        if len(unavailable_log_state) >= 64:
+            cutoff = now - unavailable_log_cooldown_sec * 2.0
+            for stale_key in [
+                item_key
+                for item_key, (logged_at, _count) in unavailable_log_state.items()
+                if logged_at < cutoff
+            ]:
+                unavailable_log_state.pop(stale_key, None)
+        unavailable_log_state[key] = (now, 0)
+        suffix = f" (suppressed {suppressed} repeated offers)" if suppressed else ""
+        full_message = f"{message}{suffix}"
+        runtime._log(level, full_message)
+        print(f"[WebRTC] {level.upper()}: {full_message}", flush=True)
+
     async def webrtc_offer(request: web.Request) -> web.Response:
         camera_id, camera = camera_for_request(request)
-        if camera is None:
-            runtime._log("error", "WebRTC offer received but camera service is unavailable")
-            print("[WebRTC] ERROR: Camera service is unavailable", flush=True)
-            raise web.HTTPServiceUnavailable(text="camera service is unavailable")
         peer_ip = request.remote or "unknown"
+        if camera is None:
+            camera_config = runtime.config.get("camera", {})
+            camera_enabled = bool(camera_config.get("enabled", False))
+            target = camera_id or request.path
+            if not camera_enabled:
+                reason = "disabled"
+                response_text = "camera projection is disabled"
+                level = "info"
+                message = (
+                    f"Ignored WebRTC offer from {peer_ip} for {target}: "
+                    "camera projection is disabled"
+                )
+            elif not runtime.cameras:
+                reason = "disabled"
+                response_text = "camera projection has no enabled streams"
+                level = "info"
+                message = (
+                    f"Ignored WebRTC offer from {peer_ip} for {target}: "
+                    "no camera streams are enabled"
+                )
+            else:
+                reason = "stream_disabled"
+                response_text = f"camera stream is disabled or unavailable: {camera_id}"
+                level = "warning"
+                message = (
+                    f"Rejected WebRTC offer from {peer_ip} for {target}: "
+                    f"camera stream '{camera_id}' is not enabled"
+                )
+            log_rejected_offer(peer_ip, target, reason, level, message)
+            raise web.HTTPServiceUnavailable(
+                text=response_text,
+                headers={"X-Camera-Reason": reason},
+            )
         try:
             body = await request.json()
             print(f"[WebRTC:{camera_id}] Offer received from {peer_ip}", flush=True)
@@ -112,7 +168,9 @@ def register_camera_routes(app: web.Application, runtime: Any) -> None:
                 raise web.HTTPNotFound(text=f"camera stream not found: {camera_id}")
             return web.json_response(camera.status())
         streams = [camera.status() for camera in runtime.cameras.values()]
+        camera_enabled = bool(runtime.config.get("camera", {}).get("enabled", False))
         status = dict(streams[0]) if streams else {"state": "disabled"}
+        status["enabled"] = camera_enabled and bool(streams)
         status["streams"] = streams
         return web.json_response(status)
 

@@ -41,6 +41,7 @@ class TaskRecorder(CorrectionSupport):
         self.recorder.upload_service = platform.upload
         self.default_lerobot_task = recorder.lerobot_task
         self.prepare_recording = None
+        self.on_recording_ready = None
         self.capture_health = getattr(platform, 'capture_health', None)
         self.directory = recorder.directory
         self.state_dir = platform.directory / 'task-recordings'
@@ -343,6 +344,24 @@ class TaskRecorder(CorrectionSupport):
                                error='；'.join(item['error'] for item in errors) if errors else None,
                                code=errors[0]['code'] if errors else None)
                 self.save(current)
+                ready_snapshot = copy.deepcopy(current) if not errors else None
+            if ready_snapshot is not None and callable(self.on_recording_ready):
+                ready_ids = []
+                src_path = Path(ready_snapshot['path'])
+                for fmt in ready_snapshot.get('artifacts', {}):
+                    if fmt == 'mcap':
+                        ready_ids.append(src_path.name)
+                    elif fmt == 'lerobot':
+                        ds_name = Path(ready_snapshot['dataset_path']).name if ready_snapshot.get('dataset_path') else src_path.stem
+                        ready_ids.append('lerobot:' + ds_name)
+                    elif fmt == 'mcap_mp4':
+                        b_name = Path(ready_snapshot['bundle_path']).name if ready_snapshot.get('bundle_path') else src_path.stem
+                        ready_ids.append('bundle:' + b_name)
+                if ready_ids:
+                    try:
+                        self.on_recording_ready(ready_ids)
+                    except Exception:
+                        pass
         except BackgroundProcessStopped:
             # Keep finalizing/upload_pending durable so restart can resume the
             # same recording and upload identity after bounded shutdown.

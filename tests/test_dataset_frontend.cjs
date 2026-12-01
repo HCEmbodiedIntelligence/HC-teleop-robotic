@@ -58,7 +58,7 @@ test('LeRobot list uses opaque identifier, ZIP download and details without ROS 
   assert.match(cells[5].textContent,/122 帧.*1 episode/);
   assert.match(cells[6].textContent,/3 路相机.*15 FPS/);
   const actions=cells[9].children[0].children;
-  assert.deepEqual(actions.map(el=>el.textContent),['详情','编辑','下载','选择任务后上传','删除']);
+  assert.deepEqual(actions.map(el=>el.textContent),['详情','编辑','下载','上传','删除']);
   assert.equal(actions[2].href,'/api/recordings/lerobot%3Ateleop%20test/download?with_tags=1');
   assert.equal(actions[2].download,''); // Server Content-Disposition selects the ZIP filename.
   await actions.find(el=>el.textContent==='删除').onclick();
@@ -83,7 +83,7 @@ test('MCAP keeps replay and a server-named download with optional tags',async()=
   const {ctx,fields}=setup([{filename:'test.mcap',format:'MCAP',message_count:12,channels:[{topic:'/clock'}]}]);
   await vm.runInContext('loadDatasets()',ctx);
   const actions=fields['#datasetRows'].children[0].children[9].children[0].children;
-  assert.deepEqual(actions.map(el=>el.textContent),['重放','详情','编辑','下载','选择任务后上传','删除']);
+  assert.deepEqual(actions.map(el=>el.textContent),['重放','详情','编辑','下载','上传','删除']);
   assert.equal(actions[3].href,'/api/recordings/test.mcap/download?with_tags=1');
   assert.equal(actions[3].download,''); // Tagged MCAP may be returned as a ZIP.
 });
@@ -98,7 +98,7 @@ test('pending export appears immediately with stage, percentage and counters; op
   assert.match(progress.children[0].textContent,/编码相机视频.*62%.*1 \/ 3 路视频/);
   assert.equal(progress.children[1].value,62);
   const actions=cells[9].children[0].children;
-  assert.deepEqual(actions.map(el=>el.textContent),['编辑','下载','选择任务后上传','删除']);
+  assert.deepEqual(actions.map(el=>el.textContent),['编辑','下载','上传','删除']);
   assert.ok(actions.every(el=>el.disabled));
   assert.equal(actions[1].href,undefined);
 });
@@ -139,13 +139,13 @@ test('historical recording opens task selection without asking for artifact IDs'
   const {ctx,fields}=setup([{...dataset,artifact_id:'artifact-123',upload_artifact_state:'ready'},
     {...dataset,id:'pending',is_current:true}]);
   let selected=null;
-  ctx.window={platformUploadHistory:(...args)=>{selected=args;}};
+  ctx.window={storageUploadDatasets:(items)=>{selected=items;}};
   await vm.runInContext('loadDatasets()',ctx);
-  const action = row => row.children[9].children[0].children.find(button=>button.textContent==='选择任务后上传');
+  const action = row => row.children[9].children[0].children.find(button=>button.textContent==='上传');
   const upload=action(fields['#datasetRows'].children[0]);
   assert.equal(upload.disabled,false); upload.onclick();
-  assert.equal(selected[0],dataset.id);
-  assert.equal(selected[2],'LEROBOT_V3');
+  assert.equal(selected[0].id,dataset.id);
+  assert.equal(selected[0].format,'LeRobot');
   assert.equal(action(fields['#datasetRows'].children[1]).disabled,true);
 });
 

@@ -176,6 +176,19 @@ class RecordingController:
 
     def notify_stopped(self, stopped_status: Any) -> None:
         self.publish_state({"recording": False, "status": stopped_status})
+        if (
+            getattr(self._runtime, "platform", None) is None
+            and getattr(self._runtime, "storage_uploads", None) is not None
+            and isinstance(stopped_status, dict)
+        ):
+            from pathlib import Path
+
+            raw_path = stopped_status.get("path") or stopped_status.get("last_file")
+            if raw_path:
+                try:
+                    self._runtime.storage_uploads.enqueue_if_auto([Path(str(raw_path)).name])
+                except Exception:
+                    pass
         self._runtime.emit(
             envelope(
                 "recording_stopped",

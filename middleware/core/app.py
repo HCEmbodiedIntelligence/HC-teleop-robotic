@@ -54,6 +54,7 @@ from .robot.robot_profiles import RobotProfileManager
 from .robot.simulation import SimulationService, register_simulation_routes
 from .runtime_mode import configure_environment
 from .uploads.platform_api import register_platform_routes
+from .uploads.storage import GenericUploadManager, register_storage_routes
 from .uploads.upload_integration import (
     register_runtime_upload_routes,
     start_runtime_uploads,
@@ -101,6 +102,7 @@ class MiddlewareRuntime:
         self._control_command_slots = threading.BoundedSemaphore(4)
         self._stopping = False
         self.uploads = None
+        self.storage_uploads = None
         self.upload_error = None
         self.player: TopicPlayer | None = None
         self.loop: asyncio.AbstractEventLoop | None = None
@@ -166,7 +168,34 @@ class MiddlewareRuntime:
             self.platform = None
             await self._start_uploads()
             self.recorder.binding_snapshot = None
+        self._init_storage_uploads(base_recorder)
+        if self.platform is not None and self.storage_uploads is not None:
+            self.recorder.on_recording_ready = self.storage_uploads.enqueue_if_auto
         return base_recorder
+
+    def _init_storage_uploads(self, base_recorder: TopicRecorder) -> None:
+        try:
+            upload_cfg = self.config.get("uploads") or {}
+            queue_raw = Path(
+                upload_cfg.get("queue_directory", "../runtime/upload_queue")
+            ).expanduser()
+            queue_dir = (
+                (self.config_dir / queue_raw).resolve()
+                if not queue_raw.is_absolute()
+                else queue_raw.resolve()
+            )
+            storage_dir = queue_dir / "storage"
+            manager = GenericUploadManager(
+                storage_dir,
+                base_recorder.directory,
+            )
+            manager.start()
+            self.storage_uploads = manager
+        except Exception as exc:
+            self.storage_uploads = None
+            logging.getLogger(__name__).warning(
+                "Generic storage upload manager could not start: %s", exc
+            )
 
     def _configure_profile_on_ros_config(self) -> None:
         profile_dir = (
@@ -373,6 +402,9 @@ class MiddlewareRuntime:
             await asyncio.to_thread(self.ros.stop)
         if self.recorder is not None:
             await asyncio.to_thread(self.recorder.shutdown)
+        if self.storage_uploads is not None:
+            await asyncio.to_thread(self.storage_uploads.stop)
+            self.storage_uploads = None
         if self.platform is not None:
             await asyncio.to_thread(self.platform.stop)
         elif self.uploads is not None:
@@ -499,9 +531,13 @@ class MiddlewareRuntime:
             **recording_executor_status.get("topic_health", {}),
         }
         camera_streams = [camera.status() for camera in self.cameras.values()]
+        camera_enabled = bool(self.config.get("camera", {}).get("enabled", False))
         camera_status = (
-            dict(camera_streams[0]) if camera_streams else {"state": "stopped"}
+            dict(camera_streams[0])
+            if camera_streams
+            else {"state": "disabled" if not camera_enabled else "stopped"}
         )
+        camera_status["enabled"] = camera_enabled and bool(camera_streams)
         camera_status["streams"] = camera_streams
         return {
             "status": "ok",
@@ -792,6 +828,7 @@ def create_app(store: ConfigStore) -> web.Application:
     register_profile_routes(app, store, runtime, profiles)
     register_teleop_routes(app, store, runtime)
     register_runtime_upload_routes(app, store, runtime)
+    register_storage_routes(app, runtime)
     register_platform_routes(app, runtime)
     register_recording_routes(app, store, runtime)
     register_replay_routes(app, runtime)

@@ -164,7 +164,10 @@ async function configAction(action) {
 }
 
 function updateUploadPanel(page) {
-  if (page === 'uploads' && typeof window !== 'undefined') window.platformRefreshRecords?.();
+  if (page === 'uploads' && typeof window !== 'undefined') {
+    window.storageRefresh?.();
+    window.platformRefreshRecords?.();
+  }
 }
 
 function route() {
@@ -504,7 +507,7 @@ function renderStatus(data) {
   setState('#cameraState', cam.state);
   setText(
     '#cameraMeta',
-    cam.error || cameraMonitorSummary(cam,ros.topic_health?.[cam.topic])
+    cam.error || (cam.state === 'disabled' ? '未开启头显视频投射' : cameraMonitorSummary(cam,ros.topic_health?.[cam.topic]))
   );
   setText('#wsClients',data.websocket_clients||0);
   const recording=data.recording||{};
@@ -2931,16 +2934,23 @@ function renderDatasetTable(preservedSelected = null) {
       }
     };
 
-    const platformBtn = document.createElement('button');
-    platformBtn.className = 'btn-sm';
-    platformBtn.textContent = file.platform_recording?.binding ? '另选任务上传' : '选择任务后上传';
-    platformBtn.disabled = datasetUnavailable(file);
-    platformBtn.title = datasetUnavailable(file) ? '数据生成完成后可上传' : '选择目标任务和上传；已有上传记录保持不变';
-    platformBtn.onclick = () => window.platformUploadHistory?.(
-      file.platform_recording?.source_recording_id || file.platform_recording?.recording_id || datasetIdentifier(file),
-      file.filename,
-      isLeRobotDataset(file) ? 'LEROBOT_V3' : file.format === 'CAPTURE_BUNDLE' ? 'CAPTURE_BUNDLE' : 'MCAP');
-    group.append(editBtn, downloadLink, platformBtn, deleteBtn);
+    const uploadBtn = document.createElement('button');
+    uploadBtn.className = 'btn-sm';
+    uploadBtn.textContent = '上传';
+    uploadBtn.disabled = datasetUnavailable(file);
+    uploadBtn.title = datasetUnavailable(file) ? '数据生成完成后可上传' : '选择云存储或网盘目标上传';
+    uploadBtn.onclick = () => {
+      const item = {
+        id: datasetIdentifier(file),
+        name: file.filename,
+        format: isLeRobotDataset(file) ? 'LeRobot' : file.format === 'CAPTURE_BUNDLE' ? 'CAPTURE_BUNDLE' : 'MCAP',
+      };
+      if (typeof window !== 'undefined' && window.storageUploadDatasets) {
+        return window.storageUploadDatasets([item]);
+      }
+      return window.platformUploadHistory?.(item.id, item.name, item.format);
+    };
+    group.append(editBtn, downloadLink, uploadBtn, deleteBtn);
     actionCell.append(group);
 
     row.append(selectCell, nameCell, profileCell, sizeCell, durationCell, msgCountCell, topicsCell, timeCell, statusCell, actionCell);
@@ -3351,9 +3361,12 @@ async function init() {
   if($('#topicRecordingFormat')) $('#topicRecordingFormat').onchange=updateRecordingFormatFields;
   async function triggerStartRecording(force = false) {
     try {
+      const selection = typeof window !== 'undefined' && window.platformRecordingSelection
+        ? await window.platformRecordingSelection()
+        : { mode: 'local' };
       const result = await api('/api/recording/start', {
         method: 'POST',
-        body: JSON.stringify({ force, selection: await window.platformRecordingSelection() }),
+        body: JSON.stringify({ force, selection }),
       });
       toast(`已开始话题录制：${result.path}`);
       renderStatus(await api('/api/status'));
@@ -3584,11 +3597,18 @@ async function init() {
     $('#batchUploadDatasets').onclick = async () => {
       const checked = $$('#datasetRows input[type=checkbox]:checked');
       if (!checked.length) return;
-      const formats = new Set(checked.map(cb => cb.dataset.sourceFormat));
-      if (formats.size !== 1) { toast('批量上传需选择同一种格式的数据集', true); return; }
-      const targets = checked.map(cb => ({ identity: cb.dataset.uploadIdentity,
-        name: cb.dataset.displayName, source_format: cb.dataset.sourceFormat }));
-      await window.platformUploadBatch?.(targets, [...formats][0]);
+      const targets = checked.map(cb => ({
+        id: cb.dataset.filename,
+        identity: cb.dataset.filename,
+        name: cb.dataset.displayName || cb.dataset.filename,
+        format: cb.dataset.sourceFormat === 'LEROBOT_V3' ? 'LeRobot' : cb.dataset.sourceFormat || 'MCAP',
+        source_format: cb.dataset.sourceFormat || 'MCAP',
+      }));
+      if (typeof window !== 'undefined' && window.storageUploadDatasets) {
+        await window.storageUploadDatasets(targets);
+      } else {
+        await window.platformUploadBatch?.(targets, targets[0].source_format);
+      }
     };
   }
   if($('#importMcapBtn') && $('#importMcapInput')) {
