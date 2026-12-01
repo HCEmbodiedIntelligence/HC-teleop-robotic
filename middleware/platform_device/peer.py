@@ -5,7 +5,7 @@ from collections import deque
 import json
 import logging
 import time
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from aiortc import (
     MediaStreamTrack,
@@ -77,6 +77,13 @@ class Peer:
         self.flush_handle = None
         self.coalesced = self.invalid = 0
         self.last_ping = float("-inf")
+        self.motion_messages = self.motion_while_disabled = self.wrong_session = 0
+        self.enable_at = self.first_motion_ms = self.first_motion_bytes = None
+        self.enable_message_count = 0
+        self.last_stop = None
+        self.timing = self.clock_probe = self.enable_id = None
+        self.last_clock_send = float("-inf")
+        self.wrong_generation = 0
         self.monitor = asyncio.create_task(self.watch())
         self.pc.on("datachannel", self.channel)
         self.pc.on("connectionstatechange", self.connection_change)
@@ -119,12 +126,20 @@ class Peer:
         return answer
 
     def ready(self):
-        return (
-            self.lease_valid()
-            and self.sink.ready()
-            and (not self.headset_only or (self.pico is not None and self.pico.fresh()))
-            and all(time.monotonic() - video.last < 0.5 for video in self.tracks.values())
-        )
+        return self.readiness_reason() is None
+
+    def readiness_reason(self):
+        if not self.lease_valid():
+            return "platform lease expired"
+        if not self.sink.ready():
+            return "local control sink unavailable"
+        if self.headset_only and not (self.pico and self.pico.fresh()):
+            return "headset video feedback stale"
+        now = time.monotonic()
+        stale = [cid for cid, video in self.tracks.items() if now - video.last >= 0.5]
+        if stale:
+            return "camera frame stale: " + ",".join(stale)
+        return None
 
     def connection_change(self):
         if self.pc.connectionState in ("failed", "closed", "disconnected"):
@@ -163,7 +178,7 @@ class Peer:
             return
         ch.on("close", lambda: self.stop("data channel closed"))
 
-    def reply(self, kind, rid="", reason=""):
+    def reply(self, kind, rid="", reason="", **fields):
         if self.events and self.events.readyState == "open":
             self.events.send(
                 json.dumps(
@@ -174,9 +189,18 @@ class Peer:
                         request_id=rid,
                         input_profile=self.profile,
                         reason=reason,
+                        **fields,
                     )
                 )
             )
+
+    def probe_clock(self, now):
+        if self.timing != "bounded-v1" or now - self.last_clock_send < 0.5:
+            return
+        self.last_clock_send = now
+        nonce = str(uuid4())
+        self.clock_probe = (nonce, now)
+        self.reply("clock_probe", nonce)
 
     def command(self, data):
         try:
@@ -190,43 +214,74 @@ class Peer:
             if kind == "latency_probe" and time.monotonic() - self.last_ping >= 0.1:
                 self.last_ping = time.monotonic()
                 self.reply("latency_echo", rid)
+            elif kind == "clock_reply" and self.clock_probe and self.profile == profile:
+                nonce, sent = self.clock_probe
+                if rid == nonce:
+                    self.clock_probe = None
+                    try:
+                        self.window.clock.record(sent, time.monotonic(), msg["time_ms"])
+                    except ValueError:
+                        self.stop("inconsistent input clock")
             elif kind == "disable":
                 self.stop("operator disabled", rid, notify=True)
             elif kind == "hello" and profile in self.sink.profiles:
                 if self.profile and self.profile != profile:
                     self.stop("profile changed")
+                # A duplicate hello cannot downgrade an already negotiated lease.
+                if self.profile is None:
+                    self.timing = "bounded-v1" if msg.get("input_timing") == "bounded-v1" else None
                 self.profile = profile
-                self.reply("ready", rid)
+                self.reply("ready", rid, **({"input_timing": self.timing} if self.timing else {}))
+                self.probe_clock(time.monotonic())
             elif kind == "enable" and self.profile and profile == self.profile:
                 if rid in self.enable_ids or self.window.enabled:
                     return
                 self.enable_ids.append(rid)
-                if self.ambiguous_restart:
+                if self.ambiguous_restart and not self.timing:
                     self.reply(
                         "disabled", rid, "reconnect after an enable with no input"
                     )
                     return
-                if (
-                    not self.motion
-                    or self.motion.readyState != "open"
-                    or not self.ready()
-                ):
-                    self.reply("disabled", rid, "device not ready")
+                if not self.motion or self.motion.readyState != "open":
+                    self.reply("disabled", rid, "motion channel not open")
                     return
-                self.window.arm()
-                self.reply("enabled", rid)
+                reason = self.readiness_reason()
+                if reason:
+                    self.reply("disabled", rid, reason)
+                    return
+                if self.timing and not self.window.clock.fresh(time.monotonic()):
+                    self.reply("disabled", rid, "input clock proof unavailable")
+                    return
+                self.enable_id = str(uuid4()) if self.timing else None
+                self.window.arm(bounded=bool(self.timing))
+                self.enable_at = self.window.start
+                self.enable_message_count = self.motion_messages
+                self.first_motion_ms = self.first_motion_bytes = None
+                self.reply("enabled", rid, **({"enable_id": self.enable_id} if self.enable_id else {}))
+                LOG.info("enable acknowledged; first-frame budget %s ms, watchdog %s ms",
+                         self.window.limit, round(self.window.watchdog * 1000))
         except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
             self.stop("invalid control message")
 
     def receive(self, data):
-        if not self.window.enabled or self.closed:
-            return
         arrived = time.monotonic()
+        self.motion_messages += 1
+        if self.enable_at is not None and self.first_motion_ms is None:
+            self.first_motion_ms = round((arrived - self.enable_at) * 1000, 2)
+            self.first_motion_bytes = (len(data.encode()) if isinstance(data, str) and len(data) <= 8192
+                                       else len(data) if isinstance(data, bytes) else None)
+        if not self.window.enabled or self.closed:
+            self.motion_while_disabled += 1
+            return
         try:
             if not isinstance(data, str) or len(data) > 8192:
                 raise ValueError("invalid frame size")
             msg = json.loads(data)
             if msg["session_id"] != self.id or msg["version"] != 1:
+                self.wrong_session += 1
+                return
+            if self.timing and msg.get("enable_id") != self.enable_id:
+                self.wrong_generation += 1
                 return
             seq = msg["seq"]
             if type(seq) is not int:
@@ -249,8 +304,9 @@ class Peer:
         if not self.window.enabled or self.closed:
             return
         try:
-            if not self.ready():
-                raise RuntimeError("local control interlock")
+            reason = self.readiness_reason()
+            if reason:
+                raise RuntimeError(reason)
             packet = self.window.sample(
                 msg, self.profile, getattr(self.sink, "reflect_z", False)
             )
@@ -273,15 +329,23 @@ class Peer:
     def stop(self, reason, rid="", notify=False):
         active = self.window.enabled
         self.window.enabled = False
+        self.enable_id = None
         self.pending = None
         if self.flush_handle:
             self.flush_handle.cancel()
             self.flush_handle = None
         if active:
-            if self.window.anchor is None:
+            if self.window.base_stamp is None:
                 self.ambiguous_restart = True
             self.sink.stop()
-            LOG.info("input stopped: %s", reason)
+            stopped = time.monotonic()
+            self.last_stop = dict(
+                reason=reason, elapsed_ms=round((stopped - self.window.start) * 1000, 2),
+                since_last_input_ms=round((stopped - self.window.last) * 1000, 2),
+                first_motion_ms=self.first_motion_ms, age_upper_ms=self.window.last_age_upper_ms,
+                messages=self.motion_messages - self.enable_message_count,
+            )
+            LOG.info("input stopped: %s", self.last_stop)
         if self.pico and (active or notify or reason in ("peer lost", "data channel closed")):
             self.pico.reset()
         if active or notify:
@@ -290,8 +354,13 @@ class Peer:
     async def watch(self):
         while True:
             await asyncio.sleep(0.01)
-            if self.window.expire() or (self.window.enabled and not self.ready()):
-                self.stop("watchdog or local control interlock")
+            self.probe_clock(time.monotonic())
+            if self.window.enabled:
+                reason = self.readiness_reason()
+                if reason:
+                    self.stop(reason)
+                elif self.window.expire():
+                    self.stop("first input watchdog" if self.window.base_stamp is None else "input stream watchdog")
 
     def metrics(self):
         w = self.window
@@ -313,6 +382,13 @@ class Peer:
             peer=self.pc.connectionState,
             enabled=w.enabled,
             accepted=w.accepted,
+            motion_ingress=dict(messages=self.motion_messages, while_disabled=self.motion_while_disabled,
+                                wrong_session=self.wrong_session, wrong_generation=self.wrong_generation,
+                                timing=self.timing, clock_proofs=len(w.clock.points),
+                                first_after_enable_ms=self.first_motion_ms,
+                                first_bytes=self.first_motion_bytes,
+                                channel=self.motion.readyState if self.motion else None,
+                                last_stop=self.last_stop),
             sequence_gaps=w.skipped,
             reordered=w.reordered,
             coalesced=self.coalesced,

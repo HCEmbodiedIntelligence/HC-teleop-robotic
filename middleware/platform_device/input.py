@@ -88,9 +88,46 @@ class Quantiles:
         }
 
 
+class ClockBounds:
+    """Bound browser monotonic timestamps using both legs of nonce challenges."""
+    horizon = 5.0
+    drift = 0.0002
+
+    def __init__(self):
+        self.points = deque(maxlen=12)
+
+    def fresh(self, now):
+        while self.points and now - self.points[0][1] > self.horizon:
+            self.points.popleft()
+        return bool(self.points)
+
+    def interval(self, stamp, now):
+        if not self.fresh(now):
+            return None
+        low, high = -math.inf, math.inf
+        for sent, received, browser_ms in self.points:
+            delta = (stamp - browser_ms) / 1000
+            margin = abs(delta) * self.drift
+            low = max(low, sent + delta - margin)
+            high = min(high, received + delta + margin)
+        return low, high
+
+    def record(self, sent, received, stamp):
+        stamp = number(stamp)
+        if stamp < 0 or not 0 <= received - sent <= 0.25:
+            return False
+        previous = self.interval(stamp, received)
+        if previous and (previous[0] > received or previous[1] < sent):
+            self.points.clear()
+            raise ValueError("inconsistent input clock")
+        # time_ms was captured after our challenge left and before this reply
+        # arrived. No symmetry or wall-clock synchronization is assumed.
+        self.points.append((sent, received, stamp))
+        return True
+
+
 class InputWindow:
-    """The first sample is sent after our enable ACK. This bounds its send time
-    on our clock without assuming synchronized browser/device wall clocks."""
+    """Admit samples with a bounded age on the device's monotonic clock."""
 
     def __init__(self, max_lag_ms, watchdog_ms, now=time.monotonic):
         self.limit = max_lag_ms
@@ -103,14 +140,18 @@ class InputWindow:
         self.last_values = None
         self.wire_seq = 0
         self.enabled = False
+        self.clock = ClockBounds()
+        self.bounded = False
         self.anchor = None
         self.prev_stamp = None
         self.prev_seq = -1
 
-    def arm(self):
+    def arm(self, bounded=False):
+        self.bounded = bounded
         self.start = self.last = self.now()
         self.base_stamp = None
         self.masks = None
+        self.last_age_upper_ms = None
         self.enabled = True
 
     def expire(self):
@@ -121,7 +162,7 @@ class InputWindow:
         if not self.enabled:
             return None
         if now - self.last >= self.watchdog:
-            raise TimeoutError("input watchdog")
+            raise TimeoutError("first input watchdog" if self.base_stamp is None else "input stream watchdog")
         seq = msg["seq"]
         stamp = number(msg["time_ms"])
         if type(seq) is not int or not 0 <= seq < 2**53 or stamp < 0:
@@ -131,29 +172,45 @@ class InputWindow:
         ):
             self.reordered += 1
             return None
-        lower = self.start
-        if self.base_stamp is None and self.anchor is not None:
-            # The unordered motion channel can deliver old frames after a second
-            # enable. The previous epoch bounds the sender clock on our monotonic
-            # clock. Wait for a provably post-enable frame before rebasing.
-            local_start, sender_stamp = self.anchor
-            earliest = local_start + (stamp - sender_stamp) * 0.9998 / 1000
-            if earliest > now + 0.002:
+        if self.bounded:
+            interval = self.clock.interval(stamp, now)
+            if interval is None:
+                raise TimeoutError("input clock proof expired")
+            lower, latest = interval
+            if lower > latest or lower > now:
                 self.expired += 1
                 raise TimeoutError("input clock ahead of receiver")
-            if earliest < self.start:
-                self.reordered += 1
-                return None
-            lower = earliest
-        elapsed = (
-            now - (self.anchor[0] if self.base_stamp is not None else lower)
-        ) * 1000
-        delta = stamp - self.base_stamp if self.base_stamp is not None else 0
-        # Guard 200 ppm oscillator drift. A future stamp cannot refresh the lease.
-        upper = elapsed - delta + 0.0002 * delta
+            upper = (now - lower) * 1000
+        else:
+            lower = self.start
+            if self.base_stamp is None and self.anchor is not None:
+                # The unordered motion channel can deliver old frames after a second
+                # enable. The previous epoch bounds the sender clock on our monotonic
+                # clock. Wait for a provably post-enable frame before rebasing.
+                local_start, sender_stamp = self.anchor
+                earliest = local_start + (stamp - sender_stamp) * 0.9998 / 1000
+                if earliest > now + 0.002:
+                    self.expired += 1
+                    raise TimeoutError("input clock ahead of receiver")
+                if earliest < self.start:
+                    self.reordered += 1
+                    return None
+                lower = earliest
+            elapsed = (
+                now - (self.anchor[0] if self.base_stamp is not None else lower)
+            ) * 1000
+            delta = stamp - self.base_stamp if self.base_stamp is not None else 0
+            # Guard 200 ppm oscillator drift. A future stamp cannot refresh the lease.
+            upper = elapsed - delta + 0.0002 * delta
+        self.last_age_upper_ms = round(upper, 3)
         if upper < -2 or upper > self.limit:
             self.expired += 1
             raise TimeoutError("input latency exceeds budget")
+        if self.bounded and lower < self.start:
+            # A capture may predate this enable. Await a definitely new capture
+            # without refreshing the watchdog.
+            self.reordered += 1
+            return None
         poses, controls = unpack_input(msg, profile, reflect_z)
         packed = []
         for idx, (mask, *analog) in enumerate(controls):
