@@ -56,22 +56,23 @@ class HeadsetRequest(BaseHTTPRequestHandler):
         status = self.command == "GET" and self.path == "/api/status"
         camera = self.command == "GET" and self.path == "/api/camera/status"
         offer = self.command == "POST" and re.fullmatch(r"/offer(?:/[\w-]{1,64})?", self.path)
-        if not (status or camera or offer):
+        report = self.command == "POST" and re.fullmatch(r"/api/webrtc/receiver/[\w-]{1,64}", self.path)
+        if not (status or camera or offer or report):
             return self.answer(404, b'{}')
         try:
             lengths = self.headers.get_all("Content-Length", [])
             if self.headers.get("Transfer-Encoding") or self.headers.get("Expect") or len(lengths) > 1:
                 return self.answer(400, b'{}')
             length = int(lengths[0]) if lengths else 0
-            if length < 0 or length > 131072 or bool(length) != bool(offer):
+            if length < 0 or length > (16384 if report else 131072) or bool(length) != bool(offer or report):
                 return self.answer(400, b'{}')
             if status:
                 # Use the robot gateway as authority. Translate its workstation
                 # address into the PICO owner that this workstation represents.
                 info = relay.headset_status()
                 return self.answer(200, json.dumps(info).encode())
-            body = self.rfile.read(length) if offer else None
-            if offer and len(body) != length:
+            body = self.rfile.read(length) if length else None
+            if length and len(body) != length:
                 return self.answer(400, b'{}')
             code, data = relay.request(self.command, self.path, body)
             self.answer(code, data)

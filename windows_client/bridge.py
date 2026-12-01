@@ -13,6 +13,8 @@ from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
+from windows_client.platform_video import VIDEO_ROUTES
+
 from middleware.core.protocol import (
     DISCOVERY_BUSY_PREFIX, DISCOVERY_REQUEST, DISCOVERY_RESPONSE_PREFIX,
     RELEASE_REQUEST, PacketError, decode_pose_packet, is_sequence_newer,
@@ -37,7 +39,11 @@ def site_origin(site):
 
 
 class Receiver:
-    def __init__(self, pose_port=5005, discovery_port=5006, lan=None):
+    def __init__(self, pose_port=5005, discovery_port=5006, lan=None, platform_video=None):
+        if lan and platform_video:
+            raise ValueError("请选择一种连接模式")
+        self.platform_video = platform_video
+        self.headset = (lan or platform_video).headset if (lan or platform_video) else None
         self.lan = lan
         self.pose_port = pose_port
         self.discovery_port = discovery_port
@@ -72,14 +78,15 @@ class Receiver:
                         sock = sockets.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
                         if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
                             sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-                        sock.bind(("", port))
+                        bind_ip = self.platform_video.local_ip if self.platform_video and port == self.pose_port else ""
+                        sock.bind((bind_ip, port))
                         inputs.append(sock)
                     self.error = ""
                     while not self.closed.is_set():
                         ready, _, _ = select.select(inputs, [], [], 0.1)
                         for sock in ready:
                             packet, sender = sock.recvfrom(2048)
-                            if self.lan and sender[0] != self.lan.headset:
+                            if self.headset and sender[0] != self.headset:
                                 continue
                             if packet == RELEASE_REQUEST:
                                 with self.changed:
@@ -102,7 +109,7 @@ class Receiver:
                 self.closed.wait(2)
 
     def accept(self, data, peer):
-        if self.lan and peer != self.lan.headset:
+        if self.headset and peer != self.headset:
             return
         try:
             frame = decode_pose_packet(data)
@@ -125,6 +132,7 @@ class Receiver:
             fresh = self.frame is not None and age <= FRESH_SECONDS
             return {
                 "version": 1, "workstation": socket.gethostname(),
+                "pico_video": self.platform_video is not None,
                 "sent_ms": round(time.time() * 1000),
                 "age_ms": round(age * 1000) if self.frame else None,
                 "peer": self.peer if age < DEVICE_LEASE else "",
@@ -178,15 +186,26 @@ class BrowserBridge(ThreadingHTTPServer):
             self.grant = secrets.token_urlsafe(32)
             self.grant_until = time.monotonic() + 120
             self.active_stream = None
+            if self.receiver.platform_video:
+                self.receiver.platform_video.clear()
             return self.grant
+
+    def valid_grant(self, grant):
+        return bool(grant) and time.monotonic() < self.grant_until and hmac.compare_digest(self.grant, grant)
 
     def stop(self):
         self.threads_closed.set()
+        with self.lock:
+            self.active_stream = None
+            self.grant = ""
+            if self.receiver.platform_video:
+                self.receiver.platform_video.clear()
         self.shutdown()
         self.server_close()
 
 
 class BrowserRequest(BaseHTTPRequestHandler):
+    timeout = 5
     server: BrowserBridge
 
     def log_message(self, *args):
@@ -214,7 +233,7 @@ class BrowserRequest(BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
     def do_OPTIONS(self):
-        if not self._allowed() or self.path not in ("/pair", "/stream"):
+        if not self._allowed() or self.path not in ("/pair", "/stream", *VIDEO_ROUTES):
             return self._json(403, {})
         self._headers(204, length=0)
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
@@ -228,17 +247,51 @@ class BrowserRequest(BaseHTTPRequestHandler):
         return auth[7:] if auth.startswith("Bearer ") and auth.isascii() else ""
 
     def do_POST(self):
-        if not self._allowed() or self.path != "/pair":
+        if not self._allowed():
             return self._json(403, {})
-        grant = self.server.exchange(self._bearer())
-        self._json(200 if grant else 401, {"grant": grant} if grant else {})
+        server = self.server
+        if self.path == "/pair":
+            grant = server.exchange(self._bearer())
+            return self._json(200 if grant else 401, {"grant": grant} if grant else {})
+        if self.path not in VIDEO_ROUTES:
+            return self._json(403, {})
+        video = server.receiver.platform_video
+        if video is None:
+            return self._json(404, {})
+        try:
+            lengths = self.headers.get_all("Content-Length", [])
+            if (len(lengths) != 1 or self.headers.get("Transfer-Encoding")
+                    or self.headers.get_content_type() != "application/json"):
+                return self._json(400, {})
+            length = int(lengths[0])
+            if not 0 < length <= 131072:
+                return self._json(400, {})
+            body = json.loads(self.rfile.read(length))
+            if not isinstance(body, dict):
+                return self._json(400, {})
+            with server.lock:
+                if not server.valid_grant(self._bearer()):
+                    code, value = 401, {}
+                elif server.active_stream is None:
+                    code, value = 409, {}
+                else:
+                    code, value = video.browser(self.path, body)
+        except (ValueError, RecursionError, OSError):
+            code, value = 400, {}
+        self._json(code, value)
 
     def do_GET(self):
-        if self.path == "/workstation/input-status":
+        if self.path in ("/workstation/input-status", "/workstation/video-status"):
             expected = f"127.0.0.1:{self.server.server_port}"
             if (self.client_address[0] != "127.0.0.1" or self.headers.get_all("Host") != [expected]
                     or "Origin" in self.headers or "Sec-Fetch-Site" in self.headers):
                 return self._json(403, {})
+            if self.path == "/workstation/video-status":
+                video = self.server.receiver.platform_video
+                if video is None:
+                    return self._json(404, {})
+                code, data = video.request("GET", "/api/camera/status")
+                return self._json(code, json.loads(data))
             return self._json(200, self.server.receiver.input_status())
         if not self._allowed() or self.path != "/stream":
             return self._json(403, {})
@@ -246,7 +299,7 @@ class BrowserRequest(BaseHTTPRequestHandler):
         grant = self._bearer()
         stream = object()
         with server.lock:
-            if not grant or time.monotonic() >= server.grant_until or not hmac.compare_digest(grant, server.grant):
+            if not server.valid_grant(grant):
                 return self._json(401, {})
             if server.active_stream is not None:
                 return self._json(409, {"error": "workstation already connected"})
@@ -274,3 +327,5 @@ class BrowserRequest(BaseHTTPRequestHandler):
             with server.lock:
                 if server.active_stream is stream:
                     server.active_stream = None
+                    if server.receiver.platform_video:
+                        server.receiver.platform_video.clear()
