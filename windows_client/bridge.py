@@ -37,7 +37,8 @@ def site_origin(site):
 
 
 class Receiver:
-    def __init__(self, pose_port=5005, discovery_port=5006):
+    def __init__(self, pose_port=5005, discovery_port=5006, lan=None):
+        self.lan = lan
         self.pose_port = pose_port
         self.discovery_port = discovery_port
         self.changed = threading.Condition()
@@ -59,6 +60,8 @@ class Receiver:
             self.changed.notify_all()
         if self.thread:
             self.thread.join(timeout=1)
+        if self.lan:
+            self.lan.release()
 
     def _receive(self):
         while not self.closed.is_set():
@@ -76,9 +79,13 @@ class Receiver:
                         ready, _, _ = select.select(inputs, [], [], 0.1)
                         for sock in ready:
                             packet, sender = sock.recvfrom(2048)
+                            if self.lan and sender[0] != self.lan.headset:
+                                continue
                             if packet == RELEASE_REQUEST:
                                 with self.changed:
                                     if self.peer == sender[0]:
+                                        if self.lan:
+                                            self.lan.release()
                                         self.peer, self.frame = "", None
                                         self.generation += 1
                                         self.changed.notify_all()
@@ -95,6 +102,8 @@ class Receiver:
                 self.closed.wait(2)
 
     def accept(self, data, peer):
+        if self.lan and peer != self.lan.headset:
+            return
         try:
             frame = decode_pose_packet(data)
         except PacketError:
@@ -105,6 +114,8 @@ class Receiver:
                 if peer != self.peer or not is_sequence_newer(frame.sequence, self.frame.sequence):
                     return
             self.peer, self.frame, self.received = peer, frame, now
+            if self.lan:
+                self.lan.forward(data)
             self.generation += 1
             self.changed.notify_all()
 

@@ -8,6 +8,7 @@ import tkinter as tk
 from tkinter import messagebox, ttk
 import webbrowser
 
+from windows_client.lan import LanRelay, read_lan_config
 from windows_client.bridge import BrowserBridge, DEFAULT_SITE, Receiver, site_origin
 
 TITLE = "HC 遥操作 · 设备连接"
@@ -15,7 +16,7 @@ TITLE = "HC 遥操作 · 设备连接"
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--site", default=DEFAULT_SITE)
+    parser.add_argument("--site", help="explicit platform operator site")
     parser.add_argument("--no-browser", action="store_true")
     args = parser.parse_args()
     root = tk.Tk()
@@ -34,11 +35,20 @@ def main():
             user.SetForegroundWindow(wintypes.HWND(hwnd))
         root.destroy()
         return
-    receiver = Receiver()
+    lan = None
     try:
-        site_origin(args.site)
-        bridge = BrowserBridge(receiver, args.site)
+        config = read_lan_config() if args.site is None else None
+        if config:
+            lan = LanRelay(config)
+        receiver = Receiver(lan=lan)
+        site = args.site or DEFAULT_SITE
+        site_origin(site)
+        bridge = BrowserBridge(receiver, site)
+        if lan:
+            lan.start(receiver)
     except (OSError, ValueError) as exc:
+        if lan:
+            lan.close()
         messagebox.showerror("HC 遥操作启动失败", str(exc))
         root.destroy()
         return
@@ -52,7 +62,7 @@ def main():
     ttk.Label(outer, text="设备连接", font=("Microsoft YaHei UI", 18, "bold")).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 14))
     outer.columnconfigure(1, weight=1)
     values = {}
-    for row, label in enumerate(("PICO 数据源", "头显跟踪", "左手柄", "右手柄", "网页连接"), 1):
+    for row, label in enumerate(("PICO 数据源", "头显跟踪", "左手柄", "右手柄", "机器人连接" if lan else "网页连接"), 1):
         ttk.Label(outer, text=label).grid(row=row, column=0, sticky="w", padx=(0, 20), pady=5)
         values[label] = ttk.Label(outer, text="等待检测", wraplength=340)
         values[label].grid(row=row, column=1, sticky="w")
@@ -63,7 +73,7 @@ def main():
 
     def open_page():
         ticket = bridge.issue()
-        if not webbrowser.open(args.site + "#hc-workstation=" + ticket):
+        if not webbrowser.open(site + "#hc-workstation=" + ticket):
             note.set("浏览器未打开。请打开平台遥操作页，点击「复制配对码」并粘贴。")
 
     def copy_code():
@@ -71,8 +81,11 @@ def main():
         root.clipboard_append(bridge.issue())
         note.set("配对码已复制，3 分钟内在遥操作网页的「连接本机」中粘贴。")
 
-    ttk.Button(buttons, text="打开遥操作网页", command=open_page).pack(side="left", padx=(0, 8))
-    ttk.Button(buttons, text="复制配对码", command=copy_code).pack(side="left")
+    if not lan:
+        ttk.Button(buttons, text="打开遥操作网页", command=open_page).pack(side="left", padx=(0, 8))
+        ttk.Button(buttons, text="复制配对码", command=copy_code).pack(side="left")
+    else:
+        note.set(f"在 PICO 选择本工位 {lan.local_ip}。视频和手柄连接到机器人 {lan.robot}。")
 
     def update():
         view = receiver.snapshot()
@@ -85,18 +98,23 @@ def main():
                 trigger = frame["inputs"][hand]["trigger"]
                 value = f"已跟踪    扳机 {trigger:.2f}" if frame["protocol_version"] == 2 else "已跟踪    v1 仅位姿"
             values[label]["text"] = value
-        values["网页连接"]["text"] = "已连接" if bridge.active_stream else "等待网页连接"
+        if lan:
+            values["机器人连接"]["text"] = lan.summary()
+        else:
+            values["网页连接"]["text"] = "已连接" if bridge.active_stream else "等待网页连接"
         root.after(150, update)
 
     root.deiconify()
     update()
-    if not args.no_browser:
+    if not args.no_browser and not lan:
         root.after(400, open_page)
     try:
         root.mainloop()
     finally:
         bridge.stop()
         receiver.close()
+        if lan:
+            lan.close()
         kernel.CloseHandle(wintypes.HANDLE(mutex))
 
 
