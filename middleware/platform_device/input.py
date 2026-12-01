@@ -203,9 +203,14 @@ class InputWindow:
             # Guard 200 ppm oscillator drift. A future stamp cannot refresh the lease.
             upper = elapsed - delta + 0.0002 * delta
         self.last_age_upper_ms = round(upper, 3)
-        if upper < -2 or upper > self.limit:
+        if upper < -2:
             self.expired += 1
-            raise TimeoutError("input latency exceeds budget")
+            raise TimeoutError("input clock ahead of receiver")
+        if upper > self.limit:
+            # Discard this datagram without updating the last admitted input.
+            # Only a fresh sample before the same watchdog deadline may resume delivery.
+            self.expired += 1
+            return None
         if self.bounded and lower < self.start:
             # A capture may predate this enable. Await a definitely new capture
             # without refreshing the watchdog.

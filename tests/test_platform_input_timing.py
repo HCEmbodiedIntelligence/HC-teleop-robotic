@@ -57,7 +57,6 @@ def test_first_frame_excluding_ack_transit_and_reordering():
 
 
 @pytest.mark.parametrize("elapsed,stamp,reason", [
-    (.140, 1105, "input latency exceeds budget"),
     (.070, 1400, "input clock ahead of receiver"),
     (.181, 1270, "first input watchdog"),
 ])
@@ -140,5 +139,63 @@ async def check_generations():
         await asyncio.sleep(0)
         assert sink.packets == 1
         assert peer.enable_id is None
+    finally:
+        await peer.close()
+
+@pytest.mark.parametrize("previous_fresh", [False, True])
+def test_late_samples_do_not_feed_watchdog_or_restart_peer(previous_fresh):
+    asyncio.run(check_late_samples(previous_fresh))
+
+
+async def check_late_samples(previous_fresh):
+    sid = str(uuid4())
+    sink = BenchSink()
+    peer = Peer(sid, [], CameraPattern, sink, {"max_lag_ms": 100, "watchdog_ms": 180})
+    peer.window, clock = window()
+    peer.profile = "hc-pico-v2"
+    peer.timing = "bounded-v1"
+    epoch = peer.enable_id = str(uuid4())
+    peer.track.last = time.monotonic()
+
+    async def motion(seq, received_time, stamp):
+        clock[0] = received_time
+        peer.receive(json.dumps(dict(frame(sid, seq, stamp), enable_id=epoch)))
+        await asyncio.sleep(0)
+
+    try:
+        if previous_fresh:
+            await motion(1, 10.06, 1140)
+            await motion(2, 10.08, 1160)
+            assert peer.window.accepted == sink.packets == 2
+            await motion(3, 10.178, 1170)  # Upper age bound is 108 ms.
+            assert peer.window.enabled and peer.invalid == 0
+            assert peer.window.accepted == sink.packets == 2
+            assert peer.window.last == 10.08 and peer.window.prev_seq == 2
+            assert 108 < peer.window.last_age_upper_ms < 109
+            await motion(4, 10.19, 1270)
+            assert peer.window.accepted == sink.packets == 3
+            assert peer.window.last == 10.19 and peer.window.prev_seq == 4
+
+        previous = sink.packets
+        last = peer.window.last
+        for seq, delay in enumerate((.142, .160, .177), start=5):
+            # Increasing sequence and capture times, consistently 130 ms old.
+            stale_stamp = 1000 + 1000 * (last + delay - .130 - 9.9)
+            await motion(seq, last + delay, stale_stamp)
+            assert peer.window.enabled
+            assert peer.window.last == last and sink.packets == previous
+
+        assert peer.window.expired >= 3
+        clock[0] = last + .181
+        assert peer.window.expire()
+        # A genuinely fresh packet delivered after the deadline cannot restart input,
+        # even if the periodic watchdog callback has not run yet.
+        fresh_stamp = 1000 + 1000 * (clock[0] - .020 - 9.9)
+        await motion(8, clock[0], fresh_stamp)
+        assert not peer.window.enabled and peer.enable_id is None
+        reason = "input stream watchdog" if previous_fresh else "first input watchdog"
+        assert peer.last_stop["reason"] == reason
+        await motion(9, clock[0] + .010, fresh_stamp + 10)
+        assert sink.packets == previous and not peer.window.enabled
     finally:
         await peer.close()

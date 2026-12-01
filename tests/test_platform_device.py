@@ -30,8 +30,8 @@ class InputTests(unittest.TestCase):
         self.assertGreaterEqual(w.age.report()["max"], 35)
         self.assertIsNone(w.sample(frame("s", 2, 90010), "hc-pico-v2"))
         clock[0] += 0.075
-        with self.assertRaises(TimeoutError):
-            w.sample(frame("s", 4, 90021), "hc-pico-v2")
+        self.assertIsNone(w.sample(frame("s", 4, 90021), "hc-pico-v2"))
+        self.assertEqual((w.accepted, w.expired), (2, 1))
         clock[0] += 0.10
         self.assertTrue(w.expire())
         w.arm()
