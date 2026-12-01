@@ -70,7 +70,8 @@ class Agent:
         self.session_id = None
         self.ack_sent = False
         self.platform = RobotPlatform(
-            cfg["base_url"], credential(cfg), api_unix_socket=cfg.get("api_unix_socket")
+            cfg["base_url"], credential(cfg), api_unix_socket=cfg.get("api_unix_socket"),
+            api_ca_file=cfg.get("api_ca_file"),
         )
 
     async def sync(self, **fields):

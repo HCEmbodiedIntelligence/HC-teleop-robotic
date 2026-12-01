@@ -17,7 +17,7 @@ import aiohttp
 from humanoid_upload.common import UploadError, atomic_json, read_json
 from middleware.core.config import ConfigStore
 from middleware.core.platform_connection import local_robot
-from middleware.platform_sessions import check_device_socket, platform_url
+from middleware.platform_sessions import check_device_socket, device_api_tls, platform_url
 from .agent import settings
 
 
@@ -40,6 +40,7 @@ async def enroll(cfg, local, link):
     base = platform_url(cfg["base_url"])
     sock = cfg.get("api_unix_socket")
     check_device_socket(base, sock)
+    tls = device_api_tls(base, cfg.get("api_ca_file"))
     expected = platform_url(cfg.get("enrollment_origin", base))
     ticket = connection_ticket(link, expected)
     target = Path(cfg.get("token_file", "")).expanduser()
@@ -67,7 +68,7 @@ async def enroll(cfg, local, link):
         ) as http:
             async with http.post(
                 base + "/api/v1/robot-ingest/connections:redeem",
-                json={**pending, "ticket": ticket}, allow_redirects=False,
+                json={**pending, "ticket": ticket}, allow_redirects=False, ssl=tls,
             ) as response:
                 if response.status != 200:
                     raise ValueError(f"platform rejected enrollment (HTTP {response.status})")

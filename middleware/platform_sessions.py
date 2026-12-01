@@ -6,6 +6,7 @@ polls sync() within the platform lease until it releases the device in finally.
 Use the same request_id and revision when retrying a capture command.
 """
 
+import ssl
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
@@ -41,6 +42,18 @@ def check_device_socket(base_url, api_unix_socket):
             raise ValueError("api_unix_socket must be an absolute socket path")
 
 
+def device_api_tls(base_url: str, api_ca_file: str | None):
+    if api_ca_file is None:
+        return True  # aiohttp's regular system trust store
+    if urlsplit(base_url).scheme != "https":
+        raise ValueError("api_ca_file requires an HTTPS device API")
+    if not isinstance(api_ca_file, str) or not api_ca_file.strip():
+        raise ValueError("api_ca_file must name a CA certificate file")
+    context = ssl.create_default_context()
+    context.load_verify_locations(cafile=str(Path(api_ca_file).expanduser()))
+    return context
+
+
 def _segment(value: str) -> str:
     if not value or value in {".", ".."} or "/" in value or "\\" in value:
         raise ValueError("expected one non-empty platform identifier")
@@ -54,10 +67,12 @@ class PlatformHTTPError(RuntimeError):
 
 
 class _PlatformClient:
-    def __init__(self, base_url: str, token: str, *, api_unix_socket: str | None = None):
+    def __init__(self, base_url: str, token: str, *, api_unix_socket: str | None = None,
+                 api_ca_file: str | None = None):
         self._base = platform_url(base_url) + "/api/v1"
         check_device_socket(self._base, api_unix_socket)
         self._socket = api_unix_socket
+        self._tls = device_api_tls(self._base, api_ca_file)
         if not token or not token.strip():
             raise ValueError("a platform bearer token is required")
         self._headers = {"Authorization": "Bearer " + token}
@@ -80,7 +95,7 @@ class _PlatformClient:
         if self._http is None:
             raise RuntimeError("open the platform client with async with")
         async with self._http.request(
-            method, self._base + path, json=body, params=params, allow_redirects=False
+            method, self._base + path, json=body, params=params, allow_redirects=False, ssl=self._tls
         ) as response:
             if not 200 <= response.status < 300:
                 raise PlatformHTTPError(response.status)
@@ -90,6 +105,9 @@ class _PlatformClient:
 
 class RobotPlatform(_PlatformClient):
     """Robot identity is derived from its credential by the platform."""
+
+    async def identity(self) -> dict:
+        return await self._request("GET", "/robot-ingest/me")
 
     async def sync(self, instance_id: str, name: str, **fields) -> dict:
         return await self._request(
