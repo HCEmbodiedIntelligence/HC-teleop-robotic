@@ -171,6 +171,24 @@ def mapped_relative_pitch(
     return pitch(orientation) - pitch(reference_orientation)
 
 
+def mapped_heading_delta(
+    orientation: Sequence[float],
+    reference_orientation: Sequence[float],
+    axis_mapping: Sequence[Sequence[float]],
+) -> float | None:
+    """Measure headset turn using horizontal forward directions."""
+    mapping = np.asarray(axis_mapping, dtype=float)
+    if mapping.shape != (3, 3) or not np.all(np.isfinite(mapping)):
+        raise ValueError("axis_mapping must be finite 3x3")
+    source_forward = mapping.T @ np.array([1., 0., 0.])
+    current = (mapping @ quaternion_to_matrix(orientation) @ source_forward)[:2]
+    reference = (mapping @ quaternion_to_matrix(reference_orientation) @ source_forward)[:2]
+    if min(np.linalg.norm(current), np.linalg.norm(reference)) < 0.15:
+        return None
+    cross = reference[0] * current[1] - reference[1] * current[0]
+    return math.atan2(cross, float(reference @ current))
+
+
 def stabilize_pose(
     target_position: Sequence[float],
     target_orientation: Sequence[float],

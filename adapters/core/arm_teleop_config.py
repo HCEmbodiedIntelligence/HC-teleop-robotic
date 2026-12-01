@@ -209,6 +209,14 @@ def _validate_collision_section(control: dict[str, Any]) -> None:
 
 
 def _validate_body_section(body: dict[str, Any]) -> None:
+    yaw_joint = body.get("waist_yaw_joint")
+    if yaw_joint is not None:
+        names = body["waist_joint_names"]
+        if not isinstance(yaw_joint, str) or yaw_joint not in names or len(names) < 2:
+            raise ValueError("body.waist_yaw_joint must name a waist joint alongside pitch joints")
+        yaw_scale = float(body.get("waist_yaw_scale", 1.0))
+        if not math.isfinite(yaw_scale) or yaw_scale == 0.0:
+            raise ValueError("body.waist_yaw_scale must be finite and nonzero")
     for key in (
         "stick_forward_direction",
         "stick_lateral_direction",
@@ -401,6 +409,7 @@ def create_arm_runtime(node: Any, side: str, config: dict[str, Any]) -> ArmRunti
 
 def create_body_runtime(node: Any, config: dict[str, Any]) -> BodyRuntime:
     names = list(config["waist_joint_names"])
+    yaw_joint = config.get("waist_yaw_joint")
     indices, dofs, lower, upper = node._joint_group(names)
     if "joint_lower" in config:
         lower = np.asarray(config["joint_lower"], dtype=float)
@@ -421,5 +430,6 @@ def create_body_runtime(node: Any, config: dict[str, Any]) -> BodyRuntime:
         upper,
         node.link_by_name[config["torso_link"]],
         target_link_index=target_link_index,
+        yaw_offset=names.index(yaw_joint) if yaw_joint is not None else None,
     )
 

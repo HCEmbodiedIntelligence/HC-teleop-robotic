@@ -1,0 +1,50 @@
+# X1L 仿真逆解，任务和关节反馈按右臂、左臂排序。
+ros_interface:
+  node_name: controller_v2_3_x1l
+  rate: 100
+  sub_topic:
+    joint_state: /observation/joint_states
+    ee_target: /control/solver/ee_targets
+    reset: /control/solver/reset
+  pub_topic:
+    joint_target: /control/solver/joint_targets
+    solver_state: /status/solver/joint_states
+    reset_ack: /status/solver/reset_ack
+
+control:
+  method: retarget
+  dt: 0.01
+  damping: 0.005
+  # 姿态偏好继承 arm_teleop.yaml 中的双臂初始角度。
+  posture_cost: 0.25
+  posture_gain: 1.0
+
+model:
+  urdf: urdf/x1l.urdf
+  free_joints:
+    - Joint1_R
+    - Joint2_R
+    - Joint3_R
+    - Joint4_R
+    - Joint5_R
+    - Joint6_R
+    - Joint7_R
+    - Joint1_L
+    - Joint2_L
+    - Joint3_L
+    - Joint4_L
+    - Joint5_L
+    - Joint6_L
+    - Joint7_L
+
+task:
+  # 格式为 [[机械臂安装座, TCP], 位置权重, 姿态权重, 误差增益]。
+  pose:
+    - [[Base_R, TCP_Link_R], 10.0, 1.0, 12.0]
+    - [[Base_L, TCP_Link_L], 10.0, 1.0, 12.0]
+  axis: []
+  joint: []
+
+limit:
+  # 仿真逆解速度上限为 90 deg/s，低于双臂 URDF 的 3.1416 rad/s。
+  velocity: [90.0, 90.0, 90.0, 90.0, 90.0, 90.0, 90.0, 90.0, 90.0, 90.0, 90.0, 90.0, 90.0, 90.0]

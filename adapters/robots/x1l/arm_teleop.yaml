@@ -1,0 +1,165 @@
+# X1L 仿真双臂按 X1 初始姿态拟合。腰部预弯并保持上身直立，给升降留出行程。
+robot:
+  urdf_path: urdf/x1l.urdf
+  base_position: [0.0, 0.0, 0.0]
+  base_orientation: [0.0, 0.0, 0.0, 1.0]
+  initial_joints:
+    Joint1_R: -0.510775
+    Joint2_R: -1.046212
+    Joint3_R: 0.183595
+    Joint4_R: -1.935930
+    Joint5_R: -0.261666
+    Joint6_R: 0.184824
+    Joint7_R: 0.002703
+    Joint1_L: 0.511018
+    Joint2_L: 1.046380
+    Joint3_L: -0.183758
+    Joint4_L: -1.935924
+    Joint5_L: 0.261667
+    Joint6_L: 0.184824
+    Joint7_L: -0.002703
+    JGJ_Joint: -0.45
+    QGJ_Joint: 0.90
+    YGJ_Joint: -0.45
+    QG_Joint: 0.0
+
+arms:
+  right:
+    base_link: base_link
+    generic_task_base_link: Base_R
+    ee_link: TCP_Link_R
+    joint_names: [Joint1_R, Joint2_R, Joint3_R, Joint4_R, Joint5_R, Joint6_R, Joint7_R]
+  left:
+    base_link: base_link
+    generic_task_base_link: Base_L
+    ee_link: TCP_Link_L
+    joint_names: [Joint1_L, Joint2_L, Joint3_L, Joint4_L, Joint5_L, Joint6_L, Joint7_L]
+
+body:
+  # 左 Grip 锁定头显参考。升降、点头和转头分别控制高度、俯仰和上身旋转。
+  enabled: true
+  waist_joint_names: [JGJ_Joint, QGJ_Joint, YGJ_Joint, QG_Joint]
+  waist_yaw_joint: QG_Joint
+  waist_yaw_scale: -1.0
+  target_link: QG_Link
+  ik_mode: 2dof
+  pitch_source: orientation
+  pitch_axis_world: [0.0, 1.0, 0.0]
+  head_height_axis: 1
+  height_scale: 0.5
+  pitch_scale: 1.0
+  max_height_delta: 0.05
+  max_pitch_delta: 0.22
+  target_position_deadband: 0.01
+  target_orientation_deadband: 0.03
+  target_filter_alpha: 0.45
+  joint_lower: [-0.75, 0.20, -1.0, -1.5707963267948966]
+  joint_upper: [-0.08, 1.45, 0.30, 1.5707963267948966]
+  max_joint_velocity: 0.55
+  ik_iterations: 15
+  ik_damping: 0.05
+  ik_max_update: 0.08
+  ik_posture_gain: 0.20
+  neck_tracking_enabled: false
+  neck_joint_names: []
+  torso_link: QG_Link
+  visualization_head_link: TB_Link
+  # 左摇杆平移，右摇杆横轴转向。方向以底盘为准。
+  base_command_topic: /action/base/command
+  base_command_mode: velocity
+  stick_x_axis: 2
+  stick_y_axis: 3
+  stick_deadzone: 0.08
+  max_linear_velocity: 0.30
+  max_lateral_velocity: 0.22
+  max_angular_velocity: 0.65
+  left_stick_independent_base: true
+  right_stick_yaw_enabled: true
+  right_stick_independent_base: true
+  camera_heading_relative_base: false
+  head_orientation_assist_enabled: false
+  reach_assist_enabled: false
+
+grippers:
+  trigger_axis: 0
+  include_sim_joints: false
+  # 仿真手指以 CAD 零位张开。闭合时同时发布主动关节和 URDF mimic 从动关节。
+  right:
+    finger_topic: /action/right_hand/joint_states
+    finger_joint_names:
+      - R_thumb_mcp_joint
+      - R_thumb_pip_joint
+      - R_thumb_dip_joint
+      - R_index_pip_joint
+      - R_index_dip_joint
+      - R_middle_pip_joint
+      - R_middle_dip_joint
+      - R_ring_pip_joint
+      - R_ring_dip_joint
+      - R_pinky_pip_joint
+      - R_pinky_dip_joint
+    finger_open: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    finger_closed: [0.7, 0.931, 0.91, 1.1, 1.2067, 1.1, 1.2067, 1.1, 1.2067, 1.1, 1.2067]
+  left:
+    finger_topic: /action/left_hand/joint_states
+    finger_joint_names:
+      - L_thumb_mcp_joint
+      - L_thumb_pip_joint
+      - L_thumb_dip_joint
+      - L_index_pip_joint
+      - L_index_dip_joint
+      - L_middle_pip_joint
+      - L_middle_dip_joint
+      - L_ring_pip_joint
+      - L_ring_dip_joint
+      - L_pinky_pip_joint
+      - L_pinky_dip_joint
+    finger_open: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    finger_closed: [-0.7, -0.931, -0.91, 1.1, 1.2067, 1.1, 1.2067, 1.1, 1.2067, 1.1, 1.2067]
+
+control:
+  backend: v23
+  enabled_on_start: true
+  rate_hz: 100.0
+  vr_data_topic: /vrdata
+  joint_state_topic: /observation/joint_states
+  command_topic: /action/joint_states
+  generic_command_topic: /control/solver/joint_targets
+  solver_topic: /status/solver/joint_states
+  solver_reset_topic: /control/solver/reset
+  solver_reset_ack_topic: /status/solver/reset_ack
+  target_pose_topic: /action/ee_poses
+  controller_target_pose_topic: /control/solver/ee_targets
+  actual_pose_topic: /observation/ee_poses
+  status_topic: /status/teleop
+  safety_stop_topic: /control/emergency_stop
+  enable_topic: /control/teleop/enabled
+  clutch_axis: 1
+  clutch_threshold: 0.55
+  clutch_release_threshold: 0.30
+  home_gesture_axis: 2
+  home_gesture_threshold: 0.70
+  home_gesture_release_threshold: 0.25
+  home_joint_velocity: 0.5
+  home_tolerance: 0.015
+  pose_timeout: 0.5
+  input_timeout: 0.5
+  joint_state_timeout: 0.5
+  axis_mapping:
+    - [0.0, 0.0, 1.0]
+    - [-1.0, 0.0, 0.0]
+    - [0.0, 1.0, 0.0]
+  position_scale: 0.85
+  max_displacement: 0.6
+  orientation_enabled: true
+  orientation_weight: 0.35
+  target_filter_alpha: 0.4
+  # 先验证运动学与遥操作链路，碰撞模型未标定。
+  collision_avoidance_enabled: false
+
+simulation:
+  sim_camera:
+    distance: 2.5
+    yaw: 45
+    pitch: -18
+    target_position: [0.0, 0.0, 0.80]

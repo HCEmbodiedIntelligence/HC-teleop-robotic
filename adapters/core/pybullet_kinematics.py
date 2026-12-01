@@ -546,8 +546,13 @@ def solve_waist(
 ) -> np.ndarray:
     body = node.body
     q = np.clip(np.asarray(seed, dtype=float), body.lower, body.upper)
+    yaw_offset = getattr(body, "yaw_offset", None)
+    pitch_offsets = [i for i in range(len(q)) if i != yaw_offset]
+    pitch_dofs = [body.dof_indices[i] for i in pitch_offsets]
+    lower = np.asarray(body.lower)[pitch_offsets]
+    upper = np.asarray(body.upper)[pitch_offsets]
     q_home = np.array(
-        [node.initial_joints.get(name, 0.0) for name in body.joint_names],
+        [node.initial_joints.get(body.joint_names[i], 0.0) for i in pitch_offsets],
         dtype=float,
     )
     pitch_axis = np.asarray(node.body_config["pitch_axis_world"], dtype=float)
@@ -578,8 +583,8 @@ def solve_waist(
         position, orientation = node._link_pose(link_index)
         rotation_delta = orientation_error(target_orientation, orientation)
         linear, angular = node._jacobian(link_index)
-        linear_world = (base_rotation @ linear)[:, body.dof_indices]
-        angular_world = (base_rotation @ angular)[:, body.dof_indices]
+        linear_world = (base_rotation @ linear)[:, pitch_dofs]
+        angular_world = (base_rotation @ angular)[:, pitch_dofs]
 
         if ik_mode == "3dof":
             fwd_error = float(fwd_axis @ (target_position - position))
@@ -603,8 +608,8 @@ def solve_waist(
                 ]
             )
             if posture_gain > 0.0:
-                posture = q_home - q
-                reg = matrix.T @ matrix + (damping * damping + posture_gain) * np.eye(3)
+                posture = q_home - q[pitch_offsets]
+                reg = matrix.T @ matrix + (damping * damping + posture_gain) * np.eye(len(pitch_offsets))
                 update = np.linalg.solve(reg, matrix.T @ error + posture_gain * posture)
             else:
                 update = matrix.T @ np.linalg.solve(
@@ -626,8 +631,8 @@ def solve_waist(
             pseudo_inverse = matrix.T @ np.linalg.solve(reg, np.eye(2))
             update = pseudo_inverse @ error
             if posture_gain > 0.0:
-                nullspace = np.eye(len(q)) - pseudo_inverse @ matrix
-                posture = q_home - q
+                nullspace = np.eye(len(pitch_offsets)) - pseudo_inverse @ matrix
+                posture = q_home - q[pitch_offsets]
                 update += nullspace @ (posture * posture_gain)
         else:
             error = np.r_[target_position - position, float(pitch_axis @ rotation_delta)]
@@ -646,7 +651,7 @@ def solve_waist(
         max_update = float(node.body_config["ik_max_update"])
         if norm > max_update:
             update *= max_update / norm
-        q = np.clip(q + update, body.lower, body.upper)
+        q[pitch_offsets] = np.clip(q[pitch_offsets] + update, lower, upper)
     node._set_group(body.joint_indices, q)
     position, orientation = node._link_pose(link_index)
     body.forward_error = abs(float(fwd_axis @ (target_position - position)))

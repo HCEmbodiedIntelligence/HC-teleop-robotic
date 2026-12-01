@@ -1,0 +1,89 @@
+urdf_path: urdf/x1l.urdf
+robot_name: x1l
+wo_controller: false
+joint_index_order: pybullet
+base_pose:
+  position:
+  - 0.0
+  - 0.0
+  - 0.0
+  orientation:
+  - 0.0
+  - 0.0
+  - 0.0
+  - 1.0
+sim_camera:
+  distance: 2.5
+  yaw: 45
+  pitch: -18
+  target_position:
+  - 0.0
+  - 0.0
+  - 0.8
+sim_opengl2: true
+arms:
+  right:
+    base_link: base_link
+    generic_task_base_link: Base_R
+    ee_link: TCP_Link_R
+    joint_names:
+    - Joint1_R
+    - Joint2_R
+    - Joint3_R
+    - Joint4_R
+    - Joint5_R
+    - Joint6_R
+    - Joint7_R
+  left:
+    base_link: base_link
+    generic_task_base_link: Base_L
+    ee_link: TCP_Link_L
+    joint_names:
+    - Joint1_L
+    - Joint2_L
+    - Joint3_L
+    - Joint4_L
+    - Joint5_L
+    - Joint6_L
+    - Joint7_L
+grippers:
+- joint_index:
+  - R_thumb_mcp_joint
+  - R_thumb_pip_joint
+  - R_thumb_dip_joint
+  - R_index_pip_joint
+  - R_index_dip_joint
+  - R_middle_pip_joint
+  - R_middle_dip_joint
+  - R_ring_pip_joint
+  - R_ring_dip_joint
+  - R_pinky_pip_joint
+  - R_pinky_dip_joint
+- joint_index:
+  - L_thumb_mcp_joint
+  - L_thumb_pip_joint
+  - L_thumb_dip_joint
+  - L_index_pip_joint
+  - L_index_dip_joint
+  - L_middle_pip_joint
+  - L_middle_dip_joint
+  - L_ring_pip_joint
+  - L_ring_dip_joint
+  - L_pinky_pip_joint
+  - L_pinky_dip_joint
+controller_indices:
+  cmd_ee:
+  - TCP_Link_R
+  - TCP_Link_L
+  base:
+  - -1
+  - -1
+vibration_thresholds:
+  ee_dist:
+  - 0.1
+  - 0.15
+arm_pos_scale: 1.0
+ee_wrt_head: false
+finger_command_topics:
+- /action/right_hand/joint_states
+- /action/left_hand/joint_states

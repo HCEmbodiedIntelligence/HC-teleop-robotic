@@ -1,0 +1,22 @@
+version: 1
+id: x1l
+display_name: X1L（仿真）
+schema: arm-teleop-v1
+managed: true
+robot_name: x1l
+urdf: urdf/x1l.urdf
+primary_config: controller_v23.yml
+config_files:
+  - arm_teleop.yaml
+  - controller_v23.yml
+  - vr_configs.yml
+  - middleware.yaml
+link_count: 98
+joint_count: 97
+movable_joint_count: 64
+free_joint_count: 14
+task_count: 2
+arm_count: 2
+teleop_compatible: true
+warnings:
+  - 仿真配置。底盘使用运动学控制，腰部跟踪高度、俯仰和旋转，手指开合为仿真预设。

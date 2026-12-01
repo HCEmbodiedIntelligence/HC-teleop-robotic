@@ -16,6 +16,7 @@ from .arm_teleop_math import (
     head_yaw_orientation_velocity,
     joystick_base_velocity,
     joystick_yaw_velocity,
+    mapped_heading_delta,
     mapped_relative_pitch,
     mapped_relative_yaw,
     project_displacement_to_heading_frame,
@@ -40,6 +41,7 @@ def clear_body_reference(node: Any, *, clear_smoothed: bool = False) -> None:
     node.body.active = False
     node.body.reference_head = None
     node.body.reference_torso = None
+    node.body.reference_yaw = None
     node.body.reference_target_link = None
     node.body.target_head_local = None
     if clear_smoothed:
@@ -63,6 +65,9 @@ def engage_body(node: Any) -> None:
     body.last_solution = np.asarray(
         [node.joint_state[name] for name in body.joint_names], dtype=float
     )
+    yaw_offset = getattr(body, "yaw_offset", None)
+    if yaw_offset is not None:
+        body.reference_yaw = float(body.last_solution[yaw_offset])
     node.get_logger().info("left clutch engaged: base + waist")
 
 
@@ -73,12 +78,32 @@ def update_body(node: Any, command: dict[str, float]) -> None:
     target_position, target_orientation = node._world_pose(
         node._root_pose(), body.target_base
     )
-    solution = node._solve_waist(
-        target_position, target_orientation, body.last_solution
-    )
+    seed = body.last_solution
+    yaw_offset = getattr(body, "yaw_offset", None)
+    if yaw_offset is not None:
+        # The reference torso pose was measured at this yaw. Solve height
+        # and pitch with the model at that same angle.
+        seed = seed.copy()
+        seed[yaw_offset] = body.reference_yaw
+    solution = node._solve_waist(target_position, target_orientation, seed)
+    if yaw_offset is not None:
+        mapping = node.control.get("head_axis_mapping", node.control["axis_mapping"])
+        yaw = mapped_heading_delta(
+            body.smoothed_head_pose[1], body.reference_head[1], mapping
+        )
+        yaw_target = body.last_solution[yaw_offset]
+        if yaw is not None:
+            yaw_target = body.reference_yaw + yaw * float(
+                node.body_config.get("waist_yaw_scale", 1.0)
+            )
+        solution[yaw_offset] = np.clip(
+            yaw_target, body.lower[yaw_offset], body.upper[yaw_offset]
+        )
     previous = np.asarray(
         [node.last_command.get(name, node.joint_state[name]) for name in body.joint_names]
     )
+    if yaw_offset is not None:
+        previous[yaw_offset] = body.last_solution[yaw_offset]
     solution = clamp_step(
         solution,
         previous,
