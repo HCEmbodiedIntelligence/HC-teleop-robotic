@@ -9,6 +9,7 @@ from uuid import UUID
 
 from aiortc import (
     MediaStreamTrack,
+    RTCBundlePolicy,
     RTCPeerConnection,
     RTCSessionDescription,
     RTCRtpSender,
@@ -21,6 +22,11 @@ from .ice import rtc_configuration
 from .input import InputWindow
 
 LOG = logging.getLogger("platform-device")
+
+
+def candidate_types(description):
+    return {media.rtp.muxId: sorted({c.type for c in media.ice_candidates})
+            for media in description.media}
 
 
 class WatchedVideo(MediaStreamTrack):
@@ -47,7 +53,13 @@ class Peer:
     def __init__(self, session_id, servers, track_factory, sink, settings):
         self.id = session_id
         self.lease_valid = lambda: True
-        self.pc = RTCPeerConnection(rtc_configuration(servers))
+        configuration = rtc_configuration(servers)
+        # Keep m-lines independent while aiortc parses the offer. With
+        # BALANCED, secondary video sections overwrite their BUNDLE tag's ICE
+        # candidates before transports are merged. MAX_COMPAT merges after
+        # parsing and gathers only the surviving transport for a bundled offer.
+        configuration.bundlePolicy = RTCBundlePolicy.MAX_COMPAT
+        self.pc = RTCPeerConnection(configuration)
         self.gateway_port = settings.get("gateway_port", 7876)
         self.gateway_source = settings.get("video_source") == "gateway"
         self.tracks = {}
@@ -78,8 +90,10 @@ class Peer:
         return track
 
     async def answer(self, offer):
+        remote = SessionDescription.parse(offer)
+        LOG.info("WAN offer candidates %s", candidate_types(remote))
         if self.gateway_source:
-            videos = [m for m in SessionDescription.parse(offer).media if m.kind == "video"]
+            videos = [m for m in remote.media if m.kind == "video"]
             if len(videos) not in (1, 3) or any(
                 m.port == 0 or m.direction not in ("recvonly", "sendrecv") for m in videos
             ):
@@ -88,6 +102,8 @@ class Peer:
                 self.add_camera(camera_id, GatewayCamera(camera_id, self.gateway_port))
 
         await self.pc.setRemoteDescription(RTCSessionDescription(offer, "offer"))
+        # The platform accepts one offer per lease and has no trickle API.
+        await self.pc.addIceCandidate(None)
         if self.gateway_source:
             connections = [asyncio.create_task(t.source.connect()) for t in self.tracks.values()]
             try:
@@ -97,7 +113,9 @@ class Peer:
                     task.cancel()
                 await asyncio.gather(*connections, return_exceptions=True)
         await self.pc.setLocalDescription(await self.pc.createAnswer())
-        return self.pc.localDescription.sdp
+        answer = self.pc.localDescription.sdp
+        LOG.info("WAN answer candidates %s", candidate_types(SessionDescription.parse(answer)))
+        return answer
 
     def ready(self):
         return (

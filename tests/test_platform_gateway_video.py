@@ -74,14 +74,27 @@ class GatewayVideoTests(unittest.IsolatedAsyncioTestCase):
             await pc.close()
         await self.runner.cleanup()
 
-    async def exchange(self, count):
+    async def exchange(self, count, bundle_tag_only=False):
         videos = [self.operator.addTransceiver("video", direction="recvonly") for _ in range(count)]
         self.events = self.operator.createDataChannel("hc-operator.v1")
         self.motion = self.operator.createDataChannel("vr-control.v1", ordered=False, maxRetransmits=0)
         self.messages = []
         self.events.on("message", lambda text: self.messages.append(json.loads(text)))
         await self.operator.setLocalDescription(await self.operator.createOffer())
-        answer = await self.peer.answer(self.operator.localDescription.sdp)
+        offer = self.operator.localDescription.sdp
+        if bundle_tag_only:
+            # Chromium max-bundle can publish early with candidates only on
+            # the BUNDLE tag and no end-of-candidates notification yet.
+            media = offer.split("\r\nm=")
+            media = [section.replace("a=end-of-candidates\r\n", "") for section in media]
+            for i in range(2, len(media)):
+                media[i] = "\r\n".join(line for line in media[i].split("\r\n")
+                                      if not line.startswith(("a=candidate:", "a=end-of-candidates")))
+            offer = "\r\nm=".join(media)
+        answer = await self.peer.answer(offer)
+        if bundle_tag_only:
+            transport = self.peer.pc.getTransceivers()[0].sender.transport.transport
+            self.assertTrue(transport.getRemoteCandidates(), "BUNDLE tag candidates were lost")
         await self.operator.setRemoteDescription(RTCSessionDescription(answer, "answer"))
         frames = await asyncio.wait_for(asyncio.gather(*(v.receiver.track.recv() for v in videos)), 5)
         self.assertEqual([f.width for f in frames], [160 + 16 * i for i in range(count)])
@@ -134,6 +147,9 @@ class GatewayVideoTests(unittest.IsolatedAsyncioTestCase):
         finally:
             self.peer.stop("test ended")
             await sink.close()
+
+    async def test_browser_bundle_tag_only_offer(self):
+        await self.exchange(3, bundle_tag_only=True)
 
     async def test_single_head_offer(self):
         await self.exchange(1)
