@@ -6,6 +6,7 @@ from pathlib import Path
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -17,6 +18,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--teleop", type=Path, default=workspace / "HC-teleop-robotic")
     parser.add_argument("--hardware", type=Path, default=workspace / "HC_REALMAN")
+    parser.add_argument("--platform-input", action="store_true",
+                        help="accept input only from the same-user private platform socket")
     args = parser.parse_args()
     teleop, hardware = args.teleop.resolve(), args.hardware.resolve()
     launch = Path("src/hc_realman_driver/launch/orbbec_three.launch.py")
@@ -69,6 +72,12 @@ def main():
         config["server"].update(host="127.0.0.1", port=7876)
         config["vr"].update(pose_port=5005, discovery_port=5006, exclusive_mode=True,
                             data_topic="/vrdata", publish_to_ros=True)
+        if args.platform_input:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as pose, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as discovery:
+                pose.bind(("127.0.0.1", 0))
+                discovery.bind(("127.0.0.1", 0))
+                config["vr"].update(listen_host="127.0.0.1", pose_port=pose.getsockname()[1],
+                                    discovery_port=discovery.getsockname()[1], pose_timeout_ms=180)
         config_path = work / "config.yaml"
         config_path.write_text(yaml.safe_dump(config, allow_unicode=True))
         jobs = [
@@ -86,16 +95,28 @@ def main():
         signal.signal(signal.SIGTERM, stop)
         signal.signal(signal.SIGINT, stop)
         processes = []
+        bridge = None
         try:
             for cwd, command, log in jobs:
                 with (work / log).open("w") as output:
                     processes.append(subprocess.Popen(command, cwd=cwd, env=env, stdout=output,
                                                       stderr=subprocess.STDOUT, start_new_session=True))
+            if args.platform_input:
+                sys.path.insert(0, str(teleop))
+                from runtime.original_gateway_observation import OriginalGateway
+
+                bridge = OriginalGateway(work, processes[1], config["vr"]["pose_port"], teleop / "middleware/server.py")
+                print(f"Platform observation_socket: {bridge.path}", flush=True)
             while not stopping and all(proc.poll() is None for proc in processes):
-                time.sleep(0.25)
+                if bridge:
+                    bridge.run_once()
+                else:
+                    time.sleep(0.25)
             if not stopping:
                 raise SystemExit(f"An observation process exited. Inspect {work}.")
         finally:
+            if bridge:
+                bridge.close()
             for proc in reversed(processes):
                 if proc.poll() is None:
                     # Let the ROS launcher stop its camera nodes and close each device.

@@ -15,6 +15,16 @@ from .sink import Observe, native_packet
 LOG = logging.getLogger("platform-device")
 
 
+def count_pose(counts, pose):
+    counts["frames"] += 1
+    for side in ("left", "right"):
+        counts[side] += int(pose["tracking"][side])
+        inputs = pose["inputs"][side]
+        counts[side + "_pressed"] += int(bool(inputs["pressed_mask"] & 8))
+        counts[side + "_released"] += int(bool(inputs["released_mask"] & 8))
+        counts[side + "_trigger"] = inputs["trigger"]
+
+
 class GatewayObservation(Observe):
     profiles = ("hc-pico-v2",)
 
@@ -34,13 +44,7 @@ class GatewayObservation(Observe):
     def count(self, stage, pose):
         with self.lock:
             counts = self.counts[stage]
-            counts["frames"] += 1
-            for side in ("left", "right"):
-                counts[side] += int(pose["tracking"][side])
-                inputs = pose["inputs"][side]
-                counts[side + "_pressed"] += int(bool(inputs["pressed_mask"] & 8))
-                counts[side + "_released"] += int(bool(inputs["released_mask"] & 8))
-                counts[side + "_trigger"] = inputs["trigger"]
+            count_pose(counts, pose)
 
     async def open(self):
         # This node has no hardware interfaces. DDS stays on loopback in a

@@ -95,6 +95,10 @@ def main():
         from .observation import GatewayObservation
 
         sink = GatewayObservation(cfg["observation_domain"], cfg["watchdog_ms"])
+    if "observation_socket" in cfg:
+        from .original_gateway import OriginalGatewaySink
+
+        sink = OriginalGatewaySink(cfg["observation_socket"])
     asyncio.run(Agent(cfg, None if gateway else TestPattern, sink).run())
 
 

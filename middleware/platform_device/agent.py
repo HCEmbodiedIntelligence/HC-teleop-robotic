@@ -39,6 +39,11 @@ def settings(path):
         if (cfg.get("mode", "observe") != "observe" or cfg.get("video_source") != "gateway"
                 or type(domain) is not int or not 200 <= domain <= 232):
             raise ValueError("observation_domain requires gateway observe mode and an isolated domain (200-232)")
+    if "observation_socket" in cfg:
+        if (cfg.get("mode", "observe") != "observe" or cfg.get("video_source") != "gateway"
+                or "observation_domain" in cfg or not isinstance(cfg["observation_socket"], str)
+                or not Path(cfg["observation_socket"]).is_absolute()):
+            raise ValueError("observation_socket requires gateway observe mode and an absolute private socket")
     return cfg
 
 
