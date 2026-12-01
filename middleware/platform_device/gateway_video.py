@@ -3,10 +3,19 @@
 import asyncio
 
 import aiohttp
-from aiortc import MediaStreamTrack, RTCConfiguration, RTCPeerConnection, RTCSessionDescription
+from aiortc import MediaStreamTrack, RTCConfiguration, RTCPeerConnection, RTCRtpSender, RTCSessionDescription
 from aiortc.contrib.media import MediaRelay
 
 CAMERA_IDS = ("head", "d405_left", "d405_right")
+
+
+def add_send_video(pc, track):
+    video = pc.addTransceiver(track, direction="sendonly")
+    codecs = RTCRtpSender.getCapabilities("video").codecs
+    h264 = [codec for codec in codecs if codec.mimeType.lower() == "video/h264"]
+    if h264:
+        video.setCodecPreferences(h264 + [codec for codec in codecs if codec not in h264])
+    return video
 
 
 class GatewayCamera(MediaStreamTrack):

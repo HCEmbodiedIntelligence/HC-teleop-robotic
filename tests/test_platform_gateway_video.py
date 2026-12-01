@@ -1,6 +1,12 @@
 import asyncio
 import json
 import os
+import secrets
+import shutil
+import socket
+import subprocess
+import tempfile
+from pathlib import Path
 import time
 import unittest
 from uuid import uuid4
@@ -150,6 +156,133 @@ class GatewayVideoTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_browser_bundle_tag_only_offer(self):
         await self.exchange(3, bundle_tag_only=True)
+
+    async def native_signaling(self):
+        self.assertIsNone(self.peer.metrics()["selected_pair"])
+        self.signal = self.operator.createDataChannel("pico-signaling")
+        self.native_messages = []
+        self.signal.on("message", lambda text: self.native_messages.append(json.loads(text)))
+        await self.operator.setLocalDescription(await self.operator.createOffer())
+        answer = await self.peer.answer(self.operator.localDescription.sdp)
+        self.assertNotIn("m=video", answer)
+        await self.operator.setRemoteDescription(RTCSessionDescription(answer, "answer"))
+        await until(lambda: any(m.get("type") == "status" for m in self.native_messages))
+        self.assertFalse(self.camera_peers)
+        self.assertFalse(self.peer.ready())
+
+    async def native_offer(self, cid, rid):
+        receiver = RTCPeerConnection(RTCConfiguration([]))
+        self.addAsyncCleanup(receiver.close)
+        video = receiver.addTransceiver("video", direction="recvonly")
+        # Simulate a PICO with host candidates only, on this loopback fixture.
+        connection = video.sender.transport.transport._connection
+        gather = connection.get_component_candidates
+
+        async def loopback(component, addresses, timeout=5):
+            return await gather(component, ["127.0.0.1"], timeout)
+
+        connection.get_component_candidates = loopback
+        await receiver.setLocalDescription(await receiver.createOffer())
+        self.signal.send(json.dumps(dict(type="offer", camera_id=cid, id=rid,
+                                         offer=dict(type="offer", sdp=receiver.localDescription.sdp))))
+        await until(lambda: any(m.get("id") == rid for m in self.native_messages), timeout=18)
+        reply = next(m for m in self.native_messages if m.get("id") == rid)
+        return receiver, video, reply
+
+    async def test_native_offer_without_turn_fails_closed(self):
+        await self.native_signaling()
+        _, _, reply = await self.native_offer("head", "head-1")
+        self.assertEqual(reply, {"type": "error", "camera_id": "head", "id": "head-1"})
+        self.assertFalse(self.camera_peers)
+        self.assertFalse(self.peer.ready())
+
+    async def test_native_invalid_requests_are_bounded(self):
+        await self.native_signaling()
+        for i in range(12):
+            self.signal.send(json.dumps(dict(type="offer", id=str(i), camera_id="head",
+                                             offer=dict(type="offer", sdp="not an SDP"))))
+        await until(lambda: any(m.get("id") == "11" and m["type"] == "error" for m in self.native_messages))
+        self.assertLessEqual(len(self.peer.pico.arrivals), 9)
+        self.peer.stop("operator disabled", notify=True)
+        await until(lambda: not self.peer.pico.tasks)
+        self.assertFalse(self.peer.pico.cameras)
+        for _ in range(20):
+            self.signal.send("invalid json")
+        await until(lambda: self.signal.readyState == "closed")
+        self.assertFalse(self.camera_peers)
+
+    async def test_three_native_host_only_receivers_over_isolated_turn(self):
+        executable = os.getenv("HC_TEST_TURNSERVER") or shutil.which("turnserver")
+        if not executable:
+            self.skipTest("set HC_TEST_TURNSERVER to run the loopback TURN allocation test")
+        with tempfile.TemporaryDirectory() as temp, socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+            probe.close()
+            password = secrets.token_hex(20)
+            config = Path(temp) / "turn.conf"
+            config.write_text(
+                f"listening-ip=127.0.0.1\nrelay-ip=127.0.0.1\nlistening-port={port}\n"
+                f"user=fixture:{password}\nrealm=localhost\nlt-cred-mech\npidfile={temp}/turn.pid\n"
+                "relay-threads=1\nno-cli\nno-tls\nno-dtls\nno-udp\nno-tcp-relay\nallow-loopback-peers\n"
+            )
+            with (Path(temp) / "server.log").open("wb") as out:
+                server = subprocess.Popen([executable, "-c", str(config), "--log-file=stdout"],
+                                          stdout=out, stderr=subprocess.STDOUT)
+            try:
+                async def listen():
+                    for _ in range(40):
+                        if server.poll() is not None:
+                            raise RuntimeError("fixture TURN server exited")
+                        try:
+                            _, writer = await asyncio.open_connection("127.0.0.1", port)
+                            writer.close()
+                            await writer.wait_closed()
+                            return
+                        except ConnectionRefusedError:
+                            await asyncio.sleep(0.05)
+                    self.fail("fixture TURN server did not start")
+
+                await listen()
+                self.peer.servers = [{"urls": f"turn:127.0.0.1:{port}?transport=tcp",
+                                      "username": "fixture", "credential": password}]
+                await self.native_signaling()
+                for i, cid in enumerate(CAMERA_IDS):
+                    receiver, video, reply = await self.native_offer(cid, f"native-{i}")
+                    self.assertEqual(reply["type"], "answer")
+                    sdp = reply["answer"]["sdp"]
+                    candidates = [line for line in sdp.splitlines() if line.startswith("a=candidate:")]
+                    self.assertTrue(candidates)
+                    self.assertTrue(all(" typ relay" in c and "raddr" not in c for c in candidates))
+                    await receiver.setRemoteDescription(RTCSessionDescription(sdp, "answer"))
+                    frame = await asyncio.wait_for(video.receiver.track.recv(), 6)
+                    self.assertEqual(frame.width, 160 + i * 16)
+                await until(self.peer.ready, timeout=8)
+                stats = self.peer.metrics()["native_pico"]
+                for cid in CAMERA_IDS:
+                    self.assertEqual(stats[cid]["selected_pair"]["local"], "relay")
+                    self.assertEqual(stats[cid]["selected_pair"]["remote"], "host")
+                    self.assertGreater(stats[cid]["frames"], 0)
+                    self.assertGreater(stats[cid]["rtcp_reports"], 0)
+                print("native PICO protocol / fixture TURN", json.dumps(stats))
+                old = self.peer.pico.cameras["head"]
+                self.addAsyncCleanup(self.camera_peers["head"].close)
+                receiver, video, reply = await self.native_offer("head", "replacement")
+                await receiver.setRemoteDescription(RTCSessionDescription(reply["answer"]["sdp"], "answer"))
+                await asyncio.wait_for(video.receiver.track.recv(), 6)
+                self.assertEqual(old.pc.connectionState, "closed")
+                self.signal.send(json.dumps(dict(type="close", camera_id="head", id="native-0")))
+                # An old request's close cannot remove the current PICO view.
+                await until(lambda: self.peer.pico.cameras["head"].state == "connected")
+                self.signal.send(json.dumps(dict(type="close", camera_id="head", id="replacement")))
+                await until(lambda: "head" not in self.peer.metrics()["native_pico"])
+                self.assertFalse(self.peer.ready())
+                self.peer.lease_valid = lambda: False
+                await until(lambda: not self.peer.pico.tasks)
+                self.assertFalse(self.peer.metrics()["native_pico"])
+            finally:
+                server.terminate()
+                server.wait(timeout=5)
 
     async def test_single_head_offer(self):
         await self.exchange(1)

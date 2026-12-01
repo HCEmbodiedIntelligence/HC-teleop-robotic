@@ -12,14 +12,14 @@ from aiortc import (
     RTCBundlePolicy,
     RTCPeerConnection,
     RTCSessionDescription,
-    RTCRtpSender,
 )
 
 from aiortc.sdp import SessionDescription
 
-from .gateway_video import CAMERA_IDS, GatewayCamera
+from .gateway_video import CAMERA_IDS, GatewayCamera, add_send_video
 from .ice import rtc_configuration
 from .input import InputWindow
+from .pico_signaling import PicoSignaling
 
 LOG = logging.getLogger("platform-device")
 
@@ -52,6 +52,9 @@ class WatchedVideo(MediaStreamTrack):
 class Peer:
     def __init__(self, session_id, servers, track_factory, sink, settings):
         self.id = session_id
+        self.servers = servers
+        self.pico = self.pico_cleanup = None
+        self.headset_only = False
         self.lease_valid = lambda: True
         configuration = rtc_configuration(servers)
         # Keep m-lines independent while aiortc parses the offer. With
@@ -63,8 +66,7 @@ class Peer:
         self.gateway_port = settings.get("gateway_port", 7876)
         self.gateway_source = settings.get("video_source") == "gateway"
         self.tracks = {}
-        head = GatewayCamera("head", self.gateway_port) if self.gateway_source else track_factory()
-        self.track = self.add_camera("head", head)
+        self.track = None if self.gateway_source else self.add_camera("head", track_factory())
         self.sink = sink
         self.window = InputWindow(settings["max_lag_ms"], settings["watchdog_ms"])
         self.events = self.motion = self.profile = None
@@ -81,12 +83,10 @@ class Peer:
 
     def add_camera(self, camera_id, source):
         track = WatchedVideo(source)
-        video = self.pc.addTransceiver(track, direction="sendonly")
-        codecs = RTCRtpSender.getCapabilities("video").codecs
-        h264 = [codec for codec in codecs if codec.mimeType.lower() == "video/h264"]
-        if h264:
-            video.setCodecPreferences(h264 + [codec for codec in codecs if codec not in h264])
+        add_send_video(self.pc, track)
         self.tracks[camera_id] = track
+        if camera_id == "head":
+            self.track = track
         return track
 
     async def answer(self, offer):
@@ -94,11 +94,12 @@ class Peer:
         LOG.info("WAN offer candidates %s", candidate_types(remote))
         if self.gateway_source:
             videos = [m for m in remote.media if m.kind == "video"]
-            if len(videos) not in (1, 3) or any(
+            self.headset_only = len(remote.media) == 1 and remote.media[0].kind == "application"
+            if (not self.headset_only and len(videos) not in (1, 3)) or any(
                 m.port == 0 or m.direction not in ("recvonly", "sendrecv") for m in videos
             ):
                 raise ValueError("expected one or three active receive video sections")
-            for camera_id in CAMERA_IDS[1:len(videos)]:
+            for camera_id in CAMERA_IDS[:len(videos)]:
                 self.add_camera(camera_id, GatewayCamera(camera_id, self.gateway_port))
 
         await self.pc.setRemoteDescription(RTCSessionDescription(offer, "offer"))
@@ -121,6 +122,7 @@ class Peer:
         return (
             self.lease_valid()
             and self.sink.ready()
+            and (not self.headset_only or (self.pico is not None and self.pico.fresh()))
             and all(time.monotonic() - video.last < 0.5 for video in self.tracks.values())
         )
 
@@ -146,6 +148,16 @@ class Peer:
         ):
             self.motion = ch
             ch.on("message", self.receive)
+        elif (ch.label == "pico-signaling" and self.headset_only and ch.ordered
+              and ch.maxRetransmits is None and ch.maxPacketLifeTime is None
+              and (self.pico is None or self.pico.channel.readyState == "closed")
+              and (self.pico_cleanup is None or self.pico_cleanup.done())):
+            if self.pico:
+                self.pico_cleanup = asyncio.create_task(self.pico.close())
+            self.pico = PicoSignaling(
+                ch, self.servers, self.gateway_port,
+                lambda: not self.closed and self.pc.connectionState == "connected" and self.lease_valid(),
+            )
         else:
             ch.close()
             return
@@ -270,6 +282,8 @@ class Peer:
                 self.ambiguous_restart = True
             self.sink.stop()
             LOG.info("input stopped: %s", reason)
+        if self.pico and (active or notify or reason in ("peer lost", "data channel closed")):
+            self.pico.reset()
         if active or notify:
             self.reply("disabled", rid, reason)
 
@@ -282,8 +296,9 @@ class Peer:
     def metrics(self):
         w = self.window
         # aiortc's public getStats has no selected-candidate-pair report yet.
-        transport = self.pc.getTransceivers()[0].sender.transport.transport
-        ice = getattr(transport, "_connection", None)
+        dtls = self.pc.sctp.transport if self.pc.sctp else next(
+            (video.sender.transport for video in self.pc.getTransceivers()), None)
+        ice = getattr(getattr(dtls, "transport", None), "_connection", None)
         pair = getattr(ice, "_nominated", {}).get(1)
         return dict(
             session=self.id,
@@ -292,6 +307,7 @@ class Peer:
                      local_address=pair.local_addr, remote_address=pair.remote_addr)
                 if pair else None
             ),
+            **({"native_pico": self.pico.summary()} if self.pico else {}),
             camera_frames={name: video.frames for name, video in self.tracks.items()},
             **({"observation": self.sink.observation_metrics()} if hasattr(self.sink, "observation_metrics") else {}),
             peer=self.pc.connectionState,
@@ -315,6 +331,10 @@ class Peer:
         await asyncio.gather(self.monitor, return_exceptions=True)
         for video in self.tracks.values():
             video.stop()
+        if self.pico:
+            await self.pico.close()
+        if self.pico_cleanup:
+            await self.pico_cleanup
         await self.pc.close()
         if self.gateway_source:
             await asyncio.gather(*(video.source.close() for video in self.tracks.values()))
