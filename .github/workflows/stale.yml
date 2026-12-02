@@ -1,0 +1,70 @@
+# Automatic PR queue hygiene for concurrent AI contributions:
+# - Inactive PRs: marked `stale` after 3 days, closed 4 days later (7 days total).
+# - Conflicting PRs (`needs-rebase`): marked `stale` after 2 days, closed 3 days later.
+# - Issues are never touched. PRs labelled `safety-critical`, `keep-open`, or `ready-to-merge`
+#   are exempt from normal inactivity expiration.
+name: Stale PRs
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Only log what would be done
+        type: boolean
+        default: true
+
+permissions:
+  actions: write
+  issues: read
+  pull-requests: write
+
+concurrency:
+  group: stale
+
+jobs:
+  stale:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/stale@4391f3da665fdf50b6810c1a66712fb9ba21aa93 # v11.0.0
+        with:
+          days-before-issue-stale: -1
+          days-before-issue-close: -1
+          days-before-pr-stale: 3
+          days-before-pr-close: 4
+          stale-pr-label: stale
+          exempt-pr-labels: safety-critical,keep-open,ready-to-merge
+          sort-by: updated
+          ascending: true
+          operations-per-run: 500
+          debug-only: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+          stale-pr-message: >-
+            This PR has had no activity for 3 days, so it is marked `stale` and will be closed in
+            4 days. Push a rebased update or leave a short status comment to keep it open.
+          close-pr-message: >-
+            Closed after 7 days with no activity. This is not a verdict on the code: rebase onto
+            `main` and comment if it should be reopened.
+
+  stale-conflicts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/stale@4391f3da665fdf50b6810c1a66712fb9ba21aa93 # v11.0.0
+        with:
+          days-before-issue-stale: -1
+          days-before-issue-close: -1
+          days-before-pr-stale: 2
+          days-before-pr-close: 3
+          only-pr-labels: needs-rebase
+          stale-pr-label: stale
+          exempt-pr-labels: keep-open
+          sort-by: updated
+          ascending: true
+          operations-per-run: 300
+          debug-only: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+          stale-pr-message: >-
+            This PR has merge conflicts (`needs-rebase`) and has had no activity for 2 days, so it
+            is marked `stale` and will be closed in 3 days unless rebased onto `main`.
+          close-pr-message: >-
+            Closed because merge conflicts remained unresolved. Rebase onto `main` and comment if
+            it should be reopened.

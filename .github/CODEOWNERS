@@ -1,0 +1,24 @@
+# Code ownership rules for safety-critical robotics paths and CI governance.
+#
+# Replace `@HCEmbodiedIntelligence/<maintainers-team-or-handle>` with your real
+# GitHub team slug or maintainer usernames and uncomment the rules below, then
+# enable "Require review from Code Owners" in GitHub Branch Protection on `main`.
+#
+# Tier 3 physical safety & control authority paths:
+# /middleware/core/control/                 @HCEmbodiedIntelligence/<maintainers>
+# /adapters/core/                           @HCEmbodiedIntelligence/<maintainers>
+# /adapters/v23/                            @HCEmbodiedIntelligence/<maintainers>
+# /interfaces/hardware_interface_v2.yaml    @HCEmbodiedIntelligence/<maintainers>
+# /run.sh                                   @HCEmbodiedIntelligence/<maintainers>
+# /run_generic_controller.sh                @HCEmbodiedIntelligence/<maintainers>
+# /src/humanoid_motion_interfaces           @HCEmbodiedIntelligence/<maintainers>
+# /src/humanoid_motion_server               @HCEmbodiedIntelligence/<maintainers>
+#
+# Governance, CI guardrails, and baseline gates:
+# /.github/                                 @HCEmbodiedIntelligence/<maintainers>
+# /tools/ci/                                @HCEmbodiedIntelligence/<maintainers>
+# /tests/fixtures/ci-baseline.json          @HCEmbodiedIntelligence/<maintainers>
+# /AGENTS.md                                @HCEmbodiedIntelligence/<maintainers>
+# /CONTRIBUTING.md                          @HCEmbodiedIntelligence/<maintainers>
+# /TESTING.md                               @HCEmbodiedIntelligence/<maintainers>
+# /HANDOFF.md                               @HCEmbodiedIntelligence/<maintainers>

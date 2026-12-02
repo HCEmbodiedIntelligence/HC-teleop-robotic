@@ -1,0 +1,49 @@
+# Deterministic PR auto-triage: syncs area:*, tier:0..3, safety-critical, needs:*-test,
+# needs-rebase, needs-pr-check, and merge-check review state labels via GitHub API only
+# (never checks out or executes untrusted PR code).
+name: Auto triage
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, edited]
+  issue_comment:
+    types: [created, edited]
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+  checks: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  triage:
+    if: >-
+      github.event_name == 'pull_request_target' ||
+      (github.event_name == 'issue_comment' &&
+       github.event.issue.pull_request != null &&
+       startsWith(github.event.comment.body, 'merge-check'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: auto-triage-${{ github.event.pull_request.number || github.event.issue.number }}
+      cancel-in-progress: true
+    steps:
+      - name: Sparse-checkout default branch triage script
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: tools/ci/triage_pr.py
+          sparse-checkout-cone-mode: false
+
+      - name: Sync managed PR labels
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HC_SAFETY_MAINTAINERS: ${{ vars.HC_SAFETY_MAINTAINERS }}
+          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          python3 tools/ci/triage_pr.py triage-one --repo "$REPO" --pr "$PR_NUMBER"

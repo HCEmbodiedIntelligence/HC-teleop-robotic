@@ -11,7 +11,8 @@
    - 非 Draft 状态；
    - 与 `origin/main` 无合并冲突；
    - `CI` 与 `PR checks` 均已通过（绿灯）。
-   - （Phase 3 上线后，可直接从 `testing-feed` 孤儿分支的 `queue.json` 拉取按优先级排序的待验清单。）
+   - 也可直接拉取由 `.github/workflows/testing-feed.yml` 自动维护的机器可读待验队列（已过滤掉 Draft、冲突、CI/PR 检查未绿或已达标 `ready-to-merge` 的 PR，按 `safety-critical` > `checks-disagree` > `needs-human-safety-signoff` 优先排序）：
+     `https://raw.githubusercontent.com/HCEmbodiedIntelligence/HC-teleop-robotic/testing-feed/queue.json`
 2. 如需执行完整 `merge-check`，先检查当前 `head` commit 是否已有 2 个有效认领/复核（已有 2 个时，仅当出现意见分歧或需要补齐未覆盖硬件环境如真机/Jetson/Windows 时才介入）。
 3. 在**该 PR 下**发布认领评论（首行固定英文协议，6 小时后自动过期；完成后直接编辑该评论为正式 `merge-check` 报告）：
 

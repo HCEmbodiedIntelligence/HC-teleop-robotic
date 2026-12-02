@@ -1,0 +1,136 @@
+# Publishes a live machine-readable testing queue (`queue.json`) onto the orphan `testing-feed`
+# branch for verifier agents and human engineers. Includes ONLY open, non-draft, mergeable,
+# gate-passing PRs on `main` (Fast checks + ROS 2 isolated & PyBullet smoke + PR description).
+# PRs drop out automatically when merged, closed, conflicted, or ready to merge.
+name: Testing feed
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  pull_request_target:
+    types: [closed, reopened, ready_for_review, converted_to_draft]
+  issue_comment:
+    types: [created, edited]
+  workflow_run:
+    workflows: ["CI", "PR checks"]
+    types: [completed]
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      sync_labels:
+        description: Also sync managed labels on gate-passing PRs during this run
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+  checks: read
+
+concurrency:
+  group: testing-feed
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  publish:
+    if: >-
+      github.event_name != 'issue_comment' ||
+      (github.event.issue.pull_request != null &&
+       startsWith(github.event.comment.body, 'merge-check'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Sparse-checkout default branch triage script
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: tools/ci/triage_pr.py
+          sparse-checkout-cone-mode: false
+
+      - name: Fetch existing testing-feed branch
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          work=/tmp/feed-branch
+          rm -rf "$work"
+          mkdir -p "$work"
+          cd "$work"
+          git init -q
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          if git ls-remote --exit-code --heads origin testing-feed >/dev/null 2>&1; then
+            git fetch -q --depth=1 origin testing-feed
+            git checkout -q -B testing-feed FETCH_HEAD
+          else
+            git checkout -q --orphan testing-feed
+          fi
+
+      - name: Build queue.json (and sync labels on gate-passing PRs)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HC_SAFETY_MAINTAINERS: ${{ vars.HC_SAFETY_MAINTAINERS }}
+          REPO: ${{ github.repository }}
+          SYNC_LABELS: ${{ github.event_name == 'workflow_run' || github.event_name == 'issue_comment' || github.event.inputs.sync_labels == 'true' }}
+        run: |
+          set -euo pipefail
+          extra=()
+          if [ "$SYNC_LABELS" = "true" ]; then
+            extra=(--sync-labels)
+          fi
+          python3 tools/ci/triage_pr.py build-feed \
+            --repo "$REPO" \
+            --out /tmp/queue.json \
+            "${extra[@]}"
+
+      - name: Publish queue.json to orphan testing-feed branch
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cd /tmp/feed-branch
+
+          changed=true
+          if [ -f queue.json ]; then
+            if python3 - <<'PY'
+          import json, sys
+          def norm(path):
+              d = json.load(open(path, encoding="utf-8"))
+              d.pop("generated_at", None)
+              return d
+          sys.exit(0 if norm("queue.json") == norm("/tmp/queue.json") else 1)
+          PY
+            then
+              changed=false
+            fi
+          fi
+
+          if [ "$changed" = "false" ]; then
+            echo "queue.json unchanged; skipping push."
+            exit 0
+          fi
+
+          cp /tmp/queue.json queue.json
+          cat > README.md <<EOF
+          # HC-teleop-robotic Live Testing Queue (\`testing-feed\`)
+
+          Auto-generated on PR/CI/merge-check events and every 15 minutes by \`.github/workflows/testing-feed.yml\`.
+
+          Consume directly at:
+          \`https://raw.githubusercontent.com/${REPO}/testing-feed/queue.json\`
+
+          - \`items\`: open, non-draft, mergeable, gate-passing PRs on \`main\` needing independent verification (prioritized by \`safety_critical\`, \`disagrees\`, \`needs_human_safety_signoff\`).
+          - \`ready_to_merge\`: gate-passing PRs with 2+ independent \`safe to merge\` checks (and >=1 maintainer sign-off for Tier 3 / \`safety-critical\`).
+          - PRs disappear automatically when merged, closed, conflicted, draft, or ready to merge.
+          EOF
+
+          git add queue.json README.md
+          git commit -q -m "Update testing-feed queue.json"
+          git push -q origin testing-feed
