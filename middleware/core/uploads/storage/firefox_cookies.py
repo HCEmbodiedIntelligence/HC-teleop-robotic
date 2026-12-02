@@ -640,11 +640,13 @@ def read_local_firefox_alipan_tokens(
 
 def read_local_onedrive_tokens(
     *, roots: Iterable[Path] | None = None, rclone_conf: Path | None = None
-) -> list[tuple[str, dict[str, str]]]:
-    """Read OneDrive tokens from local Firefox MSAL LocalStorage or local rclone.conf if present."""
-    found: list[tuple[str, dict[str, str]]] = []
+) -> list[tuple[str, dict[str, Any]]]:
+    """Read OneDrive tokens from local Firefox LocalStorage (Identity.OAuth / MSAL) or rclone.conf."""
+    found: list[tuple[str, dict[str, Any]]] = []
+    seen_secrets: set[str] = set()
+    now_sec = int(time.time())
 
-    # 1. Check local Firefox LocalStorage for unencrypted MSAL AccessToken / RefreshToken targeting Graph
+    # 1. Check local Firefox LocalStorage (OneDrive Web Identity.OAuth tokens & unencrypted MSAL tokens)
     onedrive_origins = (
         "https+++onedrive.live.com",
         "https+++developer.microsoft.com",
@@ -653,6 +655,56 @@ def read_local_onedrive_tokens(
     )
     for profile in discover_firefox_profiles(roots=roots):
         for origin_name, kv in read_firefox_localstorage(profile, onedrive_origins):
+            # 1a. OneDrive Web Identity.OAuth.*|https://api.onedrive.com|| -> {"expiration": ms, "value": "..."}
+            web_candidates: list[tuple[int, int, str, int]] = []
+            for k, v in kv.items():
+                if not k.startswith("Identity.OAuth.") or not v or not v.lstrip().startswith("{"):
+                    continue
+                kl = k.lower()
+                if "https://api.onedrive.com" in kl:
+                    prio = 0
+                elif "onedrive.live.com" in kl and "sharepoint_selfissued" not in kl:
+                    prio = 1
+                else:
+                    continue
+                try:
+                    obj = json.loads(v)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                val = str(obj.get("value") or "").strip()
+                exp_raw = obj.get("expiration")
+                if not val or _is_expired(exp_raw, now_sec):
+                    continue
+                exp_sec = 0
+                try:
+                    exp_num = int(exp_raw or 0)
+                    exp_sec = exp_num // 1000 if exp_num > 10_000_000_000 else exp_num
+                except (TypeError, ValueError):
+                    exp_sec = 0
+                web_candidates.append((prio, -exp_sec, val, exp_sec))
+
+            web_candidates.sort(key=lambda item: (item[0], item[1]))
+            for _prio, _neg_exp, val, exp_sec in web_candidates:
+                if val in seen_secrets:
+                    continue
+                seen_secrets.add(val)
+                found.append(
+                    (
+                        f"Firefox ({profile.name} / OneDrive Web)",
+                        {
+                            "access_token": val,
+                            "refresh_token": "",
+                            "client_id": "",
+                            "expires_at": exp_sec,
+                            "api_base": "https://onedrive.live.com/_api/v2.0",
+                            "drive_prefix": "/drive",
+                        },
+                    )
+                )
+
+            # 1b. Unencrypted MSAL AccessToken / RefreshToken targeting Microsoft Graph
             access_token = ""
             refresh_token = ""
             client_id = ""
@@ -680,7 +732,8 @@ def read_local_onedrive_tokens(
                 elif cred_type == "refreshtoken":
                     refresh_token = secret
                     client_id = client_id or str(obj.get("clientId") or "").strip()
-            if access_token or refresh_token:
+            if (access_token or refresh_token) and (access_token or refresh_token) not in seen_secrets:
+                seen_secrets.add(access_token or refresh_token)
                 found.append(
                     (
                         f"Firefox ({profile.name} / {origin_name})",

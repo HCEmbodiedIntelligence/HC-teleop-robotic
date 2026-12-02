@@ -1508,6 +1508,50 @@ def test_aliyun_web_qr_firefox_snappy_onedrive_public_and_hf_local(tmp_path):
     assert od_start["user_code"] == "OD888999"
     assert "device_code" not in od_start
 
+    # OneDrive local Firefox Identity.OAuth LocalStorage auto-import + v2.0 web API routing
+    ff_od_root = tmp_path / "ff_onedrive"
+    od_prof = ff_od_root / "od.default"
+    od_ls = od_prof / "storage" / "default" / "https+++onedrive.live.com" / "ls"
+    od_ls.mkdir(parents=True)
+    sqlite3.connect(str(od_prof / "cookies.sqlite")).close()
+    od_conn = sqlite3.connect(str(od_ls / "data.sqlite"))
+    od_conn.execute("CREATE TABLE data (key TEXT, value BLOB, compression_type INTEGER, conversion_type INTEGER)")
+    od_exp_ms = (int(time.time()) + 3600) * 1000
+    od_conn.execute(
+        "INSERT INTO data VALUES (?, ?, ?, ?)",
+        (
+            "Identity.OAuth.i:0h.f|membership|abc@live.comoauth|https://api.onedrive.com||",
+            json.dumps({"expiration": od_exp_ms, "value": "OD_WEB_BEARER_SECRET_999"}).encode("utf-8"),
+            0,
+            1,
+        ),
+    )
+    od_conn.commit()
+    od_conn.close()
+    od_ff = read_local_onedrive_tokens(roots=[ff_od_root], rclone_conf=tmp_path / "no_rclone")
+    assert len(od_ff) == 1
+    assert od_ff[0][1]["access_token"] == "OD_WEB_BEARER_SECRET_999"
+    assert od_ff[0][1]["api_base"] == "https://onedrive.live.com/_api/v2.0"
+    assert od_ff[0][1]["drive_prefix"] == "/drive"
+
+    with patch("requests.request") as mock_req:
+        r_drv = MagicMock(status_code=200)
+        r_drv.json.return_value = {
+            "driveType": "personal",
+            "owner": {"user": {"displayName": "OD Tester"}},
+            "quota": {"used": 1024, "total": 5368709120},
+        }
+        r_list = MagicMock(status_code=200)
+        r_list.json.return_value = {"value": [{"name": "Documents", "folder": {}}]}
+        mock_req.side_effect = [r_drv, r_list]
+        od_prov = create_provider("onedrive", {"base_path": "/teleop"}, tokens=od_ff[0][1])
+        od_check = od_prov.test_connection()
+        assert od_check.ok is True and "OD Tester" in od_check.account
+        assert mock_req.call_args_list[0].args[1] == "https://onedrive.live.com/_api/v2.0/drive"
+        od_entries = od_prov.list_dir("/")
+        assert [e.name for e in od_entries] == ["Documents"]
+        assert mock_req.call_args_list[1].args[1] == "https://onedrive.live.com/_api/v2.0/drive/root/children"
+
     # OneDrive local rclone.conf auto-import
     rclone_conf = tmp_path / "rclone.conf"
     rclone_conf.write_text(

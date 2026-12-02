@@ -1152,9 +1152,10 @@
     const existingTarget = editingTargetId ? findTarget(editingTargetId) : null;
     const cookieMode = isBaiduCookieMode(existingTarget);
     const aliyunWeb = isAliyunWebMode(existingTarget);
+    const isOneDriveWeb = selectedProviderId === 'onedrive' && webLoginSession?.mode === 'web_browser_portal';
     const isHf = selectedProviderId === 'huggingface';
     const hasActivePollSession = Boolean(webLoginSession && (webLoginSession.mode === 'qrcode' || webLoginSession.mode === 'device_code'));
-    const autoLocalSource = (!manualVal && !hasActivePollSession && (cookieMode || aliyunWeb || isHf))
+    const autoLocalSource = (!manualVal && !hasActivePollSession && (cookieMode || aliyunWeb || isOneDriveWeb || isHf))
       ? (isHf ? 'local' : 'firefox')
       : '';
     const source = overrideSource || autoLocalSource;

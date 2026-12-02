@@ -1092,6 +1092,7 @@ class GenericUploadManager:
         tokens: dict[str, Any] = {}
         imported_from = ""
         extra_config_patch: dict[str, Any] = {}
+        prechecked: dict[str, Any] | None = None
         if wants_local_import and provider_id == "aliyun_drive":
             if not allow_local_browser_import:
                 raise StorageError(
@@ -1129,6 +1130,7 @@ class GenericUploadManager:
                         config = cand_cfg
                         extra_config_patch = {"auth_type": "web"}
                         imported_from = f"Firefox ({profile_name})"
+                        prechecked = cand_check
                         break
                 except StorageError as exc:
                     last_err = exc.message
@@ -1160,6 +1162,9 @@ class GenericUploadManager:
                     "access_token": cand.get("access_token", ""),
                     "refresh_token": cand.get("refresh_token", ""),
                     "client_id": cand.get("client_id", ""),
+                    "expires_at": cand.get("expires_at") or 0,
+                    "api_base": cand.get("api_base", ""),
+                    "drive_prefix": cand.get("drive_prefix", ""),
                 }
                 captured_cand = dict(cand_tokens)
                 try:
@@ -1167,10 +1172,12 @@ class GenericUploadManager:
                         provider_id, cand_cfg, tokens=cand_tokens, on_tokens_updated=captured_cand.update
                     )
                     cand_check = prov.test_connection().to_dict()
+                    cand_check["checked_at"] = _iso_now()
                     if cand_check.get("ok"):
                         tokens = captured_cand
                         config = cand_cfg
                         imported_from = src_label
+                        prechecked = cand_check
                         break
                 except StorageError as exc:
                     last_err = exc.message
@@ -1274,7 +1281,7 @@ class GenericUploadManager:
         if not tok_str:
             raise StorageError("WEB_LOGIN_NO_TOKEN", "未获取到有效的 Access Token，请重新登录")
 
-        check = self._test_provider_tokens(provider_id, config, tokens)
+        check = prechecked or self._test_provider_tokens(provider_id, config, tokens)
         if not state:
             state = generate_token(24)
         tokens_enc = self._box.encrypt_dict(tokens)

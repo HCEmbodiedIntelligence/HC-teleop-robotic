@@ -25,6 +25,7 @@ from ..base import (
 )
 
 MS_GRAPH_API = "https://graph.microsoft.com/v1.0"
+ONEDRIVE_WEB_API = "https://onedrive.live.com/_api/v2.0"
 # Official Microsoft Graph Command Line Tools first-party public client ID (Device Code flow, no secret needed)
 ONEDRIVE_PUBLIC_CLIENT_ID = "14d82eec-204b-4c2f-b7e8-296a70dab67e"
 # Chunk size must be a multiple of 320 KiB (Graph API requirement). 10 MiB = 32 * 320 KiB.
@@ -317,6 +318,11 @@ class OneDriveProvider(StorageProvider):
             raise StorageError("OAUTH_LOGIN_REQUIRED", "尚未登录 OneDrive，请点击「设备码登录（免注册）」")
         return token
 
+    def _api_base_and_prefix(self) -> tuple[str, str]:
+        api_base = str(self.tokens.get("api_base") or MS_GRAPH_API).strip().rstrip("/")
+        drive_prefix = str(self.tokens.get("drive_prefix") or "/me/drive").strip().rstrip("/")
+        return api_base, drive_prefix
+
     def _graph(
         self,
         method: str,
@@ -329,11 +335,12 @@ class OneDriveProvider(StorageProvider):
         allow_refresh: bool = True,
     ) -> requests.Response:
         token = self._access_token()
+        api_base, _prefix = self._api_base_and_prefix()
         req_headers = {"Authorization": f"Bearer {token}", **(headers or {})}
         try:
             resp = requests.request(
                 method,
-                f"{MS_GRAPH_API}{endpoint}",
+                f"{api_base}{endpoint}",
                 headers=req_headers,
                 json=json_body,
                 data=data,
@@ -354,6 +361,12 @@ class OneDriveProvider(StorageProvider):
                 timeout=timeout,
                 allow_refresh=False,
             )
+        if resp.status_code == 401 and api_base != MS_GRAPH_API:
+            raise StorageError(
+                "ONEDRIVE_WEB_TOKEN_EXPIRED",
+                "OneDrive 网页登录态已过期（约 1 小时有效），请刷新 Firefox 中的 OneDrive 页面后重新点击「从本机 Firefox / rclone 读取」，或改用「设备码登录（免注册应用）」获得长期自动续期。",
+                status=401,
+            )
         if resp.status_code >= 400:
             detail = ""
             try:
@@ -368,23 +381,27 @@ class OneDriveProvider(StorageProvider):
         return resp
 
     def test_connection(self) -> ConnectionResult:
-        drive = self._graph("GET", "/me/drive").json()
-        owner = ((drive.get("owner") or {}).get("user") or {}).get("displayName") or "OneDrive"
+        _base, prefix = self._api_base_and_prefix()
+        drive = self._graph("GET", prefix).json()
+        owner_user = (drive.get("owner") or {}).get("user") or {}
+        owner = owner_user.get("displayName") or owner_user.get("email") or "OneDrive"
         quota = drive.get("quota") or {}
+        mode_tag = "网页登录" if prefix == "/drive" else str(drive.get("driveType", "personal"))
         return ConnectionResult(
             ok=True,
-            account=f"{owner} ({drive.get('driveType', 'personal')})",
+            account=f"{owner} ({mode_tag})",
             quota_used=int(quota["used"]) if quota.get("used") is not None else None,
             quota_total=int(quota["total"]) if quota.get("total") is not None else None,
             message=f"已登录 OneDrive：{owner}",
         )
 
     def list_dir(self, remote_path: str = "/") -> list[RemoteEntry]:
+        _base, prefix = self._api_base_and_prefix()
         clean = normalize_remote_path(remote_path, leading_slash=False)
         endpoint = (
-            f"/me/drive/root:/{quote(clean, safe='/')}:/children"
+            f"{prefix}/root:/{quote(clean, safe='/')}:/children"
             if clean
-            else "/me/drive/root/children"
+            else f"{prefix}/root/children"
         )
         try:
             payload = self._graph("GET", endpoint).json()
@@ -393,7 +410,7 @@ class OneDriveProvider(StorageProvider):
                 return []
             raise
         entries: list[RemoteEntry] = []
-        prefix = f"/{clean}" if clean else ""
+        path_prefix = f"/{clean}" if clean else ""
         for item in payload.get("value") or []:
             name = str(item.get("name") or "")
             if not name:
@@ -402,7 +419,7 @@ class OneDriveProvider(StorageProvider):
             entries.append(
                 RemoteEntry(
                     name=name,
-                    path=f"{prefix}/{name}",
+                    path=f"{path_prefix}/{name}",
                     is_dir=is_dir,
                     size=0 if is_dir else int(item.get("size") or 0),
                     modified_at=str(item.get("lastModifiedDateTime") or ""),
@@ -412,15 +429,16 @@ class OneDriveProvider(StorageProvider):
         return entries
 
     def ensure_dir(self, remote_path: str) -> None:
+        _base, prefix = self._api_base_and_prefix()
         clean = normalize_remote_path(remote_path, leading_slash=False)
         if not clean:
             return
         current = ""
         for part in clean.split("/"):
             endpoint = (
-                f"/me/drive/root:/{quote(current, safe='/')}:/children"
+                f"{prefix}/root:/{quote(current, safe='/')}:/children"
                 if current
-                else "/me/drive/root/children"
+                else f"{prefix}/root/children"
             )
             try:
                 self._graph(
@@ -449,6 +467,7 @@ class OneDriveProvider(StorageProvider):
         save_checkpoint: CheckpointSaver | None = None,
     ) -> UploadResult:
         self._check_abort(cancel_event, pause_event)
+        _base, prefix = self._api_base_and_prefix()
         clean = normalize_remote_path(remote_path, leading_slash=False)
         if not clean:
             raise StorageError("INVALID_REMOTE_PATH", "远端文件路径不能为空")
@@ -457,7 +476,7 @@ class OneDriveProvider(StorageProvider):
         if size <= SMALL_FILE_LIMIT:
             resp = self._graph(
                 "PUT",
-                f"/me/drive/root:/{quote(clean, safe='/')}:/content",
+                f"{prefix}/root:/{quote(clean, safe='/')}:/content",
                 data=local_path.read_bytes(),
                 headers={"Content-Type": "application/octet-stream"},
                 timeout=180,
@@ -477,7 +496,7 @@ class OneDriveProvider(StorageProvider):
         if not upload_url:
             session_resp = self._graph(
                 "POST",
-                f"/me/drive/root:/{quote(clean, safe='/')}:/createUploadSession",
+                f"{prefix}/root:/{quote(clean, safe='/')}:/createUploadSession",
                 json_body={"item": {"@microsoft.graph.conflictBehavior": "replace"}},
                 timeout=30,
             ).json()
