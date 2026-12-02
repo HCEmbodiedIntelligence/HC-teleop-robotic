@@ -30,13 +30,16 @@
 ### 常用验证命令
 
 ```bash
-# Phase 1 快速检查（语法 + shell + 前端 .cjs + CI 门禁自测 + 纯 Python 核心单测，无需 ROS）
+# Phase 1 快速检查（语法 + shell + 前端 .cjs + CI 门禁自测 + 纯 Python 核心单测 + metric_gate，无需 ROS）
 ./tools/ci/run_fast_tests.sh
 
-# 隔离域 ROS 2 集成测试（强制本地回环 + 独立域，严禁直连局域网真机域）
-ROS_DOMAIN_ID=231 ROS_LOCALHOST_ONLY=1 \
-  PYTHONPATH="$PWD:$PWD/upload_client:$PWD/.deps${PYTHONPATH:+:$PYTHONPATH}" \
-  /usr/bin/python3 -m pytest tests/test_isolated_runtime_ros.py -v
+# Phase 2 隔离域 ROS 2 + PyBullet 集成测试（自动每文件独立 ROS_DOMAIN_ID + ROS_LOCALHOST_ONLY=1 + metric_gate）
+./tools/ci/run_ros_tests.sh
+
+# Phase 2 无头 PyBullet 仿真定量冒烟回归（改动控制/仿真/接口路径时分别在 main 与 PR head 上运行）
+source /opt/ros/humble/setup.bash
+PYTHONPATH="$PWD:$PWD/upload_client:$PWD/.deps${PYTHONPATH:+:$PYTHONPATH}" \
+  /usr/bin/python3 tools/ci/hc_smoke.py --profile x1 --seconds 6
 
 # C++17 原生扩展编译（修改 adapters/**/cpp 或 middleware/**/cpp 时必跑）
 ./tools/build_native.sh

@@ -50,10 +50,12 @@ git diff --check origin/main..HEAD      # 检查冲突标记与尾随空白
 # 1) 所有 Tier 必跑的快速验证（使用系统 Python 3.10，禁止被 Conda 劫持）
 ./tools/ci/run_fast_tests.sh
 
-# 2) Tier 2/3：若本机装有 ROS 2 Humble，在严格隔离的本机回环域跑相关 ROS 测试
-ROS_DOMAIN_ID=231 ROS_LOCALHOST_ONLY=1 \
-  PYTHONPATH="$PWD:$PWD/upload_client:$PWD/.deps${PYTHONPATH:+:$PYTHONPATH}" \
-  /usr/bin/python3 -m pytest tests/test_isolated_runtime_ros.py <touched_ros_tests> -v
+# 2) Tier 2/3：运行完整隔离域 ROS 2 + PyBullet 回归套件与 hc-smoke v1 冒烟
+./tools/ci/run_ros_tests.sh
+source /opt/ros/humble/setup.bash
+PYTHONPATH="$PWD:$PWD/upload_client:$PWD/.deps${PYTHONPATH:+:$PYTHONPATH}" \
+  /usr/bin/python3 tools/ci/hc_smoke.py --profile x1 --seconds 6 --json-out /tmp/hc-smoke-x1.json
+/usr/bin/python3 tools/ci/metric_gate.py smoke --json /tmp/hc-smoke-x1.json
 
 # 3) 若改动了 C++ 扩展（adapters/**/cpp 或 middleware/**/cpp）
 ./tools/build_native.sh

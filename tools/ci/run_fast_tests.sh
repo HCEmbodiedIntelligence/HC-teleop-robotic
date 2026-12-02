@@ -7,8 +7,8 @@
 #   2. Shell script syntax check (`bash -n`)
 #   3. CI guardrail self-tests (`tools/ci/test_*.py`)
 #   4. Frontend Node built-in suites (`tools/ci/fast_cjs_tests.txt`)
-#   5. Standalone zero-ROS upload_client tests (`tools/ci/fast_upload_tests.txt`)
-#   6. Curated pure-Python regression suite (`tools/ci/fast_python_tests.txt`)
+#   5. Standalone zero-ROS upload_client tests (`tools/ci/fast_upload_tests.txt`) + metric gate
+#   6. Curated pure-Python regression suite (`tools/ci/fast_python_tests.txt`) + metric gate
 #
 # Override interpreter in clean CI venvs with HC_CI_PYTHON (defaults to /usr/bin/python3
 # locally so Conda never hijacks the ROS 2 Humble Python 3.10 ABI).
@@ -32,6 +32,9 @@ fi
 export PYTHONPATH="${PY_PATHS}"
 export PYTHONDONTWRITEBYTECODE=1
 export PYTEST_DISABLE_PLUGIN_AUTOLOAD=1
+
+TMP_DIR="$(mktemp -d -t hc-fast-ci-XXXXXX)"
+trap 'rm -rf "${TMP_DIR}"' EXIT
 
 read_manifest() {
   local file="$1"
@@ -59,7 +62,8 @@ bash -n \
   tools/diagnostics/check_shared_capture.sh \
   tools/runtime/motion_paths.sh \
   upload_client/scripts/test-client.sh \
-  tools/ci/run_fast_tests.sh
+  tools/ci/run_fast_tests.sh \
+  tools/ci/run_ros_tests.sh
 
 echo "[fast-ci] (3/6) CI guardrail self-tests..."
 "${PYTHON_BIN}" -m unittest discover -s tools/ci -p 'test_*.py' -v
@@ -75,11 +79,13 @@ fi
 
 echo "[fast-ci] (5/6) Upload client standalone tests (tools/ci/fast_upload_tests.txt)..."
 mapfile -t upload_tests < <(read_manifest tools/ci/fast_upload_tests.txt)
-"${PYTHON_BIN}" -m pytest "${upload_tests[@]}" -q --tb=short
+"${PYTHON_BIN}" -m pytest "${upload_tests[@]}" -q --tb=short "--junitxml=${TMP_DIR}/upload.xml"
+"${PYTHON_BIN}" tools/ci/metric_gate.py suite --name fast_upload_client --junit "${TMP_DIR}/upload.xml"
 
 echo "[fast-ci] (6/6) Core pure-Python regression suite (tools/ci/fast_python_tests.txt)..."
 mapfile -t py_tests < <(read_manifest tools/ci/fast_python_tests.txt)
-"${PYTHON_BIN}" -m pytest "${py_tests[@]}" -q --tb=short -rs
+"${PYTHON_BIN}" -m pytest "${py_tests[@]}" -q --tb=short -rs "--junitxml=${TMP_DIR}/python.xml"
+"${PYTHON_BIN}" tools/ci/metric_gate.py suite --name fast_python_core --junit "${TMP_DIR}/python.xml"
 
 echo "[fast-ci] All Phase 1 fast checks passed."
-echo "[fast-ci] Note: ROS 2 (72 rclpy suites), PyBullet, Pinocchio/CasADi, Jetson NVENC, Windows client, and real-robot hardware are NOT covered by this fast suite."
+echo "[fast-ci] Note: ROS 2 suites, headless PyBullet hc-smoke, C++17 native builds, Jetson NVENC, Windows client, and real-robot hardware are NOT covered by this fast suite."

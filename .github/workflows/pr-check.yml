@@ -76,10 +76,11 @@ jobs:
             fi
           fi
 
-          # Phase 2 will add --require-smoke once tools/ci/hc_smoke.py is enabled.
+          # Phase 2: enforce hc-smoke v1 regression blocks on control/simulation/interface PRs.
           python3 tools/ci/pr_check.py \
             --body body.md \
             --head "$HEAD" \
             --files files.tsv \
             --repo "$REPO" \
+            --require-smoke \
             "${approval_args[@]}"
