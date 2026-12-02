@@ -54,7 +54,6 @@ tests/test_original_gateway_observation.py
 tests/test_platform_api_errors.py
 tests/test_platform_device.py
 tests/test_platform_device_ssh_tunnel.py
-tests/test_platform_device_startup.py
 tests/test_platform_device_tls.py
 tests/test_platform_input_timing.py
 tests/test_platform_session_lifecycle.py

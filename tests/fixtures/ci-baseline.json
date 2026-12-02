@@ -6,11 +6,11 @@
       "max_skipped": 0
     },
     "fast_python_core": {
-      "min_passed": 805,
+      "min_passed": 800,
       "max_skipped": 2
     },
     "ros2_isolated": {
-      "min_passed": 600,
+      "min_passed": 605,
       "max_skipped": 12
     }
   },
