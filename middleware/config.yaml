@@ -3,7 +3,7 @@ server:
   port: 7876
 robot_profiles:
   root: ../adapters/robots
-  active: x1l
+  active: x1
 simulation:
   headless: true
   with_control: true
