@@ -285,9 +285,16 @@ def update_grippers(node: Any, command: dict[str, float], now: float) -> None:
         arm = node.arms[controller]
         axis = int(node.config["grippers"]["trigger_axis"])
         trigger = None
-        if (node._input_fresh(arm, now) and arm.trigger_present
-                and 0 <= axis < len(arm.joy.axes) and 0 <= arm.joy.axes[axis] <= 1):
-            trigger = float(arm.joy.axes[axis])
+        joy = getattr(arm, "joy", None)
+        if (node._input_fresh(arm, now) and arm.trigger_present and joy is not None
+                and 0 <= axis < len(joy.axes) and 0 <= joy.axes[axis] <= 1):
+            trigger = float(joy.axes[axis])
+        proof = ""
+        if (getattr(node, "tag_right_grip", False) and side == "right" and trigger is not None
+                and grip_target(trigger, None, node.config["grippers"]) is not None):
+            # Only a decisive current sample can authorize the hardware-domain transfer.
+            # Cached/deadband targets remain valid only inside the control domain.
+            proof = joy.header.frame_id
         motion_grip = node.motion_grips.get(side) if node.backend == "motion" else None
         if motion_grip or node.backend == "v23" and node.config["grippers"].get("logical_grip_targets"):
             if trigger is not None:
@@ -304,6 +311,7 @@ def update_grippers(node: Any, command: dict[str, float], now: float) -> None:
             command[cfg["sim_joint"]] = node._gripper_position(side, trigger)
         finger = JointState()
         finger.header.stamp = node.get_clock().now().to_msg()
+        finger.header.frame_id = proof
         finger.name = list(cfg["finger_joint_names"])
         cached = getattr(node, "_gripper_open_closed", None)
         if cached is not None and side in cached:

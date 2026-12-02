@@ -18,7 +18,7 @@ class DecodedVrFrame:
     sample_time: float | None = None
 
 
-def decode_vr_frame(payload: str, *, trigger_axis: int = 0) -> DecodedVrFrame | None:
+def decode_vr_frame(payload: str, *, trigger_axis: int = 0, tag_right_grip=False) -> DecodedVrFrame | None:
     """Convert the unified /vrdata JSON envelope into typed ROS inputs."""
     try:
         value = json.loads(payload)
@@ -94,6 +94,9 @@ def decode_vr_frame(payload: str, *, trigger_axis: int = 0) -> DecodedVrFrame | 
             joy.buttons = [
                 int(bool(held_mask & (1 << index))) for index in range(11)
             ]
+            if tag_right_grip and side == "right" and type(value.get("sequence")) is int and sample_time is not None:
+                from middleware.platform_device.right_gripper import sample_tag
+                joy.header.frame_id = sample_tag(value["sequence"], sample_time)
             decoded_inputs[side] = joy
             if observed_grip_axis(value, side, trigger_axis) is not None:
                 trigger_present.add(side)

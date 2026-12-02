@@ -280,7 +280,22 @@ DOMAIN_VALUES="$(/usr/bin/python3 -m middleware.core.runtime_mode "${MIDDLEWARE_
 read -r ROS_DOMAIN_ID HC_HARDWARE_DOMAIN_ID <<< "${DOMAIN_VALUES}"
 export ROS_DOMAIN_ID HC_HARDWARE_DOMAIN_ID
 
-if [[ "${HC_RUNTIME_MODE}" == simulation ]]; then
+# Select the isolated actuator boundary before launching any ROS process.
+unset HC_PLATFORM_RIGHT_GRIPPER_ONLY
+if [[ "${MODE}" == teleop && -n "${HC_TELEOP_DEVICE_CONFIG:-}" ]]; then
+  RIGHT_CONTROL="$(/usr/bin/python3 -m middleware.platform_device.right_gripper "${HC_TELEOP_DEVICE_CONFIG}")"
+  if [[ -n "${RIGHT_CONTROL}" ]]; then
+    [[ "${RIGHT_CONTROL}" == "${ROS_DOMAIN_ID}" ]] || {
+      echo "Right-gripper isolation requires ROS_DOMAIN_ID=${RIGHT_CONTROL}." >&2
+      exit 2
+    }
+    export HC_PLATFORM_RIGHT_GRIPPER_ONLY=1 HC_CONTROL_START_DISABLED=1
+  fi
+fi
+if [[ "${HC_PLATFORM_RIGHT_GRIPPER_ONLY:-}" == 1 ]]; then
+  unset HC_SIMULATION_DOMAIN_ID FASTRTPS_DEFAULT_PROFILES_FILE FASTDDS_DEFAULT_PROFILES_FILE ROS_DISCOVERY_SERVER ROS_STATIC_PEERS
+  export ROS_LOCALHOST_ONLY=1
+elif [[ "${HC_RUNTIME_MODE}" == simulation ]]; then
   # 仿真模式：缓存仿真域 ID 供所有子节点复用，并强制 ROS_LOCALHOST_ONLY=1 仅限本机回环通信，杜绝跨机误控真机
   export HC_SIMULATION_DOMAIN_ID="${ROS_DOMAIN_ID}" ROS_LOCALHOST_ONLY=1
 else
@@ -314,6 +329,10 @@ PROFILE_DIR="$(/usr/bin/python3 -m middleware.profile_cli profile-dir --config "
 # 拆分出机器人配置仓库根目录（父目录）与当前机器人名称（目录名）
 ROBOT_CONFIG_ROOT="$(dirname -- "${PROFILE_DIR}")"
 ROBOT_NAME="$(basename -- "${PROFILE_DIR}")"
+if [[ "${HC_PLATFORM_RIGHT_GRIPPER_ONLY:-}" == 1 && "${ROBOT_NAME}" != HC_REALMAN ]]; then
+  echo "Right-gripper isolation requires the HC_REALMAN profile." >&2
+  exit 2
+fi
 
 # 真机模式下不允许传入 --headless
 if [[ "${MODE}" == teleop && "${HEADLESS}" == true ]]; then

@@ -162,6 +162,11 @@ class RobotArmTeleopNode(Node):
             for key, value in LEGACY_IK_DEFAULTS.items():
                 self.control.setdefault(key, value)
         self._validate_config()
+        self.tag_right_grip = os.getenv("HC_PLATFORM_RIGHT_GRIPPER_ONLY") == "1"
+        if self.tag_right_grip and (self.config_path.parent.name != "HC_REALMAN" or self.backend != "v23"
+                                    or not self.config["grippers"].get("logical_grip_targets")
+                                    or not self.control.get("legacy_intervention")):
+            raise ValueError("right-gripper output requires the native HC_REALMAN v23 logical gripper profile")
         grips = self.config["grippers"]
         self.grip_controllers = {}
         for hand, cfg in configured_grippers(grips).items():
@@ -769,7 +774,8 @@ class RobotArmTeleopNode(Node):
     def _vr_data_callback(self, message: String) -> None:
         if getattr(self, "intervention", None):
             self.intervention.observe(message.data)
-        frame = decode_vr_frame(message.data, trigger_axis=int(self.config["grippers"]["trigger_axis"]))
+        frame = decode_vr_frame(message.data, trigger_axis=int(self.config["grippers"]["trigger_axis"]),
+                                tag_right_grip=getattr(self, "tag_right_grip", False))
         if frame is None:
             return
         head = frame.poses.get("head")

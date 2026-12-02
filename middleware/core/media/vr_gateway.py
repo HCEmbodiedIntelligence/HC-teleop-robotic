@@ -253,9 +253,10 @@ class VrGateway:
             # 开启底层报文元信息获取，使 reply_packet 能感知接收该广播的本端网卡 IP
             discovery_packet_info = enable_packet_info(discovery_socket)
             # 预构造服务发现成功应答内容（告知头显接收端版本以及位姿接收端口）
-            response = f"PICO_RECEIVER_V1|{self.config['pose_port']}".encode("ascii")
+            pose_port = pose_socket.getsockname()[1]
+            response = f"PICO_RECEIVER_V1|{pose_port}".encode("ascii")
             # 更新网关运行状态为 "running"
-            self._set_status(state="running", error=None)
+            self._set_status(state="running", error=None, pose_port=pose_port)
 
             # 初始化上一帧序列号，用于检测丢包、重复与乱序
             last_sequence = None
@@ -312,7 +313,7 @@ class VrGateway:
                                 )
                                 # 若已被其他客户端独占，则回复 BUSY 繁忙消息，并告知当前占用者 IP
                                 if is_busy:
-                                    busy_resp = f"PICO_RECEIVER_BUSY|{self.config['pose_port']}|{self._active_peer[0]}".encode("ascii")
+                                    busy_resp = f"PICO_RECEIVER_BUSY|{pose_port}|{self._active_peer[0]}".encode("ascii")
                                     reply_packet(discovery_socket, busy_resp, sender, packet_info)
                                 else:
                                     # 否则回复正常发现握手响应，告知位姿端口
