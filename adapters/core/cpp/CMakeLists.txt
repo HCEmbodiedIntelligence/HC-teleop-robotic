@@ -16,6 +16,7 @@ set(Python3_ROOT_DIR "/usr")
 
 find_package(Eigen3 REQUIRED)
 find_package(pinocchio REQUIRED)
+find_package(hpp-fcl REQUIRED)
 find_package(Python3 COMPONENTS Interpreter Development.Module REQUIRED)
 find_package(pybind11 REQUIRED)
 find_package(PkgConfig REQUIRED)
@@ -44,6 +45,7 @@ target_link_libraries(_collision_guard_cpp PRIVATE
   pinocchio::pinocchio_default
   pinocchio::pinocchio_parsers
   pinocchio::pinocchio_collision
+  hpp-fcl::hpp-fcl
   ${urdfdom_LIBRARIES}
   BulletCollision-float64
   LinearMath-float64

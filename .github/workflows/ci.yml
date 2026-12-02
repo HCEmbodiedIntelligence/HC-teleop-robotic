@@ -206,10 +206,21 @@ jobs:
           set +u
           source /opt/ros/humble/setup.bash
           set -u
-          PYTHONPATH="$PWD" /usr/bin/python3 -c "
-          from adapters.core import _arm_teleop_math_cpp, _collision_guard_cpp
-          from adapters.v23.src import _v23_ik_cpp
-          from middleware.core.media import _rtp_fec_cpp
-          from middleware.core.recording import _recording_cdr_cpp
-          print('All 5 native C++17 pybind11 modules imported cleanly.')
-          "
+          /usr/bin/python3 - <<'PY'
+          import importlib.util, sysconfig
+          from pathlib import Path
+          ext = sysconfig.get_config_var("EXT_SUFFIX")
+          modules = [
+              ("adapters_core_math", Path(f"adapters/core/_arm_teleop_math_cpp{ext}")),
+              ("adapters_core_collision", Path(f"adapters/core/_collision_guard_cpp{ext}")),
+              ("adapters_v23_ik", Path(f"adapters/v23/src/_v23_ik_cpp{ext}")),
+              ("media_rtp_fec", Path(f"middleware/core/media/_rtp_fec_cpp{ext}")),
+              ("recording_cdr", Path(f"middleware/core/recording/_recording_cdr_cpp{ext}")),
+          ]
+          for alias, so_path in modules:
+              assert so_path.is_file(), f"missing built extension: {so_path}"
+              spec = importlib.util.spec_from_file_location(so_path.stem.split(".")[0], so_path)
+              mod = importlib.util.module_from_spec(spec)
+              spec.loader.exec_module(mod)
+              print("Imported cleanly:", so_path)
+          PY
