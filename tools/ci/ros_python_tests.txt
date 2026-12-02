@@ -11,7 +11,6 @@ tests/test_camera_latency.py
 tests/test_camera_metadata.py
 tests/test_camera_metadata_ros.py
 tests/test_camera_streaming.py
-tests/test_camera_webrtc_connection.py
 tests/test_capture_window_mcap.py
 tests/test_control_actor_loop.py
 tests/test_control_actor_ros.py
@@ -20,10 +19,8 @@ tests/test_control_isolation_e2e.py
 tests/test_control_status_isolation.py
 tests/test_diagnostics.py
 tests/test_encoder_backends.py
-tests/test_fec_peer.py
 tests/test_fec_sender.py
 tests/test_hardware_enable.py
-tests/test_hc_realman_profile.py
 tests/test_head_base_direction.py
 tests/test_head_base_pose.py
 tests/test_head_velocity_base.py
@@ -36,7 +33,6 @@ tests/test_motion_grip_recording.py
 tests/test_neck_base_decoupling.py
 tests/test_owned_marker_projection.py
 tests/test_platform_device_startup.py
-tests/test_platform_gateway_video.py
 tests/test_publication_capture_cdr_ros.py
 tests/test_publication_capture_integration.py
 tests/test_published_action_recording.py

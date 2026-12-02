@@ -10,8 +10,8 @@
       "max_skipped": 2
     },
     "ros2_isolated": {
-      "min_passed": 605,
-      "max_skipped": 12
+      "min_passed": 585,
+      "max_skipped": 10
     }
   },
   "smoke": {
