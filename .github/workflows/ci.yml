@@ -193,6 +193,7 @@ jobs:
             pkg-config \
             pybind11-dev \
             python3-dev \
+            ros-humble-hpp-fcl \
             ros-humble-pinocchio \
             ros-humble-urdfdom \
             ros-humble-urdfdom-headers
