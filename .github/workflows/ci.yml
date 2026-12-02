@@ -40,6 +40,10 @@ jobs:
         with:
           node-version: "20"
 
+      - name: Install jsdom for Node frontend tests
+        run: |
+          npm --prefix /tmp/ci-node install --no-audit --no-fund jsdom
+
       - name: Install lightweight Python test dependencies
         run: |
           python3 -m pip install --upgrade pip
@@ -59,6 +63,7 @@ jobs:
       - name: Run Phase 1 fast verification suite
         env:
           HC_CI_PYTHON: python3
+          NODE_PATH: /tmp/ci-node/node_modules
         run: |
           export HC_CI_PYTHON="$(command -v python3)"
           ./tools/ci/run_fast_tests.sh
