@@ -27,6 +27,8 @@ PROJECT_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 MODE="middleware"
 # 中间件配置文件路径：优先使用环境变量 HC_MIDDLEWARE_CONFIG，否则默认为 middleware/config.yaml
 MIDDLEWARE_CONFIG="${HC_MIDDLEWARE_CONFIG:-${PROJECT_ROOT}/middleware/config.yaml}"
+EXPLICIT_PROFILE_ARGS=()
+[[ -z "${HC_MIDDLEWARE_CONFIG:-}" ]] || EXPLICIT_PROFILE_ARGS+=(--explicit-profile)
 # 是否开启无头仿真模式（不弹出 PyBullet GUI 窗口，仅 sim 模式有效）
 HEADLESS=false
 # 是否启用遥操作事件监听器（middleware/session_monitor.py）
@@ -103,6 +105,7 @@ while (($#)); do
       # 指定自定义的中间件 YAML 配置文件路径
       [[ $# -ge 2 ]] || { echo "--config requires a file" >&2; exit 2; }
       MIDDLEWARE_CONFIG="$2"
+      EXPLICIT_PROFILE_ARGS=(--explicit-profile)
       shift 2
       ;;
     --log-dir)
@@ -279,6 +282,21 @@ export PYTHONPATH="${PROJECT_ROOT}:${PROJECT_ROOT}/upload_client:${PROJECT_ROOT}
 DOMAIN_VALUES="$(/usr/bin/python3 -m middleware.core.runtime_mode "${MIDDLEWARE_CONFIG}" --shell-values)"
 read -r ROS_DOMAIN_ID HC_HARDWARE_DOMAIN_ID <<< "${DOMAIN_VALUES}"
 export ROS_DOMAIN_ID HC_HARDWARE_DOMAIN_ID
+
+# A bound workstation starts its existing managed Agent with the normal teleop stack.
+# Setting HC_TELEOP_DEVICE_CONFIG to an empty string explicitly selects LAN-only use.
+if [[ "${MODE}" == teleop ]]; then
+  SITE_DEVICE="${HC_TELEOP_DEVICE_CONFIG-${XDG_CONFIG_HOME:-${HOME}/.config}/hc-platform-teleop/live.json}"
+  if [[ -n "${SITE_DEVICE}" && ( -v HC_TELEOP_DEVICE_CONFIG || -f "${SITE_DEVICE}" ) ]]; then
+    mapfile -d '' -t SITE_SELECTION < <(/usr/bin/python3 -m middleware.platform_device.startup \
+      "${SITE_DEVICE}" "${MIDDLEWARE_CONFIG}" "${EXPLICIT_PROFILE_ARGS[@]}")
+    wait "$!"  # Preserve a failed configuration check from the process substitution.
+    if (( ${#SITE_SELECTION[@]} )); then
+      export HC_ROBOT_NAME="${SITE_SELECTION[0]}" HC_TELEOP_DEVICE_CONFIG="${SITE_DEVICE}"
+      [[ -z "${SITE_SELECTION[1]}" ]] || export HC_MOTION_INSTALL="${SITE_SELECTION[1]}"
+    fi
+  fi
+fi
 
 # Select the isolated actuator boundary before launching any ROS process.
 unset HC_PLATFORM_RIGHT_GRIPPER_ONLY

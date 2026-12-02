@@ -14,6 +14,7 @@ import aiohttp
 from middleware.platform_sessions import PlatformHTTPError, RobotPlatform, platform_url
 
 from .peer import Peer
+from .ssh_tunnel import device_api_socket, validate_ssh_binding
 
 LOG = logging.getLogger("platform-device")
 
@@ -46,6 +47,7 @@ def settings(path):
             raise ValueError("observation_socket requires gateway observe mode and an absolute private socket")
     from .right_gripper import output_domains
     output_domains(cfg)
+    validate_ssh_binding(cfg)
     return cfg
 
 
@@ -71,9 +73,12 @@ class Agent:
         self.status = {"state": "starting"}
         self.session_id = None
         self.ack_sent = False
-        self.platform = RobotPlatform(
-            cfg["base_url"], credential(cfg), api_unix_socket=cfg.get("api_unix_socket"),
-            api_ca_file=cfg.get("api_ca_file"),
+        self.platform = self._platform(cfg.get("api_unix_socket"))
+
+    def _platform(self, api_socket):
+        return RobotPlatform(
+            self.cfg["base_url"], credential(self.cfg), api_unix_socket=api_socket,
+            api_ca_file=self.cfg.get("api_ca_file"),
         )
 
     async def sync(self, **fields):
@@ -151,6 +156,12 @@ class Agent:
             self.sink.command(command)
 
     async def run(self):
+        async with device_api_socket(self.cfg) as api_socket:
+            if api_socket != self.cfg.get("api_unix_socket"):
+                self.platform = self._platform(api_socket)
+            await self._run_platform()
+
+    async def _run_platform(self):
         async with self.platform:
             await self.sink.open()
             last_log = 0

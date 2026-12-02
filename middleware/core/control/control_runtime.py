@@ -50,9 +50,12 @@ class ControlRuntime:
             self.log_dir = base_log / f"reload_{time.time_ns()}"
             self.log_dir.mkdir(parents=True, mode=0o700)
             env = os.environ.copy()
-            for key in ("HC_ROBOT_NAME", "HC_ROBOT_CONFIG_ROOT", "HC_CONTROLLER_CONFIG", "HC_ARM_TELEOP_CONFIG", "HC_CONTROL_BACKEND"):
+            for key in ("HC_CONTROLLER_CONFIG", "HC_ARM_TELEOP_CONFIG", "HC_CONTROL_BACKEND"):
                 env.pop(key, None)
-            env.update(ROS_DOMAIN_ID=str(config["ros"]["domain_id"]),
+            # Adapters read the on-disk defaults again. Use the same resolved
+            # profile that this runtime validated, including site overrides.
+            env.update(HC_ROBOT_NAME=self.profile_id, HC_ROBOT_CONFIG_ROOT=str(profile.parent),
+                       ROS_DOMAIN_ID=str(config["ros"]["domain_id"]),
                        HC_CONTROL_START_DISABLED="1")
             self._log = (self.log_dir / "launcher.log").open("wb")
             self.process = await asyncio.create_subprocess_exec(

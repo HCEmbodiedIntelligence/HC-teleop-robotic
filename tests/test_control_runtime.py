@@ -49,13 +49,22 @@ while True: time.sleep(.05)
         self.assertEqual(self.manager.status()["state"], "running")
         old = self.manager.process
         env = json.loads((self.manager.log_dir / "environment.json").read_text())
-        self.assertNotIn("HC_ROBOT_NAME", env)
+        self.assertEqual(env["HC_ROBOT_NAME"], "x1")
+        self.assertEqual(env["HC_ROBOT_CONFIG_ROOT"], str(self.root / "adapters/robots"))
         self.assertNotIn("HC_ARM_TELEOP_CONFIG", env)
         self.assertEqual(env["HC_CONTROL_START_DISABLED"], "1")
         self.assertEqual(env["ROS_DOMAIN_ID"], "13")
         await self.manager.stop()
         self.assertIsNotNone(old.returncode)
+        # The saved YAML can have a different default. A site selection or
+        # Dashboard reload must reach the next actual adapter process.
+        alternate = self.root / "site profiles"
+        shutil.copytree(self.root / "adapters/robots/x1", alternate / "HC_REALMAN")
+        self.config["robot_profiles"] = {"root": str(alternate), "active": "HC_REALMAN"}
         await self.manager.start(self.config, timeout=3)
+        env = json.loads((self.manager.log_dir / "environment.json").read_text())
+        self.assertEqual(env["HC_ROBOT_NAME"], "HC_REALMAN")
+        self.assertEqual(env["HC_ROBOT_CONFIG_ROOT"], str(alternate))
         self.assertEqual(self.manager.status()["state"], "running")
         self.assertNotEqual(old.pid, self.manager.process.pid)
 
