@@ -1,0 +1,64 @@
+# Phase 1 fast CI on GitHub free Ubuntu runners (no ROS 2 / no real hardware).
+#
+# Runs syntax checks, CI guardrail self-tests, Node built-in frontend suites,
+# zero-ROS upload_client tests, and the curated pure-Python regression suite.
+# Phase 2 will add a `ros:humble-ros-base` container job for isolated ROS 2 tests,
+# headless PyBullet `hc-smoke v1`, and C++17 native build verification.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fast-checks:
+    name: Fast checks (Ubuntu, no ROS)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.10 (matches ROS 2 Humble ABI)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            upload_client/setup.py
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install lightweight Python test dependencies
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install \
+            "aiohttp>=3.8,<4" \
+            "PyYAML>=5.4" \
+            "mcap>=1.1,<2" \
+            "numpy>=1.24,<2" \
+            "opencv-python-headless>=4.8,<4.12" \
+            "Pillow>=9" \
+            "jsonschema>=4.18,<5" \
+            "requests>=2.28" \
+            "cryptography>=41" \
+            "paramiko>=3" \
+            "pytest>=7,<9"
+
+      - name: Run Phase 1 fast verification suite
+        env:
+          HC_CI_PYTHON: python3
+        run: |
+          export HC_CI_PYTHON="$(command -v python3)"
+          ./tools/ci/run_fast_tests.sh

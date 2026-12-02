@@ -1,0 +1,85 @@
+# Zero-trust PR description, artifact, size, and safety-metadata gate (CONTRIBUTING.md).
+#
+# Uses `pull_request_target` so the workflow and `tools/ci/pr_check.py` always come from the
+# target base branch (a PR cannot weaken its own checks). Untrusted PR code is never checked out
+# or executed; only PR metadata and file lists are inspected via the GitHub API.
+name: PR checks
+
+on:
+  pull_request_target:
+    types: [opened, edited, synchronize, reopened, ready_for_review, labeled, unlabeled]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  description:
+    # Avoid publishing a green "PR description" status on unrelated label events.
+    name: >-
+      ${{ ((github.event.action == 'labeled' || github.event.action == 'unlabeled') &&
+           github.event.label.name != 'test-only' &&
+           github.event.label.name != 'handoff-update') && 'Unrelated label event' || 'PR description' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      UNRELATED_LABEL: >-
+        ${{ (github.event.action == 'labeled' || github.event.action == 'unlabeled') &&
+             github.event.label.name != 'test-only' &&
+             github.event.label.name != 'handoff-update' }}
+    steps:
+      - name: Record unrelated label event
+        if: env.UNRELATED_LABEL == 'true'
+        run: echo 'This label does not affect the PR description check.'
+
+      - name: Sparse-checkout base pr_check.py
+        if: env.UNRELATED_LABEL != 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          sparse-checkout: tools/ci/pr_check.py
+          sparse-checkout-cone-mode: false
+
+      - name: Validate PR description, artifacts, and size budget
+        if: env.UNRELATED_LABEL != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BODY: ${{ github.event.pull_request.body }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          NUMBER: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+          TEST_ONLY_EVENT: ${{ github.event.action == 'labeled' && github.event.label.name == 'test-only' }}
+          HANDOFF_EVENT: ${{ github.event.action == 'labeled' && github.event.label.name == 'handoff-update' }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$BODY" > body.md
+          gh api "repos/$REPO/pulls/$NUMBER/files" --paginate \
+            --jq '.[] | [.filename, .status, ((.patch == null) and (.changes == 0)), (.sha // ""), (.additions // 0), (.deletions // 0)] | @tsv' > files.tsv
+
+          approval_args=()
+          # Retained labels never auto-approve new pushes: verify live head/base/body match.
+          if [ "$TEST_ONLY_EVENT" = "true" ] || [ "$HANDOFF_EVENT" = "true" ]; then
+            current=$(gh api "repos/$REPO/pulls/$NUMBER" \
+              --jq '[.head.sha, .base.ref, any(.labels[]; .name == "test-only"), any(.labels[]; .name == "handoff-update"), ((.body // "") | @base64)] | @tsv')
+            IFS=$'\t' read -r current_head current_base has_test_only has_handoff current_body <<< "$current"
+            body_b64=$(printf '%s' "$BODY" | base64 -w 0)
+            if [ "$current_head" = "$HEAD" ] && [ "$current_base" = "$BASE_REF" ] && [ "$current_body" = "$body_b64" ]; then
+              if [ "$TEST_ONLY_EVENT" = "true" ] && [ "$has_test_only" = "true" ]; then
+                echo 'Smoke check waived for this labeled test-only revision.'
+                approval_args+=(--test-only)
+              fi
+              if [ "$HANDOFF_EVENT" = "true" ] && [ "$has_handoff" = "true" ]; then
+                echo 'HANDOFF.md update approved for this revision.'
+                approval_args+=(--handoff-approved)
+              fi
+            fi
+          fi
+
+          # Phase 2 will add --require-smoke once tools/ci/hc_smoke.py is enabled.
+          python3 tools/ci/pr_check.py \
+            --body body.md \
+            --head "$HEAD" \
+            --files files.tsv \
+            --repo "$REPO" \
+            "${approval_args[@]}"

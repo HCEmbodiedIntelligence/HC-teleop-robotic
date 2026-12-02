@@ -1,0 +1,19 @@
+# Curated passing Node built-in frontend suites (`node --test`).
+# Pre-existing failures tracked in HANDOFF.md:
+#   tests/test_platform_connection_errors.cjs
+#   tests/test_platform_frontend.cjs
+#   tests/test_profile_middleware_frontend.cjs
+tests/test_camera_frontend.cjs
+tests/test_control_pipeline.cjs
+tests/test_dataset_frontend.cjs
+tests/test_diagnostic_logs.cjs
+tests/test_intervention_frontend.cjs
+tests/test_receiver_metrics.cjs
+tests/test_recording_frontend.cjs
+tests/test_runtime_domain_frontend.cjs
+tests/test_safety_button.cjs
+tests/test_simulation_frontend.cjs
+tests/test_simulation_viewer_frontend.cjs
+tests/test_storage_frontend.cjs
+tests/test_table_columns.cjs
+upload_client/tests/test_upload_panel.cjs
