@@ -51,7 +51,14 @@ class HeadsetRequest(BaseHTTPRequestHandler):
 
     def forward(self):
         relay = self.server.relay
-        if self.client_address[0] != relay.headset:
+        client = None
+        if hasattr(relay, "client_lease"):
+            peer, local = self.client_address[0], self.connection.getsockname()[0]
+            lease = relay.client_lease(peer, local)
+            if lease is None:
+                return self.answer(403, b'{}')
+            client = (peer, local, lease)
+        elif self.client_address[0] != relay.headset:
             return self.answer(403, b'{}')
         status = self.command == "GET" and self.path == "/api/status"
         camera = self.command == "GET" and self.path == "/api/camera/status"
@@ -69,12 +76,13 @@ class HeadsetRequest(BaseHTTPRequestHandler):
             if status:
                 # Use the robot gateway as authority. Translate its workstation
                 # address into the PICO owner that this workstation represents.
-                info = relay.headset_status()
+                info = relay.headset_status(lease=lease) if client else relay.headset_status()
                 return self.answer(200, json.dumps(info).encode())
             body = self.rfile.read(length) if length else None
             if length and len(body) != length:
                 return self.answer(400, b'{}')
-            code, data = relay.request(self.command, self.path, body)
+            options = {"client": client} if client else {}
+            code, data = relay.request(self.command, self.path, body, **options)
             self.answer(code, data)
         except (OSError, ValueError, http.client.HTTPException):
             self.answer(503, b'{"error":"robot gateway unavailable"}')

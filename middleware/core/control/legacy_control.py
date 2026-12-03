@@ -146,7 +146,8 @@ class LegacyTopicControl:
         # Owned VR producers use the same internal name even in a legacy-only
         # deployment that exposes no public ServoJ endpoints.
         self.grip_action_markers = ({side: side + '_grip.action' for side in self.hands}
-                                    if self.teleop['grippers'].get('logical_grip_targets') else {})
+                                    if self.teleop['grippers'].get('logical_grip_targets',
+                                        bool(self.servo_j and self.servo_j.api.binary_grips)) else {})
         self.state_fields = self.limits.keys() - self.hand_names
         if self.teleop['grippers'].get('feedback_in_joint_state', False):
             self.state_fields = self.limits.keys()

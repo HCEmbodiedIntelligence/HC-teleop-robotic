@@ -95,6 +95,7 @@ def main():
     p = argparse.ArgumentParser(description="Platform teleoperation device test")
     p.add_argument("--config", required=True, help="device JSON configuration")
     p.add_argument("--gateway-port", type=int, help="local camera port of the owning middleware")
+    p.add_argument("--managed-fd", type=int, help=argparse.SUPPRESS)
     args = p.parse_args()
     cfg = settings(args.config)
     gateway = cfg.get("video_source") == "gateway"
@@ -120,7 +121,14 @@ def main():
         from .original_gateway import OriginalGatewaySink
 
         sink = OriginalGatewaySink(cfg["observation_socket"])
-    asyncio.run(run_standalone(Agent(cfg, None if gateway else TestPattern, sink)))
+    managed = None
+    if args.managed_fd is not None:
+        from .managed_gateway import GatewayClient, managed_gateway
+
+        if args.managed_fd < 3 or not managed_gateway(cfg):
+            p.error("managed connection requires the full live gateway")
+        managed = GatewayClient(args.managed_fd)
+    asyncio.run(run_standalone(Agent(cfg, None if gateway else TestPattern, sink, managed=managed)))
 
 
 if __name__ == "__main__":

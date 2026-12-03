@@ -20,6 +20,7 @@ from aiortc.sdp import SessionDescription
 from .gateway_video import CAMERA_IDS, GatewayCamera, add_send_video
 from .ice import (require_turn, rtc_configuration, selected_relay,
                   workstation_relay_answer, workstation_relay_offer)
+from .button_edges import ButtonEdges
 from .input import InputWindow
 from .pico_signaling import PicoSignaling
 
@@ -79,6 +80,11 @@ class Peer:
         self.sink = sink
         self.window = InputWindow(settings["max_lag_ms"], settings["watchdog_ms"])
         self.events = self.motion = self.profile = None
+        self.operator_buttons = None
+        self.button_edges = None
+        self.button_tasks = set()
+        self.button_lock = asyncio.Lock()
+        self.button_generation = 0
         self.closed = False
         self.enable_ids = deque(maxlen=256)
         self.ambiguous_restart = False
@@ -238,6 +244,66 @@ class Peer:
         self.clock_probe = (nonce, now)
         self.reply("clock_probe", nonce)
 
+    def button_route(self):
+        return (not self.closed and self.pc.connectionState == "connected"
+                and self.events and self.events.readyState == "open" and self.lease_valid()
+                and self.remote_relays is not None and self.route_ready())
+
+    def button_video_fresh(self):
+        if self.headset_only:
+            return self.pico is not None and self.pico.fresh()
+        now = time.monotonic()
+        return bool(self.tracks) and all(now - track.last < 0.5 for track in self.tracks.values())
+
+    def button_message(self, msg, rid, profile):
+        def reject(reason):
+            self.reply("safety_button_ack", rid, reason, accepted=False)
+
+        if (not self.button_edges or not self.operator_buttons or self.profile != profile
+                or profile != "hc-pico-v2" or not self.button_route()):
+            reject("operator buttons require a verified live session")
+            return
+        if len(self.button_tasks) >= 8:
+            reject("operator button queue full")
+            return
+        try:
+            now = time.monotonic()
+            deadline = self.button_edges.accept(msg, self.window.clock, self.window.limit, now)
+            if deadline is None:  # Send released baseline to the independent parent too.
+                deadline = self.window.clock.interval(msg["time_ms"], now)[0] + self.window.limit / 1000
+        except (KeyError, ValueError, TypeError, OverflowError) as exc:
+            reject(str(exc))
+            return
+        button, edge = msg["button"], msg["edge"]
+        if button == "A" and edge == "down" and not self.button_video_fresh():
+            reject("camera feedback stale")
+            return
+        was_moving = button == "B" and edge == "down" and self.window.enabled
+        if button == "B" and edge == "down":
+            self.stop("operator B pressed", rid, notify=True, button_pause=True)
+        generation = self.button_generation
+
+        async def deliver():
+            accepted = False
+            reason = "operator button expired or authorization changed"
+            try:
+                async with self.button_lock:
+                    if (time.monotonic() < deadline and generation == self.button_generation
+                            and self.button_route()
+                            and (button != "A" or edge != "down" or self.button_video_fresh())):
+                        accepted, reason = await self.operator_buttons(self.id, button, edge, msg["seq"], deadline)
+            except (OSError, ValueError, RuntimeError, asyncio.TimeoutError):
+                reason = "operator button authorization unavailable"
+            finally:
+                # A failed voluntary stop must still close output through the normal halt path.
+                if was_moving and not accepted:
+                    self.sink.stop()
+            self.reply("safety_button_ack", rid, reason, accepted=bool(accepted))
+
+        task = asyncio.create_task(deliver())
+        self.button_tasks.add(task)
+        task.add_done_callback(self.button_tasks.discard)
+
     def command(self, data):
         try:
             if not isinstance(data, str) or len(data) > 4096 or self.closed:
@@ -258,6 +324,8 @@ class Peer:
                         self.window.clock.record(sent, time.monotonic(), msg["time_ms"])
                     except ValueError:
                         self.stop("inconsistent input clock")
+            elif kind == "safety_button":
+                self.button_message(msg, rid, profile)
             elif kind == "disable":
                 self.stop("operator disabled", rid, notify=True)
             elif kind == "hello" and profile in self.sink.profiles:
@@ -267,9 +335,18 @@ class Peer:
                 if self.profile is None:
                     self.timing = "bounded-v1" if msg.get("input_timing") == "bounded-v1" else None
                 self.profile = profile
-                self.reply("ready", rid, **({"input_timing": self.timing} if self.timing else {}))
+                if (self.button_edges is None and self.operator_buttons and profile == "hc-pico-v2"
+                        and self.timing == "bounded-v1" and msg.get("safety_buttons") == "edge-v1"):
+                    self.button_edges = ButtonEdges()
+                capabilities = {"input_timing": self.timing} if self.timing else {}
+                if self.button_edges:
+                    capabilities["safety_buttons"] = "edge-v1"
+                self.reply("ready", rid, **capabilities)
                 self.probe_clock(time.monotonic())
             elif kind == "enable" and self.profile and profile == self.profile:
+                if self.button_tasks:
+                    self.reply("disabled", rid, "operator button pending")
+                    return
                 if rid in self.enable_ids or self.window.enabled:
                     return
                 self.enable_ids.append(rid)
@@ -375,7 +452,9 @@ class Peer:
             self.invalid += 1
             self.stop(str(exc))
 
-    def stop(self, reason, rid="", notify=False):
+    def stop(self, reason, rid="", notify=False, *, button_pause=False):
+        if not button_pause:
+            self.button_generation += 1
         active = self.window.enabled
         self.window.enabled = False
         self.enable_id = None
@@ -386,7 +465,8 @@ class Peer:
         if active:
             if self.window.base_stamp is None:
                 self.ambiguous_restart = True
-            self.sink.stop()
+            if not button_pause:
+                self.sink.stop()
             stopped = time.monotonic()
             self.last_stop = dict(
                 reason=reason, elapsed_ms=round((stopped - self.window.start) * 1000, 2),
@@ -395,7 +475,7 @@ class Peer:
                 messages=self.motion_messages - self.enable_message_count,
             )
             LOG.info("input stopped: %s", self.last_stop)
-        if self.pico and (active or notify or reason in ("peer lost", "data channel closed")):
+        if not button_pause and self.pico and (active or notify or reason in ("peer lost", "data channel closed")):
             self.pico.reset()
         if active or notify:
             self.reply("disabled", rid, reason)
@@ -456,7 +536,7 @@ class Peer:
         self.closed = True
         self.stop("session released")
         self.monitor.cancel()
-        await asyncio.gather(self.monitor, return_exceptions=True)
+        await asyncio.gather(self.monitor, *self.button_tasks, return_exceptions=True)
         for video in self.tracks.values():
             video.stop()
         if self.pico:

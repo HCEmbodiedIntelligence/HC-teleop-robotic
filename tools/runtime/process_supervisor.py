@@ -25,6 +25,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--parent', type=int, required=True)
     parser.add_argument('--grace', type=float, default=3.0)
+    parser.add_argument('--pass-fd', type=int)
     parser.add_argument('command', nargs=argparse.REMAINDER)
     args = parser.parse_args()
     command = args.command[1:] if args.command[:1] == ['--'] else args.command
@@ -42,7 +43,15 @@ def main():
         signal.signal(sig, stop)
     if os.getppid() != args.parent:
         return 1
-    child = subprocess.Popen(command)
+    if args.pass_fd is None:
+        child = subprocess.Popen(command)
+    else:
+        if args.pass_fd < 3:
+            parser.error('only an inherited application descriptor may be forwarded')
+        try:
+            child = subprocess.Popen(command, pass_fds=(args.pass_fd,))
+        finally:
+            os.close(args.pass_fd)
     try:
         while child.poll() is None and not stopping and os.getppid() == args.parent:
             time.sleep(0.1)

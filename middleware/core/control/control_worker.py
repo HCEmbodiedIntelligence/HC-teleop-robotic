@@ -13,6 +13,7 @@ from typing import Any
 _BRIDGE_METHODS = {
     "publish",
     "publish_raw",
+    "publish_replay_servo",
     "request_manual_home",
     "request_replay_home",
     "begin_replay",
@@ -186,6 +187,7 @@ class ControlWorkerHost:
         self.hook_sequence = 0
         self.pumping = False
         self.hard_stopped = False
+        self._vr_release_fence = None
         self.ipc_drained = threading.Event()
         self.ipc_stop_r: int | None = None
         self.ipc_stop_w: int | None = None
@@ -273,6 +275,7 @@ class ControlWorkerHost:
             return False
 
     def revoke(self, *, keep_replay: bool = False) -> None:
+        self._vr_release_fence = None
         self._original_revoke(keep_replay=keep_replay)
         with self.channels["core_epoch"].get_lock():
             self.channels["core_epoch"].value = self.bridge._output_epoch
@@ -475,9 +478,52 @@ class ControlWorkerHost:
         self.bridge._publication_capture.close()
         return None
 
+    def pause_on_vr_release(self, expected):
+        """Confirm an active VR output actually closed because its UDP owner released it."""
+        self.verify(expected)
+        bridge = self.bridge
+        if (self.owner.active or bridge._replay_active or bridge._command_source != "vr"
+                or not bridge._command_output_enabled or not bridge._ready_locked(time.monotonic())):
+            return None
+
+        def pause():
+            topic = self.config.get("stop_topic", "/control/emergency_stop")
+            if not bridge.emergency_stop(topic, "active VR operator released control"):
+                return None
+            flush = getattr(bridge, "_actor_flush_commands", None)
+            if flush is not None:
+                flush()
+            fence = self.fence()
+            if bridge._command_output_enabled or fence != (*expected[:2], expected[2] + 1):
+                return None
+            return fence
+
+        self._vr_release_fence = self.guarded(pause, expected)
+        return self.current_vr_release_receipt()
+
+    def current_vr_release_receipt(self):
+        """Read-only proof, private to the actor. Reading it never enables output."""
+        if (self._vr_release_fence != self.fence() or self.authority_blocked()
+                or self.owner.active or self.bridge._replay_active or self.bridge._command_source != "vr"
+                or self.bridge._command_output_enabled or not self.bridge._ready_locked(time.monotonic())):
+            self._vr_release_fence = None
+        return self._vr_release_fence
+
     def dispatch(self, request: dict[str, Any]) -> Any:
         op, args, kwargs = request["op"], request.get("args", ()), request.get("kwargs", {})
         expected = request.get("fence")
+        if op == "consume_vr_release":
+            # Only the trusted parent may send this private IPC. No generic resume fallback.
+            deadline, = args
+            self.verify(expected)
+            if (not time.monotonic() < deadline or not expected
+                    or self.current_vr_release_receipt() != tuple(expected)):
+                raise ValueError("voluntary pause expired or superseded")
+            self._vr_release_fence = None
+            topic = self.config.get("stop_topic", "/control/emergency_stop")
+            return self.dispatch(dict(request, op="resume_output", args=(topic,)))
+        if op == "pause_on_vr_release":
+            return self.pause_on_vr_release(expected)
         if op == "clock":
             return self.owner.ros_clock()
         if op == "record_barrier":
@@ -531,7 +577,7 @@ class ControlWorkerHost:
             }
             or (op == "set_command_output_enabled" and args[0])
         )
-        data_request = op in {"publish", "publish_raw"}
+        data_request = op in {"publish", "publish_raw", "publish_replay_servo"}
         if positive or data_request:
             return self.guarded(lambda: getattr(self.bridge, op)(*args, **kwargs), expected)
         return getattr(self.bridge, op)(*args, **kwargs)

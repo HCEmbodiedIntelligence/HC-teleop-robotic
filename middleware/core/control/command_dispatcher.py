@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import logging
 import math
 import queue
 import threading
@@ -9,6 +10,7 @@ import time
 from typing import Any, Callable
 
 from .motion_grips import MotionGripPublication
+from .servo_recording import ServoJRequest
 from .handover_hold import _HANDOVER_HOLD_SPEC, _HOLD_ATTR_BY_SOURCE
 
 
@@ -418,11 +420,12 @@ class CommandDispatcher:
             grip_intent = bridge._grip_targets.intent(channel, message) if bridge._grip_targets is not None else None
             prepared = bridge._boundary.prepare(message) if bridge._boundary else message
         bridge._command_checkpoint(timing, "prepare")
-        send, wire_cdr = publish, None
+        send = publish.send if isinstance(publish, ServoJRequest) else publish
+        wire_cdr = None
         prepare_publication = getattr(bridge._boundary, "prepare_publication", None)
         if bridge._legacy_enabled and prepared is not None and callable(prepare_publication):
             try:
-                send, wire_cdr = prepare_publication(prepared[0], publish)
+                send, wire_cdr = prepare_publication(prepared[0], send)
             except Exception as exc:
                 bridge._boundary.reject("command serialization failed: " + str(exc))
                 prepared = None
@@ -558,6 +561,16 @@ class CommandDispatcher:
             bridge._command_checkpoint(timing, "commit_publish")
             if published is not None:
                 bridge._report_commanded(published)
+                # The gate has actually sent this packet. Rejected, replaced or
+                # stale queue entries never originate training command events.
+                try:
+                    reporter = getattr(bridge._boundary, 'servo_j', None)
+                    if bridge._legacy_enabled and reporter is not None:
+                        reporter.record_selected(source, publish, published, channel, grip_intent)
+                    elif motion_hand:
+                        bridge._motion_grips.record_selected(publish)
+                except Exception:
+                    logging.getLogger(__name__).exception("Failed to report an accepted ServoJ command")
             bridge._complete_publication_capture(
                 capture, ticket, published, wire_cdr, publication_ns, publication_monotonic
             )
@@ -723,11 +736,14 @@ class CommandDispatcher:
                     publisher.publish(message)
                 elif command in {"publish_raw", "replay_raw"}:
                     topic, msg_type_name, raw_bytes = args[:3]
-                    if str(topic) == "/control/joint_cmd" or "/msg/" not in str(
-                        msg_type_name
-                    ):
-                        continue
-                    if not bridge._raw_replay_destination_allowed(topic):
+                    if command == "replay_raw" and len(args) == 5:
+                        # Only the control worker can enqueue a group-bound packet.
+                        # The current registered publisher must still match at dispatch.
+                        if (msg_type_name != "sensor_msgs/msg/JointState"
+                                or topic != bridge._bound_servo_replay_topic(args[4])):
+                            continue
+                    elif (str(topic) == "/control/joint_cmd" or "/msg/" not in str(msg_type_name)
+                          or not bridge._raw_replay_destination_allowed(topic)):
                         continue
                     if bridge.ownership.active and bridge._ownership_control_topic(topic):
                         continue

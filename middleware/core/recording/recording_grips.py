@@ -80,9 +80,11 @@ class GripTrack:
 
 
 class RecordingGrips:
-    def __init__(self, sides, info, profile, *, nullable_logical=False):
+    def __init__(self, sides, info, profile, *, nullable_logical=False, logical_state_topic=None, state_only=False):
         self.logical_topic = info.get('endpoints', {}).get('grip_targets')
+        self.public_state_topic = logical_state_topic
         self.nullable = bool(nullable_logical and self.logical_topic)
+        self.features = ('observation.state',) if state_only else ('observation.state', 'action')
         self.groups = logical_grip_groups(info)
         self.names = [self.groups.get(side+'_hand', side+'_grip') for side in sides]
         self.candidates = {}
@@ -93,12 +95,13 @@ class RecordingGrips:
             calibration = BinaryGrip.from_description(name, cal) if cal else None
             if not self.logical_topic and calibration is None and profile != 'x1':
                 raise ValueError(f'{name}: recording has no verified hand calibration')
-            for kind in ('observation.state', 'action'):
+            for kind in self.features:
                 state = kind == 'observation.state'
                 tracks = []
                 if self.logical_topic:
-                    field = name + ('.state' if state else '.action')
-                    tracks.append(GripTrack(self.logical_topic, bit=field, complete=True, nullable=self.nullable))
+                    topic = logical_state_topic if state and logical_state_topic else self.logical_topic
+                    field = name if state and logical_state_topic else name + ('.state' if state else '.action')
+                    tracks.append(GripTrack(topic, bit=field, complete=True, nullable=self.nullable))
                 elif calibration:
                     public = (group.get('joint_states') if state else group.get('commanded_joint_states'))
                     if public:
@@ -132,12 +135,16 @@ class RecordingGrips:
     def append(self, row, stamp, max_age_ns):
         for kind, mask, times in (('observation.state', 'state_valid', 'observation.state_time_ns'),
                                   ('action', 'action_valid', 'action.source_time_ns')):
+            if kind not in self.features:
+                continue
             values, validity, stamps = [], [], []
             for name in self.names:
                 samples = self.timeline[kind, name]
                 idx = bisect_right(samples, stamp, key=lambda sample: sample[0]) - 1
                 value, last, active = samples[idx][1] if idx >= 0 else (0., -1, False)
                 valid = active and 0 <= stamp-last <= max_age_ns
+                if self.public_state_topic and kind == 'observation.state' and not valid:
+                    value, last = None, -1
                 values.append(value if valid or not self.nullable else None)
                 validity.append(valid)
                 stamps.append(last)

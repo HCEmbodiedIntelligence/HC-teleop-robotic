@@ -398,6 +398,50 @@ class RosBridge:
     def _replay_allowed_locked(self, epoch: int) -> bool:
         return ReplayBridgeController.replay_allowed_locked(self, epoch)
 
+    def _bound_servo_replay_topic(self, group: str) -> str | None:
+        boundary = self._boundary
+        servo = getattr(boundary, "servo_j", None)
+        if not self._legacy_enabled or servo is None or group not in servo.api.servo_j_members:
+            return None
+        if group not in servo.api.binary_grips:
+            return self._mux_output_topic if boundary.output is not None else None
+        side = group.removesuffix("_hand")
+        if side not in boundary.hands or boundary.hand_pubs.get(side) is None:
+            return None
+        configured = configured_grippers(boundary.teleop["grippers"])
+        topic = configured[side]["finger_topic"]
+        if topic == self._mux_output_topic or sum(cfg["finger_topic"] == topic for cfg in configured.values()) != 1:
+            return None
+        return topic
+
+    def publish_replay_servo(self, group: str, raw_data: bytes) -> bool:
+        """Resolve a recorded v23 group exclusively against this controller's native publishers."""
+        from ..recording.recording_cdr import read_servo_joint_arrays, serialize_joint_state
+        from ..recording.public_servo import SERVO_TYPES
+
+        with self._lock:
+            epoch = self._output_epoch
+            if not self._replay_allowed_locked(epoch):
+                return False
+            topic = self._bound_servo_replay_topic(group)
+            if topic is None:
+                return False
+            api = self._boundary.servo_j.api
+            names, positions, velocity, effort, _ = read_servo_joint_arrays(raw_data)
+            if not names or len(set(names)) != len(names) or len(names) != len(positions):
+                return False
+            grip = api.binary_grips.get(group)
+            if grip is not None:
+                if names != (grip.name,) or positions[0] not in (0., 1.) or velocity or effort:
+                    return False
+                raw_data = serialize_joint_state(0, 0, "", grip.command_names, grip.encode(positions[0]))
+            elif not set(names) <= set(api.servo_j_members[group]):
+                return False
+            if not self._enqueue("replay_raw", (topic, SERVO_TYPES["servo_j"], raw_data, epoch, group)):
+                return False
+            self._replay_pending += 1
+            return True
+
     def begin_replay(self) -> bool:
         return ReplayBridgeController.begin_replay(self)
 

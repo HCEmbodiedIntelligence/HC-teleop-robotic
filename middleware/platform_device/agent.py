@@ -65,7 +65,7 @@ def credential(cfg):
 
 
 class Agent:
-    def __init__(self, cfg, track, sink):
+    def __init__(self, cfg, track, sink, *, managed=None):
         self.cfg, self.track, self.sink = cfg, track, sink
         self.instance = str(uuid.uuid4())
         self.peer = self.negotiation = self.answer = None
@@ -73,7 +73,8 @@ class Agent:
         self.status = {"state": "starting"}
         self.session_id = None
         self.ack_sent = False
-        self.platform = self._platform(cfg.get("api_unix_socket"))
+        self.managed = managed
+        self.platform = managed if managed is not None else self._platform(cfg.get("api_unix_socket"))
 
     def _platform(self, api_socket):
         return RobotPlatform(
@@ -147,6 +148,8 @@ class Agent:
             self.peer = Peer(
                 sid, reply.get("ice_servers", []), self.track, self.sink, self.cfg
             )
+            if self.managed is not None:
+                self.peer.operator_buttons = self.managed.operator_button
             self.peer.lease_valid = lambda: time.monotonic() - self.confirmed < 4
             self.negotiation = asyncio.create_task(
                 asyncio.wait_for(self.peer.answer(reply["offer"]), 12)
@@ -156,6 +159,9 @@ class Agent:
             self.sink.command(command)
 
     async def run(self):
+        if self.managed is not None:
+            await self._run_platform()
+            return
         async with device_api_socket(self.cfg) as api_socket:
             if api_socket != self.cfg.get("api_unix_socket"):
                 self.platform = self._platform(api_socket)

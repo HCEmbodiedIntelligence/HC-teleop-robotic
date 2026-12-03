@@ -58,8 +58,8 @@ def warm_recording_subscription_qos(item: dict[str, Any]):
     """
     from rclpy.qos import QoSProfile, ReliabilityPolicy
     qos = recording_subscription_qos(item)
-    if item.get('topic') == '/status/motion/grip_targets':
-        # This archive-only logical sampler is isolated from actuator command writes.
+    if item.get('public_servo') or item.get('topic') in {'/status/motion/grip_targets', '/status/motion/grip_states'}:
+        # These recording mirrors and logical samples use reliable publishers.
         return qos
     return QoSProfile(depth=qos.depth, history=qos.history,
                       reliability=ReliabilityPolicy.BEST_EFFORT, durability=qos.durability)

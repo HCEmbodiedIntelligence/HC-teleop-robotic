@@ -60,6 +60,10 @@ class VrGateway:
         self.on_event = on_event
         # 保存超时/断连异常处理回调函数（联动底层控制驱动器进入安全停机态）
         self.on_timeout = on_timeout
+        self.on_native_owner = None
+        self.on_owner_release = None
+        self._lease_lock = threading.RLock()
+        self._last_owner_sample = None
         # 线程退出信号事件，用于通知各工作线程安全退出
         self._stop = threading.Event()
         # 网络工作线程实例（负责 UDP 套接字创建、多路复用与报文接收）
@@ -184,6 +188,29 @@ class VrGateway:
             )
             # 返回完整的状态字典
             return result
+
+    def while_platform_slot_free(self, operation):
+        """Exclude simultaneous direct-headset admission. Never acquire a lease here."""
+        with self._lease_lock:
+            if (not self.exclusive_mode or self._stop.is_set()
+                    or self._active_peer is not None and self._active_peer[0] != "127.0.0.2"):
+                return False, "local headset owns control"
+            return operation()
+
+    def _release_owner(self, sender):
+        """Called only for a RELEASE decoded on either native UDP socket."""
+        if self._active_peer is None or self._active_peer[0] != sender[0]:
+            return False
+        now = time.monotonic()
+        sample = self._last_owner_sample
+        explicit = bool(self.exclusive_mode and sender[0] != "127.0.0.2" and now < self._lease_expires_at
+                        and sample and sample[0] == sender[0]
+                        and now - sample[1] <= float(self.config["pose_timeout_ms"]) / 1000)
+        self._last_owner_sample = None
+        self._active_peer = None
+        self._lease_expires_at = 0.
+        self._set_status(peer=None, active_peer=None)
+        return bool(explicit and self.on_owner_release and self.on_owner_release())
 
     def send_event(self, event: dict[str, Any]) -> bool:
         """通过 UDP 向目标 VR 头显下发控制事件（如急停/恢复通知、重放进度指示等）。"""
@@ -321,46 +348,41 @@ class VrGateway:
                             # 客户端发来释放会话请求
                             elif cmd == RELEASE_REQUEST:
                                 # 仅当发起者为当前独占会话客户端时才予以释放
-                                if self._active_peer is not None and sender[0] == self._active_peer[0]:
-                                    print(f"[VrGateway] Active session released by {sender[0]} (discovery)", flush=True)
-                                    # 清空当前活跃对端及租约
-                                    self._active_peer = None
-                                    self._lease_expires_at = 0.0
-                                    self._set_status(peer=None, active_peer=None)
-                            # 发现端口报文处理完成，跳过后续位姿数据处理流程
+                                if self._release_owner(sender):
+                                    # The core already confirmed this voluntary stop. A new
+                                    # tracked pose starts its own watchdog independently.
+                                    ever_received = False
                             continue
 
                         # 处理在位姿端口直接发来的会话释放请求
                         if packet.strip() == RELEASE_REQUEST:
                             # 仅当发起者为当前独占客户端时允许释放
-                            if self._active_peer is not None and sender[0] == self._active_peer[0]:
-                                print(f"[VrGateway] Active session released by {sender[0]} (pose)", flush=True)
-                                # 重置租约和对端信息
-                                self._active_peer = None
-                                self._lease_expires_at = 0.0
-                                self._set_status(peer=None, active_peer=None)
+                            if self._release_owner(sender):
+                                ever_received = False
                             continue
 
                         # 记录接收到此帧有效数据时的单调时间戳
                         now = time.monotonic()
                         # 执行排他独占会话的鉴权与续约逻辑
-                        if self.exclusive_mode:
-                            # 如果当前无活跃设备，或者既有租约已超时自然过期，则允许当前设备获得独占权
-                            if self._active_peer is None or now >= self._lease_expires_at:
-                                if self._active_peer is None or self._active_peer[0] != sender[0]:
-                                    print(f"[VrGateway] Exclusive session acquired by {sender[0]}:{sender[1]}", flush=True)
-                                # 登记该发送端为当前独占对端
-                                self._active_peer = sender
-                                # 授予新的会话租约过期时间
-                                self._lease_expires_at = now + self.lease_timeout_s
-                                self._set_status(active_peer=sender[0])
-                            # 若已有有效租约，但数据来自未经授权的其他设备 IP，则拦截丢弃
-                            elif sender[0] != self._active_peer[0]:
-                                self._increment("unauthorized_dropped")
-                                continue
-                            else:
-                                # 授权对端发来数据，正常刷新续租时间戳
-                                self._lease_expires_at = now + self.lease_timeout_s
+                        with self._lease_lock:
+                            if self.exclusive_mode:
+                                # 如果当前无活跃设备，或者既有租约已超时自然过期，则允许当前设备获得独占权
+                                if self._active_peer is None or now >= self._lease_expires_at:
+                                    self._last_owner_sample = None
+                                    if self._active_peer is None or self._active_peer[0] != sender[0]:
+                                        print(f"[VrGateway] Exclusive session acquired by {sender[0]}:{sender[1]}", flush=True)
+                                    # 登记该发送端为当前独占对端
+                                    self._active_peer = sender
+                                    # 授予新的会话租约过期时间
+                                    self._lease_expires_at = now + self.lease_timeout_s
+                                    self._set_status(active_peer=sender[0])
+                                # 若已有有效租约，但数据来自未经授权的其他设备 IP，则拦截丢弃
+                                elif sender[0] != self._active_peer[0]:
+                                    self._increment("unauthorized_dropped")
+                                    continue
+                                else:
+                                    # 授权对端发来数据，正常刷新续租时间戳
+                                    self._lease_expires_at = now + self.lease_timeout_s
 
                         # 尝试将二进制/JSON 报文解码为结构化位姿对象
                         try:
@@ -429,6 +451,12 @@ class VrGateway:
                                 timeout=False if sample_advanced else self._status["timeout"],
                                 sample_stale=False if sample_advanced else self._status["sample_stale"],
                             )
+                        if not tracking["head"]:
+                            self._last_owner_sample = None
+                        elif sample_advanced:
+                            if self._last_owner_sample is None and sender[0] != "127.0.0.2" and self.on_native_owner:
+                                self.on_native_owner()
+                            self._last_owner_sample = (sender[0], now)
                         # 将位姿数据压入消费者解耦队列
                         self._enqueue_pose(pose, pose_dict)
 

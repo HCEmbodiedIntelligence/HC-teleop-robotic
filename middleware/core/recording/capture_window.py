@@ -42,14 +42,14 @@ def sample_time(event):
 
 
 def buffered_sensor(item):
-    return (item.get('topic') in {'/status/teleop', '/status/control/ownership'}
+    return (item.get('public_servo', False) or item.get('topic') in {'/status/teleop', '/status/control/ownership'}
             and item.get('type') == 'std_msgs/msg/String'
             or item.get('type') in {'sensor_msgs/msg/Image', 'sensor_msgs/msg/CompressedImage'}
             or item.get('topic') in {'/observation/joint_states', '/observation/hands/joint_states',
                 '/action/joint_states', '/control/joint_cmd', '/control/solver/joint_targets',
                 '/control/vr/joint_states', '/status/motion/joint_states',
                 '/status/motion/commanded_joint_states', '/status/motion/hand_joint_states',
-                '/status/motion/grip_targets'}
+                '/status/motion/grip_targets', '/status/motion/grip_states'}
             and item.get('type') in _HEADER_TYPES)
 
 
@@ -109,7 +109,7 @@ class CaptureWindow:
             admission_start_monotonic_ns=start_mono, stop_requested_monotonic_ns=stop_mono,
             action_at_publication='true' if action else 'false',
             buffered_topics=list(self.buffered_topics),
-            warm_sensor_qos=('BEST_EFFORT except configured logical grip reliability; small stamped evidence '
+            warm_sensor_qos=('BEST_EFFORT except reliable Servo events and logical grip samples; small stamped evidence '
                              'depth=64 minimum; images use configured recording depth; persistent across '
                              'ordinary idle/active transitions'),
             sample_clock=('action: publication_ns (MCAP log_time)' if action else 'action: DDS wall receive time in MCAP log_time; window uses sensor clock (no publication proof)')

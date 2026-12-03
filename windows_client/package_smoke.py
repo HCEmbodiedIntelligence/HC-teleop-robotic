@@ -32,7 +32,7 @@ def test_package(exe, web_bundle=None):
         browser_command = ' '.join('"' + p.as_posix() + '"' for p in (Path(sys.executable), capture_program, captured))
         startup = subprocess.STARTUPINFO()
         startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-        process = subprocess.Popen([str(exe), "--site", SITE],
+        process = subprocess.Popen([str(exe), "--site", SITE, "--bind-ip", "127.0.0.1"],
                                    env={**os.environ, "BROWSER": browser_command + " %s"}, startupinfo=startup)
         done = threading.Event()
         try:
@@ -44,12 +44,14 @@ def test_package(exe, web_bundle=None):
             assert url.startswith(SITE + "#hc-workstation=")
             ticket = urlsplit(url).fragment.split("=", 1)[1]
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+                udp.bind(("127.0.0.2", 0))
                 udp.settimeout(3)
                 udp.sendto(b"PICO_DISCOVER_V1", ("127.0.0.1", 5006))
                 assert udp.recv(256) == b"PICO_RECEIVER_V1|5005"
             def publish():
                 seq = 0
                 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+                    udp.bind(("127.0.0.2", 0))
                     pose = [0, 1, 0, 0, 0, 0, 1] * 3
                     while not done.wait(.015):
                         seq += 1

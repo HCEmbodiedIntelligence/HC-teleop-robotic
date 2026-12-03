@@ -585,6 +585,12 @@ class TopicRecorder(CorrectionSupport):
         self.config, self.config_dir = dict(config), config_dir
         self.publication_capture = None
         self.action_label_policy = None
+        topics = None if topics is None else list(topics)
+        self._public_servo_contract = next((item['public_servo_contract'] for item in topics or ()
+                                            if 'public_servo_contract' in item), None)
+        self._servo_topics = {item['topic'] for item in topics or () if item.get('public_servo')}
+        self._servo_ordinary_only = self._servo_topics | {item['topic'] for item in topics or ()
+                                                       if item.get('public_grip_state')}
         selected = None if topics is None else {
             (str(item['topic']), str(item['type'])): bool(item.get('ordinary_public')) for item in topics}
         self._ordinary_topics = None if selected is None else tuple(selected)
@@ -621,7 +627,7 @@ class TopicRecorder(CorrectionSupport):
         self._finish_event = self._mp.Event()
         self._capture_window = CaptureWindow(self._mp)
         self._capture_window.buffered_topics = tuple(topic for topic, kind in (self._recording_topics or ())
-            if buffered_sensor({'topic': topic, 'type': kind}))
+            if topic in self._servo_topics or buffered_sensor({'topic': topic, 'type': kind}))
         self._capture_evidence: dict[str, Any] = {}
         self._reusable = bool(config.get('reuse_writer_process', False))
         self._writer_control = self._mp.Queue(maxsize=1)
@@ -784,6 +790,15 @@ class TopicRecorder(CorrectionSupport):
         from .capture_formats import frozen_motion_projection
         motion = frozen_motion_projection(self._active_metadata)
         self._recording_topics = self._frozen_topics if frozen and motion is None else self._ordinary_topics
+        from .public_servo import RECORDING_KEY, public_servo_topics
+        self._active_metadata.pop(RECORDING_KEY, None)
+        if not self._reusable and _ordinary_capture(self._active_metadata):
+            if self._public_servo_contract:
+                info = json.loads(self._active_metadata.get('robot_api_info') or '{}')
+                contract = self._public_servo_contract if set(public_servo_topics(info)) == self._servo_topics else 'partial'
+                self._active_metadata[RECORDING_KEY] = contract
+        elif self._recording_topics is not None and self._servo_ordinary_only:
+            self._recording_topics = tuple(pair for pair in self._recording_topics if pair[0] not in self._servo_ordinary_only)
         self._capture_window.motion_snapshot.value = motion is not None
         # Snapshot captures and prearmed correction slots own their boundaries.
         self._capture_window.reset(not self._reusable and _ordinary_capture(self._active_metadata),

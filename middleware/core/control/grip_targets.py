@@ -56,11 +56,13 @@ class GripTargetPublisher:
 
     def __init__(self, node, bridge, api):
         from sensor_msgs.msg import JointState
-        from ..robot.robot_api import GRIP_TARGETS
+        from ..robot.robot_api import GRIP_STATES, GRIP_TARGETS
 
         self.node, self.bridge = node, bridge
         self.targets = bridge._grip_targets = GripTargets(api.binary_grips)
         self.publisher = node.create_publisher(JointState, GRIP_TARGETS, 10)
+        self.state_publisher = node.create_publisher(JointState, GRIP_STATES, 10)
+        self.state_names = tuple(grip.name for grip in api.binary_grips.values())
         self.timer = node.create_timer(1 / api.grip_sample_rate_hz, self.sample,
                                        callback_group=bridge._ownership_callback_group)
 
@@ -74,6 +76,11 @@ class GripTargetPublisher:
                 self.targets.reset()
             stamp = self.node.get_clock().now().to_msg()
             fields = self.targets.sample()
+        if self.state_publisher.get_subscription_count():
+            names = [name for name in self.state_names if name + '.state' in fields]
+            state = JointState(name=names, position=[fields[name + '.state'] for name in names])
+            state.header.stamp = stamp
+            self.state_publisher.publish(state)
         if self.publisher.get_subscription_count():
             msg = JointState(name=list(fields), position=list(fields.values()))
             msg.header.stamp = stamp

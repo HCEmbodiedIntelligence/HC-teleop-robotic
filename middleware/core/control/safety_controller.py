@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import asyncio
+import math
 from contextlib import nullcontext
+import time
 import uuid
 from typing import Any
 
@@ -100,6 +102,8 @@ class SafetyController:
     ) -> None:
         with getattr(runtime, "_safety_event_lock", nullcontext()):
             runtime._safety_event_generation = getattr(runtime, "_safety_event_generation", 0) + 1
+            runtime._vr_release_receipt = None
+            runtime._operator_button_claim = None
             runtime._safety_reason = reason
             if runtime.ros is not None and (force or runtime.config["safety"].get("enabled", True)):
                 runtime.ros.emergency_stop(runtime.config["safety"]["stop_topic"], reason)
@@ -116,6 +120,107 @@ class SafetyController:
                 ),
                 ["websocket", "udp"],
             )
+
+    @staticmethod
+    def current_vr_release_receipt(runtime):
+        """Internal diagnostic only. Any newer control epoch makes the receipt invalid."""
+        with runtime._safety_event_lock:
+            receipt = getattr(runtime, "_vr_release_receipt", None)
+            if (receipt is not None and runtime.ros is not None and not getattr(runtime, "_stopping", False)
+                    and receipt == (runtime._safety_event_generation, runtime.ros.authorization_fence())):
+                return receipt
+            runtime._vr_release_receipt = None
+            return None
+
+    @staticmethod
+    def pause_on_vr_release(runtime):
+        bridge = runtime.ros
+        if (getattr(bridge, "isolated_control_process", False) is not True
+                or getattr(runtime, "_stopping", False)):
+            return False
+        with runtime._safety_event_lock:
+            if runtime._safety_reason:
+                return False
+            generation = runtime._safety_event_generation
+            expected = bridge.authorization_fence()
+        try:
+            receipt = bridge.pause_on_vr_release(expected_fence=expected)
+        except (ValueError, RuntimeError):
+            return False
+        with runtime._safety_event_lock:
+            if (not receipt or runtime._safety_event_generation != generation
+                    or tuple(receipt) != bridge.authorization_fence()):
+                return False
+            runtime._safety_event_generation += 1
+            runtime._operator_button_claim = None
+            runtime._safety_reason = "active VR operator released control"
+            runtime._vr_release_receipt = runtime._safety_event_generation, tuple(receipt)
+            runtime._vr_release_at = time.monotonic()
+        return True
+
+    @staticmethod
+    def revoke_operator_button(runtime, *, local_owner=False):
+        """Only close output restored (or being restored) by the departed operator."""
+        with runtime._safety_event_lock:
+            claim = getattr(runtime, "_operator_button_claim", None)
+            if claim is None:
+                return
+            valid, generation, fence, pending = claim
+            if not local_owner and valid():
+                return
+            runtime._operator_button_claim = None
+            actual = runtime.ros.authorization_fence()
+            if (generation != runtime._safety_event_generation or actual[:2] != fence[:2]
+                    or (actual != fence and not (pending and actual[2] == fence[2] + 1))):
+                return
+            runtime._on_safety_event("platform handoff ended", force=True)
+
+    @staticmethod
+    def operator_button(runtime, button, deadline, authorized, *, earliest=None):
+        """Internal call from the parent lease verifier. There is no HTTP control route."""
+        def current():
+            return time.monotonic() < deadline and authorized() and not getattr(runtime, "_stopping", False)
+
+        def apply():
+            if not current():
+                return False, "platform authorization expired"
+            if button == "B":
+                accepted = SafetyController.pause_on_vr_release(runtime)
+                return accepted, "" if accepted else "no eligible running VR output"
+            if (button != "A" or type(earliest) not in (float, int) or not math.isfinite(earliest)
+                    or earliest > time.monotonic()):
+                return False, "no proven A press"
+            with runtime._safety_event_lock:
+                receipt = SafetyController.current_vr_release_receipt(runtime)
+                if not receipt or earliest < runtime._vr_release_at or not current():
+                    return False, "no preceding voluntary operator pause"
+                player = getattr(runtime, "player", None)
+                replay = player.status() if player else {}
+                if replay.get("requires_reset") or replay.get("is_active"):
+                    return False, "replay owns control"
+                runtime._vr_release_receipt = None
+                runtime._operator_button_claim = (authorized, receipt[0], receipt[1], True)
+            try:
+                result = runtime.ros.consume_vr_release(deadline, expected_fence=receipt[1])
+            except (OSError, RuntimeError, ValueError):
+                return False, "controller refused stale or unavailable release"
+            fence = tuple(result.get("authorization_fence", ()))
+            with runtime._safety_event_lock:
+                if (runtime._safety_event_generation != receipt[0]
+                        or fence != runtime.ros.authorization_fence()):
+                    return False, "controller generation changed"
+                if not current():
+                    runtime._on_safety_event("platform authorization ended during handoff", force=True)
+                    return False, "platform authorization expired"
+                runtime._operator_button_claim = (authorized, receipt[0], fence, False)
+                runtime._safety_reason = ""
+                runtime.emit(envelope("safety_resume", "middleware", {"reason": "voluntary operator handoff"}),
+                             ["websocket", "udp"])
+            return True, ""
+
+        if runtime.vr is None or not callable(authorized) or not current():
+            return False, "platform authorization unavailable"
+        return runtime.vr.while_platform_slot_free(apply)
 
     @staticmethod
     def resume(runtime: Any, reason: str, *, expected_fence: Any = None) -> bool:
@@ -172,6 +277,8 @@ class SafetyController:
                 )
 
         def notify_resumed() -> None:
+            runtime._operator_button_claim = None
+            runtime._vr_release_receipt = None
             runtime._safety_reason = ""
             if runtime.player is not None:
                 runtime.player.acknowledge_reset()

@@ -4,6 +4,7 @@ from functools import partial
 import math
 
 from .grip_targets import GripTargetPublisher
+from .servo_recording import ServoJRecording
 
 
 @dataclass
@@ -30,6 +31,7 @@ class MotionGrips:
         self.publishers = {}
         self.subscriptions = []
         self.sampler = GripTargetPublisher(clock_node, bridge, api)
+        self.recording = ServoJRecording(node, {g: api.servo_j_endpoints[g] for g in self.groups})
         command_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
         for group, grip in self.groups.items():
             side = group.removesuffix('_hand')
@@ -74,6 +76,13 @@ class MotionGrips:
         target.header.stamp = message.header.stamp
         command = MotionGripPublication(group, self.publishers[group], target, (grip.name, bit))
         bridge.forward_live_command(source, message, command, token, transfer=True)
+
+    def record_selected(self, publication):
+        from sensor_msgs.msg import JointState
+
+        name, bit = publication.intent
+        self.recording.publish(publication.group, JointState(header=publication.target.header,
+                                                             name=[name], position=[bit]))
 
     def note_model_command(self, model):
         # A public JointState can address physical finger axes as well as the body.

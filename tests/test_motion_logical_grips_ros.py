@@ -71,9 +71,9 @@ class HandRig:
         runtime = MiddlewareRuntime(dict(ros=self.ros, robot_profiles=dict(root=str(profile.parent),
                                                                          active=profile.name)), profile.parent)
         self.metadata = runtime._load_session_profile_metadata()
-        grip_topic = json.loads(self.metadata['robot_api_info'])['endpoints'].get('grip_targets')
-        if grip_topic:
-            self.ros['grip_targets'] = grip_topic
+        runtime.session_profile_metadata = self.metadata
+        runtime._configure_profile_on_ros_config()
+        self.ros = runtime.config['ros']
         self.bridge = RosBridge(self.ros, lambda *_: None)
 
     def collect_sample(self, raw):
@@ -161,6 +161,15 @@ def test_motion_grips_match_native_commands_and_raw_mcap(rig, tmp_path):
     assert info['recording']['grip_targets']['sample_rate_hz'] == 100
     selected = recording_subscriptions(rig.ros)
     assert GRIP_TARGETS in {item['topic'] for item in selected}
+    public_states = []
+    states_topic = info['endpoints']['grip_states']
+    assert states_topic == '/status/motion/grip_states'
+    assert info['recording']['grip_states']['state'] == 'previous_sample_command_target'
+    rig.node.create_subscription(JointState, states_topic, public_states.append, 256)
+    mirror = {side: [] for side in ('left', 'right')}
+    for side in mirror:
+        endpoint = rig.api.servo_j_endpoints[side+'_hand']
+        rig.node.create_subscription(JointState, '/internal/recording'+endpoint, mirror[side].append, 10)
     recorder = TopicRecorder(dict(directory=str(tmp_path/'captures')), tmp_path, topics=selected)
     receiver = RosRecordingExecutor(rig.ros, recorder)
     try:
@@ -215,6 +224,20 @@ def test_motion_grips_match_native_commands_and_raw_mcap(rig, tmp_path):
         rig.send('vr', 'right', 1)
         rig.pump(.08)
         assert len(rig.hands['right']) == 2
+        sampled = dict(rig.samples)
+        paired = [(msg, sampled[source_ns(msg)]) for msg in public_states if source_ns(msg) in sampled]
+        assert any(fields.get('left_grip.action') == 1. and fields.get('left_grip.state') == 0.
+                   for _, fields in paired)
+        assert any(not fields and not msg.name for msg, fields in paired)
+        for msg, fields in paired:
+            assert dict(zip(msg.name, msg.position)) == {
+                key.removesuffix('.state'): val for key, val in fields.items() if key.endswith('.state')}
+        # Actual accepted events only, in native-publication order. Neither stale
+        # inputs nor the independent 100 Hz sampler produce ServoJ actions.
+        for side, expected in [('left', [0., 1., 0.]), ('right', [1., 0.])]:
+            assert [list(msg.position) for msg in mirror[side]] == [[bit] for bit in expected]
+            assert all(msg.name == [side+'_grip'] for msg in mirror[side])
+            assert [source_ns(msg) for msg in mirror[side]] == [source_ns(msg) for msg in rig.hands[side]]
         # Compare the same interior source-clock span on both independent DDS readers.
         start = rig.samples[first][0]
         end = rig.samples[-1][0]
@@ -227,6 +250,22 @@ def test_motion_grips_match_native_commands_and_raw_mcap(rig, tmp_path):
             messages = (m.data for _, _, m in make_reader(stream).iter_messages(topics=[GRIP_TARGETS]))
             recorded = [raw for raw in messages if start <= source_ns(deserialize_message(raw, JointState)) <= end]
         assert recorded == expected
+        # Reopen the finished archive and compare every selected hand command
+        # with the corresponding native publication and public mirror.
+        with path.open('rb') as stream:
+            reader = make_reader(stream)
+            session = next(m.metadata for m in reader.iter_metadata() if m.name == 'hc_teleop.session')
+            assert session['hc_public_servo_recording'] == 'v1'
+            for side, accepted in mirror.items():
+                topic = info['groups'][side+'_hand']['endpoints']['servo_j']
+                commands = [deserialize_message(m.data, JointState)
+                            for _, _, m in reader.iter_messages(topics=[topic])]
+                assert commands == accepted
+            states = [deserialize_message(m.data, JointState)
+                      for _, _, m in reader.iter_messages(topics=[states_topic])]
+        assert {source_ns(m): dict(zip(m.name, m.position)) for m in states if start <= source_ns(m) <= end} == {
+            ns: {key.removesuffix('.state'): value for key, value in fields.items() if key.endswith('.state')}
+            for ns, fields in sampled.items() if start <= ns <= end}
     finally:
         recorder.stop()
         receiver.stop()

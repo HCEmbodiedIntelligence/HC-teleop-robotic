@@ -9,6 +9,7 @@ from collections import deque
 from pathlib import Path
 from typing import Any
 
+from .public_servo import RECORDING_VERSION
 from .topic_recorder import TopicRecorder, _lower_recording_priority
 from .x1_recording import is_x1
 from .capture_window import SensorPreroll, buffered_sensor
@@ -37,12 +38,33 @@ def recording_subscriptions(config: dict[str, Any], *, include_public=True) -> l
                 topics.append(SERVO_J_HAND_STATE)
             if config.get('grip_targets'):
                 topics.append(config['grip_targets'])
+            if config.get('grip_states'):
+                topics.append(config['grip_states'])
             for topic in topics:
                 if topic not in configured:
                     selected.append(dict(topic=topic, type='sensor_msgs/msg/JointState',
                                          enabled=True, outputs=['record'], max_hz=0., ordinary_public=True))
-                    if topic == config.get('grip_targets'):
+                    if topic == config.get('grip_states'):
+                        selected[-1]['public_grip_state'] = True
+                    if topic in (config.get('grip_targets'), config.get('grip_states')):
                         selected[-1]['qos_reliability'] = 'reliable'
+    servo_topics = config.get('public_servo_recording_topics', {})
+    by_topic = {item['topic']: item for item in selected}
+    if include_public and servo_topics and {'/action/joint_states', '/observation/joint_states'} <= by_topic.keys():
+        configured = {item['topic'] for item in config.get('subscriptions', ())}
+        complete = True
+        for topic, kind in servo_topics.items():
+            item = by_topic.get(topic)
+            if item is None:
+                if topic in configured:  # Explicitly disabled or not an archive output.
+                    complete = False
+                    continue
+                item = dict(topic=topic, type=kind, enabled=True, outputs=['record'])
+                selected.append(item)
+            if item.get('type') != kind:
+                raise ValueError(f'Public Servo recording {topic} requires {kind}')
+            item.update(public_servo=True, ordinary_public=True, qos_reliability='reliable', max_hz=0.)
+        by_topic['/action/joint_states']['public_servo_contract'] = RECORDING_VERSION if complete else 'partial'
     from .recording_action_labels import action_label_policy, OWNERSHIP_TOPIC
     if action_label_policy(config) and not any(item['topic'] == OWNERSHIP_TOPIC for item in selected):
         # Required provenance for derived labels, never an actuator input.
@@ -69,6 +91,8 @@ def recording_reader_groups(config, subscriptions):
 
 
 def recording_inputs(topic: str, config: dict[str, Any]) -> tuple[str, ...]:
+    if topic in config.get('public_servo_recording_topics', {}):
+        return ('/internal/recording' + topic,)
     if is_x1(config) and topic in (
         '/observation/ee_poses', '/observation/left_arm/ee_pose', '/observation/right_arm/ee_pose'
     ):
@@ -281,6 +305,10 @@ def _raw_recording_process(
     normal_priority = bool(config.get('_normal_recording_priority', False))
     if not normal_priority:
         _lower_recording_priority()
+    # A custom capture may explicitly select a raw program input. Only inferred
+    # ordinary Servo items use accepted-command mirrors.
+    config = {**config, 'public_servo_recording_topics': {
+        item['topic']: item['type'] for item in subscriptions if item.get('public_servo')}}
     context = None
     executor = None
     node = None
@@ -358,7 +386,13 @@ def _raw_recording_process(
             return enqueue_record(ingress_resources, event, capture_window=capture_window)
         return enqueue_record(ingress_resources, event)
 
-    idle_topics = {str(item["topic"]) for item in idle_subscriptions}
+    # The dictionary of ROS handles is keyed by DDS source, not by MCAP channel.
+    idle_readers = [(item, source) for item in idle_subscriptions
+                    for source in (recording_inputs(item['topic'], config) if item.get('public_servo')
+                                   else (item['topic'],))]
+    reliable_warm_sources = {source for item, source in idle_readers if item.get('public_servo')
+                             or item['topic'] in {'/status/motion/grip_targets', '/status/motion/grip_states'}}
+    idle_topics = {source for _, source in idle_readers}
     ros_subscriptions: dict[str, Any] = {}
     subscription_modes: dict[str, str] = {}
     prepared_until = 0.0
@@ -399,8 +433,8 @@ def _raw_recording_process(
                 "warm_qos_override": {
                     'reliability': 'BEST_EFFORT',
                     'topics': sorted(source for source, mode in subscription_modes.items()
-                                     if mode == 'warm' and source != '/status/motion/grip_targets'),
-                    'scope': 'ordinary warm sensors; logical grip targets retain their configured reliability',
+                                     if mode == 'warm' and source not in reliable_warm_sources),
+                    'scope': 'ordinary warm sensors excluding reliable Servo events and logical grip samples',
                 } if sensor_window else None,
                 "preroll_buffered_messages": len(preroll.samples),
                 "error": error,
@@ -529,16 +563,16 @@ def _raw_recording_process(
                 if source not in idle_topics:
                     node.destroy_subscription(ros_subscriptions.pop(source))
                     subscription_modes.pop(source, None)
-            for item in idle_subscriptions:
-                create_subscription(item, str(item["topic"]), recording=False,
+            for item, source in idle_readers:
+                create_subscription(item, source, recording=False,
                                     warm=item['topic'] in warm_topics)
             capture_seen = False
             has_capture_subscriptions = False
             subscriptions_ready_event.clear()
             publish_status("monitoring")
 
-        for item in idle_subscriptions:
-            create_subscription(item, str(item["topic"]), recording=False,
+        for item, source in idle_readers:
+            create_subscription(item, source, recording=False,
                                 warm=item['topic'] in warm_topics)
         publish_status("monitoring" if ros_subscriptions else "standby")
         last_status = time.monotonic()
@@ -755,7 +789,7 @@ class RosRecordingExecutor:
             combined['active'] = any(state.get('active') for state in states)
             combined['warm_qos_override'] = (dict(reliability='BEST_EFFORT',
                 topics=[topic for state in states for topic in (state.get('warm_qos_override') or {}).get('topics', [])],
-                scope='ordinary warm sensors; logical grip targets retain their configured reliability')
+                scope='ordinary warm sensors excluding reliable Servo events and logical grip samples')
                 if any(state.get('warm_qos_override') is not None for state in states) else None)
         combined['readers'] = [{**worker['status'], 'group': worker['name']} for worker in self._workers]
         with self._lock:

@@ -11,7 +11,7 @@ import webbrowser
 from windows_client.lan import LanRelay, read_lan_config
 from windows_client.platform_video import PlatformVideo
 from windows_client.preferences import connection_defaults, save_connection
-from windows_client.bridge import BrowserBridge, Receiver, site_origin
+from windows_client.bridge import BrowserBridge, Receiver, platform_page
 
 TITLE = "HC 遥操作 · 设备连接"
 
@@ -21,24 +21,21 @@ def choose_connection(root, config, defaults):
     dialog.title("HC 遥操作 · 连接方式")
     frame = ttk.Frame(dialog, padding=20)
     frame.pack(fill="both", expand=True)
-    last_mode, last_headset, last_site = defaults
+    last_mode, _, last_site = defaults
     mode = tk.StringVar(value=last_mode)
-    headset = tk.StringVar(value=last_headset)
     address = tk.StringVar(value=last_site)
     ttk.Radiobutton(frame, text="局域网直连", value="lan", variable=mode,
                     state="normal" if config else "disabled").grid(row=0, column=0, sticky="w")
     ttk.Radiobutton(frame, text="正式数据平台", value="platform", variable=mode).grid(row=0, column=1, sticky="w")
-    ttk.Label(frame, text="平台模式 · PICO 的局域网 IP").grid(row=1, column=0, columnspan=2, sticky="w", pady=(14, 2))
-    ttk.Entry(frame, textvariable=headset, width=60).grid(row=2, column=0, columnspan=2, sticky="ew")
-    ttk.Label(frame, text="遥操作登录页").grid(row=3, column=0, columnspan=2, sticky="w", pady=(10, 2))
-    ttk.Entry(frame, textvariable=address, width=60).grid(row=4, column=0, columnspan=2, sticky="ew")
+    ttk.Label(frame, text="平台遥操作页面地址").grid(row=1, column=0, columnspan=2, sticky="w", pady=(14, 2))
+    ttk.Entry(frame, textvariable=address, width=60).grid(row=2, column=0, columnspan=2, sticky="ew")
     result = []
 
     def connect():
-        result.append((mode.get(), headset.get().strip(), address.get().strip()))
+        result.append((mode.get(), address.get().strip() or last_site))
         dialog.destroy()
 
-    ttk.Button(frame, text="连接", command=connect).grid(row=5, column=1, sticky="e", pady=(14, 0))
+    ttk.Button(frame, text="连接", command=connect).grid(row=3, column=1, sticky="e", pady=(14, 0))
     dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
     root.wait_window(dialog)
     return result[0] if result else None
@@ -49,7 +46,7 @@ def main():
     parser.add_argument("--site", help="explicit platform operator site")
     parser.add_argument("--no-browser", action="store_true")
     parser.add_argument("--mode", choices=("lan", "platform"), help="select the workstation transport")
-    parser.add_argument("--headset", help="PICO IPv4 address on the workstation LAN")
+    parser.add_argument("--headset", help="optionally restrict platform discovery to one PICO IPv4 address")
     parser.add_argument("--bind-ip", help="local PICO-facing IPv4 address (defaults to the routed interface)")
     args = parser.parse_args()
     root = tk.Tk()
@@ -70,27 +67,32 @@ def main():
         return
     lan = video = bridge = None
     try:
-        mode = args.mode
-        config = read_lan_config() if mode == "lan" or not args.site or mode == "platform" and not args.headset else None
+        mode = args.mode or ("platform" if args.site else None)
+        config = None
+        if mode == "lan":
+            config = read_lan_config()
+        elif mode is None:
+            try:
+                config = read_lan_config()
+            except (OSError, ValueError):
+                # A stale direct-LAN profile must not block platform pairing.
+                pass
         defaults = connection_defaults(config)
         site = args.site or defaults[2]
-        headset = args.headset or defaults[1]
         if mode is None and args.site is None:
             selection = choose_connection(root, config, defaults)
             if not selection:
                 root.destroy()
                 return
-            mode, headset, site = selection
+            mode, site = selection
         if mode == "lan":
             if not config:
                 raise ValueError("局域网直连需要工位原有的 lan.json 配置")
             lan = LanRelay(config)
         elif mode == "platform":
-            if not headset:
-                raise ValueError("请填写 PICO 的局域网 IPv4 地址")
-            video = PlatformVideo(headset, args.bind_ip)
+            video = PlatformVideo(args.headset, args.bind_ip)
         receiver = Receiver(lan=lan, platform_video=video)
-        site_origin(site)
+        site = platform_page(site)
         bridge = BrowserBridge(receiver, site)
         if lan or video:
             (lan or video).start(receiver)
@@ -139,7 +141,7 @@ def main():
 
     if not lan:
         if video:
-            note.set(f"在 PICO 选择本工位 {video.local_ip}，在网页登录后选择异地机器人。")
+            note.set("在网页登录平台并选择机器人即可预览。在同一热点打开 PICO 遥操作应用，选择本工位即可接入头显。")
         ttk.Button(buttons, text="打开遥操作网页", command=open_page).pack(side="left", padx=(0, 8))
         ttk.Button(buttons, text="复制配对码", command=copy_code).pack(side="left")
     else:

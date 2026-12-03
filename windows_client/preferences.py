@@ -21,12 +21,13 @@ def connection_defaults(config):
         return defaults
     try:
         profile = json.loads(path.read_text(encoding="utf-8-sig"))
-        mode, headset, site = profile["mode"], profile["headset"], profile["site"]
+        mode, site = profile["mode"], profile["site"]
         if mode not in ("platform", "lan") or not isinstance(site, str):
             return defaults
         site_origin(site)
-        headset = str(ipaddress.IPv4Address(headset))
-        return ("platform" if mode == "lan" and not config else mode), headset, site
+        if mode == "lan" and config:
+            return "lan", config["headset"], site
+        return "platform", "", site
     except (KeyError, ValueError, OSError, TypeError):
         return defaults
 
@@ -36,7 +37,9 @@ def save_connection(mode, headset, site):
     if path is None:
         return
     site_origin(site)
-    profile = {"mode": mode, "headset": str(ipaddress.IPv4Address(headset)), "site": site}
+    profile = {"mode": mode, "site": site}
+    if mode == "lan":
+        profile["headset"] = str(ipaddress.IPv4Address(headset))
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(dir=path.parent, prefix="connection-", suffix=".tmp")
     temporary = Path(name)

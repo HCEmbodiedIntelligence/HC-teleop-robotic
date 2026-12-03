@@ -552,10 +552,11 @@
         <div class="form-grid" style="margin-top:14px;">
           <label>重放驱动模式
             <select id="startReplayMode">
-              <option value="direct" selected>🤖 直连驱动（关节反馈 joint_states 自动映射为控制指令 joint_cmd）</option>
+              <option value="drive" selected>按录制指令回放</option>
+              <option value="published">Motion 已发布关节目标（兼容回放）</option>
               <option value="raw">📡 原始发布（原样向已录制话题发送数据）</option>
             </select>
-            <small>直连驱动模式可直接驱动仿真节点或真机机械臂复现录制轨迹</small>
+            <small>按录制指令回放会使用当前机型的控制边界。Motion 兼容模式使用已发布的关节目标。原始发布仅适用于旧录制。</small>
           </label>
           <label>播放倍速
             <select id="startReplaySpeed">
@@ -843,6 +844,6 @@
 
   <script src="/static/storage_panel.js?v=9"></script>
   <script src="/static/diagnostic_logs.js?v=7-compact"></script>
-  <script src="/static/app.js?v=storage-generic-20261201"></script>
+  <script src="/static/app.js?v=public-servo-replay-20261202"></script>
 </body>
 </html>

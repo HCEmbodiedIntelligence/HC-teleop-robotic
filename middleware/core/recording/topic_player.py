@@ -260,8 +260,17 @@ class TopicPlayer:
             if not target.is_file() or not target.is_relative_to(self.directory):
                 raise FileNotFoundError(f"MCAP file not found: {filename}")
 
+            from .public_servo import RECORDING_KEY, RECORDING_VERSION
+            from .public_servo_replay import PublicServoReplay
+
             recording_metadata = read_recording_metadata(target)
             active_api = self._get_active_api_metadata()
+            published_only = mode == "published"
+            if published_only:
+                if (recording_metadata.get(RECORDING_KEY) != RECORDING_VERSION
+                        or not active_api.get("robot_api_schema") or selected_topics is not None or topic_remap):
+                    raise ValueError("Published target replay requires a marked Motion recording and automatic routing")
+                mode = "drive"
             if mode == "drive" and active_api.get("robot_api_schema"):
                 if recording_metadata.get("robot_api_schema") != active_api["robot_api_schema"]:
                     raise ValueError("drive replay requires public joint metadata; historical native-name recordings need explicit offline conversion")
@@ -280,8 +289,15 @@ class TopicPlayer:
                     f"{recorded_profile}, active={active_profile}"
                 )
 
+            public_servos = None
+            if RECORDING_KEY in recording_metadata and not published_only:
+                if mode != "drive":
+                    raise ValueError("Marked public Servo recordings require fenced drive replay")
+                public_servos = PublicServoReplay(recording_metadata, active_api, active_profile,
+                                                  selected_topics, topic_remap)
+            legacy_drive = mode == "drive" and public_servos is None
             public_replay = None
-            if mode == 'drive' and active_profile == 'x1' and not active_api.get('robot_api_schema'):
+            if legacy_drive and active_profile == 'x1' and not active_api.get('robot_api_schema'):
                 schema = recording_metadata.get('robot_api_schema')
                 revision = recording_metadata.get('robot_api_revision')
                 if schema or revision:
@@ -314,7 +330,7 @@ class TopicPlayer:
                 motion_source = None
                 native_projection = None
                 correction_hands = {}
-                if mode == 'drive':
+                if legacy_drive:
                     from .capture_formats import frozen_motion_projection
                     frozen_motion = frozen_motion_projection(recording_metadata)
                     if frozen_motion and frozen_motion.native_state:
@@ -328,7 +344,7 @@ class TopicPlayer:
                         motion_source, native_projection = SERVO_J_COMMANDED_STATE, frozen_motion
                     elif frozen_motion and not active_api.get('robot_api_schema'):
                         raise ValueError('Frozen Motion replay requires the matching Motion mapping revision')
-                if mode == 'drive' and active_api.get('robot_api_schema'):
+                if legacy_drive and active_api.get('robot_api_schema'):
                     recorded_info = json.loads(recording_metadata.get('robot_api_info') or '{}')
                     if recorded_info.get('endpoints', {}).get('grip_targets') == GRIP_TARGETS:
                         # Correction slots rebuild /action from the owner's final evidence.
@@ -344,16 +360,16 @@ class TopicPlayer:
                         elif mode_tag == 'full_session' or frozen_motion or not (recording_metadata.get('capture_snapshot')
                                                                or recording_metadata.get('capture_snapshots')):
                             motion_source = SERVO_J_COMMANDED_STATE
-                x1_default = (not motion_source and mode == 'drive' and selected_topics is None
+                x1_default = (not motion_source and legacy_drive and selected_topics is None
                               and 'x1' in {recorded_profile, active_profile})
-                native_replay = (mode == 'drive' and (selected_topics is None or _ARM_ACTION in selected_topics)
+                native_replay = (legacy_drive and (selected_topics is None or _ARM_ACTION in selected_topics)
                                  and not native_projection and _published_native_arm(stream, reader, active_profile, active_api))
                 grips = None
                 replaced_hands = set()
                 hand_only = False
                 public_topic = GRIP_TARGETS if motion_source or GRIP_TARGETS in avail_topics else SERVO_J_COMMANDED_STATE
                 wants_public = selected_topics is None or public_topic in selected_topics
-                if (mode == 'drive' and wants_public and not public_replay and not correction_hands
+                if (legacy_drive and wants_public and not public_replay and not correction_hands
                         and (motion_source or not active_api.get('robot_api_schema')) and public_topic in avail_topics):
                     info = json.loads(active_api.get('robot_api_info') or '{}')
                     if info.get('recording', {}).get('name_domain') == 'public_name':
@@ -412,7 +428,18 @@ class TopicPlayer:
                         if any(n in _X1_MOTION_JOINTS for n in read_joint_state(first[2].data).name):
                             raise ValueError('public X1 command names require a verified historical mapping revision')
 
-            if selected_topics is not None:
+                if published_only and (motion_source != SERVO_J_COMMANDED_STATE or grips is None):
+                    raise ValueError("This Motion recording has no verified published-target replay contract")
+                if public_servos is not None:
+                    plan = public_servos.select(reader)
+                    # Validate every selected command before arming the output.
+                    for _ in public_servos.messages(reader, list(plan)):
+                        pass
+
+            if public_servos is not None:
+                self._selected_topics = list(plan)
+                self._topic_remap = plan
+            elif selected_topics is not None:
                 self._selected_topics = list(selected_topics)
                 self._topic_remap = dict(topic_remap or {})
             elif mode == "drive":
@@ -535,9 +562,15 @@ class TopicPlayer:
                     raise ValueError('public X1 drive replay has no verified historical hand mapping')
             # Pause live teleop controller to prevent conflict over /action/joint_states
             ros = self._get_ros()
+            if public_servos is not None and (
+                    getattr(ros, "supports_replay_alignment", False) is not True
+                    or not all(callable(getattr(ros, name, None))
+                               for name in ("begin_replay", "end_replay", "publish_replay_servo",
+                                            "replay_delivery_complete", "start_replay_alignment"))):
+                raise RuntimeError("Public Servo replay requires a fenced replay bridge")
             if ros is not None and hasattr(ros, "begin_replay"):
                 armed = ros.begin_replay()
-                if armed is False:
+                if armed is False or (public_servos is not None and armed is not True):
                     raise RuntimeError(
                         "replay requires hardware_ready=true and an enabled command output"
                     )
@@ -559,7 +592,7 @@ class TopicPlayer:
                 target=self._run,
                 args=(target, self._stop_event, self._pause_event, generation,
                       frozenset(self._selected_topics), self._topic_remap, public_replay, grips, correction_hands, native_projection,
-                      native_replay),
+                      native_replay, public_servos),
                 name=f"TopicPlayer-{filename}",
                 daemon=True,
             )
@@ -683,6 +716,7 @@ class TopicPlayer:
         public_replay: Any = None,
         grips=None,
         native_projection=None,
+        public_servos=None,
     ) -> None:
         """Smoothly move arms/hands to replay frame 0 before starting replay timing."""
         arm_raw: bytes | None = None
@@ -694,7 +728,9 @@ class TopicPlayer:
         logical_hands = grips is not None and grips.topic == GRIP_TARGETS
         arm_time = None
         first_log_time: int | None = None
-        for _schema, channel, message in reader.iter_messages(topics=source_topics):
+        samples = (public_servos.messages(reader, source_topics) if public_servos is not None
+                   else reader.iter_messages(topics=source_topics))
+        for _schema, channel, message in samples:
             if stop_event.is_set() or not self._replay_current(generation, stop_event):
                 return
             chan_info = channels.get(channel.id)
@@ -702,6 +738,9 @@ class TopicPlayer:
                 continue
             if first_log_time is None:
                 first_log_time = message.log_time
+            if public_servos is not None and message.log_time > first_log_time:
+                # Later hand and arm requests belong at their original replay times.
+                break
             t_topic = chan_info[0]
             if t_topic == "/action/joint_states" and arm_raw is None:
                 arm_raw = self._drive_arm_payload(message.data, chan_info[1], native_projection, public_replay)
@@ -714,7 +753,7 @@ class TopicPlayer:
                 for name, bit, header in grips.bits(message.data):
                     topic, grip = grips.sides[name]
                     hand_raws[topic] = position_label(header, grip.command_names, grip.encode(bit))
-            elif t_topic in want_hands and t_topic not in hand_raws:
+            elif public_servos is None and t_topic in want_hands and t_topic not in hand_raws:
                 hand_raws[t_topic] = message.data
             if (arm_raw is not None and want_hands <= hand_raws.keys()
                     and (not logical_hands or message.log_time > arm_time)):
@@ -761,7 +800,7 @@ class TopicPlayer:
             self._notify_state("replay_aligned")
 
     def _run(self, target_path: Path, stop_event, pause_event, generation,
-             selected, remap, public_replay, grips, correction_hands, native_projection, native_replay) -> None:
+             selected, remap, public_replay, grips, correction_hands, native_projection, native_replay, public_servos=None) -> None:
         try:
             while not stop_event.is_set():
                 last_grip = {}
@@ -771,6 +810,8 @@ class TopicPlayer:
                     if not summary or not summary.statistics:
                         raise ValueError(f"invalid or empty MCAP file: {target_path.name}")
 
+                    if public_servos is not None and public_servos.select(reader) != remap:
+                        raise ValueError("Public Servo recording channels changed before playback")
                     stats = summary.statistics
                     total_msgs = stats.message_count
                     start_ns = stats.message_start_time
@@ -827,8 +868,10 @@ class TopicPlayer:
                     selected_total = 0
                     msg_counts = getattr(stats, "channel_message_counts", None) or {}
                     for channel_id, c in summary.channels.items():
+                        if public_servos is not None and c.topic not in selected:
+                            continue
                         dst = remap.get(c.topic, c.topic)
-                        if c.topic in record_only:
+                        if c.topic in record_only and public_servos is None:
                             verified_arm = native_replay and c.topic == dst == _ARM_ACTION
                             remapped_state = c.topic == "/observation/joint_states" and dst == _ARM_ACTION
                             if not (verified_arm or remapped_state):
@@ -843,7 +886,7 @@ class TopicPlayer:
                                 source_topics_set.add(c.topic)
                                 selected_total += int(msg_counts.get(channel_id, 0))
                             continue
-                        if live_x1 and dst not in correction_hands and dst not in {
+                        if public_servos is None and live_x1 and dst not in correction_hands and dst not in {
                             _ARM_ACTION, "/action/base/command", "/action/hands/joint_targets",
                             "/action/left_hand/joint_states", "/action/right_hand/joint_states",
                         }:
@@ -885,6 +928,7 @@ class TopicPlayer:
                                 stop_event,
                                 pause_event,
                                 public_replay=public_replay, grips=grips, native_projection=native_projection,
+                                public_servos=public_servos,
                             )
                             if stop_event.is_set() or not self._replay_current(generation, stop_event):
                                 return
@@ -896,7 +940,8 @@ class TopicPlayer:
                     active_speed = self._speed
                     msg_idx = 0
 
-                    msg_iter = reader.iter_messages(topics=source_topics) if source_topics else ()
+                    msg_iter = (public_servos.messages(reader, source_topics) if public_servos is not None
+                                else reader.iter_messages(topics=source_topics) if source_topics else ())
                     for schema, channel, message in msg_iter:
                         if stop_event.is_set():
                             break
@@ -964,6 +1009,13 @@ class TopicPlayer:
                                     return
                                 if ros is None or ros.publish_raw(hand_topic, chan_info[1], raw) is False:
                                     raise RuntimeError(f'control bridge refused replay of {name}')
+                        elif chan_info and public_servos is not None:
+                            group = public_servos.group_names[channel.topic]
+                            ros = self._get_ros()
+                            if not self._replay_current(generation, stop_event):
+                                return
+                            if ros is None or ros.publish_replay_servo(group, message.data) is not True:
+                                raise RuntimeError(f"control bridge refused public ServoJ replay for {group}")
                         elif chan_info:
                             target_topic, msg_type = chan_info
                             ros = self._get_ros()

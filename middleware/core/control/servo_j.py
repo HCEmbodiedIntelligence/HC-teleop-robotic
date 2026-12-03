@@ -9,6 +9,7 @@ from sensor_msgs.msg import JointState
 from std_msgs.msg import String
 
 from .grip_targets import GripTargetPublisher
+from .servo_recording import ServoJRecording, ServoJRequest
 from ..robot.robot_api import RobotApiProfile, SERVO_J_COMMANDED_STATE
 
 
@@ -17,9 +18,14 @@ class ProfileServoJ:
         self.boundary = boundary
         self.api = RobotApiProfile(directory)
         self.groups = self.api.servo_j_endpoints
+        self.recording = ServoJRecording(node, self.groups)
         self.members = self.api.servo_j_members
         self.allowed = {g: frozenset(self.api.servo_j_joints[n]['public_name'] for n in names)
                         for g, names in self.members.items() if g not in self.api.binary_grips}
+        # Prefer the original arm/whole-body routes when several endpoints
+        # accept an identical joint subset. Other groups come from the profile.
+        preferred = ('left_arm', 'right_arm', 'whole_body', *self.allowed)
+        self.body_routes = tuple(g for g in dict.fromkeys(preferred) if g in self.allowed)
         self.server = ServoJServer(node, self.groups, self.command,
                                    callback_group=boundary.bridge._command_callback_group)
         self.commanded_pub = node.create_publisher(JointState, SERVO_J_COMMANDED_STATE, 10)
@@ -70,9 +76,10 @@ class ProfileServoJ:
                     or message.position[0] not in (0., 1.)):
                 boundary.reject(f'{group} requires a named binary position')
                 return
+            publish = self._request_publication(group, message)
             message.position = grip.encode(message.position[0])
             message.name = grip.command_names
-            bridge.forward_live_command('motion', message, boundary.publish_selected, token, transfer=True)
+            bridge.forward_live_command('motion', message, publish, token, transfer=True)
             return
         layout = self.command_layouts.get(group)
         if layout is None or layout[0] != names:
@@ -90,6 +97,7 @@ class ProfileServoJ:
             return
         # rclpy gives this subscription its own message. Move it into the actor
         # queue, retaining stamp, order and all three numeric buffers.
+        publish = self._request_publication(group, message)
         message.name = layout[1]
         for i, scale, offset in layout[2]:
             message.position[i] = message.position[i]*scale + offset
@@ -97,8 +105,54 @@ class ProfileServoJ:
                 message.velocity[i] *= scale
             if message.effort:
                 message.effort[i] /= scale
-        bridge.forward_live_command('motion', message, boundary.publish_selected, token,
-                                    transfer=True)
+        bridge.forward_live_command('motion', message, publish, token, transfer=True)
+
+    def _request_publication(self, group, message):
+        # The actor takes ownership and converts its input to native units in place.
+        # Retain the original public names, units, and optional command fields.
+        public = JointState(header=message.header, name=list(message.name), position=list(message.position),
+                            velocity=list(message.velocity), effort=list(message.effort))
+        return ServoJRequest(self.boundary.publish_selected, public, group)
+
+    def record_selected(self, source, request, message, channel, grip_intent):
+        if isinstance(request, ServoJRequest):
+            self.recording.publish(request.group, request.message)
+            return
+        if source != 'vr':
+            return
+        if grip_intent is not None:
+            name, value = grip_intent
+            if value in (0., 1.):
+                self.recording.publish(channel, JointState(header=message.header, name=[name], position=[value]))
+            return
+        # v23 directly executes these VR joint targets. Drop simulation markers
+        # and inactive axes in its fixed native JointState layout.
+        body = [(self.commanded_joints[name], q) for name, q in zip(message.name, message.position)
+                if name in self.commanded_joints and math.isfinite(q)]
+        if not body:
+            return
+        names = [joint['public_name'] for joint, _ in body]
+        whole_sample = next((g for g in self.body_routes if self.allowed[g].issuperset(names)), None)
+        routes = {}
+        if whole_sample is None:
+            remaining = set(names)
+            # Prefer the largest compatible subset. This can keep both arms and a
+            # waist together when one independent head axis needs its own packet.
+            while remaining:
+                group = max(self.body_routes, key=lambda g: len(remaining.intersection(self.allowed[g])))
+                covered = remaining.intersection(self.allowed[group])
+                routes.update(dict.fromkeys(covered, group))
+                remaining.difference_update(covered)
+        targets = {}
+        for joint, q in body:
+            name = joint['public_name']
+            group = whole_sample or routes[name]
+            if group not in targets:
+                targets[group] = JointState(header=message.header)
+            targets[group].name.append(name)
+            targets[group].position.append((q - joint['offset']) / joint['scale'])
+        for group, target in targets.items():
+            self.recording.publish(group, target)
 
     def commanded(self, message):
         """Report the native command after publication, without changing its original buffers."""

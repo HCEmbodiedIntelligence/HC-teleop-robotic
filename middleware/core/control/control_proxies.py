@@ -362,6 +362,10 @@ class IsolatedRosBridge:
             return self._client.submit_replay_raw(topic, msg_type, raw_data)
         return self._telemetry.publish_raw(topic, msg_type, raw_data)
 
+    def publish_replay_servo(self, group: str, raw_data: bytes) -> bool:
+        # Synchronous admission keeps the groups ordered and reports revocation before completion.
+        return self._client.call("publish_replay_servo", group, raw_data)
+
     def start_replay_alignment(self, arm_raw: Any, hand_raws: Any = None, *, expected_fence: Any = None) -> Any:
         return self._client.call(
             "start_replay_alignment", arm_raw, hand_raws, expected_fence=expected_fence
@@ -396,6 +400,12 @@ class IsolatedRosBridge:
             urgent=not enabled,
             negative_generation=generation,
         )
+
+    def consume_vr_release(self, deadline, *, expected_fence):
+        return self._client.call("consume_vr_release", deadline, expected_fence=expected_fence, urgent=True)
+
+    def pause_on_vr_release(self, *, expected_fence):
+        return self._client.call("pause_on_vr_release", expected_fence=expected_fence, urgent=True)
 
     def resume_output(self, stop_topic: str, *, expected_fence: Any) -> Any:
         return self._client.call(

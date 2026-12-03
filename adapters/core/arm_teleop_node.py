@@ -158,6 +158,15 @@ class RobotArmTeleopNode(Node):
             self.robot_api = RobotApiProfile(self.config_path.parent)
             self.control["joint_state_topic"] = INTERNAL_STATE
             self.control["command_topic"] = "/internal/vr/aux_joint_targets"
+        grippers = self.config['grippers']
+        if 'logical_grip_targets' not in grippers:
+            if self.robot_api is not None:
+                grippers['logical_grip_targets'] = bool(self.robot_api.binary_grips)
+            elif self.backend == 'v23':
+                api_file = self.config_path.parent / 'robot_api.yaml'
+                if api_file.is_file():
+                    api_config = yaml.safe_load(api_file.read_text()) or {}
+                    grippers['logical_grip_targets'] = bool(api_config.get('hand_servo_j'))
         if not self.external_ik:
             for key, value in LEGACY_IK_DEFAULTS.items():
                 self.control.setdefault(key, value)

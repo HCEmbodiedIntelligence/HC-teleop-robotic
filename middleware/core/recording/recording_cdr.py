@@ -85,7 +85,7 @@ def read_event(raw, message_encoding, schema_name=''):
     raise ValueError('unsupported recording event encoding/schema')
 
 
-def _parse_joint_state(raw):
+def _parse_joint_state(raw, *, all_arrays=False):
     reader = Reader(raw)
     if len(raw) < 12:
         raise ValueError('truncated CDR Header')
@@ -105,7 +105,13 @@ def _parse_joint_state(raw):
     padding_budget = 4*sum(not values for values in (positions, velocity, effort))
     if not 0 <= len(raw)-reader.offset <= padding_budget:
         raise ValueError('unexpected trailing JointState data')
+    if all_arrays:
+        return names, positions, velocity, effort, reader.endian
     return JointFields(names, positions, prefix), reader.offset
+
+
+def read_servo_joint_arrays(raw):
+    return _parse_joint_state(raw, all_arrays=True)
 
 
 def read_joint_state(raw):

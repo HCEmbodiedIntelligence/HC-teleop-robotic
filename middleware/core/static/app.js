@@ -3650,7 +3650,7 @@ async function init() {
             filename,
             speed,
             loop,
-            mode: mode === 'direct' ? 'drive' : 'raw',
+            mode,
           }),
         });
         $('#startReplayDialog').close();

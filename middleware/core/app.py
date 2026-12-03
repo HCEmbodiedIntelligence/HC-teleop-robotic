@@ -35,6 +35,7 @@ from .media.vr_gateway import VrGateway
 from .media.vr_pose_handler import VrPoseHandler
 from .media.ws_broadcaster import WebSocketBroadcaster
 from .protocol import envelope
+from .recording.public_servo import public_servo_topics
 from .recording.recording_api import register_recording_routes
 from .recording.recording_controller import (
     RecordingController,
@@ -120,6 +121,7 @@ class MiddlewareRuntime:
         self._safety_reason = ""
         self._safety_event_lock = threading.RLock()
         self._safety_event_generation = 0
+        self._vr_release_receipt = None
         self.session_profile_metadata: dict[str, str] = {}
         self.control_runtime = None
         self._control_watch_task = None
@@ -209,6 +211,7 @@ class MiddlewareRuntime:
         self.config["ros"].pop("legacy_control_profile", None)
         self.config["ros"].pop("servo_j_profile", None)
         self.config["ros"].pop("grip_targets", None)
+        self.config["ros"].pop("grip_states", None)
         if profile_dir is not None and unified_profile(profile_dir):
             RobotApiProfile(profile_dir)
             self.config["ros"]["robot_api_profile"] = str(profile_dir)
@@ -221,6 +224,9 @@ class MiddlewareRuntime:
             self.config["ros"]["legacy_control_profile"] = str(profile_dir)
 
         info = json.loads(self.session_profile_metadata.get('robot_api_info') or '{}')
+        self.config['ros']['public_servo_recording_topics'] = public_servo_topics(info)
+        if state_topic := info.get('endpoints', {}).get('grip_states'):
+            self.config['ros']['grip_states'] = state_topic
         if grip_topic := info.get('endpoints', {}).get('grip_targets'):
             self.config['ros']['grip_targets'] = grip_topic
 
@@ -301,6 +307,8 @@ class MiddlewareRuntime:
         self.vr = VrGateway(
             self.config["vr"], self._on_pose, self.emit, self._on_vr_timeout
         )
+        self.vr.on_native_owner = lambda: SafetyController.revoke_operator_button(self, local_owner=True)
+        self.vr.on_owner_release = lambda: SafetyController.pause_on_vr_release(self)
         self.ros.start()
         self.recording_ros.start()
         self.vr.start()
@@ -783,10 +791,10 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
 
     viewer_sender: asyncio.Task | None = None
 
-    platform_local = platform_gateway = None
+    platform_local = platform_gateway = managed_owner = None
 
     async def stop_gateway():
-        nonlocal platform_gateway
+        nonlocal platform_gateway, managed_owner
         if platform_gateway is not None:
             if platform_gateway.returncode is None:
                 try:
@@ -796,9 +804,12 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
             # The project supervisor terminates the owned group after its grace.
             await platform_gateway.wait()
             platform_gateway = None
+        if managed_owner is not None:
+            await managed_owner.close()
+            managed_owner = None
 
     async def startup(_app: web.Application) -> None:
-        nonlocal platform_gateway, platform_local, viewer_sender
+        nonlocal platform_gateway, platform_local, viewer_sender, managed_owner
         await asyncio.to_thread(diagnostics.start)
         logging.getLogger().addHandler(diagnostic_handler)
         runtime_started = False
@@ -828,13 +839,29 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
                 if cfg.get("video_source") == "gateway":
                     root = Path(__file__).resolve().parents[2]
                     port = external_port or (listen_port if listen_port is not None else config["server"]["port"])
-                    platform_gateway = await asyncio.create_subprocess_exec(
-                        sys.executable, str(root / "tools/runtime/process_supervisor.py"),
-                        "--parent", str(os.getpid()), "--grace", "8", "--",
-                        sys.executable, "-m", "middleware.platform_device",
-                        "--config", str(Path(platform_config).expanduser().resolve()),
-                        "--gateway-port", str(port), cwd=root, start_new_session=True,
-                    )
+                    from middleware.platform_device.managed_gateway import ManagedGateway, managed_gateway
+
+                    child_socket = None
+                    supervisor_fds, gateway_fds, inherited = [], [], ()
+                    if managed_gateway(cfg):
+                        managed_owner = ManagedGateway(cfg, runtime)
+                        child_socket = managed_owner.start()
+                        fd = child_socket.fileno()
+                        supervisor_fds = ["--pass-fd", str(fd)]
+                        gateway_fds = ["--managed-fd", str(fd)]
+                        inherited = (fd,)
+                    try:
+                        platform_gateway = await asyncio.create_subprocess_exec(
+                            sys.executable, str(root / "tools/runtime/process_supervisor.py"),
+                            "--parent", str(os.getpid()), "--grace", "8", *supervisor_fds, "--",
+                            sys.executable, "-m", "middleware.platform_device",
+                            "--config", str(Path(platform_config).expanduser().resolve()),
+                            *gateway_fds, "--gateway-port", str(port),
+                            cwd=root, start_new_session=True, pass_fds=inherited,
+                        )
+                    finally:
+                        if child_socket is not None:
+                            child_socket.close()
             viewer_sender = asyncio.create_task(_stream_simulation_frames(simulation))
         except BaseException:
             # aiohttp does not complete normal startup/cleanup if a startup

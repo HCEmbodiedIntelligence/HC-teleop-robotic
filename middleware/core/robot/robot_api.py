@@ -18,6 +18,8 @@ import yaml
 
 from .robot_profiles import RobotProfileError, UrdfModel, validate_profile_id
 from .binary_grip import BinaryGrip, configured_grippers
+from ..recording.public_servo import public_servo_topics
+from ..recording.servo_training import SCHEMA as SERVO_ACTION_SCHEMA
 from ..recording.recording_cameras import recording_cameras
 from ..recording.recording_time import CAMERA_MAX_AGE_NS, JOINT_MAX_AGE_NS, JOINT_TIMESTAMP_POLICY
 from ..recording.x1_recording import X1_BODY_JOINTS
@@ -29,6 +31,7 @@ SERVO_J_STATE = "/status/motion/joint_states"
 SERVO_J_COMMANDED_STATE = "/status/motion/commanded_joint_states"
 SERVO_J_HAND_STATE = "/status/motion/hand_joint_states"
 GRIP_TARGETS = "/status/motion/grip_targets"
+GRIP_STATES = "/status/motion/grip_states"
 SERVO_J_STATUS = "/status/motion/status"
 ENDPOINTS = {
     "joint_states": "/observation/joint_states",
@@ -135,7 +138,7 @@ class RobotApiProfile:
         self.binary_grips = {}
         self._resolve_hand_servo_j()
         grippers = self.teleop.get('grippers', {})
-        logical = grippers.get('logical_grip_targets', False)
+        logical = grippers.get('logical_grip_targets', bool(self.binary_grips))
         if type(logical) is not bool:
             raise RobotProfileError('logical_grip_targets must be boolean')
         self.grip_sample_rate_hz = None
@@ -477,7 +480,7 @@ class RobotApiProfile:
 
     def describe_motion(self, ros_config=None):
         info = self.describe()
-        if self.grip_sample_rate_hz is None or (ros_config or {}).get('command_mux', {}).get('enabled') is False:
+        if (ros_config or {}).get('command_mux', {}).get('enabled') is False:
             return info
         info['joints'] = [self._describe_joint(j) for j in self.joints.values()]
         if 'whole_body' not in info['groups']:
@@ -486,13 +489,15 @@ class RobotApiProfile:
                 units=[j['unit'] for j in body], limits=[copy.deepcopy(j['limits']) for j in body],
                 commands=[], endpoints={}, base_frame=None, tip_frame=None, fk_pose_topic=None)
         info['groups']['whole_body']['joint_states'] = ENDPOINTS['joint_states']
-        info['endpoints']['commanded_joint_states'] = SERVO_J_COMMANDED_STATE
-        for name, grip in self.binary_grips.items():
+        hands = self.binary_grips if self.grip_sample_rate_hz is not None else {}
+        if hands:
+            info['endpoints']['commanded_joint_states'] = SERVO_J_COMMANDED_STATE
+        for name, grip in hands.items():
             spec, joint = self._describe_hand(name, grip)
             spec.update(joint_states=None, state_semantics='previous_sample_command_target')
             info['groups'][name] = spec
             info['joints'].append(joint)
-        self._describe_recording(info, self.recording_body_models, list(self.binary_grips), ros_config)
+        self._describe_recording(info, self.recording_body_models, list(hands), ros_config)
         info['recording']['state']['name_domain'] = 'public_name'
         return info
 
@@ -559,6 +564,14 @@ class RobotApiProfile:
             'message_type': 'sensor_msgs/msg/JointState',
             'name_domain': 'public_name',
             'cameras': recording_cameras(ros_config),
+            'public_servo_actions': {
+                'schema': SERVO_ACTION_SCHEMA,
+                'topics': public_servo_topics(info),
+                'mirror_prefix': '/internal/recording',
+                'clock': 'positive_header_or_receipt_if_unstamped',
+                'grid': 'latest_not_after_grid',
+                'max_age_ns': JOINT_MAX_AGE_NS,
+            },
             'hands': hands,
             'body': {'order': 'x1_training' if historical_x1 else 'whole_body_group',
                      'model_names': list(models), 'joint_names': [j['public_name'] for j in body],
@@ -573,6 +586,16 @@ class RobotApiProfile:
             },
         }
         if self.grip_sample_rate_hz is not None:
+            info['endpoints']['grip_states'] = GRIP_STATES
+            for group in self.binary_grips:
+                info['groups'][group].update(logical_state_topic=GRIP_STATES,
+                                             logical_state_semantics='previous_sample_command_target')
+            info['recording']['grip_states'] = dict(
+                topic=GRIP_STATES, sample_rate_hz=self.grip_sample_rate_hz,
+                message_type='sensor_msgs/msg/JointState', name_domain='public_name',
+                joint_names=[grip.name for grip in self.binary_grips.values()],
+                state='previous_sample_command_target', values={'open': 0, 'closed': 1},
+                missing='unknown', stamp='sample_header.stamp')
             info['endpoints']['grip_targets'] = GRIP_TARGETS
             info['servo']['grip_sample_rate_hz'] = self.grip_sample_rate_hz
             info['recording']['grip_targets'] = dict(
