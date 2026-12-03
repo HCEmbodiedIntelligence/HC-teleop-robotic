@@ -495,18 +495,21 @@ def forward_generic_command(
                 )
         merged = dict(zip(message.name, (float(value) for value in message.position)))
         if measured_hold:
+            if node.stop_reason:
+                node.idle_holds.clear_latched()
+                return 'measured_arm_hold'
             manual_sides = node._manual_arm_sides(now)
-            if node.stop_reason or not manual_sides:
+            if not manual_sides:
                 return 'measured_arm_hold'
             # An independently tracked arm keeps its normal IK. Its untracked
-            # partner holds measured angles on the shared dual-arm command.
+            # partner holds its latched pose on the shared dual-arm command.
             held_feedback_ns = None
             for side, arm in node.arms.items():
                 if side not in manual_sides:
                     held_feedback_ns = node.joint_state_source_ns
                     if not all(name in node.joint_state for name in arm.joint_names):
                         return 'stale_feedback'
-                    merged.update((name, node.joint_state[name]) for name in arm.joint_names)
+                    merged.update(node.idle_holds.hold_for(side, arm.joint_names, node.joint_state))
         arms_active = (
             not node.solver_rearm.blocked
             and any(node.arms[side].active for side in ("right", "left"))
@@ -583,6 +586,7 @@ def forward_generic_command(
             node._last_arm_output_stamp_ns = stamp_ns
             node._manual_solver_stamp_ns = stamp_ns
             node._manual_solver_seen = node._monotonic()
+            node.idle_holds.clear_latched(manual_sides)
     return None
 
 

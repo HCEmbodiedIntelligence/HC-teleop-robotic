@@ -253,6 +253,18 @@ def update_homing(node: Any, command: dict[str, float]) -> None:
                 command[name] = float(value)
                 if name in node.body.joint_names or name in node.neck_joint_names:
                     node.generic_aux_command[name] = float(value)
+            idle_holds = getattr(node, "idle_holds", None)
+            if idle_holds is not None and hasattr(idle_holds, "latch"):
+                homed_set = set(names)
+                for side, arm in node.arms.items():
+                    if all(n in homed_set or n in node.joint_state for n in arm.joint_names):
+                        idle_holds.latch(
+                            side,
+                            {
+                                n: float(node.initial_joints[n] if n in homed_set else node.joint_state[n])
+                                for n in arm.joint_names
+                            },
+                        )
             node.homing = False
         node.homing_velocity.clear()
         _capture_home_targets(node, names, deactivate_arms=True)

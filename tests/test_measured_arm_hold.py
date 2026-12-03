@@ -81,24 +81,31 @@ def set_grip(node, pressed, *, trigger=0.0, left_grip=False):
     })))
 
 
-def assert_only_measured(node, feedback):
+def assert_only_measured(node, feedback, expected=None):
     node.command_pub.publish.assert_called_once()
     sent = node.command_pub.publish.call_args.args[0]
     arms = {name for arm in node.arms.values() for name in arm.joint_names}
     actual = dict(zip(sent.name, sent.position))
-    measured = dict(zip(feedback.name, feedback.position))
+    source = feedback if expected is None else expected
+    if isinstance(source, dict):
+        expected_map = source
+    else:
+        expected_map = dict(zip(source.name, source.position))
     assert len(actual) == len(sent.name)
-    assert {name: actual[name] for name in arms} == {name: measured[name] for name in arms}
+    assert {name: actual[name] for name in arms} == {name: expected_map[name] for name in arms}
     assert sent.header.stamp == feedback.header.stamp
     node.command_pub.publish.reset_mock()
 
 
 def test_feedback_alone_drives_idle_without_replaying_solver_target(teleop):
+    latched = None
     for measured in (.08, .12, -.05):
         teleop._monotonic.return_value += teleop.idle_holds.period
         feedback = feedback_message(teleop, measured)
+        if latched is None:
+            latched = feedback
         teleop._joint_state_callback(feedback)
-        assert_only_measured(teleop, feedback)
+        assert_only_measured(teleop, feedback, expected=latched)
         teleop._generic_command_callback(arm_message(teleop, .6))
         teleop.command_pub.publish.assert_not_called()
 
@@ -209,7 +216,8 @@ def test_single_tracked_hand_cannot_reuse_100ms_feedback(teleop):
 
 
 def test_future_solver_stamp_does_not_block_subsequent_holds(teleop):
-    teleop._joint_state_callback(feedback_message(teleop, -.1))
+    latched = feedback_message(teleop, -.1)
+    teleop._joint_state_callback(latched)
     teleop.command_pub.publish.reset_mock()
     set_grip(teleop, True)
     teleop._control_tick()
@@ -220,7 +228,7 @@ def test_future_solver_stamp_does_not_block_subsequent_holds(teleop):
         teleop._monotonic.return_value += teleop.idle_holds.period
         feedback = feedback_message(teleop, position)
         teleop._joint_state_callback(feedback)
-        assert_only_measured(teleop, feedback)
+        assert_only_measured(teleop, feedback, expected=latched)
 
 
 def test_single_tracked_hand_keeps_its_solver_target(teleop):
@@ -237,7 +245,7 @@ def test_single_tracked_hand_keeps_its_solver_target(teleop):
     for name in teleop.arms["right"].joint_names:
         assert by_name[name] == .22
     for name in teleop.arms["left"].joint_names:
-        assert by_name[name] == -.12
+        assert by_name[name] == .08
 
 
 @pytest.mark.parametrize(("attribute", "blocked"), [
@@ -266,10 +274,11 @@ def test_invalid_feedback_cannot_refresh_hold(teleop):
     teleop._monotonic.return_value += teleop.idle_holds.period
     fresh = feedback_message(teleop, .3)
     teleop._joint_state_callback(fresh)
-    assert_only_measured(teleop, fresh)
+    assert_only_measured(teleop, fresh, expected=feedback)
 
 def test_independent_finger_trigger_during_idle_arm_hold(teleop):
-    teleop._joint_state_callback(feedback_message(teleop, .05))
+    initial = feedback_message(teleop, .05)
+    teleop._joint_state_callback(initial)
     set_grip(teleop, False, trigger=1.0)
     teleop._control_tick()
     hand = teleop.config["grippers"]["right"]
@@ -283,7 +292,7 @@ def test_independent_finger_trigger_during_idle_arm_hold(teleop):
     current = feedback_message(teleop, -.06)
     teleop.command_pub.publish.reset_mock()
     teleop._joint_state_callback(current)
-    assert_only_measured(teleop, current)
+    assert_only_measured(teleop, current, expected=initial)
 
 
 def test_idle_v2_trigger_reaches_hand_with_no_buttons_or_clutch(teleop):
@@ -489,8 +498,8 @@ def test_feedback_cadence_keeps_latest_stamp_without_catching_up(teleop, feedbac
     stamps = [m.header.stamp.sec * 1_000_000_000 + m.header.stamp.nanosec for m in sent]
     assert stamps == sorted(set(stamps))
     for msg, stamp in zip(sent, stamps):
-        source_index = times.index((stamp - base) // 1_000_000)
-        assert msg.position[0] == pytest.approx(.001 * source_index)
+        assert (stamp - base) // 1_000_000 in times
+        assert msg.position[0] == pytest.approx(0.0)
 
     # The next real tick can emit only the last pending sample. A second
     # tick without fresh feedback cannot repeat or replay an older target.
@@ -522,7 +531,8 @@ def test_pending_hold_cannot_cross_source_switch(teleop):
 
 @pytest.mark.parametrize("teleop", ["x1"], indirect=True)
 def test_x1_arm_only_pending_sample_survives_an_early_body_tick(teleop):
-    teleop._joint_state_callback(arm_message(teleop, .1))
+    first = arm_message(teleop, .1)
+    teleop._joint_state_callback(first)
     teleop.command_pub.publish.reset_mock()
     teleop._monotonic.return_value += .001
     latest = arm_message(teleop, .2)
@@ -531,4 +541,65 @@ def test_x1_arm_only_pending_sample_survives_an_early_body_tick(teleop):
     teleop.command_pub.publish.assert_not_called()
     teleop._monotonic.return_value += teleop.idle_holds.period
     teleop._control_tick()
-    assert_only_measured(teleop, latest)
+    assert_only_measured(teleop, latest, expected=first)
+
+
+@pytest.mark.parametrize("teleop", ["x1"], indirect=True)
+def test_homing_complete_latches_initial_joints_against_impedance_sag(teleop):
+    from rclpy.time import Time
+    from sensor_msgs.msg import JointState
+
+    def feedback_from(positions):
+        names = list(teleop.initial_joints)
+        msg = JointState(name=names, position=[float(positions[n]) for n in names])
+        msg.header.stamp = Time(nanoseconds=teleop.get_clock().now().nanoseconds).to_msg()
+        return msg
+
+    home = dict(teleop.initial_joints)
+    slightly_sagged = {
+        n: (v - 0.01 if n in teleop.arm_joint_names else v) for n, v in home.items()
+    }
+    teleop._joint_state_callback(feedback_from(slightly_sagged))
+    teleop._set_generic_home_targets()
+    assert teleop.homing
+    teleop.command_pub.publish.reset_mock()
+
+    # Drive homing to completion at initial_joints while measured pose has small sag.
+    for _ in range(100):
+        teleop._monotonic.return_value += teleop.idle_holds.period
+        teleop._control_tick()
+        if not teleop.homing:
+            break
+    assert not teleop.homing
+    teleop.command_pub.publish.reset_mock()
+
+    # Subsequent impedance gravity sag must NOT drag the published hold target down.
+    for sag in (0.04, 0.12, 0.25):
+        teleop._monotonic.return_value += teleop.idle_holds.period
+        sagged = {
+            n: (v - sag if n in teleop.arm_joint_names else v) for n, v in home.items()
+        }
+        fb = feedback_from(sagged)
+        teleop._joint_state_callback(fb)
+        assert_only_measured(teleop, fb, expected=home)
+
+
+@pytest.mark.parametrize("teleop", ["x1"], indirect=True)
+def test_estop_and_resume_clear_latched_hold_without_jumping(teleop):
+    first = feedback_message(teleop, .08)
+    teleop._joint_state_callback(first)
+    assert_only_measured(teleop, first)
+
+    teleop._disable_teleop("emergency stop topic")
+    assert not teleop.idle_holds.latched
+    teleop._resume_teleop("VR controller A button pressed")
+    teleop._monotonic.return_value += teleop.idle_holds.period
+    resumed = feedback_message(teleop, .35)
+    teleop._joint_state_callback(resumed)
+    assert_only_measured(teleop, resumed)
+
+    # After re-latching at .35, further sag stays pinned at .35.
+    teleop._monotonic.return_value += teleop.idle_holds.period
+    sagged = feedback_message(teleop, .28)
+    teleop._joint_state_callback(sagged)
+    assert_only_measured(teleop, sagged, expected=resumed)

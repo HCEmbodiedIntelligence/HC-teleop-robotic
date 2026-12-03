@@ -218,6 +218,9 @@ def block_colliding_command(
             arm.active for arm in node.arms.values()
         )
         node.collision_wait_left_release |= node.body.active
+    idle_holds = getattr(node, "idle_holds", None)
+    if idle_holds is not None and hasattr(idle_holds, "clear_latched"):
+        idle_holds.clear_latched()
     if node.homing and node.external_ik:
         node.solver_rearm.homing_complete()
     node.homing = False

@@ -64,6 +64,35 @@ def test_only_measured_arm_positions_reach_vr_output(router):
     router.vr_pub.publish.assert_called_once()
 
 
+def test_idle_hold_latches_against_sag_and_clears_on_stop(router):
+    first = measured(router, age_ns=10_000_000)
+    UnifiedMotionTeleopBridge.feedback(router, first)
+    first_target = router.vr_pub.publish.call_args.args[0]
+    first_model = router.api.convert_message(first_target, to_model=True)
+    router.vr_pub.publish.reset_mock()
+
+    router.times = lambda: (10.02, 100.02)
+    sagged = measured(router, age_ns=0)
+    sagged.position = [p - 0.08 for p in sagged.position]
+    UnifiedMotionTeleopBridge.feedback(router, sagged)
+    router.vr_pub.publish.assert_called_once()
+    second_target = router.vr_pub.publish.call_args.args[0]
+    second_model = router.api.convert_message(second_target, to_model=True)
+    assert second_target.header.stamp == sagged.header.stamp
+    assert list(second_model.position) == pytest.approx(list(first_model.position))
+
+    router.idle_holds.clear_latched()
+    router.vr_pub.publish.reset_mock()
+    router.times = lambda: (10.04, 100.04)
+    resumed = measured(router, age_ns=-5_000_000)
+    resumed.position = [p + 0.12 for p in resumed.position]
+    UnifiedMotionTeleopBridge.feedback(router, resumed)
+    resumed_model = router.api.convert_message(router.vr_pub.publish.call_args.args[0], to_model=True)
+    arms = {n for names in router.cache.arm_names.values() for n in names}
+    assert dict(zip(resumed_model.name, resumed_model.position)) == pytest.approx({
+        n: p for n, p in zip(resumed.name, resumed.position) if n in arms})
+
+
 @pytest.mark.parametrize(("scope", "field", "value"), [
     ("bridge", "permit", "motion:test"), ("bridge", "permit_time", float("-inf")),
     ("bridge", "home_batch", {}), ("bridge", "cutoff", 100.),

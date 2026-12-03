@@ -17,14 +17,35 @@ def measured_arm_feedback_fresh(now_ns: int, stamp_ns: int) -> bool:
 
 
 class MeasuredHoldCadence:
-    """One pending feedback sample; callbacks and control ticks run on the same executor."""
+    """One pending feedback sample and per-arm latched hold targets."""
     def __init__(self, rate_hz: float):
         self.period = 1.0 / rate_hz
+        self.latched: dict[str, dict[str, float]] = {}
         self.clear()
 
     def clear(self) -> None:
         self.pending: JointState | None = None
         self.next_due = float("-inf")
+        self.latched.clear()
+
+    def clear_latched(self, sides=None) -> None:
+        if sides is None:
+            self.latched.clear()
+            return
+        for side in sides:
+            self.latched.pop(side, None)
+
+    def latch(self, side: str, values: dict[str, float]) -> None:
+        self.latched[side] = {name: float(value) for name, value in values.items()}
+
+    def hold_for(self, side: str, names, measured: dict[str, float]) -> dict[str, float]:
+        names = tuple(names)
+        cached = self.latched.get(side)
+        if cached is not None and all(name in cached for name in names):
+            return {name: cached[name] for name in names}
+        latched = {name: float(measured[name]) for name in names}
+        self.latched[side] = latched
+        return dict(latched)
 
     def take(self, now: float) -> JointState | None:
         # Allow normal arrival jitter near the deadline. An early send still

@@ -946,6 +946,9 @@ class RobotArmTeleopNode(Node):
         ):
             self._check_initial_homing()
         if self.backend == "v23":
+            with state_lock:
+                if not self.homing and not self._can_retain_arm_hold():
+                    self.idle_holds.clear_latched()
             self.idle_holds.pending = message
             self._flush_measured_arm_hold()
         if self.external_ik and self.solver_rearm.observe_feedback():
@@ -1017,6 +1020,7 @@ class RobotArmTeleopNode(Node):
         self.hardware_ready = ready
 
         if not ready:
+            self.idle_holds.clear()
             self._cancel_solver_clutch()
             if any(arm.active for arm in self.arms.values()) or self.body.active:
                 self._release_all(send_base_zero=True)
@@ -1025,6 +1029,7 @@ class RobotArmTeleopNode(Node):
             return
 
         if ready and not was_ready:
+            self.idle_holds.clear()
             if self.source_feedback_pending:
                 if self.external_ik and self.control_source == "vr":
                     self.solver_rearm.homing_complete()
@@ -1073,6 +1078,7 @@ class RobotArmTeleopNode(Node):
 
     def _disable_teleop(self, reason: str) -> None:
         with (getattr(self, "_command_state_lock", None) or nullcontext()):
+            self.idle_holds.clear()
             self.enabled = False
             self.stop_reason = reason
             self.waist_output_enabled = False
@@ -1203,6 +1209,7 @@ class RobotArmTeleopNode(Node):
     def _release_all(self, *, send_base_zero: bool, discard_pending_hold: bool = True) -> None:
         if discard_pending_hold:
             self.idle_holds.pending = None
+            self.idle_holds.clear_latched()
         self.home_gesture_armed = False
         self.home_gesture_started_at = None
         self.head_velocity_reference = None
@@ -1241,11 +1248,23 @@ class RobotArmTeleopNode(Node):
             arm.predictor.reset()
         return fresh
 
+    def _can_retain_arm_hold(self) -> bool:
+        return (self.enabled and self.hardware_ready and not self.stop_reason
+                and not self.collision_blocked and self.control_source == "vr"
+                and not self.source_feedback_pending
+                and not (self.intervention and self.intervention.active))
+
     def _ordinary_vr_arm_output_allowed(self) -> bool:
-        return (self.enabled and self.hardware_ready and not self.homing and not self.stop_reason
-                and not self.collision_blocked and self.control_source == "vr" and not self.source_feedback_pending
-                and not (self.intervention and self.intervention.active) and self._complete_feedback_fresh()
+        return (self._can_retain_arm_hold() and not self.homing and self._complete_feedback_fresh()
                 and all(name in self.joint_state for name in self.arm_joint_names))
+
+    def _latched_arm_hold_values(self) -> dict[str, float]:
+        # Latch a fixed target once per idle interval so soft impedance arms
+        # keep holding stiffness instead of chasing gravity sag at 100 Hz.
+        held: dict[str, float] = {}
+        for side, arm in self.arms.items():
+            held.update(self.idle_holds.hold_for(side, arm.joint_names, self.joint_state))
+        return {name: held[name] for name in self.arm_joint_names}
 
     def _hold_sample_fresh(self, stamp_ns: int) -> bool:
         return measured_arm_feedback_fresh(self.get_clock().now().nanoseconds, stamp_ns)
@@ -1259,6 +1278,8 @@ class RobotArmTeleopNode(Node):
                 and now - arm.pose_stamp <= self.control["pose_timeout"]}
 
     def _measured_hold_due(self, stamp_ns: int) -> bool:
+        if not self.homing and not self._can_retain_arm_hold():
+            self.idle_holds.clear_latched()
         if (not self._ordinary_vr_arm_output_allowed() or stamp_ns != self.joint_state_source_ns
                 or stamp_ns <= self._last_arm_output_stamp_ns or not self._hold_sample_fresh(self.joint_state_source_ns)):
             return False
@@ -1284,7 +1305,7 @@ class RobotArmTeleopNode(Node):
         with self._command_state_lock:
             if not self._measured_hold_due(stamp_ns):
                 return
-            values = {name: self.joint_state[name] for name in self.arm_joint_names}
+            values = self._latched_arm_hold_values()
             auxiliary = self._hold_auxiliary_targets()
             values.update(auxiliary)
             check_motion = any(n in self.body.joint_names or n in self.neck_joint_names for n in auxiliary)

@@ -131,30 +131,47 @@ class UnifiedMotionTeleopBridge(Node):
 
     def publish_idle_arms(self, feedback, now):
         cache = self.cache
-        if (self.intervention or not self.authorized() or self.home_batch is not None
-                or cache.reset_pending or now < cache.guard_until or not cache.hardware
+        if self.home_batch is not None:
+            return
+        if (self.intervention or not self.authorized()
+                or cache.reset_pending or not cache.hardware):
+            self.idle_holds.clear_latched()
+            return
+        if (now < cache.guard_until
                 or now - cache.hardware_time > .5 or now - cache.status_time > .6):
             return
         status = cache.status
         collision = status.get('collision_avoidance')
         if (status.get('control_source') != 'vr' or status.get('enabled') is not True
                 or status.get('source_feedback_pending') is not False
-                or status.get('feedback_fresh') is not True or status.get('stop_reason') != ''
-                or not isinstance(collision, dict) or collision.get('blocked') is not False
-                or status.get('mode') not in {'hold', 'base_waist', 'ik_rearming', 'arms_grippers', 'both'}
-                or any(status.get('arms', {}).get(side, {}).get('active') is not False for side in self.sides)):
+                or status.get('stop_reason') != ''
+                or not isinstance(collision, dict) or collision.get('blocked') is not False):
+            self.idle_holds.clear_latched()
+            return
+        active_sides = [
+            side for side in self.sides
+            if status.get('arms', {}).get(side, {}).get('active') is not False
+        ]
+        if active_sides:
+            self.idle_holds.clear_latched(active_sides)
+            return
+        if (status.get('feedback_fresh') is not True
+                or status.get('mode') not in {'hold', 'base_waist', 'ik_rearming', 'arms_grippers', 'both'}):
             return
         stamp = feedback.header.stamp
         stamp_ns = stamp.sec * 1_000_000_000 + stamp.nanosec
         if (self.stamp(feedback.header) <= self.cutoff
                 or not measured_arm_feedback_fresh(self.get_clock().now().nanoseconds, stamp_ns)):
             return
-        # Both arms must come from this sample. Cached joints can belong to an older sample.
+        # Both arms must be observed in this sample before latching or emitting a hold.
         values = dict(zip(feedback.name, feedback.position))
         names = [name for side in self.sides for name in cache.arm_names[side]]
         if not all(name in values for name in names):
             return
-        target = JointState(header=feedback.header, name=names, position=[values[name] for name in names])
+        held = {}
+        for side in self.sides:
+            held.update(self.idle_holds.hold_for(side, cache.arm_names[side], values))
+        target = JointState(header=feedback.header, name=names, position=[held[name] for name in names])
         try:
             self.vr_pub.publish(self.api.convert_message(target))
             self.idle_holds.sent(now)
@@ -181,6 +198,7 @@ class UnifiedMotionTeleopBridge(Node):
     def stop(self,msg):
         if msg.data:
             self.idle_holds.pending = None
+            self.idle_holds.clear_latched()
             self.cache.estopped=True
             self.cache.clear(self.times()[1])
             self.cancel_home()
@@ -241,6 +259,7 @@ class UnifiedMotionTeleopBridge(Node):
                 self.get_logger().warning(str(exc), throttle_duration_sec=5.)
                 return
             self.vr_pub.publish(target)
+            self.idle_holds.clear_latched()
 
     def aux(self,msg):
         _,wall=self.times()
@@ -274,6 +293,7 @@ class UnifiedMotionTeleopBridge(Node):
             return
         batch=dict(request_ns=request_ns,epoch=self.permit,pending=set(self.sides),handles={},success=True,canceled=False)
         self.home_batch=batch
+        self.idle_holds.clear_latched()
         self.cache.clear(wall)
         for side in self.sides:
             group=side+'_arm'
@@ -304,8 +324,17 @@ class UnifiedMotionTeleopBridge(Node):
             self.home_batch=None
             self.cutoff=self.times()[1]
             self.cache.clear(self.cutoff)
+            ok = batch['success'] and not batch['canceled']
+            if ok:
+                init_joints = self.api.teleop.get('robot', {}).get('initial_joints', {})
+                for side in self.sides:
+                    arm_names = self.cache.arm_names[side]
+                    if all(name in init_joints for name in arm_names):
+                        self.idle_holds.latch(side, {name: float(init_joints[name]) for name in arm_names})
+            else:
+                self.idle_holds.clear_latched()
             self.home_pub.publish(String(data=json.dumps(dict(request_ns=batch['request_ns'],
-                success=batch['success'] and not batch['canceled'],reason='MoveJ terminal'))))
+                success=ok,reason='MoveJ terminal'))))
 
     def cancel_home(self):
         if self.home_batch:

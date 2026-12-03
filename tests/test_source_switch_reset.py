@@ -684,7 +684,8 @@ def test_reset_retry_stays_blocked_until_ack_and_new_grip(rig):
     teleop.initial_homing_done = True
     teleop.solver_rearm.start_homing()
     teleop.solver_rearm.homing_complete()
-    teleop._joint_state_callback(feedback(*rig))
+    initial = feedback(*rig)
+    teleop._joint_state_callback(initial)
     assert teleop.solver_rearm.state == teleop.solver_rearm.WAIT_ACK
     cutoff = teleop.solver_rearm.reset_cutoff_ns
     teleop.command_pub.publish.reset_mock()
@@ -698,9 +699,9 @@ def test_reset_retry_stays_blocked_until_ack_and_new_grip(rig):
     assert teleop.solver_rearm.state == teleop.solver_rearm.WAIT_ACK
     teleop.command_pub.publish.assert_called_once()
     output = teleop.command_pub.publish.call_args.args[0]
-    measured = dict(zip(moved.name, moved.position))
+    latched = dict(zip(initial.name, initial.position))
     assert output.header.stamp == moved.header.stamp
-    assert list(output.position) == [measured[n] for n in output.name]
+    assert list(output.position) == [latched[n] for n in output.name]
     teleop.command_pub.publish.reset_mock()
     teleop._generic_command_callback(feedback(*rig, offset=.6))
     teleop.command_pub.publish.assert_not_called()
