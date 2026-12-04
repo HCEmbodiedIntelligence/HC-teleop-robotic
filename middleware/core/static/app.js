@@ -2133,6 +2133,26 @@ function datasetRobotFilterKey(file) {
   return datasetRobotValue(file) || '__unknown__';
 }
 
+const datasetBeijingTimeFormatter = new Intl.DateTimeFormat('en-GB', {
+  timeZone: 'Asia/Shanghai', hourCycle: 'h23',
+  year: 'numeric', month: '2-digit', day: '2-digit',
+  hour: '2-digit', minute: '2-digit', second: '2-digit',
+});
+
+function formatDatasetCreatedAt(file) {
+  const raw = String(file.created_at || file.modified_at || '').trim();
+  // The legacy MCAP and LeRobot strings already express the robot's Beijing wall time.
+  const local = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})(?:\.\d+)?$/.exec(raw);
+  if (local) return `${local[1]} ${local[2]}`;
+
+  if (!/(?:Z|[+-]\d{2}:\d{2})$/i.test(raw)) return '--';
+  const timestamp = Date.parse(raw);
+  if (!Number.isFinite(timestamp)) return '--';
+  const parts = Object.fromEntries(datasetBeijingTimeFormatter.formatToParts(timestamp)
+    .map(({type, value}) => [type, value]));
+  return `${parts.year.padStart(4, '0')}-${parts.month}-${parts.day} ${parts.hour}:${parts.minute}:${parts.second}`;
+}
+
 function datasetFileTimestampMs(file) {
   const ts = Number(file.timestamp);
   if (Number.isFinite(ts) && ts > 0) return ts * 1000;
@@ -2837,7 +2857,7 @@ function renderDatasetTable(preservedSelected = null) {
 
     const timeCell = document.createElement('td');
     timeCell.style.fontSize = '12px';
-    timeCell.textContent = file.created_at || file.modified_at;
+    timeCell.textContent = formatDatasetCreatedAt(file);
 
     const statusCell = document.createElement('td');
     if (isLeRobotDataset(file) && datasetUnavailable(file)) {
@@ -2984,7 +3004,7 @@ function showDatasetDetails(file) {
   currentDetailDataset = file;
   $('#datasetDetailTitle').textContent = file.filename;
   const profileLabel = file.profile_display_name || file.profile_id || '未知（旧数据）';
-  $('#datasetDetailMeta').textContent = `机器人: ${profileLabel} · Profile: ${file.profile_id || '--'} · 生成时间: ${file.created_at || file.modified_at} · 文件格式: ${file.format || 'MCAP'}`;
+  $('#datasetDetailMeta').textContent = `机器人: ${profileLabel} · Profile: ${file.profile_id || '--'} · 生成时间: ${formatDatasetCreatedAt(file)} · 文件格式: ${file.format || 'MCAP'}`;
 
   const summary = $('#datasetDetailSummary');
   summary.textContent = '';

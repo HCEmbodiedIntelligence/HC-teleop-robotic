@@ -153,6 +153,7 @@ kill <PID>
 
 - **独立录制执行器**：MCAP 录制运行在独立 ROS Context 与多线程执行器上，不与控制或视频流共享回调组；X1 默认启用发布点动作捕获（记录真实下发命令）、头部相机内外参 JSON（`/observation/cameras/head/{calibration,extrinsics}`）及基座坐标系头部实际/目标位姿。
 - **多格式保存**：支持 `mcap`、`lerobot`、`both`、`mcap_mp4`。LeRobot 在停录后调用 `.venv-lerobot` 异步转换为 H.264 MP4 + Parquet，遵循严格因果采样（不借用未来帧），并在 `observation.source_{available,valid,age,time}` 与 `meta/teleop_sync.json` 中显式记录可用性与过期掩码（数值 0.2 s / 相机 0.25 s）。
+- **数据集管理**：列表和详情中的「生成时间」统一显示为北京时间（`YYYY-MM-DD HH:mm:ss`）。
 - **离线优先自动上传（`upload_client/`）**：
   - 独立零 ROS 依赖包 `humanoid_upload`，通过 SQLite WAL 持久队列、`flock` 单实例锁、流式 Hash/CRC 校验和限速分片断点续传对接平台 `robot-ingest/v1` API；
   - 网页“上传管理”支持粘贴平台一次性连接链接、按名称选择采集任务并独立选择上传格式；令牌仅通过 `env:` 或 `0600` 权限的 `file:` 引用，不落盘明文。

@@ -88,6 +88,29 @@ test('MCAP keeps replay and a server-named download with optional tags',async()=
   assert.equal(actions[3].download,''); // Tagged MCAP may be returned as a ZIP.
 });
 
+const datasetTimeCases = [
+  ['Capture Bundle', {format: 'CAPTURE_BUNDLE', created_at: '2026-12-03T08:08:48.680144+00:00'}, '2026-12-03 16:08:48'],
+  ['MCAP', {format: 'MCAP', created_at: '2026-11-25 14:25:20'}, '2026-11-25 14:25:20'],
+  ['LeRobot', {format: 'LeRobot', created_at: '2026-10-23 17:00:10'}, '2026-10-23 17:00:10'],
+  ['midnight', {format: 'CAPTURE_BUNDLE', created_at: '2026-12-03T16:00:00.999999Z'}, '2026-12-04 00:00:00'],
+  ['modification time fallback', {format: 'MCAP', created_at: '', modified_at: '2026-12-03T17:30:00+09:00'}, '2026-12-03 16:30:00'],
+  ['missing time', {format: 'LeRobot'}, '--'],
+];
+
+for (const [name, times, expected] of datasetTimeCases) {
+  test(`dataset list and details show Beijing time for ${name}`, async () => {
+    const file = {id: 'test', filename: 'test', details_available: true, timestamp: 1700000000, ...times};
+    const {ctx, fields, calls} = setup([file]);
+    await vm.runInContext('loadDatasets()', ctx);
+    const cells = fields['#datasetRows'].children[0].children;
+    assert.equal(cells[7].textContent, expected);
+
+    await cells[9].children[0].children.find(el => el.textContent === '详情').onclick();
+    assert.match(calls.at(-1).url, /identifier=test/);
+    assert.ok(fields['#datasetDetailMeta'].textContent.split(' · ').includes(`生成时间: ${expected}`));
+  });
+}
+
 test('pending export appears immediately with stage, percentage and counters; operations disabled',async()=>{
   const file={...dataset,is_current:true,export_state:'exporting',export_progress:{stage:'编码相机视频',percent:62,current:1,total:3,unit:'路视频'}};
   const {ctx,fields}=setup([file]);
