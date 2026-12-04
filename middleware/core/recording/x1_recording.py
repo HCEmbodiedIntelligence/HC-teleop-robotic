@@ -41,11 +41,21 @@ def native_joint_contract(teleop):
                 'quantity': 'simulated_gripper_angle', 'unit': 'rad',
                 'open': 0.0, 'closed': hand['sim_closed_position'],
             }
-        spec = {'source': 'finger_target', 'physical_joints': hand['finger_joint_names']}
-        if hand.get('binary_state_joint'):
-            spec['position_overrides'] = {
-                hand['binary_state_joint']: {'quantity': 'grip_state', 'unit': '1',
-                                             'open': 0, 'closed': 1}}
+        if grippers.get('hand_command_mode') == 'gripper':
+            spec = {
+                'source': 'gripper_target',
+                'physical_joints': [],
+                'position_overrides': {
+                    'gripper': {'quantity': 'grip_continuous', 'unit': '1', 'open': 0.0, 'closed': 1.0},
+                    'gripper_bin': {'quantity': 'grip_state', 'unit': '1', 'open': 0, 'closed': 1},
+                },
+            }
+        else:
+            spec = {'source': 'finger_target', 'physical_joints': hand['finger_joint_names']}
+            if hand.get('binary_state_joint'):
+                spec['position_overrides'] = {
+                    hand['binary_state_joint']: {'quantity': 'grip_state', 'unit': '1',
+                                                 'open': 0, 'closed': 1}}
         topics[f'/action/{side}_hand/joint_states'] = spec
     return {
         'schema': 'hc-x1-native-joints/v1',

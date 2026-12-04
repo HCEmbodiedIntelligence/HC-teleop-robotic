@@ -234,11 +234,17 @@ class MiddlewareRuntime:
         dataset_config = self.config["ros"].get("dataset_topics", {})
         if dataset_config.get("enabled", False):
             from .media.camera_metadata import load_camera_metadata
-            from .recording.dataset_topics import load_joint_groups
+            from .recording.dataset_topics import (
+                load_arm_kinematics_config,
+                load_joint_groups,
+            )
             from .recording.x1_recording import is_x1
 
             dataset_config["x1_recording_fk"] = is_x1(self.config["ros"])
             dataset_config["joint_groups"] = load_joint_groups(
+                self.config, self.config_dir
+            )
+            dataset_config["arm_kinematics"] = load_arm_kinematics_config(
                 self.config, self.config_dir
             )
             dataset_config["camera_metadata"] = load_camera_metadata(

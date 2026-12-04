@@ -109,8 +109,9 @@ class RecordingGrips:
                     topic = group['native_state_topic' if state else 'native_command_topic']
                     tracks.append(GripTrack(topic, calibration=calibration, marker=not state))
                 elif not state:
-                    # The historical X1 dedicated hand command carried a binary marker.
-                    # The same name on the main arm command is a simulated angle.
+                    # Current X1 hand topics emit ['gripper', 'gripper_bin']; historical
+                    # X1 bags carried R_ban/L_ban.
+                    tracks.append(GripTrack(f'/action/{side}_hand/joint_states', bit='gripper_bin'))
                     tracks.append(GripTrack(f'/action/{side}_hand/joint_states', bit=side[0].upper()+'_ban'))
                 self.candidates[kind, name] = tracks
                 for track in tracks:

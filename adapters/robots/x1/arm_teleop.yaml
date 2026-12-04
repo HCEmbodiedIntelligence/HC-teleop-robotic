@@ -68,7 +68,7 @@ camera_metadata:
   max_age_sec: 1.0
   # First fresh source wins. Point these at the actual driver's CameraInfo.
   camera_info_topics:
-    rgb: [/observation/cameras/head/color/camera_info, /cameras/head/color/camera_info]
+    rgb: [/observation/cameras/head/camera_info, /observation/cameras/head/color/camera_info, /cameras/head/color/camera_info]
     depth: [/observation/cameras/head/depth/camera_info, /cameras/head/depth/camera_info]
 arms:
   # base_link 用于统一显示目标；generic_task_base_link 是 v23 求解器的肩部任务基座；
@@ -244,8 +244,9 @@ grippers:
   trigger_axis: 0
   binary_trigger_threshold: 0.5
   max_velocity: 3.5
-  # true 时把 R_ban/L_ban 仿真夹爪关节合并进最终关节命令。
-  include_sim_joints: true
+  # 实机标准接口：手部话题只发 gripper + gripper_bin，不在 /action/joint_states 混入虚拟夹爪关节。
+  include_sim_joints: false
+  hand_command_mode: gripper
   right:
     # sim_joint 用于 PyBullet；finger_topic/finger_joint_names 用于真实灵巧手。
     sim_joint: R_ban

@@ -86,6 +86,7 @@ body:
 grippers:
   trigger_axis: 0
   include_sim_joints: false
+  hand_command_mode: gripper
   # 仿真手指以 CAD 零位张开。闭合时同时发布主动关节和 URDF mimic 从动关节。
   right:
     finger_topic: /action/right_hand/joint_states

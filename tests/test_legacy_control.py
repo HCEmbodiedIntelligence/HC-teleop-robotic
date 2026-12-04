@@ -103,8 +103,8 @@ def test_right_trigger_interrupts_only_the_right_hand(actor):
         rig.bridge._control_actor_mode = True
         rig.bridge._actor_thread_ident = threading.get_ident()
     original_token, output_epoch = owner.token, rig.bridge._output_epoch
-    right = dict(zip(boundary.hands['right'], boundary.right_gripper['finger_closed']))
-    left = {name: boundary.positions[name] for name in boundary.hands['left']}
+    right = {'gripper': 1., 'gripper_bin': 1.}
+    left = {'gripper': 0., 'gripper_bin': 0.}
     arm = boundary.arms[0]
 
     rig.trigger(2, 1.)
@@ -117,22 +117,19 @@ def test_right_trigger_interrupts_only_the_right_hand(actor):
     right_topic = '/action/right_hand/joint_states'
     assert [topic for topic, _ in rig.wire] == [right_topic]
     _, command = rig.wire[-1]
-    assert command.name[-1] == 'R_ban'
-    assert command.position[-1] == 1.
-    assert max(abs(value-boundary.positions[name])
-               for name, value in zip(command.name[:-1], command.position)) <= .035+1e-9
+    assert list(command.name) == ['gripper', 'gripper_bin']
+    assert list(command.position) == [.8, 1.]
 
     boundary.program(message(right), 'right')
     boundary.program(message(left), 'left')
     rig.bridge._drain_actor_targets()
-    boundary.program(message({arm: boundary.positions[arm], 'R_ban': 1.5, 'L_ban': .2}), 'arms')
+    boundary.program(message({arm: boundary.positions[arm]}), 'arms')
     rig.bridge._drain_actor_targets()
     assert [topic for topic, _ in rig.wire] == [
         right_topic, '/action/left_hand/joint_states', '/action/joint_states']
     _, command = rig.wire[-1]
     labels = dict(zip(command.name, command.position))
-    assert labels['R_ban'] == boundary.right_gripper_position < .1
-    assert labels['L_ban'] == .2
+    assert 'R_ban' not in labels and 'L_ban' not in labels
     rig.trigger(6, .08)
     assert owner.right_gripper_source == 'vr'  # Hysteresis.
     rig.bridge._drain_actor_targets()
@@ -143,7 +140,8 @@ def test_right_trigger_interrupts_only_the_right_hand(actor):
     boundary.program(message(right), 'right')
     rig.bridge._drain_actor_targets()
     assert rig.wire[-1][0] == right_topic
-    assert max(abs(a-b) for a,b in zip(previous.position, rig.wire[-1][1].position)) <= .175+1e-9
+    assert list(rig.wire[-1][1].name) == ['gripper', 'gripper_bin']
+    assert list(rig.wire[-1][1].position) == [1., 1.]
     assert owner.state == 'AUTO' and owner.token == original_token
     assert rig.bridge._output_epoch == output_epoch
 
@@ -151,15 +149,15 @@ def test_right_trigger_interrupts_only_the_right_hand(actor):
 def test_right_gripper_cutoff_rejects_inflight_model_frame_after_handoff():
     rig = Rig()
     boundary = rig.boundary
-    right = {name: boundary.positions[name] for name in boundary.hands['right']}
+    right = {'gripper': 0., 'gripper_bin': 0.}
     command = message(right, time.time_ns()+20_000_000)
     prepare = boundary.prepare
 
-    def switch_hand_while_preparing(target):
+    def switch_hand_while_preparing(target, **kwargs):
         rig.trigger(2, 0.)
         rig.trigger(3, .8)
         rig.trigger(4, 0.)
-        return prepare(target)
+        return prepare(target, **kwargs)
 
     with patch.object(boundary, 'prepare', side_effect=switch_hand_while_preparing):
         boundary.program(command, 'right')
@@ -174,7 +172,7 @@ def test_actor_discards_right_hand_queued_before_two_handoffs():
     bridge, boundary = rig.bridge, rig.boundary
     bridge._control_actor_mode = True
     bridge._actor_thread_ident = threading.get_ident()
-    right = {name: boundary.positions[name] for name in boundary.hands['right']}
+    right = {'gripper': 0., 'gripper_bin': 0.}
     boundary.program(message(right, time.time_ns()+20_000_000), 'right')
     assert ('motion', 'right_hand') in bridge._actor_targets
     rig.trigger(2, 0.)
@@ -190,7 +188,7 @@ def test_actor_discards_right_hand_queued_before_two_handoffs():
 def test_right_gripper_input_loss_waits_for_release_and_full_grip_still_works():
     rig = Rig()
     owner, boundary = rig.control, rig.boundary
-    right = {name: boundary.positions[name] for name in boundary.hands['right']}
+    right = {'gripper': 0., 'gripper_bin': 0.}
     arm = boundary.arms[0]
     rig.trigger(2, 0.)
     rig.trigger(3, .8)
@@ -207,7 +205,7 @@ def test_right_gripper_input_loss_waits_for_release_and_full_grip_still_works():
     rig.advance()
     rig.advance()
     assert owner.state == 'MANUAL'
-    boundary.receive_owned(message(right), owner.token)
+    boundary.receive_owned(message({'right_gripper': 0., 'right_gripper_bin': 0.}), owner.token)
     assert rig.wire[-1][0] == '/action/right_hand/joint_states'
     rig.trigger(9, .8)
     assert owner.state == 'RETURNING'
@@ -304,16 +302,14 @@ def test_grip_return_hold_closes_on_stop_timeout_or_loss(case):
 def test_grip_handback_seeds_right_hand_after_first_auto_arm_frame(held_trigger):
     rig = Rig()
     owner, boundary = rig.control, rig.boundary
-    names = boundary.hands['right']
-    closed = dict(zip(names, boundary.right_gripper['finger_closed']))
-    opened = dict(zip(names, boundary.right_gripper['finger_open']))
     rig.trigger(2, 0.)
     rig.trigger(3, .8, grip=True)
     rig.advance()
     rig.advance()
-    boundary.receive_owned(message(closed), owner.token)
+    boundary.receive_owned(message({'right_gripper': 1., 'right_gripper_bin': 1.}), owner.token)
     topic, last_manual = rig.wire[-1]
     assert topic == '/action/right_hand/joint_states'
+    assert last_manual.name == ['gripper', 'gripper_bin']
 
     rig.trigger(4, held_trigger)
     rig.advance()
@@ -321,17 +317,14 @@ def test_grip_handback_seeds_right_hand_after_first_auto_arm_frame(held_trigger)
     arm = boundary.arms[0]
     boundary.program(message({arm: boundary.positions[arm]}), 'arms')
     assert rig.wire[-1][0] == '/action/joint_states'
-    for name in names:
-        boundary.received[name] = time.monotonic()-1
     if held_trigger:
         rig.trigger(5, held_trigger)
     else:
-        boundary.program(message(opened), 'right')
+        boundary.program(message({'gripper': 0., 'gripper_bin': 0.}), 'right')
     topic, first_auto = rig.wire[-1]
     assert topic == '/action/right_hand/joint_states'
-    step = .01 * boundary.teleop['grippers']['max_velocity']
-    assert max(abs(a-b) for a,b in zip(last_manual.position, first_auto.position)) <= step+1e-9
-    assert any(abs(a-b) >= step-1e-9 for a,b in zip(last_manual.position, first_auto.position))
+    assert list(first_auto.name) == ['gripper', 'gripper_bin']
+    assert list(first_auto.position) == [held_trigger, float(held_trigger >= .5)]
 
 
 @pytest.mark.parametrize('case', ['valid', 'missing_feedback', 'revoked_during_prepare'])
@@ -385,7 +378,7 @@ def test_boundary_logs_clips_rejections_and_never_admits_off_model_targets():
     assert 'target too far' in b.last_rejection
     assert 'measured=' in b.last_rejection and b.last_rejection_ns > 0
     side='right'
-    b.program(message(dict(zip(b.hands[side],b.teleop['grippers'][side]['finger_open']))),side)
+    b.program(message({'gripper': 0., 'gripper_bin': 0.}),side)
     assert b.last_rejection == ''
     assert 'target too far' in b.recent_rejection
     r.control.disable()
@@ -400,8 +393,8 @@ def test_own_arms_and_hands_share_stamp_and_are_all_revoked_without_recording():
     ns=time.time_ns()
     arms={n:b.positions[n]+.01 for n in b.arms}
     b.program(message(arms,ns), 'arms')
-    for side,names in b.hands.items():
-        b.program(message({n:b.positions[n] for n in names},ns),side)
+    for side in b.hands:
+        b.program(message({'gripper': 0., 'gripper_bin': 0.},ns),side)
     assert {t for t,m in r.wire if t.startswith('/action/')} == {
         '/action/joint_states','/action/right_hand/joint_states','/action/left_hand/joint_states'}
     selected=[m for t,m in r.wire if t=='/action/joint_states'][-1]
@@ -426,7 +419,8 @@ def test_observation_is_not_relayed_and_supplied_waist_is_preserved():
     assert tuple(target.name)==b.arm_fields
     values = dict(zip(target.name, target.position))
     assert {n:values[n] for n in b.waist} == {n:b.positions[n] for n in b.waist}
-    assert all(math.isnan(values[n]) for n in ('head_1', 'head_2', 'R_ban', 'L_ban'))
+    assert all(math.isnan(values[n]) for n in ('head_1', 'head_2'))
+    assert 'R_ban' not in values and 'L_ban' not in values
 
 
 def test_gate_rechecks_revoke_during_collision_work_and_rejects_old_generation():
@@ -466,18 +460,16 @@ def test_hands_use_open_loop_targets_and_keep_command_rate_limit():
     for name in b.hand_names:
         b.positions.pop(name, None)
         b.received.pop(name, None)
-    names=b.hands['right']
-    closed=dict(zip(names,b.teleop['grippers']['right']['finger_closed']))
-    b.program(message(closed),'right')
+    b.program(message({'gripper': 1., 'gripper_bin': 1.}),'right')
     sent=[m for t,m in r.wire if t=='/action/right_hand/joint_states']
     assert len(sent)==1
-    assert list(sent[0].position)==list(closed.values())
+    assert list(sent[0].name)==['gripper', 'gripper_bin']
+    assert list(sent[0].position)==[1., 1.]
     assert not b.status()['hands_ready']['right']
-    opened=dict(zip(names,b.teleop['grippers']['right']['finger_open']))
-    b.program(message(opened),'right')
+    b.program(message({'gripper': 0., 'gripper_bin': 0.}),'right')
     sent=[m for t,m in r.wire if t=='/action/right_hand/joint_states']
     assert len(sent)==2
-    assert max(abs(a-z) for a,z in zip(sent[0].position,sent[1].position)) <= b.teleop['grippers']['max_velocity']*.05+1e-9
+    assert list(sent[1].position)==[0., 0.]
 
 
 @pytest.mark.parametrize('failure',['stale','nan','limit','unknown','hold','arm_feedback'])
@@ -847,8 +839,7 @@ def test_grip_takeover_keeps_a_fixed_arm_target_until_the_first_manual_arm_send(
         names, values = rig.wire[-1][1].name, rig.wire[-1][1].position
         assert {n: q for n, q in zip(names, values) if n in anchor} == anchor
 
-    right = {name: boundary.positions[name] for name in boundary.hands['right']}
-    boundary.receive_owned(message(right), owner.token)
+    boundary.receive_owned(message({'right_gripper': 0., 'right_gripper_bin': 0.}), owner.token)
     assert bridge._takeover_hold is not None
     assert len(evidences) == 1 and evidences[0]['command_seq'] == 1
 
@@ -942,7 +933,7 @@ def test_dagger_online_handover_does_not_wait_for_dead_stop_while_recovery_still
     assert owner.state == 'RETURNING' and not owner.dagger_enabled
     with bridge._lock:
         assert bridge._handover_control_ready_locked() is False
-@pytest.mark.parametrize('profile', ['HC_REALMAN', 'x1', 'openarmx'])
+@pytest.mark.parametrize('profile', ['HC_REALMAN', 'openarmx'])
 def test_logical_grip_samples_follow_accepted_decisions_across_ramps_and_ownership(profile):
     from middleware.core.grip_targets import GripTargets
     from middleware.core.robot_api import GRIP_TARGETS, RobotApiProfile

@@ -278,8 +278,6 @@ class RosBridgeRunner:
             return
 
         for item in bridge.config.get("subscriptions", []):
-            if not item.get("enabled", True) and item["topic"] not in bridge.camera_topics:
-                continue
             topic = item["topic"]
             msg_type_name = item["type"]
             outputs = list(item.get("outputs", ["websocket"]))
@@ -287,6 +285,12 @@ class RosBridgeRunner:
             is_webrtc_color = bool(
                 bridge.on_frame is not None and topic in bridge.camera_topics
             )
+            if (
+                not item.get("enabled", True)
+                and not is_webrtc_color
+                and "websocket" not in event_outputs
+            ):
+                continue
             if not event_outputs and not is_webrtc_color:
                 continue
             max_hz = float(item.get("max_hz", 0))
@@ -297,7 +301,7 @@ class RosBridgeRunner:
                 msg_type_name,
                 target_hz=float(item.get("target_hz", 0)),
                 min_hz=float(item.get("min_hz", 0)),
-                record_enabled="record" in outputs,
+                record_enabled=bool(item.get("enabled", True)) and "record" in outputs,
             )
             self.trackers[topic] = tracker
 

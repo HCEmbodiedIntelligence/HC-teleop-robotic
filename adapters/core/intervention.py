@@ -133,7 +133,8 @@ class InterventionTeleop:
                 or not -.05 <= (self.node.get_clock().now().nanoseconds-stamp)*1e-9 <= .25):
             return
         for name, value in zip(message.name, message.position):
-            if (name in self.node.config['grippers'][side]['finger_joint_names'] and
+            if (name in self.node.config['grippers'][side]['finger_joint_names'] or
+                    name in {'gripper', 'gripper_bin'}) and (
                     stamp > self.hand_commands.get(name, (0, 0))[1]):
                 self.hand_commands[name] = (value, stamp)
 
@@ -413,9 +414,11 @@ class InterventionTeleop:
         else:
             dt = 1./float(node.control['rate_hz'])
         grip_config = node.config['grippers']
+        gripper_mode = node.backend == 'v23' and grip_config.get('hand_command_mode') == 'gripper'
         logical = node.backend == 'v23' and grip_config.get('logical_grip_targets', False)
         triggers = {hand: self.triggers[controller] for hand, controller in node.grip_controllers.items()
                     if controller in self.triggers}
+        raw_triggers = dict(triggers)
         if logical:
             for side, trigger in triggers.items():
                 bit = grip_target(trigger, self.grip_targets.get(side), grip_config)
@@ -425,23 +428,30 @@ class InterventionTeleop:
             # destination. Keep hysteresis history across a missing sample.
             triggers = {side: self.grip_targets[side] for side in triggers if side in self.grip_targets}
         step = float(grip_config['max_velocity'])*dt
-        if node.backend == 'motion' and node.motion_grips:
-            self._publish_motion_grips(now, step)
-        for name, reference in self.grippers.items():
-            side, trigger, initial, previous, opened, closed = reference
-            if side not in triggers:
-                continue
-            # X1 uses the same absolute trigger mapping as ordinary VR teleop.
-            # Preserve the relative mapping on other backends.
-            if node.backend == 'v23':
-                desired = opened+triggers[side]*(closed-opened)
-            else:
-                desired = initial+(triggers[side]-trigger)*(closed-opened)
-            desired = max(min(opened, closed), min(max(opened, closed), desired))
-            reference[3] = max(previous-step, min(previous+step, desired))
-            values[name] = reference[3]
-        if values:
-            if node.backend == 'v23':
+        if gripper_mode:
+            threshold = grip_config.get('binary_trigger_threshold', .5)
+            for side, trigger in triggers.items():
+                raw_val = float(max(0., min(1., raw_triggers[side])))
+                bin_val = binary_trigger_state(trigger, threshold)
+                values[f'{side}_gripper'] = raw_val
+                values[f'{side}_gripper_bin'] = bin_val
+        else:
+            if node.backend == 'motion' and node.motion_grips:
+                self._publish_motion_grips(now, step)
+            for name, reference in self.grippers.items():
+                side, trigger, initial, previous, opened, closed = reference
+                if side not in triggers:
+                    continue
+                # X1 uses the same absolute trigger mapping as ordinary VR teleop.
+                # Preserve the relative mapping on other backends.
+                if node.backend == 'v23':
+                    desired = opened+triggers[side]*(closed-opened)
+                else:
+                    desired = initial+(triggers[side]-trigger)*(closed-opened)
+                desired = max(min(opened, closed), min(max(opened, closed), desired))
+                reference[3] = max(previous-step, min(previous+step, desired))
+                values[name] = reference[3]
+            if values and node.backend == 'v23':
                 auxiliary = {}
                 for side in node.grip_controllers:
                     cfg = grip_config[side]
@@ -463,6 +473,7 @@ class InterventionTeleop:
                     aux.header.frame_id = self.token.key()+'#'
                     self.aux_pub.publish(aux)
                     node.last_command.update(auxiliary)
+        if values:
             msg = JointState(name=list(values), position=list(values.values()))
             msg.header.stamp = node.get_clock().now().to_msg()
             msg.header.frame_id = self.token.key()+'#'

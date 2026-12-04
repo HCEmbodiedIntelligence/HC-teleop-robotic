@@ -295,6 +295,7 @@ def update_grippers(node: Any, command: dict[str, float], now: float) -> None:
             # Only a decisive current sample can authorize the hardware-domain transfer.
             # Cached/deadband targets remain valid only inside the control domain.
             proof = joy.header.frame_id
+        raw_trigger = trigger
         motion_grip = node.motion_grips.get(side) if node.backend == "motion" else None
         if motion_grip or node.backend == "v23" and node.config["grippers"].get("logical_grip_targets"):
             if trigger is not None:
@@ -305,6 +306,17 @@ def update_grippers(node: Any, command: dict[str, float], now: float) -> None:
         if motion_grip:
             finger = JointState(name=[motion_grip.name], position=[trigger])
             finger.header.stamp = node.get_clock().now().to_msg()
+            node.finger_pubs[side].publish(finger)
+            continue
+        if node.config["grippers"].get("hand_command_mode") == "gripper":
+            continuous = float(trigger if raw_trigger is None else raw_trigger)
+            binary = binary_trigger_state(
+                trigger,
+                float(node.config["grippers"].get("binary_trigger_threshold", 0.5)),
+            )
+            finger = JointState(name=["gripper", "gripper_bin"], position=[continuous, binary])
+            finger.header.stamp = node.get_clock().now().to_msg()
+            finger.header.frame_id = proof
             node.finger_pubs[side].publish(finger)
             continue
         if node.config["grippers"].get("include_sim_joints", True):

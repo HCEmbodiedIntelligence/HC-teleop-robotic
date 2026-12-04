@@ -157,6 +157,10 @@ class CommandDispatcher:
     def live_command_route(bridge: Any, source: str, names: Any, publish: Callable | None):
         if isinstance(publish, MotionGripPublication):
             return publish.group, (source, publish.group)
+        hand_side = getattr(publish, "hand_side", None)
+        if hand_side in ("left", "right"):
+            channel = hand_side + "_hand"
+            return channel, (source, channel)
         if bridge._public_api is not None and not bridge._legacy_enabled and source == "vr" and not bridge.ownership.active:
             # Ordinary Motion VR publishes independent arms and auxiliary targets.
             channel = "arms" if any(name in bridge._public_arm_names for name in names) else "other"
@@ -418,7 +422,15 @@ class CommandDispatcher:
             grip_intent, prepared = publish.intent, publish.target
         else:
             grip_intent = bridge._grip_targets.intent(channel, message) if bridge._grip_targets is not None else None
-            prepared = bridge._boundary.prepare(message) if bridge._boundary else message
+            hand_side = getattr(publish, "hand_side", None)
+            if (
+                hand_side in ("left", "right")
+                and bridge._boundary
+                and getattr(bridge._boundary, "gripper_mode", False)
+            ):
+                prepared = bridge._boundary.prepare(message, hand_side=hand_side)
+            else:
+                prepared = bridge._boundary.prepare(message) if bridge._boundary else message
         bridge._command_checkpoint(timing, "prepare")
         send = publish.send if isinstance(publish, ServoJRequest) else publish
         wire_cdr = None

@@ -16,6 +16,18 @@ import yaml
 from ..robot.binary_grip import configured_grippers
 
 
+class _SideHandPublisher:
+    """Route side-ambiguous ['gripper', 'gripper_bin'] commands without guessing."""
+
+    def __init__(self, control, side):
+        self._control = control
+        self.hand_side = side
+        self.publisher = control.hand_pubs[side]
+
+    def __call__(self, message):
+        self._control.publish_hand(self.hand_side, message)
+
+
 class LegacyTopicControl:
     FEEDBACK_MAX_AGE_S = .25
 
@@ -66,6 +78,7 @@ class LegacyTopicControl:
         self.feedback_order = self.arms + self.waist
         self.home_joints = self.feedback_order + tuple(self.teleop['body'].get('neck_joint_names', []))
         physical_grippers = configured_grippers(self.teleop['grippers'])
+        self.gripper_mode = self.teleop['grippers'].get('hand_command_mode') == 'gripper'
         self.hands = {side: tuple(cfg['finger_joint_names']) for side, cfg in physical_grippers.items()}
         bridge.register_hand_channels(self.hands)
         self.hand_names = set().union(*map(set, self.hands.values()))
@@ -109,7 +122,6 @@ class LegacyTopicControl:
         node.get_logger().info('[control-limits] '+str(dict(
             arm_velocity_rad_s=self.arm_velocity, target_error_rad=self.max_error,
             feedback_command_max_age_s=self.max_age,
-            arm_position_limits={n:self.limits[n] for n in self.arms},
             hand_velocity_rad_s=self.teleop['grippers']['max_velocity'])))
         if self.teleop['control'].get('collision_avoidance_enabled', True):
             self.collision = ModelCollisionGuard(SimpleNamespace(urdf_path=urdf, teleop=self.teleop,
@@ -119,6 +131,7 @@ class LegacyTopicControl:
                       else bridge._command_callback_group)
         self.hand_pubs = {s: hand_receiver.create_publisher(JointState, self.teleop['grippers'][s]['finger_topic'], 10)
                           for s in self.hands}
+        self.hand_publishers = {s: _SideHandPublisher(self, s) for s in self.hands}
         self.subscriptions = []
         # Each of these private topics carries only one target channel. The
         # shared owned-target topic intentionally retains its separate depth 10.
@@ -167,14 +180,17 @@ class LegacyTopicControl:
                 subscribe(JointState, '/hc_teleop/joint_cmd_finger_'+side,
                       lambda msg, side=side: self.program(msg, side), hand=True)
             fields = hand_fields[side]
+            publish_target = self.hand_publishers[side] if self.gripper_mode else self.publish_selected
             subscribe(JointState, f'/control/vr/{side}_hand/joint_states',
-                      lambda msg, fields=fields: self.bridge.forward_live_command(
+                      lambda msg, fields=fields, publish_target=publish_target: self.bridge.forward_live_command(
                           'vr',
                           msg if tuple(msg.name) == fields else self.select(msg, fields),
-                          self.publish_selected),
+                          publish_target),
                       hand=True)
 
     def hand_fields(self, side):
+        if self.gripper_mode:
+            return ('gripper', 'gripper_bin')
         marker = self.teleop['grippers'][side].get('binary_state_joint')
         return self.hands[side] + ((marker,) if marker else ())
 
@@ -183,6 +199,16 @@ class LegacyTopicControl:
         from sensor_msgs.msg import JointState
         cfg = self.right_gripper
         if cfg is None:
+            return
+        if self.gripper_mode:
+            threshold = float(self.teleop['grippers'].get('binary_trigger_threshold', .5))
+            clipped = float(max(0.0, min(1.0, trigger)))
+            target = JointState(
+                name=['gripper', 'gripper_bin'],
+                position=[clipped, float(clipped >= threshold)],
+            )
+            target.header.stamp.sec, target.header.stamp.nanosec = divmod(stamp_ns, 1_000_000_000)
+            self.bridge.forward_live_command('vr', target, self.hand_publishers['right'], token)
             return
         target = JointState(name=list(self.hand_fields('right')), position=[
             opened + trigger * (closed-opened)
@@ -306,8 +332,43 @@ class LegacyTopicControl:
                 setattr(target, field, [source[indices[n]] for n in selected])
         return target
 
+    def _normalize_gripper_values(self, values):
+        names = set(values)
+        if not names or not names <= {'gripper', 'gripper_bin'}:
+            raise ValueError('unsupported own command joints')
+        threshold = float(self.teleop['grippers'].get('binary_trigger_threshold', .5))
+        if 'gripper' in values:
+            g = float(values['gripper'])
+            if not 0.0 <= g <= 1.0:
+                raise ValueError('gripper out of [0, 1] range')
+        else:
+            g = None
+        if 'gripper_bin' in values:
+            b = float(values['gripper_bin'])
+            if b not in (0.0, 1.0):
+                raise ValueError('invalid binary gripper field')
+        else:
+            b = None
+        if g is None:
+            g = b
+        if b is None:
+            b = float(g >= threshold)
+        return g, b
+
     def program(self, message, channel):
         try:
+            if channel in self.hands and self.gripper_mode:
+                values = self.values(message)
+                g, b = self._normalize_gripper_values(values)
+                selected = self.target_message(message, ('gripper', 'gripper_bin'), (g, b))
+                with self.bridge._lock:
+                    self.diagnostics['program_received_'+channel] += 1
+                    token = self.bridge.ownership.token if self.bridge.ownership.active else None
+                    if not self.bridge.ownership.active or self.bridge.ownership.state != 'AUTO':
+                        self.diagnostics['program_blocked_authority_'+channel] += 1
+                        return
+                self.bridge.forward_live_command('motion', selected, self.hand_publishers[channel], token)
+                return
             values = self.values(message, allow_missing=set(message.name) == set(self.arm_fields))
             names = set(values)
             fields = self.arm_fields if channel == 'arms' else self.hand_fields(channel)
@@ -335,6 +396,41 @@ class LegacyTopicControl:
 
     def receive_owned(self, message, token, *, frame_id=None):
         try:
+            if self.gripper_mode:
+                values = self.values(message, allow_missing=set(message.name) == set(self.arm_fields))
+                names = set(values)
+                home = frame_id == 'home'
+                prefixed = {f'{s}_{k}': (s, k) for s in self.hands for k in ('gripper', 'gripper_bin')}
+                allowed = set(self.arm_fields) if home else set(self.arm_fields) | set(prefixed)
+                if token.source != 'vr':
+                    return
+                if not names <= allowed:
+                    raise ValueError('unknown command joints')
+                physical_arm = {n for n, v in values.items() if not math.isnan(v)} - self.sim_joints - self.model_only_joints
+                arm_part = [n for n in message.name if n in set(self.arm_fields) and not math.isnan(values[n])]
+                hand_parts = {}
+                if not home:
+                    for side in self.hands:
+                        side_vals = {}
+                        for key in ('gripper', 'gripper_bin'):
+                            pname = f'{side}_{key}'
+                            if pname in values and not math.isnan(values[pname]):
+                                side_vals[key] = values[pname]
+                        if side_vals:
+                            hand_parts[side] = self._normalize_gripper_values(side_vals)
+                if not (physical_arm & set(self.arm_fields)) and not hand_parts:
+                    raise ValueError('command has no physical joints')
+                if arm_part and (physical_arm & set(self.arm_fields)):
+                    target = self.select(message, arm_part)
+                    if frame_id is not None:
+                        target.header.frame_id = frame_id
+                    self.bridge.forward_live_command('vr', target, self.publish_selected, token)
+                for side, (g, b) in hand_parts.items():
+                    target = self.target_message(message, ('gripper', 'gripper_bin'), (g, b))
+                    if frame_id is not None:
+                        target.header.frame_id = frame_id
+                    self.bridge.forward_live_command('vr', target, self.hand_publishers[side], token)
+                return
             values = self.values(message, allow_missing=set(message.name) == set(self.arm_fields))
             names = set(values)
             home = frame_id == 'home'
@@ -380,8 +476,22 @@ class LegacyTopicControl:
         except (ValueError, TypeError) as exc:
             self.reject(str(exc))
 
-    def prepare(self, message):
+    def prepare(self, message, *, hand_side=None):
         try:
+            if self.gripper_mode and hand_side in self.hands:
+                original = self.values(message)
+                g, b = self._normalize_gripper_values(original)
+                stamp = self.stamp(message)
+                with self.bridge._lock:
+                    wall_ns = self.clock_now_ns()
+                    if not -.05 <= (wall_ns-stamp)*1e-9 <= self.max_age:
+                        raise ValueError('stale command')
+                    if any(stamp <= self.last_command_stamp.get((hand_side, n), 0) for n in ('gripper', 'gripper_bin')):
+                        raise ValueError('reordered command')
+                    generation = self.bridge.ownership.token
+                target = self.target_message(message, ('gripper', 'gripper_bin'), (g, b))
+                target.velocity, target.effort = [], []
+                return target, stamp, generation, hand_side
             original = self.values(message, allow_missing=set(message.name) == set(self.arm_fields))
             # The owned sender carries its absolute decision alongside a slew-limited
             # posture. Strip it before native validation, serialization and publication.
@@ -499,7 +609,31 @@ class LegacyTopicControl:
             return None
 
     def commit(self, prepared, *, intervention=False):
-        target, stamp, generation = prepared
+        if len(prepared) == 4:
+            target, stamp, generation, hand_side = prepared
+        else:
+            target, stamp, generation = prepared
+            hand_side = None
+        if self.gripper_mode and hand_side in self.hands:
+            now, wall_ns = time.monotonic(), self.clock_now_ns()
+            if (generation != self.bridge.ownership.token
+                    or not -.05 <= (wall_ns-stamp)*1e-9 <= self.max_age
+                    or any(stamp <= self.last_command_stamp.get((hand_side, n), 0) for n in target.name)):
+                self.reject('commit freshness or authority changed')
+                return False
+            epoch = self.bridge._output_epoch
+            if generation != self.generation or epoch != self.hold_epoch:
+                self.last_command.clear()
+                self.command_time.clear()
+            self.generation, self.hold_epoch = generation, epoch
+            for n, v in zip(target.name, target.position):
+                key = (hand_side, n)
+                self.last_command_stamp[key] = stamp
+                self.last_command[key] = v
+                self.command_time[key] = now
+            self.last_rejection = ''
+            self.diagnostics['accepted_hands'] += 1
+            return True
         physical = {n for n,v in zip(target.name, target.position) if math.isfinite(v)} - self.sim_joints - self.model_only_joints
         # Final validation still samples the real ROS clock afresh; never
         # reuse the preparation timestamp across collision/authority work.
@@ -544,7 +678,11 @@ class LegacyTopicControl:
             # commit() merges disjoint commands immediately before the DDS send.
             return publish, None
         track_arm = False
-        if publish == self.output.publish:
+        side_bound = None
+        if isinstance(publish, _SideHandPublisher):
+            publisher = publish.publisher
+            side_bound = publish.hand_side
+        elif publish == self.output.publish:
             publisher = self.output
         elif publish == self.publish_selected:
             publisher, track_arm = self._select_publisher(message)
@@ -558,9 +696,14 @@ class LegacyTopicControl:
             publisher.publish(raw)
             if track_arm:
                 self._arm_published()
-            elif publisher is self.hand_pubs.get('right'):
+            elif side_bound == 'right' or publisher is self.hand_pubs.get('right'):
                 self._right_gripper_published(target)
         return send, raw
+
+    def publish_hand(self, side, message):
+        self.hand_pubs[side].publish(message)
+        if side == 'right':
+            self._right_gripper_published(message)
 
     def _select_publisher(self, message):
         names = {n for n,v in zip(message.name, message.position) if math.isfinite(v)} - self.sim_joints - self.model_only_joints
@@ -580,6 +723,15 @@ class LegacyTopicControl:
     def _right_gripper_published(self, message):
         """Keep a published hand seed across changes of the arm owner."""
         now = time.monotonic()
+        if self.gripper_mode:
+            values = dict(zip(message.name, message.position))
+            for key in ('gripper', 'gripper_bin'):
+                if key in values:
+                    self.right_gripper_commands[('right', key)] = (values[key], now)
+            closure = values.get('gripper_bin', values.get('gripper'))
+            if closure is not None and self.right_gripper and self.right_gripper.get('sim_closed_position') is not None:
+                self.right_gripper_position = float(max(0.0, min(1.0, closure))) * self.right_gripper['sim_closed_position']
+            return
         right = self.hands['right']
         self.right_gripper_commands.update((name, (value, now))
             for name, value in zip(message.name, message.position) if name in right)

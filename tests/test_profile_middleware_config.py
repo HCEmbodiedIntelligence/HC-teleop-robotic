@@ -123,27 +123,31 @@ def test_x1_records_camera_metadata_and_head_poses_for_legacy_conversion():
         item['topic']: item for item in recording_subscriptions(profile['ros'])
     }
 
-    for topic in (
-        '/observation/cameras/head/calibration',
-        '/observation/cameras/head/extrinsics',
-    ):
-        item = subscriptions[topic]
-        assert item['type'] == 'std_msgs/msg/String'
-        assert item['qos_reliability'] == 'reliable'
-        assert item['max_hz'] == 0.0
-        assert DEFAULT_TOPIC_STANDARDS[topic] == {
-            'target_hz': 2.0,
-            'min_hz': 0.2,
-        }
+    assert subscriptions['/observation/cameras/head/camera_info']['type'] == 'sensor_msgs/msg/CameraInfo'
+    assert subscriptions['/observation/cameras/head/camera_info']['qos_reliability'] == 'reliable'
+    assert subscriptions['/observation/cameras/head/extrinsics']['type'] == 'geometry_msgs/msg/TransformStamped'
+    assert subscriptions['/observation/cameras/head/extrinsics']['qos_reliability'] == 'reliable'
+    assert DEFAULT_TOPIC_STANDARDS['/observation/cameras/head/camera_info'] == {
+        'target_hz': 2.0,
+        'min_hz': 0.2,
+    }
+    assert DEFAULT_TOPIC_STANDARDS['/observation/cameras/head/extrinsics'] == {
+        'target_hz': 100.0,
+        'min_hz': 20.0,
+    }
 
-    for topic in ('/observation/head/pose', '/action/head/pose'):
-        item = subscriptions[topic]
-        assert item['type'] == 'geometry_msgs/msg/PoseStamped'
-        assert item['max_hz'] == 0.0
-        assert DEFAULT_TOPIC_STANDARDS[topic] == {
-            'target_hz': 60.0,
-            'min_hz': 20.0,
-        }
+    for topic in (
+        '/observation/left_arm/pose',
+        '/observation/right_arm/pose',
+        '/action/left_arm/pose',
+        '/action/right_arm/pose',
+    ):
+        assert subscriptions[topic]['type'] == 'geometry_msgs/msg/PoseStamped'
+        assert subscriptions[topic]['max_hz'] == 0.0
+
+    for topic in ('/observation/left_arm/twist', '/observation/right_arm/twist'):
+        assert subscriptions[topic]['type'] == 'geometry_msgs/msg/TwistStamped'
+        assert subscriptions[topic]['max_hz'] == 0.0
 
 
 def test_x1_records_smoother_final_joint_command_without_throttling():
@@ -153,11 +157,12 @@ def test_x1_records_smoother_final_joint_command_without_throttling():
         item['topic']: item for item in recording_subscriptions(profile['ros'])
     }
 
-    item = subscriptions['/control/joint_cmd']
-    assert item['type'] == 'sensor_msgs/msg/JointState'
-    assert item['outputs'] == ['record']
-    assert item['qos_reliability'] == 'reliable'
-    assert item['max_hz'] == 0.0
+    assert '/control/joint_cmd' not in subscriptions
+    for topic in ('/observation/joint_states', '/action/joint_states'):
+        item = subscriptions[topic]
+        assert item['type'] == 'sensor_msgs/msg/JointState'
+        assert item['qos_reliability'] == 'reliable'
+        assert item['max_hz'] == 0.0
 
 
 def test_x1_records_hand_joint_states_and_disables_tactile_vibration_by_default():
@@ -172,9 +177,10 @@ def test_x1_records_hand_joint_states_and_disables_tactile_vibration_by_default(
         item['topic']: item for item in recording_subscriptions(profile['ros'])
     }
 
-    assert '/observation/hands/joint_states' in selected
-    assert selected['/observation/hands/joint_states']['type'] == 'sensor_msgs/msg/JointState'
-    assert selected['/observation/hands/joint_states']['max_hz'] == 0.0
+    for topic in ('/action/left_hand/joint_states', '/action/right_hand/joint_states'):
+        assert topic in selected
+        assert selected[topic]['type'] == 'sensor_msgs/msg/JointState'
+        assert selected[topic]['max_hz'] == 0.0
 
     vibration = all_subscriptions['/observation/hands/vibration_feedback']
     assert vibration['enabled'] is False
