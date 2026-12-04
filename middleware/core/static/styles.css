@@ -778,7 +778,7 @@ td code { font-family: ui-monospace, "SFMono-Regular", Consolas, monospace; font
 .recording-readiness-banner { border: 0; border-left: 3px solid #bd9657; border-radius: 3px; padding: 10px 12px; }
 .readiness-icon { display: none; }
 .recording-actions, .dataset-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-/* Stack both controls on the same sticky edge while the dataset list scrolls. */
+/* Keep unified search/filter + batch controls and replay bar sticky above scrolling dataset rows. */
 .dataset-sticky-tools {
   position: sticky;
   top: 64px; /* Below the fixed 56px app header. */
@@ -787,20 +787,45 @@ td code { font-family: ui-monospace, "SFMono-Regular", Consolas, monospace; font
   gap: 8px;
   margin: 0 0 16px;
 }
-.dataset-batch-toolbar {
+.dataset-toolbar-row {
   display: flex;
   align-items: center;
-  justify-content: flex-end;
   flex-wrap: wrap;
-  gap: 8px;
-  padding: 12px;
+  gap: 8px 10px;
+  padding: 10px 12px;
   border: 1px solid #e8e8e8;
   border-radius: 8px;
   background: var(--panel);
   box-shadow: 0 4px 16px #0000000d;
 }
+.dataset-batch-toolbar {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-left: auto;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+.dataset-batch-toolbar button {
+  min-height: 32px;
+  padding: 4px 10px;
+  font-size: 12px;
+}
+@media (min-width: 1560px) {
+  .dataset-batch-toolbar {
+    padding-left: 10px;
+    border-left: 1px solid #e8e8e8;
+  }
+}
 @media (max-width: 680px) {
-  .dataset-batch-toolbar { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); padding: 8px; }
+  .dataset-toolbar-row { padding: 8px; }
+  .dataset-batch-toolbar { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); width: 100%; margin-left: 0; padding: 6px 0 0; border-top: 1px solid #f0f0f0; }
   .dataset-batch-toolbar button { min-width: 0; white-space: normal; }
 }
 .dataset-format-tabs { display: flex; gap: 4px; margin: 16px 0; padding-bottom: 10px; border-bottom: 1px solid var(--line); }
@@ -1102,24 +1127,29 @@ body.marquee-selecting * {
 /* 数据集搜索、筛选栏与元信息标签样式 */
 .dataset-filter-bar {
   display: flex;
+  flex: 1 1 520px;
+  min-width: 0;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
-  margin: 0 0 12px;
-  padding: 10px 12px;
-  background: #fafafa;
-  border: 1px solid #e8e8e8;
-  border-radius: 8px;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
 }
 .dataset-search-wrap {
-  flex: 1 1 240px;
-  min-width: 190px;
+  flex: 1 1 160px;
+  min-width: 130px;
+}
+.dataset-search-wrap input {
+  width: 100%;
 }
 .dataset-filter-bar input,
 .dataset-filter-bar select {
   margin: 0;
   min-height: 32px;
-  padding: 5px 10px;
+  padding: 4px 8px;
   font-family: var(--ui-font);
   font-size: 12px;
   border-color: #d9d9d9;
@@ -1127,7 +1157,11 @@ body.marquee-selecting * {
 }
 .dataset-filter-bar select {
   width: auto;
-  max-width: 185px;
+  max-width: 155px;
+}
+.dataset-filter-bar .btn-sm {
+  min-height: 32px;
+  padding: 4px 10px;
 }
 .dataset-date-range {
   display: inline-flex;
