@@ -163,11 +163,13 @@ def prepare(source, target, job, *, read_bytes_per_second=16*1024**2):
                     if channel.id not in videos:
                         relative = 'videos/' + hashlib.sha256((channel.topic + ':' + str(channel.id)).encode()).hexdigest()[:16] + '.mp4'
                         (staging / 'videos').mkdir(exist_ok=True)
-                        container = stack.enter_context(av.open(str(staging / relative), 'w'))
-                        video = container.add_stream('libx264', rate=Fraction(str(job.get('video_fps', 30))))
+                        fps = Fraction(str(job.get('video_fps', 30)))
+                        container = stack.enter_context(av.open(str(staging / relative), 'w', options={'movflags': 'faststart'}))
+                        video = container.add_stream('libx264', rate=fps)
                         video.width, video.height = pixels.shape[1], pixels.shape[0]
                         video.pix_fmt = 'yuv420p'
                         video.codec_context.thread_count = 1
+                        video.codec_context.gop_size = max(1, int(round(float(fps))))
                         video.time_base = video.codec_context.time_base = Fraction(1, 1_000_000)
                         video.options = {'preset': 'veryfast', 'crf': '18', 'bf': '0'}
                         videos[channel.id] = (container, video, relative, channel.topic, 'rgb', 'h264', 'yuv420p')

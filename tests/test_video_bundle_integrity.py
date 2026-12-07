@@ -86,3 +86,66 @@ def test_multi_chunk_capture_is_transformed_before_reading_whole_source(tmp_path
     assert len(rows) == 48
     assert [m.sequence for _, _, m in rows] == list(range(48))
     assert all(m.data == bytes([m.sequence])*128*1024 for _, _, m in rows)
+
+
+def test_video_bundle_rgb_mp4_uses_faststart_and_one_second_gop(tmp_path):
+    import struct
+    av = pytest.importorskip("av")
+    cv2 = pytest.importorskip("cv2")
+    import numpy as np
+
+    source = tmp_path / "rgb_seek.mcap"
+    with source.open("wb") as stream:
+        writer = Writer(stream)
+        writer.start()
+        schema = writer.register_schema("sensor_msgs/msg/CompressedImage", "jsonschema", b"{}")
+        channel = writer.register_channel("/observation/cameras/head/color/compressed", "json", schema)
+        for idx in range(75):
+            stamp = 1_700_000_000_000_000_000 + idx * 33_333_333
+            rgb = np.full((32, 48, 3), ((idx * 17) % 255, (idx * 7) % 255, 120), dtype=np.uint8)
+            ok, buf = cv2.imencode(".jpg", rgb)
+            assert ok
+            writer.add_message(
+                channel,
+                stamp,
+                json.dumps({"format": "jpeg", "data": buf.tolist()}).encode(),
+                stamp,
+                idx,
+            )
+        writer.finish()
+
+    target = video_bundle.prepare(
+        source,
+        tmp_path / "bundle",
+        dict(
+            recording_id="seek-test",
+            started_at="2026-12-07T00:00:00Z",
+            ended_at="2026-12-07T00:00:03Z",
+            video_fps=30,
+        ),
+    )
+    mp4_files = list((target / "videos").glob("*.mp4"))
+    assert len(mp4_files) == 1
+    data = mp4_files[0].read_bytes()
+
+    boxes = []
+    off = 0
+    while off + 8 <= len(data):
+        sz, typ = struct.unpack(">I4s", data[off:off + 8])
+        if sz == 1:
+            sz = struct.unpack(">Q", data[off + 8:off + 16])[0]
+        elif sz == 0:
+            sz = len(data) - off
+        boxes.append(typ.decode("latin1"))
+        off += sz
+    assert "moov" in boxes and "mdat" in boxes
+    assert boxes.index("moov") < boxes.index("mdat")
+
+    with av.open(str(mp4_files[0])) as container:
+        stream = container.streams.video[0]
+        keyframe_indices = [
+            idx for idx, pkt in enumerate(container.demux(stream)) if pkt.is_keyframe
+        ]
+    assert len(keyframe_indices) >= 3
+    max_gap = max(b - a for a, b in zip(keyframe_indices, keyframe_indices[1:]))
+    assert max_gap <= 30

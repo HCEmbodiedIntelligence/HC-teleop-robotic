@@ -95,6 +95,24 @@ def test_middleware_recording_subscriptions_match_22_spec_topics(profile_name):
     actual = {item["topic"]: item["type"] for item in selected}
     assert actual == EXPECTED_22_TOPICS
 
+    # Even with runtime servo_j/robot_api injection fields populated, non-spec motion topics stay excluded.
+    ros_with_public = {
+        **middleware_cfg["ros"],
+        "servo_j_profile": str(ROOT / "adapters/robots" / profile_name),
+        "robot_api_profile": str(ROOT / "adapters/robots" / profile_name),
+        "grip_targets": "/status/motion/grip_targets",
+        "grip_states": "/status/motion/grip_states",
+        "public_servo_recording_topics": {
+            "/control/motion/whole_body/servo_j": "sensor_msgs/msg/JointState",
+            "/control/motion/left_arm/servo_j": "sensor_msgs/msg/JointState",
+            "/control/motion/right_arm/servo_j": "sensor_msgs/msg/JointState",
+            "/control/motion/left_hand/servo_j": "sensor_msgs/msg/JointState",
+            "/control/motion/right_hand/servo_j": "sensor_msgs/msg/JointState",
+        },
+    }
+    actual_with_public = {item["topic"]: item["type"] for item in recording_subscriptions(ros_with_public)}
+    assert actual_with_public == EXPECTED_22_TOPICS
+
     # Dashboard topics must remain websocket-only and never enter MCAP recording.
     by_topic = {item["topic"]: item for item in middleware_cfg["ros"]["subscriptions"]}
     for status_topic in ("/status/base", "/status/hardware/ready", "/status/teleop"):

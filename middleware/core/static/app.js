@@ -1725,7 +1725,7 @@ function renderDatasetVideos(file) {
     }
     const video = document.createElement('video');
     video.controls = true;
-    video.preload = 'metadata';
+    video.preload = 'auto';
     video.style.cssText = 'display:block;width:100%;max-height:320px;margin-top:12px;background:#111;';
     video.src = playableVideos[0].url;
     select.onchange = () => { video.pause(); video.src = select.value; video.load(); };

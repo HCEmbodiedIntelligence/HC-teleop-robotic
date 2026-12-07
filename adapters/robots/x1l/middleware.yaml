@@ -425,6 +425,79 @@ ros:
     - record
     max_hz: 0.0
     event_max_hz: 10.0
+  # --- 显式排除 Robot API / Public Servo 运行时自动追加的非规范录制话题 ---
+  - topic: /control/motion/whole_body/servo_j
+    description: 公开全身 servo_j 控制通道（显式不写入 MCAP）
+    type: sensor_msgs/msg/JointState
+    enabled: false
+    outputs: []
+    max_hz: 0.0
+    event_max_hz: 0.0
+    qos_reliability: reliable
+  - topic: /control/motion/left_arm/servo_j
+    description: 公开左臂 servo_j 控制通道（显式不写入 MCAP）
+    type: sensor_msgs/msg/JointState
+    enabled: false
+    outputs: []
+    max_hz: 0.0
+    event_max_hz: 0.0
+    qos_reliability: reliable
+  - topic: /control/motion/right_arm/servo_j
+    description: 公开右臂 servo_j 控制通道（显式不写入 MCAP）
+    type: sensor_msgs/msg/JointState
+    enabled: false
+    outputs: []
+    max_hz: 0.0
+    event_max_hz: 0.0
+    qos_reliability: reliable
+  - topic: /control/motion/left_hand/servo_j
+    description: 公开左手 servo_j 控制通道（显式不写入 MCAP）
+    type: sensor_msgs/msg/JointState
+    enabled: false
+    outputs: []
+    max_hz: 0.0
+    event_max_hz: 0.0
+    qos_reliability: reliable
+  - topic: /control/motion/right_hand/servo_j
+    description: 公开右手 servo_j 控制通道（显式不写入 MCAP）
+    type: sensor_msgs/msg/JointState
+    enabled: false
+    outputs: []
+    max_hz: 0.0
+    event_max_hz: 0.0
+    qos_reliability: reliable
+  - topic: /status/motion/commanded_joint_states
+    description: 运动服务下发指令状态（显式不写入 MCAP）
+    type: sensor_msgs/msg/JointState
+    enabled: false
+    outputs: []
+    max_hz: 0.0
+    event_max_hz: 0.0
+    qos_reliability: reliable
+  - topic: /status/motion/grip_states
+    description: 逻辑夹爪状态投影（显式不写入 MCAP）
+    type: sensor_msgs/msg/JointState
+    enabled: false
+    outputs: []
+    max_hz: 0.0
+    event_max_hz: 0.0
+    qos_reliability: reliable
+  - topic: /status/motion/grip_targets
+    description: 逻辑夹爪目标投影（显式不写入 MCAP）
+    type: sensor_msgs/msg/JointState
+    enabled: false
+    outputs: []
+    max_hz: 0.0
+    event_max_hz: 0.0
+    qos_reliability: reliable
+  - topic: /status/motion/hand_joint_states
+    description: 公开手部逻辑状态投影（显式不写入 MCAP）
+    type: sensor_msgs/msg/JointState
+    enabled: false
+    outputs: []
+    max_hz: 0.0
+    event_max_hz: 0.0
+    qos_reliability: reliable
   command_mux:
     enabled: true
     source: vr
