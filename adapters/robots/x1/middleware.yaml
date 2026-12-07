@@ -138,7 +138,7 @@ ros:
     event_max_hz: 20.0
     qos_reliability: reliable
   - topic: /action/right_hand/joint_states
-    description: 右手开合指令（gripper 连续值 + gripper_bin 二值 0/1）
+    description: 右手控制目标（10 个物理手指关节连续目标 + gripper_bin 二值 0/1）
     type: sensor_msgs/msg/JointState
     enabled: true
     outputs:
@@ -148,7 +148,7 @@ ros:
     event_max_hz: 10.0
     qos_reliability: reliable
   - topic: /action/left_hand/joint_states
-    description: 左手开合指令（gripper 连续值 + gripper_bin 二值 0/1）
+    description: 左手控制目标（10 个物理手指关节连续目标 + gripper_bin 二值 0/1）
     type: sensor_msgs/msg/JointState
     enabled: true
     outputs:

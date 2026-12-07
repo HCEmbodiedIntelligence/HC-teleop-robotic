@@ -87,7 +87,9 @@ def test_middleware_recording_subscriptions_match_22_spec_topics(profile_name):
         (ROOT / "adapters/robots" / profile_name / "arm_teleop.yaml").read_text()
     )
     assert arm_teleop_cfg["grippers"]["include_sim_joints"] is False
-    assert arm_teleop_cfg["grippers"]["hand_command_mode"] == "gripper"
+    assert arm_teleop_cfg["grippers"].get("hand_command_mode") != "gripper"
+    for side in ("left", "right"):
+        assert arm_teleop_cfg["grippers"][side]["binary_state_joint"] == "gripper_bin"
 
     selected = recording_subscriptions(middleware_cfg["ros"])
     actual = {item["topic"]: item["type"] for item in selected}
@@ -250,7 +252,7 @@ def test_dataset_topics_publishes_base_link_arm_pose_and_twist():
     assert np.linalg.norm([right_twist.angular.x, right_twist.angular.y, right_twist.angular.z]) > 0.1
 
 
-def test_legacy_control_gripper_mode_isolates_left_and_right_and_rejects_fingers():
+def test_legacy_control_fingers_with_gripper_bin_isolates_left_and_right():
     wire = []
     node = Mock()
     node.get_clock.return_value.now.side_effect = lambda: SimpleNamespace(
@@ -278,6 +280,7 @@ def test_legacy_control_gripper_mode_isolates_left_and_right_and_rejects_fingers
     for peer in owner.required_peers:
         owner.peer(peer, peer)
     owner.enable()
+    owner.input(device_instance="vr", sequence=1, valid=True, gripped=False, stamp_ns=time.time_ns())
     ns = time.time_ns()
     positions = {n: float(boundary.teleop["robot"]["initial_joints"][n]) for n in boundary.feedback_order}
     obs = JointState(name=list(positions), position=list(positions.values()))
@@ -299,20 +302,56 @@ def test_legacy_control_gripper_mode_isolates_left_and_right_and_rejects_fingers
         msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(stamp_ns, 1_000_000_000)
         return msg
 
-    # Both left and right share exact same field names ['gripper', 'gripper_bin'] and same timestamp.
+    # Both left and right publish 10 physical finger joints + gripper_bin without collision.
     ts = time.time_ns()
-    boundary.program(make_msg({"gripper": 0.2, "gripper_bin": 0.0}, ts), "left")
-    boundary.program(make_msg({"gripper": 0.8, "gripper_bin": 1.0}, ts), "right")
+    left_vals = dict(zip(boundary.hands["left"], boundary.teleop["grippers"]["left"]["finger_open"]))
+    left_vals["gripper_bin"] = 0.0
+    right_vals = dict(zip(boundary.hands["right"], boundary.teleop["grippers"]["right"]["finger_closed"]))
+    right_vals["gripper_bin"] = 1.0
+    boundary.program(make_msg(left_vals, ts), "left")
+    boundary.program(make_msg(right_vals, ts), "right")
     assert [t for t, _ in wire] == [
         "/action/left_hand/joint_states",
         "/action/right_hand/joint_states",
     ]
-    assert list(wire[0][1].name) == ["gripper", "gripper_bin"] and list(wire[0][1].position) == [0.2, 0.0]
-    assert list(wire[1][1].name) == ["gripper", "gripper_bin"] and list(wire[1][1].position) == [0.8, 1.0]
+    assert list(wire[0][1].name) == list(boundary.hands["left"]) + ["gripper_bin"]
+    np.testing.assert_allclose(wire[0][1].position, list(left_vals.values()))
+    assert list(wire[1][1].name) == list(boundary.hands["right"]) + ["gripper_bin"]
+    np.testing.assert_allclose(wire[1][1].position, list(right_vals.values()))
 
-    # Legacy 10-finger / R_ban inputs must be rejected in gripper mode.
+    # Combined receive_owned with side-prefixed right_gripper_bin / left_gripper_bin splits cleanly.
+    owner.input(device_instance="vr", sequence=2, valid=True, gripped=True, stamp_ns=time.time_ns())
+    for _ in range(2):
+        for peer in owner.required_peers:
+            owner.acknowledge(owner.token, owner.phase, peer, peer)
+        owner.advance(control_ready=True, manual_ready=True)
+    assert owner.state == "MANUAL"
+    bridge._command_source = owner.token.source
+    bridge._source_cutoff = owner.cutoff_ns * 1e-9
+    bridge._command_output_enabled = True
+    wire.clear()
+    combined = {}
+    combined.update(zip(boundary.hands["right"], boundary.teleop["grippers"]["right"]["finger_open"]))
+    combined.update(zip(boundary.hands["left"], boundary.teleop["grippers"]["left"]["finger_closed"]))
+    combined["right_gripper_bin"] = 0.0
+    combined["left_gripper_bin"] = 1.0
+    boundary.receive_owned(make_msg(combined, time.time_ns()), owner.token)
+    assert {t for t, _ in wire} == {
+        "/action/right_hand/joint_states",
+        "/action/left_hand/joint_states",
+    }
+    by_topic = dict(wire)
+    assert by_topic["/action/right_hand/joint_states"].name[-1] == "gripper_bin"
+    assert by_topic["/action/right_hand/joint_states"].position[-1] == 0.0
+    assert by_topic["/action/left_hand/joint_states"].name[-1] == "gripper_bin"
+    assert by_topic["/action/left_hand/joint_states"].position[-1] == 1.0
+
+    # Reject non-binary gripper_bin or gripper-only payloads lacking physical finger joints.
     count = len(wire)
-    boundary.program(make_msg({"R_thumb_roll_joint": 0.5, "R_ban": 1.0}, time.time_ns()), "right")
+    bad_bin = dict(right_vals)
+    bad_bin["gripper_bin"] = 0.5
+    boundary.program(make_msg(bad_bin, time.time_ns()), "right")
+    boundary.program(make_msg({"gripper": 0.5, "gripper_bin": 1.0}, time.time_ns()), "right")
     assert len(wire) == count
 
 

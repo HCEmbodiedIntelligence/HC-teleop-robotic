@@ -244,13 +244,12 @@ grippers:
   trigger_axis: 0
   binary_trigger_threshold: 0.5
   max_velocity: 3.5
-  # 实机标准接口：手部话题只发 gripper + gripper_bin，不在 /action/joint_states 混入虚拟夹爪关节。
+  # 实机标准接口：手部话题发送 10 个物理手指关节连续目标 + gripper_bin，不在 /action/joint_states 混入虚拟夹爪关节。
   include_sim_joints: false
-  hand_command_mode: gripper
   right:
     # sim_joint 用于 PyBullet；finger_topic/finger_joint_names 用于真实灵巧手。
     sim_joint: R_ban
-    binary_state_joint: R_ban
+    binary_state_joint: gripper_bin
     sim_closed_position: 1.5707
     finger_topic: /action/right_hand/joint_states
     finger_joint_names:
@@ -292,7 +291,7 @@ grippers:
   left:
     # 左手数组顺序必须与 finger_joint_names 严格一致，角度单位为 rad。
     sim_joint: L_ban
-    binary_state_joint: L_ban
+    binary_state_joint: gripper_bin
     sim_closed_position: 1.5707
     finger_topic: /action/left_hand/joint_states
     finger_joint_names:

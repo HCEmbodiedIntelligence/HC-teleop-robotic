@@ -33,7 +33,7 @@ DEFAULT_TOPIC_STANDARDS: dict[str, dict[str, float]] = {
     "/observation/ee_wrenches": {"target_hz": 100.0, "min_hz": 20.0},
     "/observation/cameras/head/color/compressed": {"target_hz": 30.0, "min_hz": 10.0},
     "/observation/cameras/head/depth/compressed": {"target_hz": 30.0, "min_hz": 10.0},
-    "/observation/cameras/head/camera_info": {"target_hz": 2.0, "min_hz": 0.2},
+    "/observation/cameras/head/camera_info": {"target_hz": 100.0, "min_hz": 20.0},
     "/observation/cameras/head/calibration": {"target_hz": 100.0, "min_hz": 20.0},
     "/observation/cameras/head/extrinsics": {"target_hz": 100.0, "min_hz": 20.0},
     "/observation/left_arm/pose": {"target_hz": 100.0, "min_hz": 20.0},

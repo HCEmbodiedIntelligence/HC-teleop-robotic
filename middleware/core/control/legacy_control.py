@@ -89,6 +89,18 @@ class LegacyTopicControl:
         self.right_gripper_position = None
         self.sim_joints = {self.teleop['grippers'][side]['sim_joint'] for side in self.hands
                            if self.teleop['grippers'].get('include_sim_joints', True) and self.teleop['grippers'][side].get('sim_joint')}
+        self.binary_state_joints = {
+            side: str(self.teleop['grippers'][side]['binary_state_joint'])
+            for side in self.hands
+            if self.teleop['grippers'][side].get('binary_state_joint')
+        }
+        self.binary_marker_names = set(self.binary_state_joints.values())
+        binary_counts = Counter(self.binary_state_joints.values())
+        self.shared_binary_markers = {
+            f'{side}_{marker}': (side, marker)
+            for side, marker in self.binary_state_joints.items()
+            if binary_counts[marker] > 1
+        }
         # The dataset layout includes configured model joints even when their
         # controller is disabled. Missing commands are NaN, never feedback.
         self.arm_fields = (self.arms + tuple(n for n in self.teleop['robot']['initial_joints']
@@ -431,10 +443,14 @@ class LegacyTopicControl:
                         target.header.frame_id = frame_id
                     self.bridge.forward_live_command('vr', target, self.hand_publishers[side], token)
                 return
-            values = self.values(message, allow_missing=set(message.name) == set(self.arm_fields))
+            binary_names = self.binary_marker_names | set(self.shared_binary_markers)
+            values = self.values(
+                message,
+                allow_missing=(set(message.name) - binary_names) == set(self.arm_fields),
+            )
             names = set(values)
             home = frame_id == 'home'
-            allowed = set(self.arm_fields) if home else set(self.arm_fields) | self.hand_names
+            allowed = set(self.arm_fields) if home else set(self.arm_fields) | self.hand_names | binary_names
             markers = set(self.grip_action_markers.values()) & names
             if any(values[m] not in (0., 1.) for m in markers):
                 raise ValueError('invalid logical grip target')
@@ -446,13 +462,17 @@ class LegacyTopicControl:
                 return
             if not names <= allowed:
                 raise ValueError('unknown command joints')
-            physical = {n for n, value in values.items() if not math.isnan(value)} - self.sim_joints - self.model_only_joints - markers
+            physical = {n for n, value in values.items() if not math.isnan(value)} - self.sim_joints - self.model_only_joints - binary_names - markers
             if not physical:
                 raise ValueError('command has no physical joints')
-            if physical.intersection(self.hand_names) and not physical.intersection(self.arms):
-                # A binary marker for the other hand must not become an
-                # unchecked field merely because that hand has no commands.
-                if any(values[n] not in (0., 1.) for n in names & self.sim_joints):
+            for marker_name in names & (self.sim_joints | binary_names):
+                marker_val = values[marker_name]
+                if math.isnan(marker_val):
+                    continue
+                if physical.intersection(self.hand_names) and not physical.intersection(self.arms):
+                    if marker_val not in (0., 1.):
+                        raise ValueError('invalid binary gripper field')
+                elif marker_name in binary_names and marker_name not in self.sim_joints and marker_val not in (0., 1.):
                     raise ValueError('invalid binary gripper field')
             groups = (self.arm_fields,) if home else (self.arm_fields, *self.hands.values())
             for group in groups:
@@ -461,15 +481,31 @@ class LegacyTopicControl:
                 # projection of their own when only fingers are commanded.
                 if not physical.intersection(group):
                     continue
-                markers = (set() if home else self.sim_joints if group == self.arm_fields else
-                           {self.teleop['grippers'][side]['binary_state_joint']
-                            for side in self.hands if group == self.hands[side]
-                            and self.teleop['grippers'][side].get('binary_state_joint')})
-                for side, marker in self.grip_action_markers.items():
-                    if group == self.hands[side]:
-                        markers = markers | {marker}
-                target = self.select(message, [n for n in message.name
-                    if n in set(group) | markers and not math.isnan(values[n])])
+                if group == self.arm_fields:
+                    markers = set() if home else self.sim_joints
+                    target = self.select(message, [n for n in message.name
+                        if n in set(group) | markers and not math.isnan(values[n])])
+                else:
+                    side = next(s for s in self.hands if group == self.hands[s])
+                    extra = []
+                    grip_marker = self.grip_action_markers.get(side)
+                    if grip_marker and grip_marker in values and not math.isnan(values[grip_marker]):
+                        extra.append((grip_marker, values[grip_marker]))
+                    out_names = [n for n in message.name if n in set(group) and not math.isnan(values[n])]
+                    out_pos = [values[n] for n in out_names]
+                    side_marker = self.binary_state_joints.get(side)
+                    if side_marker:
+                        prefixed = f'{side}_{side_marker}'
+                        if prefixed in values and not math.isnan(values[prefixed]):
+                            out_names.append(side_marker)
+                            out_pos.append(values[prefixed])
+                        elif side_marker in values and not math.isnan(values[side_marker]):
+                            out_names.append(side_marker)
+                            out_pos.append(values[side_marker])
+                    for n, v in extra:
+                        out_names.append(n)
+                        out_pos.append(v)
+                    target = self.target_message(message, out_names, out_pos)
                 if frame_id is not None:
                     target.header.frame_id = frame_id
                 self.bridge.forward_live_command('vr', target, self.publish_selected, token)
@@ -501,25 +537,36 @@ class LegacyTopicControl:
                     if (original.pop(marker) not in (0., 1.) or
                             not set(original) <= set(self.hand_fields(side))):
                         raise ValueError('invalid projected grip decision')
-            if not set(original) <= self.limits.keys() | self.sim_joints | self.model_only_joints:
+            if not set(original) <= self.limits.keys() | self.sim_joints | self.binary_marker_names | self.model_only_joints:
                 raise ValueError('unknown command joints')
             values = {n:v for n,v in original.items() if not math.isnan(v)}
             model = {n:values.pop(n) for n in list(values) if n in self.model_only_joints}
             # Standard JointState includes virtual/binary gripper fields. Keep
             # them on the action topic; only physical joints enter control checks.
-            labels = {n: values.pop(n) for n in list(values) if n in self.sim_joints}
+            labels = {n: values.pop(n) for n in list(values) if n in (self.sim_joints | self.binary_marker_names)}
             if not values:
                 raise ValueError('command has no physical joints')
             hand = next((s for s in self.hands if set(values) <= set(self.hands[s])), None)
-            for side, cfg in ((s, self.teleop['grippers'][s]) for s in self.hands):
-                marker = cfg.get('sim_joint')
-                if marker not in labels:
-                    continue
-                if hand:
-                    if side != hand or labels[marker] not in (0., 1.):
+            if hand:
+                allowed_hand_markers = set()
+                if self.binary_state_joints.get(hand):
+                    allowed_hand_markers.add(self.binary_state_joints[hand])
+                sim_m = self.teleop['grippers'][hand].get('sim_joint')
+                if sim_m and sim_m in self.sim_joints:
+                    allowed_hand_markers.add(sim_m)
+                for marker, label_val in labels.items():
+                    if marker not in allowed_hand_markers or label_val not in (0., 1.):
                         raise ValueError('invalid binary gripper field')
-                elif not set(values).intersection(self.arms) or not 0 <= labels[marker] <= float(cfg['sim_closed_position']):
-                    raise ValueError('invalid virtual gripper field')
+            else:
+                for side, cfg in ((s, self.teleop['grippers'][s]) for s in self.hands):
+                    marker = cfg.get('sim_joint')
+                    if marker not in labels:
+                        continue
+                    if marker not in self.sim_joints or not set(values).intersection(self.arms) or not 0 <= labels[marker] <= float(cfg['sim_closed_position']):
+                        raise ValueError('invalid virtual gripper field')
+                for marker in labels:
+                    if marker not in self.sim_joints:
+                        raise ValueError('invalid virtual gripper field')
             stamp = self.stamp(message)
             now = time.monotonic()
             with self.bridge._lock:
@@ -634,7 +681,7 @@ class LegacyTopicControl:
             self.last_rejection = ''
             self.diagnostics['accepted_hands'] += 1
             return True
-        physical = {n for n,v in zip(target.name, target.position) if math.isfinite(v)} - self.sim_joints - self.model_only_joints
+        physical = {n for n,v in zip(target.name, target.position) if math.isfinite(v)} - self.sim_joints - self.binary_marker_names - self.model_only_joints
         # Final validation still samples the real ROS clock afresh; never
         # reuse the preparation timestamp across collision/authority work.
         now, wall_ns = time.monotonic(), self.clock_now_ns()
@@ -706,7 +753,7 @@ class LegacyTopicControl:
             self._right_gripper_published(message)
 
     def _select_publisher(self, message):
-        names = {n for n,v in zip(message.name, message.position) if math.isfinite(v)} - self.sim_joints - self.model_only_joints
+        names = {n for n,v in zip(message.name, message.position) if math.isfinite(v)} - self.sim_joints - self.binary_marker_names - self.model_only_joints
         for side, group in self.hands.items():
             if names <= set(group):
                 return self.hand_pubs[side], False

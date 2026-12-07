@@ -68,7 +68,7 @@ def test_marker_only_packet_is_still_explicitly_rejected(full_layout):
     rig = manual_rig()
     b = rig.boundary
     values = {n: math.nan for n in b.arm_fields} if full_layout else {}
-    values.update({n: 0. for n in b.sim_joints})
+    values.update({n: 0. for n in (b.sim_joints or b.binary_marker_names)})
     b.receive_owned(message(values), rig.control.token, frame_id='')
     assert not rig.wire
     assert b.diagnostics['rejected:command has no physical joints'] == 1
@@ -102,7 +102,7 @@ def test_invalid_marked_packet_never_reaches_actuators_and_is_diagnosed(case):
 def test_final_prepare_still_rejects_marker_only_publication():
     rig = manual_rig()
     b = rig.boundary
-    assert b.prepare(message({n: 0. for n in b.sim_joints})) is None
+    assert b.prepare(message({n: 0. for n in (b.sim_joints or b.binary_marker_names)})) is None
     assert b.last_rejection == 'command has no physical joints'
 
 

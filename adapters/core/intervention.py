@@ -463,7 +463,13 @@ class InterventionTeleop:
                         # destination through the ownership gate independently of the ramp.
                         values[side + '_grip.action'] = trigger
                     if cfg.get('binary_state_joint'):
-                        values[cfg['binary_state_joint']] = binary_trigger_state(
+                        marker = cfg['binary_state_joint']
+                        marker_counts = [
+                            grip_config[s].get('binary_state_joint')
+                            for s in node.grip_controllers
+                        ].count(marker)
+                        key = f'{side}_{marker}' if marker_counts > 1 else marker
+                        values[key] = binary_trigger_state(
                             trigger, node.config['grippers'].get('binary_trigger_threshold', .5))
                     if node.config['grippers'].get('include_sim_joints', True):
                         auxiliary[cfg['sim_joint']] = node._gripper_position(side, trigger)

@@ -128,8 +128,8 @@ def test_x1_records_camera_metadata_and_head_poses_for_legacy_conversion():
     assert subscriptions['/observation/cameras/head/extrinsics']['type'] == 'geometry_msgs/msg/TransformStamped'
     assert subscriptions['/observation/cameras/head/extrinsics']['qos_reliability'] == 'reliable'
     assert DEFAULT_TOPIC_STANDARDS['/observation/cameras/head/camera_info'] == {
-        'target_hz': 2.0,
-        'min_hz': 0.2,
+        'target_hz': 100.0,
+        'min_hz': 20.0,
     }
     assert DEFAULT_TOPIC_STANDARDS['/observation/cameras/head/extrinsics'] == {
         'target_hz': 100.0,

@@ -85,10 +85,11 @@ body:
 
 grippers:
   trigger_axis: 0
+  binary_trigger_threshold: 0.5
   include_sim_joints: false
-  hand_command_mode: gripper
   # 仿真手指以 CAD 零位张开。闭合时同时发布主动关节和 URDF mimic 从动关节。
   right:
+    binary_state_joint: gripper_bin
     finger_topic: /action/right_hand/joint_states
     finger_joint_names:
       - R_thumb_mcp_joint
@@ -105,6 +106,7 @@ grippers:
     finger_open: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
     finger_closed: [0.7, 0.931, 0.91, 1.1, 1.2067, 1.1, 1.2067, 1.1, 1.2067, 1.1, 1.2067]
   left:
+    binary_state_joint: gripper_bin
     finger_topic: /action/left_hand/joint_states
     finger_joint_names:
       - L_thumb_mcp_joint
