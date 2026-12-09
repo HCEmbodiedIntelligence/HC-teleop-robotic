@@ -341,17 +341,17 @@ grippers:
     - 2.5
     - 0.05
     - 2.5
-    # 对应 HC_X1 omnihand_o10_rs485_bridge hand_config.hpp leftFingerRange()，按 [t=0 并指/张开, t=1 分指/对掌/握拳] 排列。
+    # 对应 HC_X1 omnihand_o10_rs485_bridge hand_config.hpp leftFingerRange()，按实机 RS485 与右手一致的电机方向 [t=0 并指/张开, t=1 分指/对掌/握拳] 排列。
     finger_joint_limits:
     - [-0.4, -1.121]
-    - [-0.045, 1.642]
+    - [1.642, -0.045]
     - [0.0, -1.0]
-    - [0.05, 0.13]
+    - [0.13, 0.05]
     - [0.0, 2.5]
     - [0.0, 2.5]
-    - [-0.05, -0.13]
+    - [-0.13, -0.05]
     - [0.0, 2.5]
-    - [0.05, -0.13]
+    - [-0.13, 0.05]
     - [0.0, 2.5]
 control:
   # 默认使用 ControllerV23；Motion 可通过 HC_CONTROL_BACKEND 显式启用。
