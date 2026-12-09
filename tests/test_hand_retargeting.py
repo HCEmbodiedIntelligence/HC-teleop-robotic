@@ -36,7 +36,7 @@ RIGHT_MOTOR_RANGE = [
 ]
 
 LEFT_MOTOR_RANGE = [
-    ((-0.4, -1.121), (4096, 0)),
+    ((-0.4, -1.121), (4096, 800)),
     ((-0.045, 1.642), (4096, 0)),
     ((0.0, -1.0), (4096, 0)),
     ((0.05, 0.13), (4096, 0)),
@@ -164,12 +164,11 @@ def test_retargeting_open_fist_isolation_and_symmetry():
         assert max(abs(x) for x in targets) >= 0.4  # > 0.05 placeholder threshold in HC_X1
         assert closure < 0.2
         motors = _to_motors(motor_rng, targets)
+        assert motors[0] < 2600  # thumb_roll spread open
         if side == "right":
-            assert motors[0] < 2600  # thumb_roll spread open
             assert motors[1] < 400
             assert (motors[3], motors[6], motors[8]) == (0, 0, 4096)
         else:
-            assert motors[0] > 1500  # thumb_roll spread open (mirrored)
             assert motors[1] > 3700
             assert (motors[3], motors[6], motors[8]) == (4096, 4096, 0)
         for pip_idx in (2, 4, 5, 7, 9):
@@ -186,9 +185,9 @@ def test_retargeting_open_fist_isolation_and_symmetry():
     )
     r_motors_open = _to_motors(RIGHT_MOTOR_RANGE, r_open)
     l_motors_open = _to_motors(LEFT_MOTOR_RANGE, l_open)
-    for sym_idx in (2, 4, 5, 7, 9):
+    for sym_idx in (0, 2, 4, 5, 7, 9):
         assert abs(r_motors_open[sym_idx] - l_motors_open[sym_idx]) <= 20
-    for mirror_idx in (0, 1, 3, 6, 8):
+    for mirror_idx in (1, 3, 6, 8):
         assert abs(r_motors_open[mirror_idx] - (4096 - l_motors_open[mirror_idx])) <= 20
 
     # 2. Wide splayed open hand (分指张开)
@@ -267,14 +266,13 @@ def test_retargeting_open_fist_isolation_and_symmetry():
             joint_limits=cfg["finger_joint_limits"],
         )
         p_motors = _to_motors(motor_rng, p_targets)
+        assert p_motors[0] > 3400  # thumb_roll tucked toward index
         assert p_motors[2] < 1600  # thumb_mcp flexed
         assert 2100 <= p_motors[4] <= 2700  # index_pip FK pinch target (~2417)
         assert p_motors[5] > 3600 and p_motors[7] > 3600 and p_motors[9] > 3600
         if side == "right":
-            assert p_motors[0] > 3400  # thumb_roll tucked toward index
             assert p_motors[1] > 3100
         else:
-            assert p_motors[0] < 700   # thumb_roll tucked toward index (mirrored)
             assert p_motors[1] < 1000
 
     # 5. Thumb-middle, thumb-ring, and thumb-pinky pinches (拇指与中指/无名指/小指对指)
@@ -301,14 +299,13 @@ def test_retargeting_open_fist_isolation_and_symmetry():
                 joint_limits=cfg["finger_joint_limits"],
             )
             m_motors = _to_motors(motor_rng, m_targets)
+            assert roll_bounds[0] <= m_motors[0] <= roll_bounds[1]
             assert pip_bounds[0] <= m_motors[pip_idx] <= pip_bounds[1]
             for other_pip in open_pips:
                 assert m_motors[other_pip] > 3600
             if side == "right":
-                assert roll_bounds[0] <= m_motors[0] <= roll_bounds[1]
                 assert m_motors[1] > 3300
             else:
-                assert (4096 - roll_bounds[1]) <= m_motors[0] <= (4096 - roll_bounds[0])
                 assert m_motors[1] < 800
 
     # 6. Peace sign (V): index & middle extended, ring & pinky curled
@@ -378,14 +375,13 @@ def _o10_fk_tip_distance_mm(side: str, motors: list[int], target_finger: str) ->
     m = [float(v) for v in motors]
     sign = 1.0 if side == "right" else -1.0
     q = [0.0] * 10
+    q[0] = sign * (1.12 - (m[0] / 4096.0) * (1.12 - (-0.03)))
     if side == "right":
-        q[0] = 1.12 - (m[0] / 4096.0) * (1.12 - (-0.03))
         q[1] = 0.05 - (m[1] / 4096.0) * (0.05 - (-1.64))
         q[3] = -(m[3] / 4096.0) * 0.16
         q[6] = (m[6] / 4096.0) * 0.17
         q[8] = 0.19 * (1.0 - m[8] / 4096.0)
     else:
-        q[0] = -(1.12 - ((4096.0 - m[0]) / 4096.0) * (1.12 - (-0.03)))
         q[1] = -(0.05 - ((4096.0 - m[1]) / 4096.0) * (0.05 - (-1.64)))
         q[3] = ((4096.0 - m[3]) / 4096.0) * 0.16
         q[6] = -((4096.0 - m[6]) / 4096.0) * 0.17

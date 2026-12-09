@@ -341,9 +341,9 @@ grippers:
     - 2.5
     - 0.05
     - 2.5
-    # 对应 HC_X1 omnihand_o10_rs485_bridge hand_config.hpp leftFingerRange()，实机左手 m0/m1/m3/m6/m8 均与右手镜像（4096 - m_right；-1.121 -> m0=0 对指，-0.541 -> m0=3295 展开），按 [t=0 并指/张开, t=1 分指/对掌/握拳] 排列。
+    # 对应 HC_X1 omnihand_o10_rs485_bridge hand_config.hpp leftFingerRange()，与官方 OmniHand2025Solver(true) 一致（m1/m3/m6/m8 镜像），按 [t=0 并指/张开, t=1 分指/对掌/握拳] 排列。
     finger_joint_limits:
-    - [-1.121, -0.541]
+    - [-0.4, -1.121]
     - [-0.045, 1.642]
     - [0.0, -1.0]
     - [0.05, 0.13]
