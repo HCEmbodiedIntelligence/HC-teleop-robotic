@@ -345,7 +345,7 @@
           <label>ROS 2 节点名称<input data-path="ros.node_name" placeholder="hc_teleop_middleware"></label>
         </div>
         <label class="toggle"><input type="checkbox" data-path="vr.enabled"><span></span>启用 VR UDP 网关</label>
-        <div class="form-grid"><label>VR 数据接收端口<input type="number" data-path="vr.pose_port"><small>接收头显发送的位姿、按键和摇杆数据</small></label><label>VR 自动发现端口<input type="number" data-path="vr.discovery_port"><small>响应头显在局域网内查找中间件的广播</small></label><label>VR 转发地址<input data-path="vr.outbound_host" placeholder="留空则使用已发现 VR"><small>留空时自动使用最近发送数据的头显 IP</small></label><label>VR 数据发送端口<input type="number" data-path="vr.outbound_port"><small>将机器人状态和控制反馈发送回头显</small></label><label>失联超时 (ms)<input type="number" data-path="vr.pose_timeout_ms"></label></div>
+        <div class="form-grid"><label>VR 数据接收端口<input type="number" data-path="vr.pose_port"><small>接收头显发送的位姿、按键和摇杆数据</small></label><label>VR 手势接收端口<input type="number" data-path="vr.hand_port"><small>接收头显 26 关节手势追踪 PICH 数据（0 为关闭）</small></label><label>VR 自动发现端口<input type="number" data-path="vr.discovery_port"><small>响应头显在局域网内查找中间件的广播</small></label><label>VR 转发地址<input data-path="vr.outbound_host" placeholder="留空则使用已发现 VR"><small>留空时自动使用最近发送数据的头显 IP</small></label><label>VR 数据发送端口<input type="number" data-path="vr.outbound_port"><small>将机器人状态和控制反馈发送回头显</small></label><label>失联超时 (ms)<input type="number" data-path="vr.pose_timeout_ms"></label></div>
       </article>
     </section>
 

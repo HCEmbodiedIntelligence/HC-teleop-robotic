@@ -175,6 +175,35 @@ class VrDataTests(unittest.TestCase):
             runtime._on_pose(packet_mark)
             self.assertEqual(mock_rec.marked, 2)
 
+    def test_hand_mode_resume_and_vrhand_publish(self):
+        from middleware.core.app import MiddlewareRuntime
+
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = MiddlewareRuntime(validate_config({}), Path(directory))
+            runtime.ros = SimpleNamespace(ownership=SimpleNamespace(active=False), publish=Mock())
+            runtime._on_safety_resume = Mock()
+
+            pose = Pose((0.1, 1.0, 0.3), (0.0, 0.0, 0.0, 1.0))
+            packet = PosePacket(
+                protocol_version=2,
+                sequence=1,
+                vr_timestamp=10.0,
+                flags=7,
+                head=pose,
+                left=pose,
+                right=pose,
+                right_input=ControllerInput(pressed_mask=1),
+            )
+            frame = dict(packet.as_dict(), hc_received_ns=456_000_000, input_mode="hand")
+            runtime._on_pose(packet, frame)
+            runtime._on_safety_resume.assert_called_once_with("VR hand tracking session started")
+
+            hand_snapshot = {"protocol": "PICH", "protocol_version": 1, "hands": {"left": None, "right": None}}
+            runtime._on_hand(hand_snapshot)
+            topics = [call.args[0] for call in runtime.ros.publish.call_args_list]
+            self.assertIn("/vrdata", topics)
+            self.assertIn("/vrhand", topics)
+
 
 if __name__ == "__main__":
     unittest.main()

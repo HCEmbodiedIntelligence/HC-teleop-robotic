@@ -65,6 +65,10 @@ from .collision_guard import (
     initialize_collision_safety,
 )
 from .head_base_pose import HeadBasePoseFollower, HeadBaseVelocityFollower
+from .hand_retargeting import (
+    retarget_hand_to_joint_targets,
+    supports_hand_retargeting,
+)
 from .homing_controller import (
     begin_joint_home_trajectory,
     check_initial_homing,
@@ -545,6 +549,20 @@ class RobotArmTeleopNode(Node):
             )
             for side in self.grip_controllers
         }
+        self._hand_finger_limits = {}
+        self._hand_retarget_sides = set()
+        for side in self.grip_controllers:
+            g_cfg = self.config["grippers"][side]
+            joint_names = list(g_cfg.get("finger_joint_names", ()))
+            if supports_hand_retargeting(joint_names):
+                self._hand_retarget_sides.add(side)
+            explicit_limits = g_cfg.get("finger_joint_limits")
+            if isinstance(explicit_limits, list) and len(explicit_limits) == len(joint_names):
+                self._hand_finger_limits[side] = [
+                    (float(pair[0]), float(pair[1])) for pair in explicit_limits
+                ]
+        self._vr_hand_targets: dict[str, tuple[np.ndarray, float, float]] = {}
+        self._smoothed_hand_fingers: dict[str, np.ndarray] = {}
         self.finger_pubs = {}
         for side in self.grip_controllers:
             topic = self.config["grippers"][side]["finger_topic"]
@@ -616,6 +634,12 @@ class RobotArmTeleopNode(Node):
             String,
             self.control.get("vr_data_topic", "/vrdata"),
             self._vr_data_callback,
+            qos_profile_sensor_data,
+        )
+        self.create_subscription(
+            String,
+            self.control.get("vr_hand_topic", "/vrhand"),
+            self._vr_hand_callback,
             qos_profile_sensor_data,
         )
         self.create_service(Trigger, "/teleop/arm/enable", self._enable_service)
@@ -787,6 +811,9 @@ class RobotArmTeleopNode(Node):
                                 tag_right_grip=getattr(self, "tag_right_grip", False))
         if frame is None:
             return
+        if frame.input_mode == "controller":
+            self._vr_hand_targets.clear()
+            self._smoothed_hand_fingers.clear()
         head = frame.poses.get("head")
         if getattr(self, "head_planar_follower", None) is not None and (
             head is None or self._read_pose(head) is None
@@ -822,6 +849,37 @@ class RobotArmTeleopNode(Node):
             and (not self.enabled or self.stop_reason or resume_rising)
         ):
             self._resume_teleop("VR controller A button pressed")
+
+    def _vr_hand_callback(self, message: String) -> None:
+        if not getattr(self, "_hand_retarget_sides", None):
+            return
+        try:
+            payload = json.loads(message.data)
+        except (TypeError, ValueError):
+            return
+        if not isinstance(payload, dict):
+            return
+        hands = payload.get("hands")
+        if not isinstance(hands, dict):
+            return
+        now = self._monotonic()
+        for side in list(self._hand_retarget_sides):
+            hand_data = hands.get(side)
+            if not isinstance(hand_data, dict):
+                continue
+            cfg = self.config["grippers"][side]
+            opened, closed = self._gripper_open_closed[side]
+            result = retarget_hand_to_joint_targets(
+                side,
+                hand_data,
+                cfg["finger_joint_names"],
+                opened,
+                closed,
+                joint_limits=self._hand_finger_limits.get(side),
+            )
+            if result is not None:
+                targets, closure = result
+                self._vr_hand_targets[side] = (targets, closure, now)
 
     def _resume_teleop(self, reason: str = "VR controller A button pressed") -> None:
         if self.control_source == "vr" and (not self.enabled or not self.homing):

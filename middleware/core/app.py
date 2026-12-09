@@ -311,7 +311,11 @@ class MiddlewareRuntime:
         )
         self._wire_ros_and_recorder(base_recorder)
         self.vr = VrGateway(
-            self.config["vr"], self._on_pose, self.emit, self._on_vr_timeout
+            self.config["vr"],
+            self._on_pose,
+            self.emit,
+            self._on_vr_timeout,
+            on_hand=self._on_hand,
         )
         self.vr.on_native_owner = lambda: SafetyController.revoke_operator_button(self, local_owner=True)
         self.vr.on_owner_release = lambda: SafetyController.pause_on_vr_release(self)
@@ -471,6 +475,9 @@ class MiddlewareRuntime:
         self, packet: Any, pose_dict: dict[str, Any] | None = None
     ) -> None:
         self.vr_pose_handler.handle(packet, pose_dict)
+
+    def _on_hand(self, hand_snapshot: dict[str, Any]) -> None:
+        self.vr_pose_handler.handle_hand(hand_snapshot)
 
     def _dispatch_recording(self, operation: Any) -> None:
         self.recording_controller.dispatch(operation)

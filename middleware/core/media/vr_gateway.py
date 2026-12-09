@@ -24,7 +24,9 @@ from ..network import enable_packet_info, receive_packet, reply_packet
 from ..protocol import (
     DISCOVERY_REQUEST,   # 发现请求协议标志字符串（PICO 头显局域网广播搜索服务端时发送）
     RELEASE_REQUEST,     # 释放会话请求标志字符串（PICO 头显退出应用或主动释放控制权时发送）
+    HandFrameAssembler,  # 26 关节手势包配对聚合与控制状态映射器（PICH v1）
     PacketError,         # 解码数据包异常基类（格式非法、校验失败等）
+    decode_hand_packet,  # 解码 PICH v1 26 关节手势数据包的解析函数
     decode_pose_packet,  # 解码二进制/JSON VR 位姿数据包的解析函数
     encode_json_packet,  # 将事件字典编码为用于 UDP 下发的 JSON 字节流函数
     envelope,            # 构建统一事件格式信封包装函数（包含 kind, source, payload 等）
@@ -51,6 +53,7 @@ class VrGateway:
         on_pose: Callable[[Any, dict[str, Any]], None],          # 位姿接收回调：向下游控制层传入位姿对象与字典
         on_event: Callable[[dict[str, Any], list[str]], None],   # 事件广播回调：向 WebSocket 或上层总线派发事件
         on_timeout: Callable[[str], None],                       # 超时异常回调：在追踪丢失或数据停滞时触发安全急停
+        on_hand: Callable[[dict[str, Any]], None] | None = None, # 可选：26 关节手势完整帧回调（发布 /vrhand）
     ):
         # 保存外部传入的网关配置字典
         self.config = config
@@ -60,6 +63,8 @@ class VrGateway:
         self.on_event = on_event
         # 保存超时/断连异常处理回调函数（联动底层控制驱动器进入安全停机态）
         self.on_timeout = on_timeout
+        # 保存 26 关节手势帧回调函数
+        self.on_hand = on_hand
         self.on_native_owner = None
         self.on_owner_release = None
         self._lease_lock = threading.RLock()
@@ -73,7 +78,7 @@ class VrGateway:
         # 实时位姿缓冲队列：保持极短的队列深度（默认 8 帧，最小 2 帧）。
         # 设计考量：UDP 网络接收绝不能被 ROS 发布、JSON 序列化或 WebSocket 广播延迟所阻塞；
         # 在实时遥操作中，堆积的旧帧毫无意义，宁可丢弃旧采样也必须保持当前控制的极低延迟。
-        self._pose_queue: queue.Queue[tuple[Any, dict[str, Any]]] = queue.Queue(
+        self._pose_queue: queue.Queue[tuple[Any, dict[str, Any], dict[str, Any] | None]] = queue.Queue(
             maxsize=max(2, int(config.get("processing_queue_size", 8)))
         )
         # 是否启用排他控制模式（同一时刻仅允许一台 VR 设备拥有控制权）
@@ -107,6 +112,13 @@ class VrGateway:
             },
             # 协议版本号（从数据包头部解析提取）
             "protocol_version": None,
+            # 手势端口与当前输入模式（controller / hand）
+            "hand_port": None,
+            "input_mode": None,
+            "hand_received": 0,
+            "arm_follow_enabled": False,
+            "palms_together_holding": False,
+            "home_triggered_count": 0,
             # 累计捕获的手柄离散动作事件次数（如按键按下/释放）
             "controller_events": 0,
             # 累计成功接收的 UDP 数据报总数
@@ -251,10 +263,36 @@ class VrGateway:
                 self._status["error"] = f"send failed: {exc}"
             return False
 
+    def _authorize_peer(
+        self, sender: tuple[str, int], now: float, *, acquire_new: bool = True
+    ) -> bool:
+        """执行排他独占会话的鉴权与续约逻辑。"""
+        with self._lease_lock:
+            if not self.exclusive_mode:
+                return True
+            if self._active_peer is None or now >= self._lease_expires_at:
+                if not acquire_new:
+                    return False
+                self._last_owner_sample = None
+                if self._active_peer is None or self._active_peer[0] != sender[0]:
+                    print(
+                        f"[VrGateway] Exclusive session acquired by {sender[0]}:{sender[1]}",
+                        flush=True,
+                    )
+                self._active_peer = sender
+                self._lease_expires_at = now + self.lease_timeout_s
+                self._set_status(active_peer=sender[0])
+                return True
+            if sender[0] != self._active_peer[0]:
+                self._increment("unauthorized_dropped")
+                return False
+            self._lease_expires_at = now + self.lease_timeout_s
+            return True
+
     def _run(self) -> None:
         """网络主循环线程入口：创建套接字、执行多路复用监听、处理设备发现握手及位姿报文。"""
-        # 初始化位姿接收套接字和设备发现套接字变量
-        pose_socket = discovery_socket = None
+        # 初始化位姿接收套接字、手势接收套接字和设备发现套接字变量
+        pose_socket = discovery_socket = hand_socket = None
         try:
             # 创建位姿接收 UDP 套接字
             pose_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -281,14 +319,42 @@ class VrGateway:
             discovery_packet_info = enable_packet_info(discovery_socket)
             # 预构造服务发现成功应答内容（告知头显接收端版本以及位姿接收端口）
             pose_port = pose_socket.getsockname()[1]
+            discovery_port = discovery_socket.getsockname()[1]
             response = f"PICO_RECEIVER_V1|{pose_port}".encode("ascii")
+
+            configured_hand_port = int(self.config.get("hand_port", 0) or 0)
+            actual_hand_port: int | None = None
+            if configured_hand_port > 0 and configured_hand_port not in (
+                pose_port,
+                discovery_port,
+            ):
+                hand_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                hand_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                hand_socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024 * 1024)
+                hand_socket.bind((self.config["listen_host"], configured_hand_port))
+                hand_socket.setblocking(False)
+                actual_hand_port = hand_socket.getsockname()[1]
+
+            listen_sockets = [pose_socket, discovery_socket]
+            if hand_socket is not None:
+                listen_sockets.append(hand_socket)
+
             # 更新网关运行状态为 "running"
-            self._set_status(state="running", error=None, pose_port=pose_port)
+            self._set_status(
+                state="running",
+                error=None,
+                pose_port=pose_port,
+                hand_port=actual_hand_port,
+            )
 
             # 初始化上一帧序列号，用于检测丢包、重复与乱序
             last_sequence = None
             # 初始化上一帧发送端地址，用于检测对端重启或地址切换
             last_sender = None
+            # 初始化手势发送端地址与聚合器
+            last_hand_sender: tuple[str, int] | None = None
+            hand_assembler = HandFrameAssembler()
+            last_input_mode: str | None = None
             # 记录最近一次收到数据包的单调时间（秒）
             last_packet_time = time.monotonic()
             # 记录最近一次有效采样时间戳向前推进的时间（秒，用于死帧检测）
@@ -301,13 +367,14 @@ class VrGateway:
             head_invalid_active = False
             # 将配置的位姿超时阈值（毫秒）转换为秒
             timeout_seconds = float(self.config["pose_timeout_ms"]) / 1000.0
+            max_hand_age_s = max(0.25, timeout_seconds)
 
             # 只要未触发停止信号，就持续执行网络循环
             while not self._stop.is_set():
-                # 使用 select 监听位姿套接字和发现套接字的可读就绪事件
+                # 使用 select 监听位姿、发现及手势套接字的可读就绪事件
                 # 超时时间取 50ms 与超时阈值一半的较小值，保证快速响应同时避免空转打满 CPU
                 readable, _, _ = select.select(
-                    [pose_socket, discovery_socket], [], [], min(0.05, timeout_seconds / 2)
+                    listen_sockets, [], [], min(0.05, timeout_seconds / 2)
                 )
                 # 遍历所有就绪可读的套接字
                 for current_socket in readable:
@@ -319,7 +386,7 @@ class VrGateway:
                             if current_socket is discovery_socket:
                                 packet, sender, packet_info = receive_packet(current_socket, discovery_packet_info)
                             else:
-                                # 若为位姿套接字，直接调用 recvfrom 获取最大 65535 字节的 UDP 数据包
+                                # 若为位姿或手势套接字，直接调用 recvfrom 获取最大 65535 字节的 UDP 数据包
                                 packet, sender = current_socket.recvfrom(65535)
                         # 当套接字中所有可用数据均已读空时抛出 BlockingIOError，退出内层排空循环
                         except BlockingIOError:
@@ -352,71 +419,174 @@ class VrGateway:
                                     # The core already confirmed this voluntary stop. A new
                                     # tracked pose starts its own watchdog independently.
                                     ever_received = False
+                                    hand_assembler.reset(clear_session=True)
                             continue
 
-                        # 处理在位姿端口直接发来的会话释放请求
+                        # 处理在位姿或手势端口直接发来的会话释放请求
                         if packet.strip() == RELEASE_REQUEST:
                             # 仅当发起者为当前独占客户端时允许释放
                             if self._release_owner(sender):
                                 ever_received = False
+                                hand_assembler.reset(clear_session=True)
                             continue
 
                         # 记录接收到此帧有效数据时的单调时间戳
                         now = time.monotonic()
-                        # 执行排他独占会话的鉴权与续约逻辑
-                        with self._lease_lock:
-                            if self.exclusive_mode:
-                                # 如果当前无活跃设备，或者既有租约已超时自然过期，则允许当前设备获得独占权
-                                if self._active_peer is None or now >= self._lease_expires_at:
-                                    self._last_owner_sample = None
-                                    if self._active_peer is None or self._active_peer[0] != sender[0]:
-                                        print(f"[VrGateway] Exclusive session acquired by {sender[0]}:{sender[1]}", flush=True)
-                                    # 登记该发送端为当前独占对端
-                                    self._active_peer = sender
-                                    # 授予新的会话租约过期时间
-                                    self._lease_expires_at = now + self.lease_timeout_s
-                                    self._set_status(active_peer=sender[0])
-                                # 若已有有效租约，但数据来自未经授权的其他设备 IP，则拦截丢弃
-                                elif sender[0] != self._active_peer[0]:
+
+                        if hand_socket is not None and current_socket is hand_socket:
+                            with self._lease_lock:
+                                if (
+                                    self.exclusive_mode
+                                    and self._active_peer is not None
+                                    and now < self._lease_expires_at
+                                    and sender[0] != self._active_peer[0]
+                                ):
                                     self._increment("unauthorized_dropped")
                                     continue
-                                else:
-                                    # 授权对端发来数据，正常刷新续租时间戳
-                                    self._lease_expires_at = now + self.lease_timeout_s
 
-                        # 尝试将二进制/JSON 报文解码为结构化位姿对象
-                        try:
-                            pose = decode_pose_packet(packet)
-                        # 捕获格式错误或协议不匹配异常
-                        except PacketError:
-                            # 自增无效包统计计数并丢弃该包
-                            self._increment("invalid")
-                            continue
-                        # 若检测到发送端 IP 或端口发生改变（说明客户端重连或换机），重置序列号与时钟参考基准
-                        if last_sender is not None and sender != last_sender:
-                            last_sequence = None
-                            last_vr_timestamp = None
-                        # 更新上一数据包发送端信息
-                        last_sender = sender
-                        # 校验序列号是否比上一帧更新（利用 32 位无符号差值算法，防御乱序和旧包重放）
-                        if not is_sequence_newer(pose.sequence, last_sequence):
-                            # 自增旧包计数并直接丢弃
-                            self._increment("old")
-                            continue
-                        # 根据前后序列号差值计算网络丢包数量
-                        lost = packet_loss_count(pose.sequence, last_sequence)
-                        # 计算距离上一帧成功接收的时间差（毫秒）
-                        gap_ms = (now-last_packet_time)*1000
-                        # 若已有前序基准帧，且收包时间间隔异常偏大（>= 300ms），记录抖动现场
-                        if last_sequence is not None and gap_ms >= 300:
-                            # 保存一份关键事实用于排查网络卡顿，无需对每个包打日志以免刷屏
-                            self._set_status(last_pose_gap={
-                                'received_at': time.time(), 'receive_gap_ms': round(gap_ms, 1),
-                                'missing_packets': lost, 'previous_sequence': last_sequence,
-                                'sequence': pose.sequence, 'previous_vr_timestamp': last_vr_timestamp,
-                                'vr_timestamp': pose.vr_timestamp})
-                        # 更新当前最新序列号
-                        last_sequence = pose.sequence
+                            try:
+                                hand_pkt = decode_hand_packet(packet)
+                            except PacketError:
+                                self._increment("invalid")
+                                continue
+
+                            if not self._authorize_peer(
+                                sender, now, acquire_new=not hand_pkt.stop_packet
+                            ):
+                                continue
+
+                            if last_hand_sender is not None and sender[0] != last_hand_sender[0]:
+                                hand_assembler.on_sender_changed()
+                            last_hand_sender = sender
+
+                            accepted, lost, pose, is_stop = hand_assembler.ingest(
+                                hand_pkt, now, max_hand_age_s=max_hand_age_s
+                            )
+                            if not accepted:
+                                self._increment("old")
+                                continue
+
+                            with self._lock:
+                                self._status["hand_received"] += 1
+                                self._status["lost"] += lost
+
+                            if is_stop:
+                                if pose is not None:
+                                    pose_dict = pose.as_dict()
+                                    pose_dict["hc_received_ns"] = time.time_ns()
+                                    pose_dict["input_mode"] = "hand"
+                                    pose_dict["hand_control"] = {
+                                        "arm_follow_enabled": False,
+                                        "both_dorsal_up": False,
+                                        "both_fist_armed": False,
+                                        "robot_home_triggered": False,
+                                        "palms_together_holding": False,
+                                    }
+                                    with self._lock:
+                                        self._status.update(
+                                            peer=[sender[0], sender[1]],
+                                            last_packet_at=time.time(),
+                                            tracking=pose_dict["tracking"],
+                                            inputs=pose_dict["inputs"],
+                                            protocol_version=pose.protocol_version,
+                                            input_mode="hand",
+                                            arm_follow_enabled=False,
+                                            palms_together_holding=False,
+                                            received=self._status["received"] + 1,
+                                        )
+                                    self._enqueue_pose(pose, pose_dict, None)
+                                released = self._release_owner(sender)
+                                if released or self.on_owner_release is None:
+                                    ever_received = False
+                                head_invalid_active = False
+                                last_input_mode = None
+                                continue
+
+                            if pose is None:
+                                last_packet_time = now
+                                ever_received = True
+                                continue
+
+                            if last_input_mode == "controller":
+                                last_vr_timestamp = None
+                            last_input_mode = "hand"
+
+                            pose_dict = pose.as_dict()
+                            received_ns = time.time_ns()
+                            pose_dict["hc_received_ns"] = received_ns
+                            pose_dict["input_mode"] = "hand"
+                            pose_dict["hand_control"] = {
+                                "arm_follow_enabled": hand_pkt.arm_follow_enabled,
+                                "both_dorsal_up": hand_pkt.both_dorsal_up,
+                                "both_fist_armed": hand_pkt.both_fist_armed,
+                                "robot_home_triggered": hand_pkt.robot_home_triggered,
+                                "palms_together_holding": hand_pkt.palms_together_holding,
+                            }
+                            hand_snapshot = (
+                                hand_assembler.snapshot(
+                                    now, received_ns, max_hand_age_s=max_hand_age_s
+                                )
+                                if self.on_hand is not None
+                                else None
+                            )
+                            arm_follow_enabled = hand_pkt.arm_follow_enabled
+                            palms_together_holding = hand_pkt.palms_together_holding
+                            home_triggered_count = hand_assembler.home_trigger_count
+                            lost = 0  # already accumulated into _status["lost"] above
+                        else:
+                            if not self._authorize_peer(sender, now, acquire_new=True):
+                                continue
+
+                            # 尝试将二进制/JSON 报文解码为结构化位姿对象
+                            try:
+                                pose = decode_pose_packet(packet)
+                            # 捕获格式错误或协议不匹配异常
+                            except PacketError:
+                                # 自增无效包统计计数并丢弃该包
+                                self._increment("invalid")
+                                continue
+                            # 若检测到发送端 IP 或端口发生改变（说明客户端重连或换机），重置序列号与时钟参考基准
+                            if last_sender is not None and sender != last_sender:
+                                last_sequence = None
+                                last_vr_timestamp = None
+                            # 更新上一数据包发送端信息
+                            last_sender = sender
+                            # 校验序列号是否比上一帧更新（利用 32 位无符号差值算法，防御乱序和旧包重放）
+                            if not is_sequence_newer(pose.sequence, last_sequence):
+                                # 自增旧包计数并直接丢弃
+                                self._increment("old")
+                                continue
+                            # 根据前后序列号差值计算网络丢包数量
+                            lost = packet_loss_count(pose.sequence, last_sequence)
+                            # 计算距离上一帧成功接收的时间差（毫秒）
+                            gap_ms = (now - last_packet_time) * 1000
+                            # 若已有前序基准帧，且收包时间间隔异常偏大（>= 300ms），记录抖动现场
+                            if last_sequence is not None and gap_ms >= 300:
+                                # 保存一份关键事实用于排查网络卡顿，无需对每个包打日志以免刷屏
+                                self._set_status(last_pose_gap={
+                                    'received_at': time.time(), 'receive_gap_ms': round(gap_ms, 1),
+                                    'missing_packets': lost, 'previous_sequence': last_sequence,
+                                    'sequence': pose.sequence, 'previous_vr_timestamp': last_vr_timestamp,
+                                    'vr_timestamp': pose.vr_timestamp})
+                            # 更新当前最新序列号
+                            last_sequence = pose.sequence
+
+                            if last_input_mode == "hand":
+                                hand_assembler.reset(clear_session=True)
+                                last_vr_timestamp = None
+                            last_input_mode = "controller"
+
+                            # 将位姿对象转换为标准字典格式供下游使用
+                            pose_dict = pose.as_dict()
+                            # 在字典中附上接收时的系统高精度纳秒时间戳；
+                            # 跨处理队列传递该时间戳，确保排队等待的手柄按键/Grip采样不会被误当作最新输入
+                            pose_dict['hc_received_ns'] = time.time_ns()
+                            pose_dict["input_mode"] = "controller"
+                            hand_snapshot = None
+                            arm_follow_enabled = False
+                            palms_together_holding = False
+                            home_triggered_count = hand_assembler.home_trigger_count
+
                         # 更新最近收到有效数据包的系统单调时间
                         last_packet_time = now
                         # 标记已成功收到过有效数据
@@ -430,11 +600,6 @@ class VrGateway:
                         if sample_advanced:
                             last_vr_timestamp = pose.vr_timestamp
                             last_sample_progress_time = now
-                        # 将位姿对象转换为标准字典格式供下游使用
-                        pose_dict = pose.as_dict()
-                        # 在字典中附上接收时的系统高精度纳秒时间戳；
-                        # 跨处理队列传递该时间戳，确保排队等待的手柄按键/Grip采样不会被误当作最新输入
-                        pose_dict['hc_received_ns'] = time.time_ns()
                         # 提取空间追踪状态与输入字典
                         tracking = pose_dict["tracking"]
                         inputs = pose_dict["inputs"]
@@ -446,6 +611,10 @@ class VrGateway:
                                 tracking=tracking,
                                 inputs=inputs,
                                 protocol_version=pose.protocol_version,
+                                input_mode=last_input_mode,
+                                arm_follow_enabled=arm_follow_enabled,
+                                palms_together_holding=palms_together_holding,
+                                home_triggered_count=home_triggered_count,
                                 received=self._status["received"] + 1,
                                 lost=self._status["lost"] + lost,
                                 timeout=False if sample_advanced else self._status["timeout"],
@@ -458,7 +627,7 @@ class VrGateway:
                                 self.on_native_owner()
                             self._last_owner_sample = (sender[0], now)
                         # 将位姿数据压入消费者解耦队列
-                        self._enqueue_pose(pose, pose_dict)
+                        self._enqueue_pose(pose, pose_dict, hand_snapshot)
 
                         # 检测头显空间跟踪是否失效
                         if not tracking["head"] and not head_invalid_active:
@@ -483,7 +652,13 @@ class VrGateway:
                     )
                     # 清理过期租约与活跃对端状态
                     self._active_peer = None
-                    self._set_status(peer=None, active_peer=None)
+                    hand_assembler.reset(clear_session=True)
+                    self._set_status(
+                        peer=None,
+                        active_peer=None,
+                        arm_follow_enabled=False,
+                        palms_together_holding=False,
+                    )
 
                 # 计算自上一包网络接收以来经过的时间（秒）
                 elapsed = loop_now - last_packet_time
@@ -492,7 +667,12 @@ class VrGateway:
                 # 检查看门狗条件 1：曾连接过但已长时间未收到任何 UDP 数据包（网络彻底中断或头显休眠）
                 if ever_received and elapsed > timeout_seconds and not self.status()["timeout"]:
                     # 标记网络断流超时，触发急停回调
-                    self._set_status(timeout=True)
+                    hand_assembler.reset(clear_session=True)
+                    self._set_status(
+                        timeout=True,
+                        arm_follow_enabled=False,
+                        palms_together_holding=False,
+                    )
                     self.on_timeout(f"no VR pose data for {elapsed * 1000:.0f} ms")
                 # 检查看门狗条件 2：持续收到 UDP 包但头显采样时间戳停滞不动（头显端线程卡死，持续发送旧死帧）
                 elif (
@@ -501,7 +681,13 @@ class VrGateway:
                     and not self.status()["timeout"]
                 ):
                     # 标记采样停滞超时，触发急停回调
-                    self._set_status(timeout=True, sample_stale=True)
+                    hand_assembler.reset(clear_session=True)
+                    self._set_status(
+                        timeout=True,
+                        sample_stale=True,
+                        arm_follow_enabled=False,
+                        palms_together_holding=False,
+                    )
                     self.on_timeout(
                         f"VR pose sample stale for {sample_elapsed * 1000:.0f} ms"
                     )
@@ -513,6 +699,9 @@ class VrGateway:
             # 关闭位姿接收套接字
             if pose_socket is not None:
                 pose_socket.close()
+            # 关闭手势接收套接字
+            if hand_socket is not None:
+                hand_socket.close()
             # 关闭服务发现套接字
             if discovery_socket is not None:
                 discovery_socket.close()
@@ -520,11 +709,17 @@ class VrGateway:
             if self.status()["state"] != "error":
                 self._set_status(state="stopped")
 
-    def _enqueue_pose(self, pose: Any, pose_dict: dict[str, Any]) -> None:
+    def _enqueue_pose(
+        self,
+        pose: Any,
+        pose_dict: dict[str, Any],
+        hand_snapshot: dict[str, Any] | None = None,
+    ) -> None:
         """非阻塞式位姿入队策略：宁可丢弃旧样本，也绝不阻塞 UDP 接收网络循环。"""
+        item = (pose, pose_dict, hand_snapshot)
         try:
             # 队列未满时直接非阻塞放入
-            self._pose_queue.put_nowait((pose, pose_dict))
+            self._pose_queue.put_nowait(item)
             return
         # 队列已满，进入挤旧迎新逻辑
         except queue.Full:
@@ -539,7 +734,7 @@ class VrGateway:
             pass
         try:
             # 再次尝试将最新数据放入队列
-            self._pose_queue.put_nowait((pose, pose_dict))
+            self._pose_queue.put_nowait(item)
         except queue.Full:
             # 极端并发竞争导致仍满时，自增丢弃计数
             self._increment("processing_dropped")
@@ -554,7 +749,7 @@ class VrGateway:
         while not self._stop.is_set():
             try:
                 # 从解耦队列中阻塞获取位姿数据，设置 0.1 秒超时以保证能周期性响应退出信号
-                pose, pose_dict = self._pose_queue.get(timeout=0.1)
+                pose, pose_dict, hand_snapshot = self._pose_queue.get(timeout=0.1)
             except queue.Empty:
                 continue
 
@@ -563,6 +758,8 @@ class VrGateway:
                 # 避免每个 60Hz 报文在此重复创建深层嵌套的 list 和 dict 造成高内存分配开销。
                 # 触发位姿下游回调函数（进行 ROS 话题发布和逆运动学 IK 求解）
                 self.on_pose(pose, pose_dict)
+                if hand_snapshot is not None and self.on_hand is not None:
+                    self.on_hand(hand_snapshot)
                 # 自增已处理计数
                 self._increment("processed")
 

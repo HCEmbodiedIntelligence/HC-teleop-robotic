@@ -16,6 +16,7 @@ class DecodedVrFrame:
     resume_requested: bool
     trigger_present: frozenset[str]
     sample_time: float | None = None
+    input_mode: str | None = None
 
 
 def decode_vr_frame(payload: str, *, trigger_axis: int = 0, tag_right_grip=False) -> DecodedVrFrame | None:
@@ -100,7 +101,14 @@ def decode_vr_frame(payload: str, *, trigger_axis: int = 0, tag_right_grip=False
             decoded_inputs[side] = joy
             if observed_grip_axis(value, side, trigger_axis) is not None:
                 trigger_present.add(side)
-        return DecodedVrFrame(decoded_poses, decoded_inputs, resume_requested,
-                              frozenset(trigger_present), sample_time)
+        input_mode = value.get("input_mode")
+        return DecodedVrFrame(
+            decoded_poses,
+            decoded_inputs,
+            resume_requested,
+            frozenset(trigger_present),
+            sample_time,
+            input_mode if isinstance(input_mode, str) else None,
+        )
     except (TypeError, ValueError, OverflowError, json.JSONDecodeError):
         return None

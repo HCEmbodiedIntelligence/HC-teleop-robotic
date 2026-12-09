@@ -51,12 +51,14 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "enabled": True,
         "listen_host": "0.0.0.0",
         "pose_port": 5005,
+        "hand_port": 5008,
         "discovery_port": 5006,
         "outbound_host": "",
         "outbound_port": 5007,
         "pose_timeout_ms": 200,
         "publish_to_ros": True,
         "data_topic": "/vrdata",
+        "hand_data_topic": "/vrhand",
         # Dashboard pose rendering is diagnostic only.  Keeping it below the
         # camera/control rates prevents UI JSON from competing with WebRTC.
         "web_pose_hz": 10.0,
@@ -222,10 +224,17 @@ def validate_config(config: dict[str, Any]) -> dict[str, Any]:
     _port(value["vr"]["pose_port"], "vr.pose_port")
     _port(value["vr"]["discovery_port"], "vr.discovery_port")
     _port(value["vr"]["outbound_port"], "vr.outbound_port")
+    hand_port = value["vr"].get("hand_port", 5008)
+    if isinstance(hand_port, bool) or not isinstance(hand_port, int) or not 0 <= hand_port < 65536:
+        raise ConfigError("vr.hand_port must be an integer between 0 and 65535")
+    if hand_port and hand_port in {value["vr"]["pose_port"], value["vr"]["discovery_port"]}:
+        raise ConfigError("vr.hand_port must differ from vr.pose_port and vr.discovery_port")
+    value["vr"]["hand_port"] = hand_port
     timeout = value["vr"]["pose_timeout_ms"]
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout < 50:
         raise ConfigError("vr.pose_timeout_ms must be at least 50")
     value["vr"]["data_topic"] = "/vrdata"
+    value["vr"]["hand_data_topic"] = "/vrhand"
     for obsolete in (
         "publish_pose_to_ros",
         "publish_input_to_ros",

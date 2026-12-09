@@ -128,8 +128,14 @@ class LegacyTopicControl:
                 else (float(limit.attrib['lower']), float(limit.attrib['upper'])))
         for side, names in self.hands.items():
             cfg = self.teleop['grippers'][side]
-            for name, opened, closed in zip(names, cfg['finger_open'], cfg['finger_closed']):
-                self.limits[name] = (min(opened, closed), max(opened, closed))
+            explicit_limits = cfg.get('finger_joint_limits') or ()
+            for idx, (name, opened, closed) in enumerate(zip(names, cfg['finger_open'], cfg['finger_closed'])):
+                lo, hi = min(opened, closed), max(opened, closed)
+                if idx < len(explicit_limits) and isinstance(explicit_limits[idx], (list, tuple)) and len(explicit_limits[idx]) == 2:
+                    exp_a, exp_b = float(explicit_limits[idx][0]), float(explicit_limits[idx][1])
+                    lo = min(lo, exp_a, exp_b)
+                    hi = max(hi, exp_a, exp_b)
+                self.limits[name] = (lo, hi)
         self.collision = None
         node.get_logger().info('[control-limits] '+str(dict(
             arm_velocity_rad_s=self.arm_velocity, target_error_rad=self.max_error,

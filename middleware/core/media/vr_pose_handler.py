@@ -26,16 +26,19 @@ class VrPoseHandler:
         left_pressed = int(getattr(left_input, "pressed_mask", 0))
         right_held = int(getattr(right_input, "held_mask", 0))
         right_pressed = int(getattr(right_input, "pressed_mask", 0))
+        input_mode = pose_dict.get("input_mode") if isinstance(pose_dict, dict) else None
 
-        self._handle_safety_button(right_held, right_pressed)
+        self._handle_safety_button(right_held, right_pressed, input_mode=input_mode)
         self._handle_mark_gesture(left_held, left_pressed, right_held, right_pressed)
         self._sync_replay_status()
         if left_input is not None:
             self._handle_recording_buttons(left_held, left_pressed)
         self._publish_pose(packet, pose_dict)
 
-    def _handle_safety_button(self, right_held: int, right_pressed: int) -> None:
-        # 右手柄 A 键 (bit 0) 上升沿：非人工介入模式下解除软急停 / 恢复遥操作。
+    def _handle_safety_button(
+        self, right_held: int, right_pressed: int, *, input_mode: str | None = None
+    ) -> None:
+        # 右手柄 A 键 (bit 0) 上升沿（或手势模式会话首帧虚拟 A）：非人工介入模式下解除软急停 / 恢复遥操作。
         a_held = bool(right_held & 1)
         a_down = bool(right_pressed & 1) or (a_held and not self.last_a_held)
         self.last_a_held = a_held
@@ -45,7 +48,12 @@ class VrPoseHandler:
             ros is not None and getattr(ros, "ownership", None) and ros.ownership.active
         )
         if a_down and not intervention_active:
-            self._runtime._dispatch_safety_resume("VR controller A button pressed")
+            reason = (
+                "VR hand tracking session started"
+                if input_mode == "hand"
+                else "VR controller A button pressed"
+            )
+            self._runtime._dispatch_safety_resume(reason)
 
     def _handle_mark_gesture(
         self,
@@ -113,6 +121,23 @@ class VrPoseHandler:
             {
                 "data": json.dumps(
                     {**frame, "hc_received_ns": frame.get("hc_received_ns", time.time_ns())},
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                )
+            },
+        )
+
+    def handle_hand(self, hand_snapshot: dict[str, Any]) -> None:
+        ros = self._runtime.ros
+        if ros is None or not self._runtime.config["vr"].get("publish_to_ros", True):
+            return
+        topic = self._runtime.config["vr"].get("hand_data_topic", "/vrhand")
+        ros.publish(
+            topic,
+            "std_msgs/msg/String",
+            {
+                "data": json.dumps(
+                    hand_snapshot,
                     ensure_ascii=False,
                     separators=(",", ":"),
                 )
