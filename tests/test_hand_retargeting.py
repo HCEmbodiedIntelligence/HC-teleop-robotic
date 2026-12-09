@@ -13,6 +13,7 @@ from adapters.core.hand_retargeting import (
     POSITION_VALID_MASK,
     extract_hand_signals,
     retarget_hand_to_joint_targets,
+    smooth_finger_targets,
     supports_hand_retargeting,
 )
 from adapters.core.teleop_tick_pipeline import update_grippers
@@ -67,11 +68,12 @@ def _make_synthetic_hand(
     pinky_curl: float = 0.0,
     thumb_curl: float = 0.0,
     thumb_opp: float = 0.0,
-    thumb_abduct: float = 1.0,
-    index_splay: float = 0.05,
-    ring_splay: float = -0.05,
-    pinky_splay: float = -0.13,
+    thumb_abduct: float = 0.7,
+    index_splay: float = 0.0,
+    ring_splay: float = 0.0,
+    pinky_splay: float = 0.0,
     index_pinching: bool = False,
+    pinch_finger: str | None = None,
 ) -> dict:
     # Held forward (+Z), palm down (-Y), dorsal up (+Y).
     r_sign = -1.0 if side == "right" else 1.0
@@ -117,6 +119,14 @@ def _make_synthetic_hand(
     build_finger(16, -0.012 * e_radial + 0.082 * e_forward, ring_curl, ring_splay)
     build_finger(21, -0.030 * e_radial + 0.075 * e_forward, pinky_curl, pinky_splay)
 
+    pinch_tip_map = {"index": 10, "middle": 15, "ring": 20, "pinky": 25}
+    if pinch_finger in pinch_tip_map:
+        tip_target = pts[pinch_tip_map[pinch_finger]]
+        approach = pts[4] - tip_target
+        norm = float(np.linalg.norm(approach))
+        offset = (0.008 / norm) * approach if norm > 1e-6 else np.zeros(3, dtype=float)
+        pts[5] = tip_target + offset
+
     joints = [
         {"status": POSITION_VALID_MASK | 0x0D, "position": pts[i].tolist(), "quaternion": [0, 0, 0, 1]}
         for i in range(26)
@@ -137,7 +147,7 @@ def test_retargeting_open_fist_isolation_and_symmetry():
     assert supports_hand_retargeting(l_cfg["finger_joint_names"])
     assert not supports_hand_retargeting(["openarmx_right_finger_joint1"])
 
-    # 1. Open flat hand -> near open motor range (4096) and not treated as placeholder
+    # 1. Open flat hand with adducted fingers (并指张开) -> exact adducted abad motors, pip ~4096
     for side, cfg, motor_rng in (
         ("right", r_cfg, RIGHT_MOTOR_RANGE),
         ("left", l_cfg, LEFT_MOTOR_RANGE),
@@ -154,6 +164,13 @@ def test_retargeting_open_fist_isolation_and_symmetry():
         assert max(abs(x) for x in targets) >= 0.4  # > 0.05 placeholder threshold in HC_X1
         assert closure < 0.2
         motors = _to_motors(motor_rng, targets)
+        assert motors[0] < 2600  # thumb_roll spread open
+        if side == "right":
+            assert motors[1] < 400
+            assert (motors[3], motors[6], motors[8]) == (0, 0, 4096)
+        else:
+            assert motors[1] > 3700
+            assert (motors[3], motors[6], motors[8]) == (4096, 4096, 0)
         for pip_idx in (2, 4, 5, 7, 9):
             assert motors[pip_idx] > 3900
 
@@ -166,13 +183,40 @@ def test_retargeting_open_fist_isolation_and_symmetry():
         "left", _make_synthetic_hand("left"), l_cfg["finger_joint_names"],
         l_cfg["finger_open"], l_cfg["finger_closed"], joint_limits=l_cfg["finger_joint_limits"],
     )
-    np.testing.assert_allclose(
-        _to_motors(RIGHT_MOTOR_RANGE, r_open),
-        _to_motors(LEFT_MOTOR_RANGE, l_open),
-        atol=20,
-    )
+    r_motors_open = _to_motors(RIGHT_MOTOR_RANGE, r_open)
+    l_motors_open = _to_motors(LEFT_MOTOR_RANGE, l_open)
+    for sym_idx in (0, 2, 4, 5, 7, 9):
+        assert abs(r_motors_open[sym_idx] - l_motors_open[sym_idx]) <= 20
+    for mirror_idx in (1, 3, 6, 8):
+        assert abs(r_motors_open[mirror_idx] - (4096 - l_motors_open[mirror_idx])) <= 20
 
-    # 2. Full fist -> all 5 finger flexion axes near 0 motor
+    # 2. Wide splayed open hand (分指张开)
+    for side, cfg, motor_rng in (
+        ("right", r_cfg, RIGHT_MOTOR_RANGE),
+        ("left", l_cfg, LEFT_MOTOR_RANGE),
+    ):
+        splayed = _make_synthetic_hand(
+            side, index_splay=0.35, ring_splay=-0.32, pinky_splay=-0.65
+        )
+        s_targets, _ = retarget_hand_to_joint_targets(
+            side,
+            splayed,
+            cfg["finger_joint_names"],
+            cfg["finger_open"],
+            cfg["finger_closed"],
+            joint_limits=cfg["finger_joint_limits"],
+        )
+        s_motors = _to_motors(motor_rng, s_targets)
+        if side == "right":
+            assert s_motors[3] > 3000
+            assert s_motors[6] > 3000
+            assert s_motors[8] < 1000
+        else:
+            assert s_motors[3] < 1000
+            assert s_motors[6] < 1000
+            assert s_motors[8] > 3000
+
+    # 3. Tight fist (握拳) -> pips near 0, thumb opposed, fingers stay adducted
     for side, cfg, motor_rng in (
         ("right", r_cfg, RIGHT_MOTOR_RANGE),
         ("left", l_cfg, LEFT_MOTOR_RANGE),
@@ -193,11 +237,74 @@ def test_retargeting_open_fist_isolation_and_symmetry():
         )
         assert closure > 0.85
         motors = _to_motors(motor_rng, targets)
-        for idx in (1, 2, 4, 5, 7, 9):
-            assert motors[idx] < 200
-        assert motors[0] < 950  # thumb_roll opposed toward 800
+        for pip_idx in (4, 5, 7, 9):
+            assert motors[pip_idx] < 300
+        assert motors[2] < 1200
+        if side == "right":
+            assert motors[1] > 2200
+            assert (motors[3], motors[6], motors[8]) == (0, 0, 4096)
+        else:
+            assert motors[1] < 1900
+            assert (motors[3], motors[6], motors[8]) == (4096, 4096, 0)
 
-    # 3. Peace sign (V): index & middle extended, ring & pinky curled
+    # 4. Thumb-index OK pinch (食指拇指合指捏合)
+    for side, cfg, motor_rng in (
+        ("right", r_cfg, RIGHT_MOTOR_RANGE),
+        ("left", l_cfg, LEFT_MOTOR_RANGE),
+    ):
+        ok_pinch = _make_synthetic_hand(
+            side,
+            index_curl=0.45,
+            thumb_curl=0.55,
+            thumb_opp=0.80,
+            thumb_abduct=0.25,
+            index_pinching=True,
+            pinch_finger="index",
+        )
+        p_targets, _ = retarget_hand_to_joint_targets(
+            side, ok_pinch, cfg["finger_joint_names"], cfg["finger_open"], cfg["finger_closed"],
+            joint_limits=cfg["finger_joint_limits"],
+        )
+        p_motors = _to_motors(motor_rng, p_targets)
+        assert p_motors[0] > 3600  # thumb_roll tucked toward 4096
+        assert p_motors[2] < 1600  # thumb_mcp flexed
+        assert p_motors[4] < 2600  # index_pip flexed
+        assert p_motors[5] > 3600 and p_motors[7] > 3600 and p_motors[9] > 3600
+        if side == "right":
+            assert p_motors[1] > 3400
+            assert p_motors[3] > 3200
+        else:
+            assert p_motors[1] < 700
+            assert p_motors[3] < 900
+
+    # 5. Thumb-middle and thumb-ring pinches (拇指与中指/无名指合指)
+    for target_finger, pip_idx in (("middle", 5), ("ring", 7)):
+        for side, cfg, motor_rng in (
+            ("right", r_cfg, RIGHT_MOTOR_RANGE),
+            ("left", l_cfg, LEFT_MOTOR_RANGE),
+        ):
+            pinch_kw = {
+                f"{target_finger}_curl": 0.55,
+                "thumb_curl": 0.55,
+                "thumb_opp": 0.85,
+                "thumb_abduct": 0.15,
+                "pinch_finger": target_finger,
+            }
+            pinch_hand = _make_synthetic_hand(side, **pinch_kw)
+            m_targets, _ = retarget_hand_to_joint_targets(
+                side, pinch_hand, cfg["finger_joint_names"], cfg["finger_open"], cfg["finger_closed"],
+                joint_limits=cfg["finger_joint_limits"],
+            )
+            m_motors = _to_motors(motor_rng, m_targets)
+            assert m_motors[0] > 3600
+            assert m_motors[pip_idx] < 2500
+            assert m_motors[4] > 3600 and m_motors[9] > 3600
+            if side == "right":
+                assert m_motors[1] > 3500
+            else:
+                assert m_motors[1] < 600
+
+    # 6. Peace sign (V): index & middle extended, ring & pinky curled
     peace = _make_synthetic_hand(
         "right", index_curl=0.0, middle_curl=0.0, ring_curl=1.0, pinky_curl=1.0
     )
@@ -209,11 +316,21 @@ def test_retargeting_open_fist_isolation_and_symmetry():
     assert p_motors[4] > 3900 and p_motors[5] > 3900  # index & middle straight
     assert p_motors[7] < 100 and p_motors[9] < 100    # ring & pinky curled
 
-    # 4. Thumb opposition across palm moves thumb_roll symmetrically
+    # 7. Thumb opposition across palm moves thumb_abad symmetrically
     r_opp = extract_hand_signals("right", _make_synthetic_hand("right", thumb_opp=1.0))
     l_opp = extract_hand_signals("left", _make_synthetic_hand("left", thumb_opp=1.0))
     assert r_opp is not None and l_opp is not None
-    assert r_opp["thumb_roll"] > 0.9 and l_opp["thumb_roll"] > 0.9
+    assert r_opp["thumb_abad"] > 0.85 and l_opp["thumb_abad"] > 0.85
+
+
+def test_smoothing_responsiveness_defaults():
+    prev = np.zeros(10, dtype=float)
+    target = np.full(10, 2.5, dtype=float)
+    # 10 ticks (~100ms at 100Hz) with alpha=0.72, max_step=0.22 reaches > 2.0 rad cleanly
+    cur = prev
+    for _ in range(10):
+        cur = smooth_finger_targets(cur, target, alpha=0.72, max_step=0.22)
+    assert cur[0] >= 2.15
 
 
 def test_update_grippers_uses_vrhand_and_falls_back_to_trigger():

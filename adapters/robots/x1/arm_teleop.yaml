@@ -244,8 +244,8 @@ grippers:
   trigger_axis: 0
   binary_trigger_threshold: 0.5
   max_velocity: 3.5
-  finger_retarget_alpha: 0.35
-  finger_retarget_max_velocity: 8.0
+  finger_retarget_alpha: 0.72
+  finger_retarget_max_velocity: 22.0
   # 实机标准接口：手部话题发送 10 个物理手指关节连续目标 + gripper_bin，不在 /action/joint_states 混入虚拟夹爪关节。
   include_sim_joints: false
   right:
@@ -290,12 +290,12 @@ grippers:
     - 2.13134765625
     - 0.0891015625
     - 2.2509765625
-    # 对应 HC_X1 omnihand_o10_rs485_bridge hand_config.hpp rightFingerRange()，供手势 10 轴映射与范围校验使用。
+    # 对应 HC_X1 omnihand_o10_rs485_bridge hand_config.hpp rightFingerRange()，按 [t=0 并指/张开, t=1 分指/对掌/握拳] 排列。
     finger_joint_limits:
     - [0.4, 1.121]
-    - [-1.642, 0.045]
+    - [0.045, -1.642]
     - [0.0, 1.0]
-    - [-0.13, -0.05]
+    - [-0.05, -0.13]
     - [0.0, 2.5]
     - [0.0, 2.5]
     - [0.05, 0.13]
@@ -341,7 +341,7 @@ grippers:
     - 2.5
     - 0.05
     - 2.5
-    # 对应 HC_X1 omnihand_o10_rs485_bridge hand_config.hpp leftFingerRange()，供手势 10 轴映射与范围校验使用。
+    # 对应 HC_X1 omnihand_o10_rs485_bridge hand_config.hpp leftFingerRange()，按 [t=0 并指/张开, t=1 分指/对掌/握拳] 排列。
     finger_joint_limits:
     - [-0.4, -1.121]
     - [-0.045, 1.642]
@@ -349,9 +349,9 @@ grippers:
     - [0.05, 0.13]
     - [0.0, 2.5]
     - [0.0, 2.5]
-    - [-0.13, -0.05]
+    - [-0.05, -0.13]
     - [0.0, 2.5]
-    - [-0.13, 0.05]
+    - [0.05, -0.13]
     - [0.0, 2.5]
 control:
   # 默认使用 ControllerV23；Motion 可通过 HC_CONTROL_BACKEND 显式启用。

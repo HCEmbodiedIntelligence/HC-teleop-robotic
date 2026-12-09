@@ -138,7 +138,20 @@ def _finger_curl(
         a1 = _angle_between(segments[1], segments[2]) or 0.0
         a2 = _angle_between(segments[2], segments[3]) or 0.0
         ang_sum = a0 + a1 + 0.5 * a2
-        return _clip01((ang_sum - 0.25) / 2.50)
+        angle_curl = _clip01((ang_sum - 0.16) / 1.95)
+        dist_curl = 0.0
+        if all(_pos_valid(statuses, idx) for idx in (prox, inter, dist, tip)):
+            bone_len = float(
+                np.linalg.norm(positions[inter] - positions[prox])
+                + np.linalg.norm(positions[dist] - positions[inter])
+                + np.linalg.norm(positions[tip] - positions[dist])
+            )
+            if bone_len > 1e-4:
+                chord_ratio = float(
+                    np.linalg.norm(positions[tip] - positions[prox]) / bone_len
+                )
+                dist_curl = _clip01((0.92 - chord_ratio) / 0.52)
+        return max(angle_curl, 0.85 * dist_curl)
 
     if _pos_valid(statuses, PALM_INDEX) and _pos_valid(statuses, tip):
         ratio = float(np.linalg.norm(positions[tip] - positions[PALM_INDEX])) / max(
@@ -229,29 +242,51 @@ def extract_hand_signals(
         v_tm0 = _normalize(positions[tm_prox] - positions[tm_meta])
         v_tm1 = _normalize(positions[tm_dist] - positions[tm_prox])
         v_tm2 = _normalize(positions[tm_tip] - positions[tm_dist])
+        v_tm_span = _normalize(positions[tm_dist] - positions[tm_meta])
+        if v_tm_span is None:
+            v_tm_span = v_tm0
         if v_tm0 is not None and v_tm1 is not None and v_tm2 is not None:
-            bend = (_angle_between(v_tm0, v_tm1) or 0.0) + 0.8 * (
+            bend = (_angle_between(v_tm0, v_tm1) or 0.0) + 0.85 * (
                 _angle_between(v_tm1, v_tm2) or 0.0
             )
-            thumb_flex = _clip01((bend - 0.20) / 1.30)
+            thumb_flex = _clip01((bend - 0.12) / 1.00)
 
-        if v_tm0 is not None:
-            palm_comp = float(np.clip(np.dot(v_tm0, e_palm), -1.0, 1.0))
+        if v_tm_span is not None:
+            # On OmniHand O10, thumb_abad (motor 1) is palmar opposition across the palm,
+            # while thumb_roll (motor 0) is outward radial spread (0=tucked/OK, 1=max spread).
+            palm_comp = float(np.clip(np.dot(v_tm_span, e_palm), -1.0, 1.0))
             opp_angle = math.asin(palm_comp)
-            thumb_roll = _clip01((opp_angle - 0.15) / 1.15)
+            opp_palm = _clip01((opp_angle - 0.08) / 0.88)
 
-            fwd_comp = float(np.dot(v_tm0, e_forward))
-            rad_comp = float(np.dot(v_tm0, e_radial))
+            idx_base = (
+                positions[INDEX_INDICES[1]]
+                if _pos_valid(statuses, INDEX_INDICES[1])
+                else positions[INDEX_INDICES[0]]
+            )
+            pinky_base = (
+                positions[PINKY_INDICES[1]]
+                if _pos_valid(statuses, PINKY_INDICES[1])
+                else positions[PINKY_INDICES[0]]
+            )
+            palm_width = max(0.04, float(np.linalg.norm(idx_base - pinky_base)))
+            ulnar_sweep = (
+                float(np.dot(idx_base - positions[tm_tip], e_radial)) / palm_width
+            )
+            opp_sweep = _clip01((ulnar_sweep + 0.15) / 0.85)
+            thumb_abad = _clip01(max(opp_palm, 0.90 * opp_sweep))
+
+            fwd_comp = float(np.dot(v_tm_span, e_forward))
+            rad_comp = float(np.dot(v_tm_span, e_radial))
             if math.hypot(fwd_comp, rad_comp) > 0.08:
-                abduct_angle = math.atan2(rad_comp, fwd_comp)
-                thumb_abad = _clip01((1.05 - abduct_angle) / 0.75)
+                spread_angle = math.atan2(rad_comp, max(fwd_comp, -0.3))
+                thumb_roll = _clip01((spread_angle - 0.22) / 0.88)
             else:
-                thumb_abad = 0.5
+                thumb_roll = 0.0
 
-    # Finger abduction/splay on the palm plane, attenuated to neutral as fingers curl.
-    index_abad = 0.5
-    ring_abad = 0.5
-    pinky_abad = 0.5
+    # Finger abduction/splay on the palm plane: 0=adducted (并拢), 1=abducted (分指).
+    index_abad = 0.0
+    ring_abad = 0.0
+    pinky_abad = 0.0
     u_index = _planar_direction(
         positions, statuses, INDEX_INDICES[1], INDEX_INDICES[2], e_forward, e_radial
     )
@@ -267,21 +302,81 @@ def extract_hand_signals(
 
     if u_index is not None and u_middle is not None:
         splay_idx = _signed_angle_2d(u_middle, u_index)
-        raw_idx_abad = _clip01(0.5 - (splay_idx - 0.05) / 0.40)
-        w_idx = _clip01(1.0 - index_flex / 0.65)
-        index_abad = 0.5 + w_idx * (raw_idx_abad - 0.5)
+        raw_idx_abad = _clip01((splay_idx - 0.06) / 0.26)
+        w_idx = _clip01(1.0 - index_flex / 0.70)
+        index_abad = raw_idx_abad * w_idx
 
     if u_ring is not None and u_middle is not None:
         splay_ring = -_signed_angle_2d(u_middle, u_ring)
-        raw_ring_abad = _clip01(0.5 + (splay_ring - 0.05) / 0.40)
-        w_ring = _clip01(1.0 - ring_flex / 0.65)
-        ring_abad = 0.5 + w_ring * (raw_ring_abad - 0.5)
+        raw_ring_abad = _clip01((splay_ring - 0.05) / 0.25)
+        w_ring = _clip01(1.0 - ring_flex / 0.70)
+        ring_abad = raw_ring_abad * w_ring
 
     if u_pinky is not None and u_ring is not None:
         splay_pinky = -_signed_angle_2d(u_ring, u_pinky)
-        raw_pinky_abad = _clip01(0.5 + (splay_pinky - 0.08) / 0.40)
-        w_pinky = _clip01(1.0 - pinky_flex / 0.65)
-        pinky_abad = 0.5 + w_pinky * (raw_pinky_abad - 0.5)
+        raw_pinky_abad = _clip01((splay_pinky - 0.06) / 0.28)
+        w_pinky = _clip01(1.0 - pinky_flex / 0.70)
+        pinky_abad = raw_pinky_abad * w_pinky
+
+    # Continuous fingertip-to-thumbtip pinch coupling (指尖合指/捏合).
+    pinch_index = 0.0
+    pinch_middle = 0.0
+    pinch_ring = 0.0
+    pinch_pinky = 0.0
+    if _pos_valid(statuses, tm_tip):
+        thumb_tip_pos = positions[tm_tip]
+        if _pos_valid(statuses, INDEX_INDICES[4]):
+            d_idx = (
+                float(np.linalg.norm(thumb_tip_pos - positions[INDEX_INDICES[4]]))
+                / ref_len
+            )
+            pinch_index = _clip01((0.44 - d_idx) / 0.24)
+        if _pos_valid(statuses, MIDDLE_INDICES[4]):
+            d_mid = (
+                float(np.linalg.norm(thumb_tip_pos - positions[MIDDLE_INDICES[4]]))
+                / ref_len
+            )
+            pinch_middle = _clip01((0.44 - d_mid) / 0.24)
+        if _pos_valid(statuses, RING_INDICES[4]):
+            d_ring = (
+                float(np.linalg.norm(thumb_tip_pos - positions[RING_INDICES[4]]))
+                / ref_len
+            )
+            pinch_ring = _clip01((0.44 - d_ring) / 0.24)
+        if _pos_valid(statuses, PINKY_INDICES[4]):
+            d_pinky = (
+                float(np.linalg.norm(thumb_tip_pos - positions[PINKY_INDICES[4]]))
+                / ref_len
+            )
+            pinch_pinky = _clip01((0.44 - d_pinky) / 0.24)
+    if hand_data.get("index_pinching"):
+        pinch_index = max(pinch_index, 0.85)
+
+    max_pinch = max(pinch_index, pinch_middle, pinch_ring, pinch_pinky)
+    if max_pinch > 0.0:
+        thumb_roll = _clip01(thumb_roll * (1.0 - 0.90 * max_pinch))
+        thumb_abad = _clip01(
+            max(
+                thumb_abad,
+                0.90 * pinch_index,
+                0.95 * pinch_middle,
+                0.98 * pinch_ring,
+                1.00 * pinch_pinky,
+            )
+        )
+        thumb_flex = _clip01(max(thumb_flex, 0.68 * max_pinch))
+        if pinch_index > 0.0:
+            index_flex = _clip01(max(index_flex, 0.44 * pinch_index))
+            ok_abad_gate = _clip01((0.88 - index_flex) / 0.20)
+            index_abad = _clip01(
+                max(index_abad, 0.88 * pinch_index * ok_abad_gate)
+            )
+        if pinch_middle > 0.0:
+            middle_flex = _clip01(max(middle_flex, 0.50 * pinch_middle))
+        if pinch_ring > 0.0:
+            ring_flex = _clip01(max(ring_flex, 0.55 * pinch_ring))
+        if pinch_pinky > 0.0:
+            pinky_flex = _clip01(max(pinky_flex, 0.58 * pinch_pinky))
 
     mean_flex = (thumb_flex + index_flex + middle_flex + ring_flex + pinky_flex) / 5.0
     closure = max(1.0 if hand_data.get("index_pinching") else 0.0, mean_flex)
@@ -362,8 +457,8 @@ def smooth_finger_targets(
     previous: np.ndarray | None,
     target: np.ndarray,
     *,
-    alpha: float = 0.35,
-    max_step: float = 0.08,
+    alpha: float = 0.72,
+    max_step: float = 0.22,
     limits: Sequence[Sequence[float]] | None = None,
 ) -> np.ndarray:
     """Apply EMA smoothing plus per-tick slew limit and clamp to joint bounds."""
