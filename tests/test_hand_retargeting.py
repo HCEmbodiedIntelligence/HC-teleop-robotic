@@ -247,7 +247,7 @@ def test_retargeting_open_fist_isolation_and_symmetry():
             assert motors[1] < 1900
             assert (motors[3], motors[6], motors[8]) == (4096, 4096, 0)
 
-    # 4. Thumb-index OK pinch (食指拇指合指捏合)
+    # 4. Thumb-index OK pinch (食指拇指对指捏合)
     for side, cfg, motor_rng in (
         ("right", r_cfg, RIGHT_MOTOR_RANGE),
         ("left", l_cfg, LEFT_MOTOR_RANGE),
@@ -266,19 +266,22 @@ def test_retargeting_open_fist_isolation_and_symmetry():
             joint_limits=cfg["finger_joint_limits"],
         )
         p_motors = _to_motors(motor_rng, p_targets)
-        assert p_motors[0] > 3600  # thumb_roll tucked toward 4096
+        assert p_motors[0] > 3400  # thumb_roll tucked toward index
         assert p_motors[2] < 1600  # thumb_mcp flexed
-        assert p_motors[4] < 2600  # index_pip flexed
+        assert 2100 <= p_motors[4] <= 2700  # index_pip FK pinch target (~2417)
         assert p_motors[5] > 3600 and p_motors[7] > 3600 and p_motors[9] > 3600
         if side == "right":
-            assert p_motors[1] > 3400
-            assert p_motors[3] > 3200
+            assert p_motors[1] > 3100
         else:
-            assert p_motors[1] < 700
-            assert p_motors[3] < 900
+            assert p_motors[1] < 1000
 
-    # 5. Thumb-middle and thumb-ring pinches (拇指与中指/无名指合指)
-    for target_finger, pip_idx in (("middle", 5), ("ring", 7)):
+    # 5. Thumb-middle, thumb-ring, and thumb-pinky pinches (拇指与中指/无名指/小指对指)
+    pinch_specs = (
+        ("middle", 5, (2600, 3400), (2000, 2700), (4, 7, 9)),
+        ("ring", 7, (1900, 2600), (1900, 2600), (4, 5, 9)),
+        ("pinky", 9, (850, 1500), (1650, 2300), (4, 5, 7)),
+    )
+    for target_finger, pip_idx, roll_bounds, pip_bounds, open_pips in pinch_specs:
         for side, cfg, motor_rng in (
             ("right", r_cfg, RIGHT_MOTOR_RANGE),
             ("left", l_cfg, LEFT_MOTOR_RANGE),
@@ -296,13 +299,14 @@ def test_retargeting_open_fist_isolation_and_symmetry():
                 joint_limits=cfg["finger_joint_limits"],
             )
             m_motors = _to_motors(motor_rng, m_targets)
-            assert m_motors[0] > 3600
-            assert m_motors[pip_idx] < 2500
-            assert m_motors[4] > 3600 and m_motors[9] > 3600
+            assert roll_bounds[0] <= m_motors[0] <= roll_bounds[1]
+            assert pip_bounds[0] <= m_motors[pip_idx] <= pip_bounds[1]
+            for other_pip in open_pips:
+                assert m_motors[other_pip] > 3600
             if side == "right":
-                assert m_motors[1] > 3500
+                assert m_motors[1] > 3300
             else:
-                assert m_motors[1] < 600
+                assert m_motors[1] < 800
 
     # 6. Peace sign (V): index & middle extended, ring & pinky curled
     peace = _make_synthetic_hand(
@@ -321,6 +325,127 @@ def test_retargeting_open_fist_isolation_and_symmetry():
     l_opp = extract_hand_signals("left", _make_synthetic_hand("left", thumb_opp=1.0))
     assert r_opp is not None and l_opp is not None
     assert r_opp["thumb_abad"] > 0.85 and l_opp["thumb_abad"] > 0.85
+
+
+def _o10_fk_tip_distance_mm(side: str, motors: list[int], target_finger: str) -> float:
+    """Exact OmniHand O10 URDF (x1l.urdf) + OmniHand2025Solver FK tip distance in mm."""
+    finger_pip2dip = [0.0, 2.192, -1.425, 0.747, -0.167]
+    thumb_mcp2pip = [0.0, 1.33]
+    thumb_mcp2dip = [0.0, 1.846, -0.853, 0.280]
+    finger_mcp2motor = [
+        0.00944480234881967,
+        0.455882677008572,
+        0.683758090072141,
+        -0.916673507519311,
+        0.459387725400186,
+    ]
+    thumb_mcp2motor = [
+        0.00126371020922368,
+        0.919140692758276,
+        0.550958572722048,
+        -0.785384985903032,
+        1.25635285116862,
+    ]
+
+    def poly(x: float, cs: list[float]) -> float:
+        return sum(c * (x ** i) for i, c in enumerate(cs))
+
+    def inv_poly(target: float, cs: list[float], hi: float) -> float:
+        lo, top = 0.0, hi
+        for _ in range(40):
+            mid = 0.5 * (lo + top)
+            if poly(mid, cs) < target:
+                lo = mid
+            else:
+                top = mid
+        return 0.5 * (lo + top)
+
+    def step(mat: np.ndarray, xyz: list[float], axis: str | None, angle: float) -> np.ndarray:
+        tf = np.eye(4, dtype=float)
+        tf[:3, 3] = xyz
+        c, s = math.cos(angle), math.sin(angle)
+        if axis == "x":
+            tf[:3, :3] = [[1, 0, 0], [0, c, -s], [0, s, c]]
+        elif axis == "y":
+            tf[:3, :3] = [[c, 0, s], [0, 1, 0], [-s, 0, c]]
+        elif axis == "z":
+            tf[:3, :3] = [[c, -s, 0], [s, c, 0], [0, 0, 1]]
+        return mat @ tf
+
+    m = [float(v) for v in motors]
+    sign = 1.0 if side == "right" else -1.0
+    q = [0.0] * 10
+    q[0] = sign * (1.12 - (m[0] / 4096.0) * (1.12 - (-0.03)))
+    if side == "right":
+        q[1] = 0.05 - (m[1] / 4096.0) * (0.05 - (-1.64))
+        q[3] = -(m[3] / 4096.0) * 0.16
+        q[6] = (m[6] / 4096.0) * 0.17
+        q[8] = 0.19 * (1.0 - m[8] / 4096.0)
+    else:
+        q[1] = -(0.05 - ((4096.0 - m[1]) / 4096.0) * (0.05 - (-1.64)))
+        q[3] = ((4096.0 - m[3]) / 4096.0) * 0.16
+        q[6] = -((4096.0 - m[6]) / 4096.0) * 0.17
+        q[8] = -(m[8] / 4096.0) * 0.19
+    q[2] = sign * inv_poly(1.33 * (1.0 - m[2] / 4096.0), thumb_mcp2motor, 0.8416)
+    for idx in (4, 5, 7, 9):
+        q[idx] = inv_poly(1.43 * (1.0 - m[idx] / 4096.0), finger_mcp2motor, 1.48)
+
+    t_thumb = np.eye(4, dtype=float)
+    t_thumb = step(t_thumb, [0.0, sign * 0.018529, 0.046851], "x", q[0])
+    t_thumb = step(t_thumb, [0.020033, sign * 0.004292, 0.00075], "z", q[1])
+    t_thumb = step(t_thumb, [0.0, sign * 0.0265, -0.0058001], "x", q[2])
+    t_thumb = step(t_thumb, [0.0, sign * 0.036229, 0.0026606], "x", sign * poly(abs(q[2]), thumb_mcp2pip))
+    t_thumb = step(t_thumb, [0.0, sign * 0.026054, -0.008672], "x", sign * poly(abs(q[2]), thumb_mcp2dip))
+    t_thumb = step(t_thumb, [0.0, sign * 0.02311, -0.01374], None, 0.0)
+
+    specs = {
+        "index": ([-0.00069782, sign * 0.026958, 0.094423], q[3], q[4]),
+        "middle": ([-0.0031978, sign * 0.0079501, 0.096423], 0.0, q[5]),
+        "ring": ([-0.0021978, -sign * 0.01105, 0.094423], q[6], q[7]),
+        "pinky": ([-0.00069782, -sign * 0.03005, 0.089423], q[8], q[9]),
+    }
+    bxyz, qa, qp = specs[target_finger]
+    t_finger = np.eye(4, dtype=float)
+    t_finger = step(t_finger, bxyz, "x", qa)
+    t_finger = step(t_finger, [0.001025, 0.0, 0.017575], "y", qp)
+    t_finger = step(t_finger, [-0.0014266, 0.0, 0.036], "y", poly(qp, finger_pip2dip))
+    t_finger = step(t_finger, [-0.00131, 0.0, 0.03841], None, 0.0)
+    return float(np.linalg.norm(t_thumb[:3, 3] - t_finger[:3, 3]) * 1000.0)
+
+
+def test_all_four_finger_oppositions_meet_within_3mm_in_o10_urdf_fk():
+    x1_cfg = yaml.safe_load((ROOT / "adapters/robots/x1/arm_teleop.yaml").read_text())
+    r_cfg = x1_cfg["grippers"]["right"]
+    l_cfg = x1_cfg["grippers"]["left"]
+
+    for target_finger, pip_idx in (("index", 4), ("middle", 5), ("ring", 7), ("pinky", 9)):
+        for side, cfg, motor_rng in (
+            ("right", r_cfg, RIGHT_MOTOR_RANGE),
+            ("left", l_cfg, LEFT_MOTOR_RANGE),
+        ):
+            pinch_kw = {
+                f"{target_finger}_curl": 0.50,
+                "thumb_curl": 0.55,
+                "thumb_opp": 0.85,
+                "thumb_abduct": 0.20,
+                "index_pinching": target_finger == "index",
+                "pinch_finger": target_finger,
+            }
+            hand = _make_synthetic_hand(side, **pinch_kw)
+            targets, _ = retarget_hand_to_joint_targets(
+                side,
+                hand,
+                cfg["finger_joint_names"],
+                cfg["finger_open"],
+                cfg["finger_closed"],
+                joint_limits=cfg["finger_joint_limits"],
+            )
+            motors = _to_motors(motor_rng, targets)
+            tip_dist_mm = _o10_fk_tip_distance_mm(side, motors, target_finger)
+            assert tip_dist_mm < 3.0, f"{side} {target_finger} pinch FK dist={tip_dist_mm:.2f}mm"
+            for other_pip in (4, 5, 7, 9):
+                if other_pip != pip_idx:
+                    assert motors[other_pip] > 3600
 
 
 def test_smoothing_responsiveness_defaults():

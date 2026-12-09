@@ -37,6 +37,15 @@ SUPPORTED_FINGER_SUFFIXES = frozenset(
     }
 )
 
+# Exact OmniHand O10 URDF-FK-solved fingertip-to-fingertip opposition (对指) normalized targets:
+# (thumb_roll, thumb_abad, thumb_mcp, finger_pip, finger_abad)
+_PINCH_FK_TARGETS: dict[str, tuple[float, float, float, float, float]] = {
+    "index": (0.10, 0.84, 0.75, 0.41, 0.15),
+    "middle": (0.33, 0.89, 0.81, 0.43, 0.00),
+    "ring": (0.56, 0.97, 0.81, 0.46, 0.00),
+    "pinky": (0.90, 1.00, 0.83, 0.52, 0.00),
+}
+
 
 def _joint_suffix(name: str) -> str:
     text = str(name)
@@ -279,9 +288,13 @@ def extract_hand_signals(
             rad_comp = float(np.dot(v_tm_span, e_radial))
             if math.hypot(fwd_comp, rad_comp) > 0.08:
                 spread_angle = math.atan2(rad_comp, max(fwd_comp, -0.3))
-                thumb_roll = _clip01((spread_angle - 0.22) / 0.88)
+                flat_roll = _clip01((spread_angle - 0.22) / 0.88)
             else:
-                thumb_roll = 0.0
+                flat_roll = 0.0
+            opposed_roll = _clip01(0.10 + 0.80 * _clip01(ulnar_sweep))
+            thumb_roll = _clip01(
+                (1.0 - thumb_abad) * flat_roll + thumb_abad * opposed_roll
+            )
 
     # Finger abduction/splay on the palm plane: 0=adducted (并拢), 1=abducted (分指).
     index_abad = 0.0
@@ -318,65 +331,78 @@ def extract_hand_signals(
         w_pinky = _clip01(1.0 - pinky_flex / 0.70)
         pinky_abad = raw_pinky_abad * w_pinky
 
-    # Continuous fingertip-to-thumbtip pinch coupling (指尖合指/捏合).
-    pinch_index = 0.0
-    pinch_middle = 0.0
-    pinch_ring = 0.0
-    pinch_pinky = 0.0
+    # Continuous URDF-FK-calibrated fingertip-to-thumbtip opposition coupling (指尖对指/捏合).
+    finger_tip_indices = {
+        "index": INDEX_INDICES[4],
+        "middle": MIDDLE_INDICES[4],
+        "ring": RING_INDICES[4],
+        "pinky": PINKY_INDICES[4],
+    }
+    tip_dists: dict[str, float] = {k: 10.0 for k in _PINCH_FK_TARGETS}
+    raw_w: dict[str, float] = {k: 0.0 for k in _PINCH_FK_TARGETS}
     if _pos_valid(statuses, tm_tip):
         thumb_tip_pos = positions[tm_tip]
-        if _pos_valid(statuses, INDEX_INDICES[4]):
-            d_idx = (
-                float(np.linalg.norm(thumb_tip_pos - positions[INDEX_INDICES[4]]))
-                / ref_len
-            )
-            pinch_index = _clip01((0.44 - d_idx) / 0.24)
-        if _pos_valid(statuses, MIDDLE_INDICES[4]):
-            d_mid = (
-                float(np.linalg.norm(thumb_tip_pos - positions[MIDDLE_INDICES[4]]))
-                / ref_len
-            )
-            pinch_middle = _clip01((0.44 - d_mid) / 0.24)
-        if _pos_valid(statuses, RING_INDICES[4]):
-            d_ring = (
-                float(np.linalg.norm(thumb_tip_pos - positions[RING_INDICES[4]]))
-                / ref_len
-            )
-            pinch_ring = _clip01((0.44 - d_ring) / 0.24)
-        if _pos_valid(statuses, PINKY_INDICES[4]):
-            d_pinky = (
-                float(np.linalg.norm(thumb_tip_pos - positions[PINKY_INDICES[4]]))
-                / ref_len
-            )
-            pinch_pinky = _clip01((0.44 - d_pinky) / 0.24)
-    if hand_data.get("index_pinching"):
-        pinch_index = max(pinch_index, 0.85)
+        for k, tip_idx in finger_tip_indices.items():
+            if _pos_valid(statuses, tip_idx):
+                d_k = (
+                    float(np.linalg.norm(thumb_tip_pos - positions[tip_idx]))
+                    / ref_len
+                )
+                tip_dists[k] = d_k
+                raw_w[k] = _clip01((0.50 - d_k) / 0.28)
 
-    max_pinch = max(pinch_index, pinch_middle, pinch_ring, pinch_pinky)
-    if max_pinch > 0.0:
-        thumb_roll = _clip01(thumb_roll * (1.0 - 0.90 * max_pinch))
-        thumb_abad = _clip01(
-            max(
-                thumb_abad,
-                0.90 * pinch_index,
-                0.95 * pinch_middle,
-                0.98 * pinch_ring,
-                1.00 * pinch_pinky,
-            )
+    other_min = min(tip_dists["middle"], tip_dists["ring"], tip_dists["pinky"])
+    index_pinch_floor = bool(hand_data.get("index_pinching")) and (
+        tip_dists["index"] <= other_min + 0.12
+    )
+    if index_pinch_floor:
+        raw_w["index"] = max(raw_w["index"], 0.90)
+
+    d_min = min(tip_dists.values())
+    w: dict[str, float] = {}
+    for k, d_k in tip_dists.items():
+        comp = _clip01(1.0 - (d_k - d_min - 0.10) / 0.14)
+        w[k] = raw_w[k] * comp
+    if index_pinch_floor:
+        w["index"] = max(w["index"], 0.90)
+
+    min_finger_flex = min(index_flex, middle_flex, ring_flex, pinky_flex)
+    fist_suppress = _clip01((min_finger_flex - 0.78) / 0.14)
+    ew = {k: val * (1.0 - fist_suppress) for k, val in w.items()}
+
+    total_w = sum(ew.values())
+    if total_w > 1e-6:
+        blend = max(ew.values())
+        target_roll = (
+            sum(ew[k] * _PINCH_FK_TARGETS[k][0] for k in ew) / total_w
         )
-        thumb_flex = _clip01(max(thumb_flex, 0.68 * max_pinch))
-        if pinch_index > 0.0:
-            index_flex = _clip01(max(index_flex, 0.44 * pinch_index))
-            ok_abad_gate = _clip01((0.88 - index_flex) / 0.20)
-            index_abad = _clip01(
-                max(index_abad, 0.88 * pinch_index * ok_abad_gate)
-            )
-        if pinch_middle > 0.0:
-            middle_flex = _clip01(max(middle_flex, 0.50 * pinch_middle))
-        if pinch_ring > 0.0:
-            ring_flex = _clip01(max(ring_flex, 0.55 * pinch_ring))
-        if pinch_pinky > 0.0:
-            pinky_flex = _clip01(max(pinky_flex, 0.58 * pinch_pinky))
+        target_abad = (
+            sum(ew[k] * _PINCH_FK_TARGETS[k][1] for k in ew) / total_w
+        )
+        target_tmcp = (
+            sum(ew[k] * _PINCH_FK_TARGETS[k][2] for k in ew) / total_w
+        )
+        thumb_roll = _clip01(thumb_roll + blend * (target_roll - thumb_roll))
+        thumb_abad = _clip01(thumb_abad + blend * (target_abad - thumb_abad))
+        thumb_flex = _clip01(thumb_flex + blend * (target_tmcp - thumb_flex))
+
+        index_flex = _clip01(
+            index_flex + ew["index"] * (_PINCH_FK_TARGETS["index"][3] - index_flex)
+        )
+        middle_flex = _clip01(
+            middle_flex + ew["middle"] * (_PINCH_FK_TARGETS["middle"][3] - middle_flex)
+        )
+        ring_flex = _clip01(
+            ring_flex + ew["ring"] * (_PINCH_FK_TARGETS["ring"][3] - ring_flex)
+        )
+        pinky_flex = _clip01(
+            pinky_flex + ew["pinky"] * (_PINCH_FK_TARGETS["pinky"][3] - pinky_flex)
+        )
+        index_abad = _clip01(
+            index_abad + ew["index"] * (_PINCH_FK_TARGETS["index"][4] - index_abad)
+        )
+        ring_abad = _clip01(ring_abad * (1.0 - ew["ring"]))
+        pinky_abad = _clip01(pinky_abad * (1.0 - ew["pinky"]))
 
     mean_flex = (thumb_flex + index_flex + middle_flex + ring_flex + pinky_flex) / 5.0
     closure = max(1.0 if hand_data.get("index_pinching") else 0.0, mean_flex)
