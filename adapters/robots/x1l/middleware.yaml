@@ -1,9 +1,52 @@
 camera:
-  enabled: false
+  enabled: true
   source: ros
   topic: /observation/cameras/head/color/compressed
   custom_topic: ''
-  streams: []
+  streams:
+  - id: head
+    name: 头部相机
+    topic: /observation/cameras/head/color/compressed
+    type: sensor_msgs/msg/CompressedImage
+    stereo: false
+    width: 640
+    height: 400
+    fps: 30
+    codec: H264
+    custom_topic: ''
+    enabled: true
+  - id: left_wrist
+    name: 左腕相机
+    topic: /observation/cameras/left_wrist/color/compressed
+    type: sensor_msgs/msg/CompressedImage
+    stereo: false
+    width: 640
+    height: 480
+    fps: 30
+    codec: H264
+    custom_topic: ''
+    enabled: true
+  - id: right_wrist
+    name: 右腕相机
+    topic: /observation/cameras/right_wrist/color/compressed
+    type: sensor_msgs/msg/CompressedImage
+    stereo: false
+    width: 640
+    height: 480
+    fps: 30
+    codec: H264
+    custom_topic: ''
+    enabled: true
+  - id: overhead
+    name: 俯视相机
+    enabled: false
+    topic: /observation/cameras/overhead/color/compressed
+    width: 640
+    height: 400
+    fps: 30
+    codec: H264
+    type: sensor_msgs/msg/CompressedImage
+    custom_topic: ''
   width: 640
   height: 400
   fps: 30
@@ -20,7 +63,6 @@ safety:
   stop_topic: /control/emergency_stop
 ros:
   subscriptions:
-  # --- X1L MCAP 采集标准清单（共 22 个录制话题） ---
   - topic: /observation/joint_states
     description: 机器人实测关节状态（X1L 18 轴）
     type: sensor_msgs/msg/JointState
@@ -223,7 +265,6 @@ ros:
     max_hz: 0.0
     event_max_hz: 0.0
     qos_reliability: reliable
-  # --- Dashboard 实时监控话题（仅 websocket，不录制） ---
   - topic: /status/base
     description: 底盘状态
     type: std_msgs/msg/String
@@ -248,7 +289,6 @@ ros:
     - websocket
     max_hz: 10.0
     event_max_hz: 0.0
-  # --- Dashboard 标准接口实时监控（enabled:true + 仅 websocket：表1不勾选录制、不进 MCAP） ---
   - topic: /action/base/command
     description: 最终底盘速度命令，顺序为偏航、前向、横向
     type: std_msgs/msg/Float64MultiArray
@@ -297,7 +337,6 @@ ros:
     - websocket
     max_hz: 0.0
     event_max_hz: 10.0
-  # --- 可控与分部件监控话题（enabled:false + websocket/record：保留在列表且不勾选录制，仍保持监控） ---
   - topic: /action/base/velocity
     description: 底盘命令的结构化速度：前向、横向及偏航角速度
     type: geometry_msgs/msg/TwistStamped
@@ -362,9 +401,9 @@ ros:
     max_hz: 0.0
     event_max_hz: 10.0
   - topic: /observation/hands/joint_states
-    description: 手部实测关节反馈
+    description: 灵巧手 20 轴实测反馈
     type: sensor_msgs/msg/JointState
-    enabled: false
+    enabled: true
     outputs:
     - websocket
     - record
@@ -425,7 +464,6 @@ ros:
     - record
     max_hz: 0.0
     event_max_hz: 10.0
-  # --- 显式排除 Robot API / Public Servo 运行时自动追加的非规范录制话题 ---
   - topic: /control/motion/whole_body/servo_j
     description: 公开全身 servo_j 控制通道（显式不写入 MCAP）
     type: sensor_msgs/msg/JointState

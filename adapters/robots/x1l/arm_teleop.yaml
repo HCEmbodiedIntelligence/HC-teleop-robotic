@@ -4,16 +4,16 @@ robot:
   base_position: [0.0, 0.0, 0.0]
   base_orientation: [0.0, 0.0, 0.0, 1.0]
   initial_joints:
-    Joint1_R: -0.510775
-    Joint2_R: -1.046212
-    Joint3_R: 0.183595
+    Joint1_R: -2.081572
+    Joint2_R: -0.524584
+    Joint3_R: 1.754392
     Joint4_R: -1.935930
     Joint5_R: -0.261666
     Joint6_R: 0.184824
     Joint7_R: 0.002703
-    Joint1_L: 0.511018
-    Joint2_L: 1.046380
-    Joint3_L: -0.183758
+    Joint1_L: 2.081814
+    Joint2_L: -0.524416
+    Joint3_L: -1.754554
     Joint4_L: -1.935924
     Joint5_L: 0.261667
     Joint6_L: 0.184824
@@ -40,7 +40,7 @@ body:
   enabled: true
   waist_joint_names: [JGJ_Joint, QGJ_Joint, YGJ_Joint, QG_Joint]
   waist_yaw_joint: QG_Joint
-  waist_yaw_scale: -1.0
+  waist_yaw_scale: 1.0
   target_link: QG_Link
   ik_mode: 2dof
   pitch_source: orientation
@@ -50,15 +50,15 @@ body:
   pitch_scale: 1.0
   # 每次抓合最多上升 5 cm、下降 21 cm。最低目标相对底座为 0.95 m。
   max_height_delta: 0.05
-  max_downward_height_delta: 0.21
+  max_downward_height_delta: 0.14
   min_torso_height: 0.95
-  max_pitch_delta: 0.22
+  max_pitch_delta: 0.12
   target_position_deadband: 0.01
   target_orientation_deadband: 0.03
   target_filter_alpha: 0.45
-  joint_lower: [-1.03, 0.20, -1.20, -1.5707963267948966]
-  joint_upper: [-0.08, 1.92, 0.30, 1.5707963267948966]
-  max_joint_velocity: 0.55
+  joint_lower: [-0.75, 0.45, -0.85, -0.610865]
+  joint_upper: [-0.15, 1.50, -0.08, 0.610865]
+  max_joint_velocity: 0.35
   ik_iterations: 15
   ik_damping: 0.05
   ik_max_update: 0.08
@@ -84,45 +84,123 @@ body:
   reach_assist_enabled: false
 
 grippers:
+  logical_grip_targets: true
+  grip_sample_rate_hz: 100
+  grip_open_threshold: 0.4
+  grip_close_threshold: 0.6
+  # Trigger 连续量控制夹爪；axes[0] 是 Trigger，阈值用于生成二值抓握状态。
   trigger_axis: 0
   binary_trigger_threshold: 0.5
+  max_velocity: 3.5
+  finger_retarget_alpha: 0.72
+  finger_retarget_max_velocity: 22.0
+  # 实机标准接口：手部话题发送 10 个物理手指关节连续目标 + gripper_bin，不在 /action/joint_states 混入虚拟夹爪关节。
   include_sim_joints: false
-  # 仿真手指以 CAD 零位张开。闭合时同时发布主动关节和 URDF mimic 从动关节。
   right:
+    # sim_joint 用于 PyBullet；finger_topic/finger_joint_names 用于真实灵巧手。
+    sim_joint: R_ban
     binary_state_joint: gripper_bin
+    sim_closed_position: 1.5707
     finger_topic: /action/right_hand/joint_states
     finger_joint_names:
-      - R_thumb_mcp_joint
-      - R_thumb_pip_joint
-      - R_thumb_dip_joint
-      - R_index_pip_joint
-      - R_index_dip_joint
-      - R_middle_pip_joint
-      - R_middle_dip_joint
-      - R_ring_pip_joint
-      - R_ring_dip_joint
-      - R_pinky_pip_joint
-      - R_pinky_dip_joint
-    finger_open: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-    finger_closed: [0.7, 0.931, 0.91, 1.1, 1.2067, 1.1, 1.2067, 1.1, 1.2067, 1.1, 1.2067]
+    - R_thumb_roll_joint
+    - R_thumb_abad_joint
+    - R_thumb_mcp_joint
+    - R_index_abad_joint
+    - R_index_pip_joint
+    - R_middle_pip_joint
+    - R_ring_abad_joint
+    - R_ring_pip_joint
+    - R_pinky_abad_joint
+    - R_pinky_pip_joint
+    # 由 /home/niic/hc_human/demo_rs485_hand_ctrl.py 的右手标定电机位
+    # 反算得到。对应 raw open=[3800,4096,4096,1899,4096,4096,4096,4096,0,4096]。
+    finger_open:
+    - 0.46475
+    - -1.642
+    - 0.0
+    - -0.08708984375
+    - 0.0
+    - 0.0
+    - 0.13
+    - 0.0
+    - 0.13
+    - 0.0
+    # 对应 raw fist=[3800,4096,66,1899,2300,2300,1932,604,2094,408]。
+    finger_closed:
+    - 0.46475
+    - -1.642
+    - 0.98388671875
+    - -0.08708984375
+    - 1.09619140625
+    - 1.09619140625
+    - 0.087734375
+    - 2.13134765625
+    - 0.0891015625
+    - 2.2509765625
+    # 对应 HC_X1 omnihand_o10_rs485_bridge hand_config.hpp rightFingerRange()，按 [t=0 并指/张开, t=1 分指/对掌/握拳] 排列。
+    finger_joint_limits:
+    - [0.4, 1.121]
+    - [0.045, -1.642]
+    - [0.0, 1.0]
+    - [-0.05, -0.13]
+    - [0.0, 2.5]
+    - [0.0, 2.5]
+    - [0.05, 0.13]
+    - [0.0, 2.5]
+    - [0.05, 0.13]
+    - [0.0, 2.5]
   left:
+    # 左手数组顺序必须与 finger_joint_names 严格一致，角度单位为 rad。
+    sim_joint: L_ban
     binary_state_joint: gripper_bin
+    sim_closed_position: 1.5707
     finger_topic: /action/left_hand/joint_states
     finger_joint_names:
-      - L_thumb_mcp_joint
-      - L_thumb_pip_joint
-      - L_thumb_dip_joint
-      - L_index_pip_joint
-      - L_index_dip_joint
-      - L_middle_pip_joint
-      - L_middle_dip_joint
-      - L_ring_pip_joint
-      - L_ring_dip_joint
-      - L_pinky_pip_joint
-      - L_pinky_dip_joint
-    finger_open: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-    finger_closed: [-0.7, -0.931, -0.91, 1.1, 1.2067, 1.1, 1.2067, 1.1, 1.2067, 1.1, 1.2067]
-
+    - L_thumb_roll_joint
+    - L_thumb_abad_joint
+    - L_thumb_mcp_joint
+    - L_index_abad_joint
+    - L_index_pip_joint
+    - L_middle_pip_joint
+    - L_ring_abad_joint
+    - L_ring_pip_joint
+    - L_pinky_abad_joint
+    - L_pinky_pip_joint
+    finger_open:
+    - -0.4
+    - -0.045
+    - 0.0
+    - 0.05
+    - 0.0
+    - 0.0
+    - -0.13
+    - 0.0
+    - -0.13
+    - 0.0
+    finger_closed:
+    - -1.121
+    - 1.642
+    - -1.0
+    - 0.13
+    - 2.5
+    - 2.5
+    - -0.05
+    - 2.5
+    - 0.05
+    - 2.5
+    # 对应 HC_X1 omnihand_o10_rs485_bridge hand_config.hpp leftFingerRange()，与官方 OmniHand2025Solver(true) 一致（m1/m3/m6/m8 镜像），按 [t=0 并指/张开, t=1 分指/对掌/握拳] 排列。
+    finger_joint_limits:
+    - [-0.4, -1.121]
+    - [-0.045, 1.642]
+    - [0.0, -1.0]
+    - [0.05, 0.13]
+    - [0.0, 2.5]
+    - [0.0, 2.5]
+    - [-0.05, -0.13]
+    - [0.0, 2.5]
+    - [0.05, -0.13]
+    - [0.0, 2.5]
 control:
   backend: v23
   enabled_on_start: true

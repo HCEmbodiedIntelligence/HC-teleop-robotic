@@ -61,7 +61,7 @@ HC-teleop-robotic/
 │   ├── nodes/arm_controller.py    # VR 遥操作 ROS 2 节点入口
 │   ├── core/                      # 模块化遥操节点（配置/PyBullet FK&腰部 IK/碰撞守卫/底盘/回零/主循环/发布器/DAgger 接管）
 │   ├── v23/                       # Pinocchio + CasADi 通用差分逆解求解器（ControllerV23）
-│   └── robots/                    # 内置机型配置包（x1、openarmx、HC_REALMAN、g1_dual_arm、fr3_duo、baxter）
+│   └── robots/                    # 内置机型配置包（x1、x1l、openarmx、HC_REALMAN）
 ├── simulation/                    # 内置 PyBullet ROS 2 物理仿真器（直接读取激活 Profile）
 ├── upload_client/                 # 零 ROS 依赖独立上传包（SQLite WAL 持久队列、分片断点续传、Schema 校验）
 ├── tools/                         # 进程守护、Wi-Fi 预检、MCAP 质检/转换、日志分析、DAgger 边界示例

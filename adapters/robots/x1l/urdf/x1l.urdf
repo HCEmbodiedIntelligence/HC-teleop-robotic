@@ -812,7 +812,7 @@
     </collision>
   </link>
   <joint name="Joint1_L" type="revolute">
-    <origin xyz="0 0 0.1586" rpy="0 0 1.5707" />
+    <origin xyz="0 0 0.1586" rpy="0 0 0" />
     <parent link="Base_L" />
     <child link="Link1_L" />
     <axis xyz="0 0 1" />
@@ -841,7 +841,7 @@
     </collision>
   </link>
   <joint name="Joint2_L" type="revolute">
-    <origin xyz="0 0 0" rpy="1.5708 1.5708 0" />
+    <origin xyz="0 0 0" rpy="1.5708 0 0" />
     <parent link="Link1_L" />
     <child link="Link2_L" />
     <axis xyz="0 0 1" />
@@ -870,7 +870,7 @@
     </collision>
   </link>
   <joint name="Joint3_L" type="revolute">
-    <origin xyz="0 0.264 0" rpy="-1.5708 -1.5708 0" />
+    <origin xyz="0 0.264 0" rpy="-1.5708 0 0" />
     <parent link="Link2_L" />
     <child link="Link3_L" />
     <axis xyz="0 0 1" />
@@ -1723,7 +1723,7 @@
     </collision>
   </link>
   <joint name="Joint1_R" type="revolute">
-    <origin xyz="0 0 0.1586" rpy="0 0 1.5708" />
+    <origin xyz="0 0 0.1586" rpy="0 0 0" />
     <parent link="Base_R" />
     <child link="Link1_R" />
     <axis xyz="0 0 1" />
@@ -1752,7 +1752,7 @@
     </collision>
   </link>
   <joint name="Joint2_R" type="revolute">
-    <origin xyz="0 0 0" rpy="1.5708 -1.5708 0" />
+    <origin xyz="0 0 0" rpy="1.5708 0 0" />
     <parent link="Link1_R" />
     <child link="Link2_R" />
     <axis xyz="0 0 1" />
@@ -1781,7 +1781,7 @@
     </collision>
   </link>
   <joint name="Joint3_R" type="revolute">
-    <origin xyz="0 0.264 0" rpy="-1.5708 -1.5708 0" />
+    <origin xyz="0 0.264 0" rpy="-1.5708 0 0" />
     <parent link="Link2_R" />
     <child link="Link3_R" />
     <axis xyz="0 0 1" />

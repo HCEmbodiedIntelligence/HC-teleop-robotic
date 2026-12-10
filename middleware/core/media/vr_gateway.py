@@ -91,6 +91,8 @@ class VrGateway:
         self._lease_expires_at: float = 0.0
         # 用于向头显主动发送下行 UDP 报文的套接字（按需延迟初始化）
         self._outbound: socket.socket | None = None
+        # 记录各对端 IP 最近一次入站报文对应的本机接口 IP_PKTINFO（多网卡下原路回包）
+        self._peer_packet_info: dict[str, bytes] = {}
         # 线程互斥锁，保护内部状态字典和对端信息的并发访问
         self._lock = threading.Lock()
         # 网关运行时状态与统计指标字典
@@ -249,8 +251,15 @@ class VrGateway:
             # 懒加载初始化出站 UDP 套接字
             if self._outbound is None:
                 self._outbound = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            # 向目标主机的指定出站端口发送 UDP 数据包
-            self._outbound.sendto(payload, (host, int(self.config["outbound_port"])))
+            with self._lock:
+                packet_info = self._peer_packet_info.get(host)
+            # 经与入站相同的本机接口与源 IP 向头显下发 UDP 数据包
+            reply_packet(
+                self._outbound,
+                payload,
+                (host, int(self.config["outbound_port"])),
+                packet_info,
+            )
             # 加锁自增发送成功计数
             with self._lock:
                 self._status["sent"] += 1
@@ -304,6 +313,7 @@ class VrGateway:
             pose_socket.bind((self.config["listen_host"], int(self.config["pose_port"])))
             # 设置位姿套接字为非阻塞模式（配合 select 使用）
             pose_socket.setblocking(False)
+            pose_packet_info = enable_packet_info(pose_socket)
 
             # 创建服务发现 UDP 套接字（用于响应 VR 头显的局域网广播）
             discovery_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -333,7 +343,10 @@ class VrGateway:
                 hand_socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024 * 1024)
                 hand_socket.bind((self.config["listen_host"], configured_hand_port))
                 hand_socket.setblocking(False)
+                hand_packet_info = enable_packet_info(hand_socket)
                 actual_hand_port = hand_socket.getsockname()[1]
+            else:
+                hand_packet_info = False
 
             listen_sockets = [pose_socket, discovery_socket]
             if hand_socket is not None:
@@ -385,9 +398,13 @@ class VrGateway:
                             # 若为发现套接字，调用带有元信息的 receive_packet 获取报文及来源
                             if current_socket is discovery_socket:
                                 packet, sender, packet_info = receive_packet(current_socket, discovery_packet_info)
+                            elif current_socket is hand_socket:
+                                packet, sender, packet_info = receive_packet(current_socket, hand_packet_info)
                             else:
-                                # 若为位姿或手势套接字，直接调用 recvfrom 获取最大 65535 字节的 UDP 数据包
-                                packet, sender = current_socket.recvfrom(65535)
+                                packet, sender, packet_info = receive_packet(current_socket, pose_packet_info)
+                            if packet_info is not None:
+                                with self._lock:
+                                    self._peer_packet_info[sender[0]] = packet_info
                         # 当套接字中所有可用数据均已读空时抛出 BlockingIOError，退出内层排空循环
                         except BlockingIOError:
                             break

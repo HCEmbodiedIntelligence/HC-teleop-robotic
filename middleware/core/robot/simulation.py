@@ -288,7 +288,8 @@ def register_simulation_routes(app, service):
             relative = config.get('robot', {}).get('urdf_path') or config.get('urdf_path') or meta.get('urdf')
             if not isinstance(relative, str):
                 raise ValueError('profile has no URDF path')
-            root = ET.parse(asset_path(name, relative)).getroot()
+            urdf_file = asset_path(name, relative)
+            root = ET.parse(urdf_file).getroot()
             child_links = {j.find('child').get('link') for j in root.findall('joint') if j.find('child') is not None}
             link = next((v for v in root.findall('link') if v.get('name') not in child_links), None)
             origin = link.find('inertial/origin') if link is not None else None
@@ -300,7 +301,8 @@ def register_simulation_routes(app, service):
             cr, cp, cy = (math.cos(v / 2) for v in rpy)
             quat = [sr*cp*cy-cr*sp*sy, cr*sp*cy+sr*cp*sy, cr*cp*sy-sr*sp*cy, cr*cp*cy+sr*sp*sy]
             base = '/api/simulation/assets/' + quote(name, safe='') + '/'
-            return web.json_response({'profile_id': name, 'urdf_url': base + quote(relative, safe='/'), 'asset_base_url': base, 'base_inertial_pose': [xyz, quat]}, headers={'Cache-Control': 'no-store'})
+            version = urdf_file.stat().st_mtime_ns
+            return web.json_response({'profile_id': name, 'urdf_url': f"{base}{quote(relative, safe='/')}?v={version}", 'asset_base_url': base, 'base_inertial_pose': [xyz, quat]}, headers={'Cache-Control': 'no-store'})
         except (RobotProfileError, OSError, KeyError, ValueError, ET.ParseError, yaml.YAMLError) as exc:
             raise web.HTTPBadRequest(text=str(exc)) from exc
 
@@ -309,6 +311,8 @@ def register_simulation_routes(app, service):
             path = asset_path(request.match_info['profile_id'], request.match_info['path'])
         except RobotProfileError as exc:
             raise web.HTTPBadRequest(text=str(exc)) from exc
+        if path.suffix.lower() == '.urdf':
+            return web.FileResponse(path, headers={'Cache-Control': 'no-store'})
         return web.FileResponse(path)
 
     async def action(request):
