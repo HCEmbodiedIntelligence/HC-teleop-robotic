@@ -561,6 +561,7 @@ class RobotArmTeleopNode(Node):
                 self._hand_finger_limits[side] = [
                     (float(pair[0]), float(pair[1])) for pair in explicit_limits
                 ]
+        self._vr_hand_lock = threading.Lock()
         self._vr_hand_targets: dict[str, tuple[np.ndarray, float, float]] = {}
         self._smoothed_hand_fingers: dict[str, np.ndarray] = {}
         self.finger_pubs = {}
@@ -812,8 +813,9 @@ class RobotArmTeleopNode(Node):
         if frame is None:
             return
         if frame.input_mode == "controller":
-            self._vr_hand_targets.clear()
-            self._smoothed_hand_fingers.clear()
+            with self._vr_hand_lock:
+                self._vr_hand_targets.clear()
+                self._smoothed_hand_fingers.clear()
         head = frame.poses.get("head")
         if getattr(self, "head_planar_follower", None) is not None and (
             head is None or self._read_pose(head) is None
@@ -879,7 +881,8 @@ class RobotArmTeleopNode(Node):
             )
             if result is not None:
                 targets, closure = result
-                self._vr_hand_targets[side] = (targets, closure, now)
+                with self._vr_hand_lock:
+                    self._vr_hand_targets[side] = (targets, closure, now)
 
     def _resume_teleop(self, reason: str = "VR controller A button pressed") -> None:
         if self.control_source == "vr" and (not self.enabled or not self.homing):

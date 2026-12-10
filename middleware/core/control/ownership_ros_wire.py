@@ -26,7 +26,10 @@ def setup_ownership_ros(
     from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
     from sensor_msgs.msg import JointState
     from std_msgs.msg import Header, String
+    from .command_dispatcher import _copy_actor_message
     from .control_ownership import ControlToken
+    allowed_cache_key = None
+    allowed_cache = None
 
     mux_config = bridge.config.get("command_mux", {})
     source_topic = str(mux_config.get("control_source_topic", "/control/source"))
@@ -204,21 +207,32 @@ def setup_ownership_ros(
         if bridge._legacy_enabled:
             bridge._boundary.receive_owned(msg, token, frame_id=frame)
             return
-        target = copy.deepcopy(msg)
+        nonlocal allowed_cache_key, allowed_cache
+        target = _copy_actor_message(msg)
         target.header.frame_id = frame
-        if bridge._public_api:
-            allowed = {
-                bridge._public_api.joints[n]["public_name"]
-                for group, names in bridge._public_api.groups.items()
-                if group.endswith(("_arm", "_gripper"))
-                for n in names
-            }
-            if bridge._boundary:
-                allowed.update(
-                    bridge._public_api.joints[n]["public_name"]
-                    for n in bridge._boundary.gripper_publishers
-                )
-            if not set(target.name) <= allowed:
+        public_api = bridge._public_api
+        boundary = bridge._boundary
+        if public_api:
+            cache_key = (
+                id(public_api),
+                id(boundary),
+                tuple(sorted(boundary.gripper_publishers)) if boundary else (),
+            )
+            if cache_key != allowed_cache_key:
+                allowed = {
+                    public_api.joints[n]["public_name"]
+                    for group, names in public_api.groups.items()
+                    if group.endswith(("_arm", "_gripper"))
+                    for n in names
+                }
+                if boundary:
+                    allowed.update(
+                        public_api.joints[n]["public_name"]
+                        for n in boundary.gripper_publishers
+                    )
+                allowed_cache = frozenset(allowed)
+                allowed_cache_key = cache_key
+            if allowed_cache is not None and not all(n in allowed_cache for n in target.name):
                 return
         bridge.forward_live_command(token.source, target, output_pub.publish, token)
 

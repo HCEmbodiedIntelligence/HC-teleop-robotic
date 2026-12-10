@@ -148,17 +148,21 @@ class CoreProcessClient:
 
     def snapshot(self):
         with self._lock:
-            result = copy.deepcopy(self._cache)
+            result = dict(self._cache)
             failure = self._failure
-            result.setdefault("control_process", {}).update(
+            cp_info = dict(result.get("control_process") or {})
+            cp_info.update(
                 observer_ros_errors=self._observer_ros_errors,
                 observer_ros_last_error=self._observer_ros_last_error,
                 fallback_stop_completed=self._fallback_completed.is_set(),
                 fallback_stop_error=self._fallback_error,
             )
+            result["control_process"] = cp_info
         if failure:
             result.update(state="error", error=failure)
-            result.setdefault("command_mux", {})["output_enabled"] = False
+            mux_info = dict(result.get("command_mux") or {})
+            mux_info["output_enabled"] = False
+            result["command_mux"] = mux_info
         result["isolated_control_process"] = True
         return result
 
@@ -213,7 +217,9 @@ class CoreProcessClient:
         finally:
             lock.release()
         with self._lock:
-            self._cache.setdefault("command_mux", {})["output_enabled"] = False
+            mux_info = dict(self._cache.get("command_mux") or {})
+            mux_info["output_enabled"] = False
+            self._cache = {**self._cache, "command_mux": mux_info}
         return generation
 
     def _failed(self, reason):
@@ -392,16 +398,18 @@ class CoreProcessClient:
                 reply = self.channels["replies"].get(timeout=0.01)
                 self._cache_snapshot(reply.get("snapshot"))
                 with self._lock:
+                    updated = dict(self._cache)
                     if "ownership" in reply:
-                        self._cache["ownership"] = reply["ownership"]
+                        updated["ownership"] = reply["ownership"]
                     if "authorization_fence" in reply:
-                        self._cache["authorization_fence"] = reply[
+                        updated["authorization_fence"] = reply[
                             "authorization_fence"
                         ]
-                    self._cache["snapshot_monotonic_ns"] = reply.get(
+                    updated["snapshot_monotonic_ns"] = reply.get(
                         "snapshot_monotonic_ns",
-                        self._cache.get("snapshot_monotonic_ns", 0),
+                        updated.get("snapshot_monotonic_ns", 0),
                     )
+                    self._cache = updated
                 with self._pending_lock:
                     pending = self._pending.get(reply["id"])
                     if pending is not None:

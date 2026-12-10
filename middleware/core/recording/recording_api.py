@@ -4,7 +4,12 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime
 import json
+import os
+import uuid
 from pathlib import Path
+
+_MCAP_MAGIC = b"\x89MCAP0\r\n"
+_MAX_IMPORT_MCAP_BYTES = 16 * 1024**3
 import time
 from typing import Any
 from urllib.parse import quote
@@ -257,9 +262,28 @@ def register_recording_routes(
                 target_path = rec_dir / filename
                 if target_path.exists():
                     target_path = rec_dir / f"{target_path.stem}_{int(time.time())}.mcap"
-                with target_path.open("wb") as handle:
-                    while chunk := await field.read_chunk():
-                        handle.write(chunk)
+                tmp_path = rec_dir / f".import_{uuid.uuid4().hex}.tmp"
+                total_bytes = 0
+                header = bytearray()
+                try:
+                    with tmp_path.open("wb") as handle:
+                        while chunk := await field.read_chunk():
+                            total_bytes += len(chunk)
+                            if total_bytes > _MAX_IMPORT_MCAP_BYTES:
+                                raise web.HTTPRequestEntityTooLarge(
+                                    max_size=_MAX_IMPORT_MCAP_BYTES,
+                                    actual_size=total_bytes,
+                                )
+                            if len(header) < len(_MCAP_MAGIC):
+                                need = len(_MCAP_MAGIC) - len(header)
+                                header.extend(chunk[:need])
+                            await asyncio.to_thread(handle.write, chunk)
+                    if bytes(header) != _MCAP_MAGIC:
+                        raise web.HTTPBadRequest(text="invalid MCAP header")
+                    os.replace(tmp_path, target_path)
+                except Exception:
+                    tmp_path.unlink(missing_ok=True)
+                    raise
                 uploaded_name = target_path.name
 
         if not uploaded_name:

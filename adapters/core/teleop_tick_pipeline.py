@@ -299,9 +299,12 @@ def update_grippers(node: Any, command: dict[str, float], now: float) -> None:
         raw_trigger = trigger
         motion_grip = node.motion_grips.get(side) if node.backend == "motion" else None
 
-        hand_targets_map = getattr(node, "_vr_hand_targets", None)
-        smoothed_map = getattr(node, "_smoothed_hand_fingers", None)
-        hand_entry = hand_targets_map.get(side) if isinstance(hand_targets_map, dict) else None
+        hand_lock = getattr(node, "_vr_hand_lock", None) or nullcontext()
+        with hand_lock:
+            hand_targets_map = getattr(node, "_vr_hand_targets", None)
+            smoothed_map = getattr(node, "_smoothed_hand_fingers", None)
+            hand_entry = hand_targets_map.get(side) if isinstance(hand_targets_map, dict) else None
+            prev_smoothed = smoothed_map.get(side) if isinstance(smoothed_map, dict) else None
         hand_timeout = float(node.control.get("pose_timeout", 0.5))
         if (
             hand_entry is not None
@@ -320,7 +323,6 @@ def update_grippers(node: Any, command: dict[str, float], now: float) -> None:
                     opened = np.asarray(cfg["finger_open"], dtype=float)
                     closed = np.asarray(cfg["finger_closed"], dtype=float)
                 limits = list(zip(opened.tolist(), closed.tolist()))
-            prev_smoothed = smoothed_map.get(side) if isinstance(smoothed_map, dict) else None
             alpha = float(node.config["grippers"].get("finger_retarget_alpha", 0.35))
             max_vel = float(
                 node.config["grippers"].get(
@@ -337,7 +339,8 @@ def update_grippers(node: Any, command: dict[str, float], now: float) -> None:
                 limits=limits,
             )
             if isinstance(smoothed_map, dict):
-                smoothed_map[side] = smoothed
+                with hand_lock:
+                    smoothed_map[side] = smoothed
             if node.backend == "v23" and node.config["grippers"].get("logical_grip_targets"):
                 arm.grip_target = grip_target(closure, arm.grip_target, node.config["grippers"])
                 bin_trigger = arm.grip_target if arm.grip_target is not None else closure
@@ -365,7 +368,8 @@ def update_grippers(node: Any, command: dict[str, float], now: float) -> None:
             node.finger_pubs[side].publish(finger)
             continue
         if isinstance(smoothed_map, dict):
-            smoothed_map.pop(side, None)
+            with hand_lock:
+                smoothed_map.pop(side, None)
 
         if motion_grip or node.backend == "v23" and node.config["grippers"].get("logical_grip_targets"):
             if trigger is not None:

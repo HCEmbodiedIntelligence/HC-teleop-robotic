@@ -184,8 +184,8 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(lost_l1, 0)
         self.assertIsNotNone(pose_l1)
         self.assertFalse(stop_l1)
-        # First valid frame emits one-shot virtual A resume bit on right_input.pressed_mask
-        self.assertEqual(pose_l1.right_input.pressed_mask & 1, 1)
+        # Hand mode must NOT synthesize a virtual A resume bit on right_input.pressed_mask
+        self.assertEqual(pose_l1.right_input.pressed_mask & 1, 0)
         self.assertEqual(pose_l1.right_input.held_mask & 1, 0)
 
         acc_r1, lost_r1, pose_r1, stop_r1 = asm.ingest(right1, 10.001)
@@ -262,7 +262,7 @@ class ProtocolTests(unittest.TestCase):
 
         restart_pkt = decode_hand_packet(_pack_hand_packet(hand_side=0, sequence=1, vr_timestamp=2.0))
         _, _, pose_re, _ = asm.ingest(restart_pkt, 11.0)
-        self.assertEqual(pose_re.right_input.pressed_mask & 1, 1)
+        self.assertEqual(pose_re.right_input.pressed_mask & 1, 0)
 
     def test_hand_palms_together_home_flags_and_pulse_synthesis(self):
         asm = HandFrameAssembler(home_settle_seconds=0.04, home_pulse_seconds=0.15)

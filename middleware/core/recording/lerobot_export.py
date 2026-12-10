@@ -1177,7 +1177,7 @@ def encode_episode_mp4(image_dir: Path, destination: Path, fps: int, on_frame=No
         stream.width, stream.height = width, height
         stream.pix_fmt = "yuv420p" if width % 2 == 0 and height % 2 == 0 else "yuv444p"
         stream.codec_context.max_b_frames = 0
-        stream.codec_context.thread_count = 1
+        stream.codec_context.thread_count = min(4, os.cpu_count() or 1)
         stream.codec_context.gop_size = fps
         stream.codec_context.time_base = Fraction(1, fps)
         for index, filename in enumerate(files):

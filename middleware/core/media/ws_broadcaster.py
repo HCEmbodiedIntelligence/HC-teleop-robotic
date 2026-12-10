@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import json
 from typing import Any, Awaitable, Callable
 
@@ -22,17 +23,21 @@ class WebSocketBroadcaster:
     def __init__(
         self,
         send_event: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+        *,
+        send_timeout: float = 0.5,
     ) -> None:
         self.clients: set[web.WebSocketResponse] = set()
         self.pending: dict[str, dict[str, Any]] = {}
+        self._state_queue: deque[dict[str, Any]] = deque(maxlen=256)
         self._drain_task: asyncio.Task | None = None
         self._send_event = send_event
+        self._send_timeout = float(send_timeout)
 
     def _sender(self) -> Callable[[dict[str, Any]], Awaitable[None]]:
         return self._send_event if self._send_event is not None else self.broadcast
 
     def schedule(self, event: dict[str, Any]) -> None:
-        """合并高频遥测事件，同时确保状态变更事件不被丢弃。"""
+        """合并高频遥测事件，同时通过有界队列顺序投递状态变更事件。"""
         kind = str(event.get("kind", ""))
         key = ""
         if kind == "vr_pose":
@@ -40,24 +45,35 @@ class WebSocketBroadcaster:
         elif kind == "ros_message":
             key = f"ros_message:{event.get('topic', '')}"
         if not key:
-            asyncio.create_task(self._sender()(event))
-            return
-        self.pending[key] = event
+            self._state_queue.append(event)
+        else:
+            self.pending[key] = event
         if self._drain_task is None or self._drain_task.done():
             self._drain_task = asyncio.create_task(self._drain_pending())
 
     async def _drain_pending(self) -> None:
         send = self._sender()
-        while self.pending:
-            batch = tuple(self.pending.values())
-            self.pending.clear()
-            for event in batch:
-                await send(event)
-                # send_str 可能同步完成；让出事件循环以免遥测持续回填饿死 RTP/定时器。
+        while self._state_queue or self.pending:
+            while self._state_queue:
+                await send(self._state_queue.popleft())
                 await asyncio.sleep(0)
+            if self.pending:
+                batch = tuple(self.pending.values())
+                self.pending.clear()
+                for event in batch:
+                    await send(event)
+                    # send_str 可能同步完成；让出事件循环以免遥测持续回填饿死 RTP/定时器。
+                    await asyncio.sleep(0)
+
+    async def _send_one(self, ws: web.WebSocketResponse, message: str) -> None:
+        try:
+            await asyncio.wait_for(ws.send_str(message), timeout=self._send_timeout)
+        except (ConnectionError, RuntimeError, asyncio.TimeoutError):
+            self.clients.discard(ws)
 
     async def broadcast(self, event: dict[str, Any]) -> None:
-        if not self.clients:
+        clients = tuple(self.clients)
+        if not clients:
             return
         safe_event = {k: v for k, v in event.items() if k != "_raw"}
         try:
@@ -69,14 +85,7 @@ class WebSocketBroadcaster:
             )
         except Exception:
             return
-        dead = []
-        for ws in tuple(self.clients):
-            try:
-                await ws.send_str(message)
-            except (ConnectionError, RuntimeError):
-                dead.append(ws)
-        for ws in dead:
-            self.clients.discard(ws)
+        await asyncio.gather(*(self._send_one(ws, message) for ws in clients))
 
     async def stop(self) -> None:
         if self._drain_task is not None:
@@ -87,10 +96,10 @@ class WebSocketBroadcaster:
                 pass
             self._drain_task = None
         self.pending.clear()
+        self._state_queue.clear()
 
     async def close_all(
         self, *, code: int = 1001, message: bytes = b"server shutdown"
     ) -> None:
         for ws in tuple(self.clients):
             await ws.close(code=code, message=message)
-

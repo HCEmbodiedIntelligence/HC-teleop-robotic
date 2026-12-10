@@ -295,7 +295,7 @@ class VrGatewayTests(unittest.TestCase):
 
             first_decoded = decode_vr_frame(json.dumps(received_poses[0][1]), trigger_axis=0)
             self.assertIsNotNone(first_decoded)
-            self.assertTrue(first_decoded.resume_requested)
+            self.assertFalse(first_decoded.resume_requested)
             self.assertIn("head", first_decoded.poses)
             self.assertIn("left", first_decoded.poses)
 

@@ -667,10 +667,6 @@ class HandFrameAssembler:
         left_primary = (-1.0, 0.0) if home_pulse_active else (0.0, 0.0)
         right_primary = (1.0, 0.0) if home_pulse_active else (0.0, 0.0)
 
-        if not self._session_resumed and head_valid:
-            self._session_resumed = True
-            right_pressed |= 1
-
         self._out_sequence = (self._out_sequence + 1) & 0xFFFFFFFF
         if side == 1:
             self._last_emitted_right_seq = packet.sequence

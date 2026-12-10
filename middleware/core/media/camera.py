@@ -41,6 +41,10 @@ class CameraService:
         self._rtc_ready = threading.Event()
         self._offer_lock = None
         self._latest: Any = None
+        self._raw_jpeg_latest: bytes | None = None
+        self._raw_jpeg_at: float = 0.0
+        self._snapshot_active_until: float = 0.0
+        self._jpeg_cache: tuple[int, int, bytes] | None = None
         self._frame_sequence = 0
         self._frame_arrival_ns = 0
         self._frame_capture_ns = 0
@@ -139,14 +143,31 @@ class CameraService:
             frame = None
             if hasattr(msg, "data") and hasattr(msg, "format"):
                 self._record_capture_frame(topic)
-                # 没有 VR 客户端观看该路画面时，只统计输入帧率，不做 JPEG
-                # 解码。多相机总开关关闭后可立即释放 CPU。
-                if not self._pcs and not self._frame_waiters:
+                # 没有 VR 客户端观看且无 MJPEG/快照订阅时，只统计输入帧率，不做 JPEG 解码。
+                fmt = str(msg.format).lower()
+                is_jpeg = "jpeg" in fmt or "jpg" in fmt
+                want_decode = bool(self._pcs or self._frame_waiters)
+                want_snapshot = time.monotonic() <= self._snapshot_active_until
+                if not want_decode and not want_snapshot:
+                    return
+                raw_bytes = bytes(msg.data)
+                if is_jpeg:
+                    with self._lock:
+                        self._raw_jpeg_latest = raw_bytes
+                        self._raw_jpeg_at = time.monotonic()
+                        if want_decode:
+                            if self._encoded_latest is not None:
+                                self._status["decode_frames_overwritten"] += 1
+                            self._encoded_latest = raw_bytes
+                            self._encoded_arrival_ns = arrival_ns
+                            self._encoded_capture_ns = capture_ns
+                    if want_decode:
+                        self._decode_event.set()
                     return
                 with self._lock:
                     if self._encoded_latest is not None:
                         self._status["decode_frames_overwritten"] += 1
-                    self._encoded_latest = bytes(msg.data)
+                    self._encoded_latest = raw_bytes
                     self._encoded_arrival_ns = arrival_ns
                     self._encoded_capture_ns = capture_ns
                 self._decode_event.set()
@@ -301,6 +322,33 @@ class CameraService:
             if self._latest is not None:
                 return self._latest
         return self._generate_placeholder()
+
+    def latest_jpeg(self, quality: int = 80) -> bytes | None:
+        now = time.monotonic()
+        with self._lock:
+            self._snapshot_active_until = now + 5.0
+            if self._raw_jpeg_latest is not None and (now - self._raw_jpeg_at) <= 2.0:
+                return self._raw_jpeg_latest
+            frame = self._latest
+            seq = self._frame_sequence
+            cached = self._jpeg_cache
+        if frame is not None and cached is not None and cached[0] == seq and cached[1] == quality:
+            return cached[2]
+        if frame is None:
+            frame = self._generate_placeholder()
+            seq = -1
+        if frame is None or cv2 is None:
+            return None
+        success, encoded = cv2.imencode(
+            ".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, int(quality)]
+        )
+        if not success:
+            return None
+        jpeg_bytes = encoded.tobytes()
+        if seq >= 0:
+            with self._lock:
+                self._jpeg_cache = (seq, quality, jpeg_bytes)
+        return jpeg_bytes
 
     def _generate_placeholder(self) -> Any:
         if np is None:

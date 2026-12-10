@@ -786,15 +786,13 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
                             }
                         )
                     elif data.get("kind") == "ros_publish":
-                        accepted = bool(
-                            runtime.ros
-                            and runtime.ros.publish(
-                                data.get("topic", ""),
-                                data.get("msg_type", ""),
-                                data.get("payload", {}),
-                            )
+                        await ws.send_json(
+                            {
+                                "kind": "publish_ack",
+                                "accepted": False,
+                                "error": "ros_publish over WebSocket is disabled",
+                            }
                         )
-                        await ws.send_json({"kind": "publish_ack", "accepted": accepted})
                 elif message.type == WSMsgType.ERROR:
                     break
         finally:

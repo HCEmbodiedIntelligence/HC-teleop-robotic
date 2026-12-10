@@ -196,7 +196,7 @@ class VrDataTests(unittest.TestCase):
             )
             frame = dict(packet.as_dict(), hc_received_ns=456_000_000, input_mode="hand")
             runtime._on_pose(packet, frame)
-            runtime._on_safety_resume.assert_called_once_with("VR hand tracking session started")
+            runtime._on_safety_resume.assert_not_called()
 
             hand_snapshot = {"protocol": "PICH", "protocol_version": 1, "hands": {"left": None, "right": None}}
             runtime._on_hand(hand_snapshot)

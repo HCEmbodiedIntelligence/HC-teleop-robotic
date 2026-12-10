@@ -38,7 +38,9 @@ class VrPoseHandler:
     def _handle_safety_button(
         self, right_held: int, right_pressed: int, *, input_mode: str | None = None
     ) -> None:
-        # 右手柄 A 键 (bit 0) 上升沿（或手势模式会话首帧虚拟 A）：非人工介入模式下解除软急停 / 恢复遥操作。
+        # 仅手柄实体 A 键可解除软急停；手势裸手模式禁止自动合成/触发恢复。
+        if input_mode == "hand":
+            return
         a_held = bool(right_held & 1)
         a_down = bool(right_pressed & 1) or (a_held and not self.last_a_held)
         self.last_a_held = a_held

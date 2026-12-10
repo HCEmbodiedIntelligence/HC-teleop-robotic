@@ -115,3 +115,32 @@ def test_missing_stream_when_other_stream_enabled_warns_once_and_reports_stream_
             assert len(payload["streams"]) == 1
 
     _run(scenario())
+
+
+def test_camera_snapshot_prefers_latest_jpeg_when_available():
+    class _JpegCamera(_FakeCamera):
+        def __init__(self) -> None:
+            super().__init__("head")
+            self.called_quality: int | None = None
+
+        def latest(self):
+            raise AssertionError("latest() must not be called when latest_jpeg() exists")
+
+        def latest_jpeg(self, quality: int = 80) -> bytes:
+            self.called_quality = quality
+            return b"\xff\xd8\xff\xe0TESTJPEG"
+
+    async def scenario():
+        cam = _JpegCamera()
+        runtime = _FakeRuntime({"enabled": True}, {"head": cam})
+        app = web.Application()
+        register_camera_routes(app, runtime)
+
+        async with TestClient(TestServer(app)) as client:
+            resp = await client.get("/api/camera/snapshot/head")
+            assert resp.status == 200
+            assert resp.content_type == "image/jpeg"
+            assert await resp.read() == b"\xff\xd8\xff\xe0TESTJPEG"
+            assert cam.called_quality == 85
+
+    _run(scenario())

@@ -168,7 +168,7 @@ def prepare(source, target, job, *, read_bytes_per_second=16*1024**2):
                         video = container.add_stream('libx264', rate=fps)
                         video.width, video.height = pixels.shape[1], pixels.shape[0]
                         video.pix_fmt = 'yuv420p'
-                        video.codec_context.thread_count = 1
+                        video.codec_context.thread_count = min(4, os.cpu_count() or 1)
                         video.codec_context.gop_size = max(1, int(round(float(fps))))
                         video.time_base = video.codec_context.time_base = Fraction(1, 1_000_000)
                         video.options = {'preset': 'veryfast', 'crf': '18', 'bf': '0'}
@@ -203,7 +203,7 @@ def prepare(source, target, job, *, read_bytes_per_second=16*1024**2):
                         video = container.add_stream(DEPTH_MKV_CODEC, rate=Fraction(str(job.get('video_fps', 30))))
                         video.width, video.height = depth_pixels.shape[1], depth_pixels.shape[0]
                         video.pix_fmt = DEPTH_MKV_PIX_FMT
-                        video.codec_context.thread_count = 1
+                        video.codec_context.thread_count = min(4, os.cpu_count() or 1)
                         video.time_base = video.codec_context.time_base = Fraction(1, 1_000_000)
                         video.options = {'level': '3', 'coder': '0', 'g': '1'}
                         videos[channel.id] = (container, video, relative, channel.topic, 'depth', DEPTH_MKV_CODEC, DEPTH_MKV_PIX_FMT)
