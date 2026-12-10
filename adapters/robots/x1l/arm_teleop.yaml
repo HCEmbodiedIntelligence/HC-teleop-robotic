@@ -58,7 +58,7 @@ body:
   target_filter_alpha: 0.45
   joint_lower: [-0.75, 0.45, -0.85, -0.610865]
   joint_upper: [-0.15, 1.50, -0.08, 0.610865]
-  max_joint_velocity: 0.35
+  max_joint_velocity: 0.55
   ik_iterations: 15
   ik_damping: 0.05
   ik_max_update: 0.08
@@ -207,7 +207,7 @@ control:
   rate_hz: 100.0
   vr_data_topic: /vrdata
   joint_state_topic: /observation/joint_states
-  command_topic: /action/joint_states
+  command_topic: /control/vr/joint_states
   generic_command_topic: /control/solver/joint_targets
   solver_topic: /status/solver/joint_states
   solver_reset_topic: /control/solver/reset

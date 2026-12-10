@@ -137,6 +137,17 @@ class RosBridge:
         self._mux_output_topic = str(
             mux_config.get("output_topic", "/action/joint_states")
         )
+        self._mux_obs_names: tuple[str, ...] = ()
+        self._mux_obs_positions: dict[str, float] = {}
+        self._mux_last_cmd: dict[str, float] = {}
+        self._mux_arm_names: set[str] = set()
+        if self._public_api is not None and isinstance(getattr(self._public_api, "teleop", None), dict):
+            arms_cfg = self._public_api.teleop.get("arms", {})
+            if isinstance(arms_cfg, dict):
+                for side in ("right", "left"):
+                    side_cfg = arms_cfg.get(side)
+                    if isinstance(side_cfg, dict):
+                        self._mux_arm_names.update(str(n) for n in side_cfg.get("joint_names", ()) if n)
         self._command_output_enabled = True
         self._hardware_ready = False
         self._hardware_ready_last = -math.inf

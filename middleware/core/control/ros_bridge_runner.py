@@ -160,6 +160,43 @@ class RosBridgeRunner:
         )
         self.subscription_names.append(hardware_ready_topic)
 
+        obs_qos = QoSProfile(
+            history=HistoryPolicy.KEEP_LAST,
+            depth=1,
+            reliability=ReliabilityPolicy.BEST_EFFORT,
+        )
+
+        def obs_joint_state_cb(msg: Any) -> None:
+            names = tuple(getattr(msg, "name", ()) or ())
+            positions = tuple(getattr(msg, "position", ()) or ())
+            if not names or len(names) != len(positions):
+                return
+            try:
+                pos_vals = [float(v) for v in positions]
+            except (TypeError, ValueError):
+                return
+            import math as _math
+            if not all(_math.isfinite(v) for v in pos_vals):
+                return
+            if len(names) >= len(getattr(bridge, "_mux_obs_names", ())):
+                bridge._mux_obs_names = names
+                bridge._mux_obs_positions = dict(zip(names, pos_vals))
+            elif set(names).issubset(bridge._mux_obs_names):
+                updated = dict(bridge._mux_obs_positions)
+                updated.update(zip(names, pos_vals))
+                bridge._mux_obs_positions = updated
+
+        self.subscriptions.append(
+            self.control_node.create_subscription(
+                JointState,
+                "/observation/joint_states",
+                obs_joint_state_cb,
+                obs_qos,
+                callback_group=bridge._ownership_callback_group,
+            )
+        )
+        self.subscription_names.append("/observation/joint_states")
+
         output_topic = str(mux_config.get("output_topic", "/action/joint_states"))
         output_publisher = bridge._publisher(
             self.command_node,

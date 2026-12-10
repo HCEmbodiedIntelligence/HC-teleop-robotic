@@ -508,11 +508,17 @@ def _raw_recording_process(
                     begin_capture()
                     # Append after taking the start snapshot, so this live
                     # packet cannot be emitted twice in the current capture.
-                    preroll.remember(now, event)
+                    if sensor_window:
+                        preroll.remember(now, event, allow_extra=has_capture_subscriptions)
+                    else:
+                        preroll.remember(now, event)
                     record_event(event, now)
                 else:
                     capture_active = False
-                    preroll.remember(now, event)
+                    if sensor_window:
+                        preroll.remember(now, event, allow_extra=has_capture_subscriptions)
+                    else:
+                        preroll.remember(now, event)
 
             ros_subscriptions[source] = node.create_subscription(
                 message_type,
@@ -545,15 +551,56 @@ def _raw_recording_process(
             # Ordinary recording reuses its persistent warm readers with
             # unchanged DDS identity across capture boundaries. Other streams
             # and snapshot/correction modes use configured recording QoS.
+            existing_sources = set(ros_subscriptions)
+            newly_created: list[tuple[str, str]] = []
             ordinary = sensor_window and capture_window.enabled()
             for item in subscriptions:
-                for source in recording_inputs(str(item["topic"]), config):
+                topic_name = str(item["topic"])
+                for source in recording_inputs(topic_name, config):
+                    was_new = source not in existing_sources
                     create_subscription(item, source, recording=True,
                                         warm=ordinary and item['topic'] in warm_topics)
+                    if was_new:
+                        newly_created.append((source, topic_name))
             # Even an all-camera worker needs to restore its warm QoS after a
             # frozen capture that subscribed to the same topics with different QoS.
             has_capture_subscriptions = any(source not in idle_topics or mode == 'recording'
                                             for source, mode in subscription_modes.items())
+            # Wait briefly (up to 0.45s) for newly-added capture subscriptions that
+            # already have active publishers to complete DDS discovery and receive a
+            # first sample before opening the recording gate.
+            if newly_created and not stop_event.is_set():
+                try:
+                    pending_topics = {
+                        topic_name
+                        for source, topic_name in newly_created
+                        if node.count_publishers(source) > 0 and message_counts.get(topic_name, 0) == 0
+                    }
+                except Exception:
+                    pending_topics = set()
+                if pending_topics:
+                    wait_deadline = time.monotonic() + 0.45
+                    while (
+                        not stop_event.is_set()
+                        and not accepting_event.is_set()
+                        and time.monotonic() < wait_deadline
+                        and any(message_counts.get(t, 0) == 0 for t in pending_topics)
+                    ):
+                        executor.spin_once(timeout_sec=0.01)
+                if sensor_window and capture_window.enabled():
+                    preroll_deadline = time.monotonic() + 0.26
+                    while (
+                        not stop_event.is_set()
+                        and not accepting_event.is_set()
+                        and time.monotonic() < preroll_deadline
+                    ):
+                        executor.spin_once(timeout_sec=0.01)
+                if not accepting_event.is_set():
+                    for t in timestamps:
+                        timestamps[t].clear()
+                        message_counts[t] = 0
+                    for k in counters:
+                        counters[k] = 0
             subscriptions_ready_event.set()
             publish_status("ready")
 

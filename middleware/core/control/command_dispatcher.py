@@ -331,6 +331,51 @@ class CommandDispatcher:
                     )
 
     @staticmethod
+    def _normalize_mux_joint_state(bridge: Any, message: Any) -> Any:
+        obs_names = getattr(bridge, "_mux_obs_names", ())
+        if not obs_names:
+            return message
+        names = list(getattr(message, "name", ()) or ())
+        positions = list(getattr(message, "position", ()) or ())
+        if not names or len(names) != len(positions):
+            return message
+        if not set(names).issubset(obs_names):
+            return message
+        incoming = {n: float(v) for n, v in zip(names, positions)}
+        last_cmd = getattr(bridge, "_mux_last_cmd", None)
+        if not isinstance(last_cmd, dict):
+            last_cmd = {}
+            bridge._mux_last_cmd = last_cmd
+        last_cmd.update(incoming)
+        if names == list(obs_names):
+            return message
+        obs_pos = getattr(bridge, "_mux_obs_positions", {}) or {}
+        arm_names = getattr(bridge, "_mux_arm_names", set()) or set()
+        filled_positions = []
+        for joint_name in obs_names:
+            if joint_name in incoming:
+                filled_positions.append(incoming[joint_name])
+            elif joint_name in arm_names:
+                filled_positions.append(float(last_cmd.get(joint_name, obs_pos.get(joint_name, 0.0))))
+            else:
+                filled_positions.append(float(obs_pos.get(joint_name, last_cmd.get(joint_name, 0.0))))
+        last_cmd.update(zip(obs_names, filled_positions))
+        try:
+            return type(message)(
+                header=message.header,
+                name=list(obs_names),
+                position=filled_positions,
+            )
+        except TypeError:
+            message.name = list(obs_names)
+            message.position = filled_positions
+            if getattr(message, "velocity", None):
+                message.velocity = []
+            if getattr(message, "effort", None):
+                message.effort = []
+            return message
+
+    @staticmethod
     def forward_live_command_body(
         bridge: Any,
         source: str,
@@ -358,6 +403,10 @@ class CommandDispatcher:
                 and stamp > 0
                 and -0.05 <= bridge._ros_now() - stamp <= 0.3
             )
+            if valid and not motion_hand:
+                message = CommandDispatcher._normalize_mux_joint_state(bridge, message)
+                names, positions = message.name, message.position
+                channel, stream = bridge._live_command_route(source, names, publish)
             if valid and bridge._public_api is not None and not motion_hand:
                 bridge._public_api.convert(
                     message.name,
