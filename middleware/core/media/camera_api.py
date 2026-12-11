@@ -12,6 +12,32 @@ from aiohttp import web
 from .camera_process import CameraProcessService as CameraService
 
 
+def _encode_bgr_to_jpeg(frame: Any, quality: int) -> bytes:
+    import cv2
+
+    success, encoded = cv2.imencode(
+        ".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, int(quality)]
+    )
+    if not success:
+        raise RuntimeError("failed to encode frame")
+    return encoded.tobytes()
+
+
+async def _fetch_jpeg_frame(camera: Any, quality: int) -> bytes | None:
+    latest_jpeg = getattr(camera, "latest_jpeg", None)
+    if callable(latest_jpeg):
+        data = await asyncio.to_thread(latest_jpeg, quality)
+        if data is None:
+            return None
+        return data if isinstance(data, bytes) else bytes(data)
+    frame = await asyncio.to_thread(camera.latest)
+    if frame is None:
+        return None
+    if isinstance(frame, (bytes, bytearray, memoryview)):
+        return bytes(frame)
+    return await asyncio.to_thread(_encode_bgr_to_jpeg, frame, quality)
+
+
 def build_camera_services(
     camera_config: dict[str, Any], domain_id: int
 ) -> tuple[dict[str, CameraService], dict[str, list[CameraService]], CameraService | None]:
@@ -174,39 +200,17 @@ def register_camera_routes(app: web.Application, runtime: Any) -> None:
         status["streams"] = streams
         return web.json_response(status)
 
-    def _encode_bgr_jpeg(frame: Any, quality: int) -> bytes | None:
-        if frame is None:
-            return None
-        import cv2
-
-        success, encoded = cv2.imencode(
-            ".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, int(quality)]
-        )
-        if not success:
-            return None
-        return encoded.tobytes()
-
-    async def _fetch_jpeg(camera: Any, quality: int) -> bytes | None:
-        if hasattr(camera, "latest_jpeg"):
-            return await asyncio.to_thread(camera.latest_jpeg, int(quality))
-        frame = await asyncio.to_thread(camera.latest)
-        if frame is None:
-            return None
-        return await asyncio.to_thread(_encode_bgr_jpeg, frame, int(quality))
-
     async def get_camera_snapshot(request: web.Request) -> web.Response:
         _camera_id, camera = camera_for_request(request)
         if camera is None:
             raise web.HTTPServiceUnavailable(text="camera service is unavailable")
         try:
-            payload = await _fetch_jpeg(camera, 85)
-            if payload is None:
-                raise web.HTTPNotFound(text="no frame available")
-            return web.Response(body=payload, content_type="image/jpeg")
-        except web.HTTPException:
-            raise
+            jpeg_bytes = await _fetch_jpeg_frame(camera, 85)
         except Exception as exc:
-            raise web.HTTPInternalServerError(text=str(exc))
+            raise web.HTTPInternalServerError(text=str(exc)) from exc
+        if jpeg_bytes is None:
+            raise web.HTTPNotFound(text="no frame available")
+        return web.Response(body=jpeg_bytes, content_type="image/jpeg")
 
     async def get_camera_stream(request: web.Request) -> web.StreamResponse:
         _camera_id, camera = camera_for_request(request)
@@ -220,11 +224,11 @@ def register_camera_routes(app: web.Application, runtime: Any) -> None:
         await response.prepare(request)
         try:
             while True:
-                payload = await _fetch_jpeg(camera, 80)
-                if payload is not None:
+                jpeg_bytes = await _fetch_jpeg_frame(camera, 80)
+                if jpeg_bytes is not None:
                     await response.write(
                         b"--frame\r\nContent-Type: image/jpeg\r\n\r\n"
-                        + payload
+                        + jpeg_bytes
                         + b"\r\n"
                     )
                 await asyncio.sleep(0.033)

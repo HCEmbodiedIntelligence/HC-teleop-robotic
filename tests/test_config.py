@@ -40,7 +40,7 @@ class ConfigTests(unittest.TestCase):
         self.assertTrue(config["safety"]["stop_on_startup"])
         self.assertEqual(config["vr"]["pose_timeout_ms"], 600)
         self.assertFalse(config["ros"]["recording"]["enabled"])
-        self.assertEqual(config["ros"]["domain_id"], 14)
+        self.assertEqual(config["ros"]["domain_id"], 13)
         self.assertEqual(config["ros"]["command_mux"]["output_topic"], "/action/joint_states")
 
         streams = config["camera"]["streams"]
@@ -187,7 +187,7 @@ class ConfigTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         config = ConfigStore(root / "middleware/config.yaml").load()
         streams = config["camera"]["streams"]
-        self.assertEqual([s["id"] for s in streams if s["enabled"]], ["head", "overhead"])
+        self.assertEqual([s["id"] for s in streams if s["enabled"]], ["head"])
         self.assertEqual(streams[1]["topic"], "/observation/cameras/head/depth/compressed")
         subscriptions = {s["topic"] for s in config["ros"]["subscriptions"]}
         self.assertNotIn("/io_teleop/camera_head/color", subscriptions)

@@ -1,5 +1,7 @@
 # Curated standalone zero-ROS upload_client test suites (no external G0 wheelhouse harness).
+upload_client/tests/test_client.py
 upload_client/tests/test_connection.py
 upload_client/tests/test_integrated_app.py
+upload_client/tests/test_multipart_stress.py
 upload_client/tests/test_platform_backoff.py
 upload_client/tests/test_recording_bundle.py

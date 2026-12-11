@@ -72,6 +72,11 @@ BytesView require_bytes(const py::handle& obj, const char* err_msg) {
   return {reinterpret_cast<const uint8_t*>(buf), static_cast<std::size_t>(len)};
 }
 
+std::vector<uint8_t> copy_bytes(const py::handle& obj, const char* err_msg) {
+  const auto view = require_bytes(obj, err_msg);
+  return std::vector<uint8_t>(view.data, view.data + view.size);
+}
+
 struct RtpLayoutRaw {
   uint16_t sequence_number;
   uint32_t ssrc;
@@ -81,27 +86,27 @@ struct RtpLayoutRaw {
 
 RtpLayoutRaw parse_rtp_layout(const uint8_t* data, std::size_t len) {
   if (len < 12 || (data[0] >> 6) != 2) {
-    throw py::value_error("Expected a complete RTP v2 bytes packet");
+    throw std::invalid_argument("Expected a complete RTP v2 bytes packet");
   }
   std::size_t header_size = 12 + static_cast<std::size_t>(data[0] & 15) * 4;
   if (header_size > len) {
-    throw py::value_error("Truncated RTP CSRC list");
+    throw std::invalid_argument("Truncated RTP CSRC list");
   }
   if (data[0] & 0x10) {
     if (header_size + 4 > len) {
-      throw py::value_error("Truncated RTP extension header");
+      throw std::invalid_argument("Truncated RTP extension header");
     }
     const std::size_t words = read_be16(data + header_size + 2);
     header_size += 4 + words * 4;
     if (header_size > len) {
-      throw py::value_error("Truncated RTP extension data");
+      throw std::invalid_argument("Truncated RTP extension data");
     }
   }
   std::size_t payload_end = len;
   if (data[0] & 0x20) {
     const std::size_t padding_size = data[len - 1];
     if (padding_size == 0 || padding_size > len - header_size) {
-      throw py::value_error("Invalid RTP padding");
+      throw std::invalid_argument("Invalid RTP padding");
     }
     payload_end -= padding_size;
   }
@@ -133,8 +138,6 @@ ExtensionIdMask parse_extension_ids(const py::iterable& ids) {
   return out;
 }
 
-// Canonicalizes mutable extensions into `out` if modified; returns true if
-// `out` was populated, false if original bytes are unchanged.
 bool canonicalize_extensions_buf(const uint8_t* data,
                                  std::size_t len,
                                  const ExtensionIdMask& ids,
@@ -166,15 +169,15 @@ bool canonicalize_extensions_buf(const uint8_t* data,
     } else if ((profile & 0xFFF0) == 0x1000) {
       extension_id = element;
       if (cursor >= end) {
-        throw py::value_error("Truncated two-byte RTP extension element");
+        throw std::invalid_argument("Truncated two-byte RTP extension element");
       }
       ext_len = data[cursor++];
     } else {
-      throw py::value_error(
+      throw std::invalid_argument(
           "Cannot canonicalize unknown RTP extension profile");
     }
     if (cursor + ext_len > end) {
-      throw py::value_error("Truncated RTP extension element data");
+      throw std::invalid_argument("Truncated RTP extension element data");
     }
     if (ids.mask[extension_id]) {
       std::memset(out.data() + cursor, 0, ext_len);
@@ -185,20 +188,29 @@ bool canonicalize_extensions_buf(const uint8_t* data,
 }
 
 py::tuple rtp_layout_tuple(py::object packet) {
-  const auto view =
-      require_bytes(packet, "Expected a complete RTP v2 bytes packet");
-  const auto layout = parse_rtp_layout(view.data, view.size);
+  const auto raw =
+      copy_bytes(packet, "Expected a complete RTP v2 bytes packet");
+  RtpLayoutRaw layout{};
+  {
+    py::gil_scoped_release release;
+    layout = parse_rtp_layout(raw.data(), raw.size());
+  }
   return py::make_tuple(layout.sequence_number, layout.ssrc, layout.header_size,
                         layout.payload_end);
 }
 
 py::bytes zero_mutable_extensions_py(py::object packet,
                                      py::iterable extension_ids) {
-  const auto view =
-      require_bytes(packet, "Expected a complete RTP v2 bytes packet");
+  const auto raw =
+      copy_bytes(packet, "Expected a complete RTP v2 bytes packet");
   const auto ids = parse_extension_ids(extension_ids);
   std::vector<uint8_t> buf;
-  if (!canonicalize_extensions_buf(view.data, view.size, ids, buf)) {
+  bool modified = false;
+  {
+    py::gil_scoped_release release;
+    modified = canonicalize_extensions_buf(raw.data(), raw.size(), ids, buf);
+  }
+  if (!modified) {
     return py::reinterpret_borrow<py::bytes>(packet);
   }
   return py::bytes(reinterpret_cast<const char*>(buf.data()), buf.size());
@@ -212,105 +224,116 @@ py::bytes encode_ulpfec_py(py::sequence packets,
     throw py::value_error("A short FEC mask protects 1..16 packets");
   }
   const auto ids = parse_extension_ids(mutable_extension_ids);
+  const bool has_max_payload = !max_payload_size_obj.is_none();
+  const std::size_t max_payload_size =
+      has_max_payload ? max_payload_size_obj.cast<std::size_t>() : 0;
 
-  std::vector<std::vector<uint8_t>> owned_bufs;
-  owned_bufs.reserve(count);
-  std::vector<BytesView> views;
-  views.reserve(count);
-  std::vector<RtpLayoutRaw> layouts;
-  layouts.reserve(count);
-
-  std::array<bool, 65536> seq_seen{};
-  std::vector<uint16_t> sequences;
-  sequences.reserve(count);
-  uint32_t shared_ssrc = 0;
-
+  std::vector<std::vector<uint8_t>> raw_packets;
+  raw_packets.reserve(count);
   for (std::size_t i = 0; i < count; ++i) {
     py::object item = packets[i];
-    const auto raw =
-        require_bytes(item, "Expected a complete RTP v2 bytes packet");
-    std::vector<uint8_t> normalized;
-    BytesView effective = raw;
-    if (canonicalize_extensions_buf(raw.data, raw.size, ids, normalized)) {
-      owned_bufs.push_back(std::move(normalized));
-      effective = {owned_bufs.back().data(), owned_bufs.back().size()};
-    }
-    const auto layout = parse_rtp_layout(effective.data, effective.size);
-    if (seq_seen[layout.sequence_number]) {
-      throw py::value_error("Duplicate protected RTP sequence number");
-    }
-    seq_seen[layout.sequence_number] = true;
-    if (i == 0) {
-      shared_ssrc = layout.ssrc;
-    } else if (layout.ssrc != shared_ssrc) {
-      throw py::value_error("Protected RTP packets must share one SSRC");
-    }
-    sequences.push_back(layout.sequence_number);
-    views.push_back(effective);
-    layouts.push_back(layout);
+    raw_packets.push_back(
+        copy_bytes(item, "Expected a complete RTP v2 bytes packet"));
   }
 
-  bool found_base = false;
-  uint16_t base = 0;
-  for (uint16_t candidate : sequences) {
-    bool ok = true;
-    for (uint16_t seq : sequences) {
-      if (static_cast<uint16_t>(seq - candidate) >= 16) {
-        ok = false;
+  std::vector<uint8_t> out;
+  {
+    py::gil_scoped_release release;
+
+    std::vector<std::vector<uint8_t>> owned_bufs;
+    owned_bufs.reserve(count);
+    std::vector<BytesView> views;
+    views.reserve(count);
+    std::vector<RtpLayoutRaw> layouts;
+    layouts.reserve(count);
+
+    std::array<bool, 65536> seq_seen{};
+    std::vector<uint16_t> sequences;
+    sequences.reserve(count);
+    uint32_t shared_ssrc = 0;
+
+    for (std::size_t i = 0; i < count; ++i) {
+      const auto& raw = raw_packets[i];
+      std::vector<uint8_t> normalized;
+      BytesView effective{raw.data(), raw.size()};
+      if (canonicalize_extensions_buf(raw.data(), raw.size(), ids, normalized)) {
+        owned_bufs.push_back(std::move(normalized));
+        effective = {owned_bufs.back().data(), owned_bufs.back().size()};
+      }
+      const auto layout = parse_rtp_layout(effective.data, effective.size);
+      if (seq_seen[layout.sequence_number]) {
+        throw std::invalid_argument("Duplicate protected RTP sequence number");
+      }
+      seq_seen[layout.sequence_number] = true;
+      if (i == 0) {
+        shared_ssrc = layout.ssrc;
+      } else if (layout.ssrc != shared_ssrc) {
+        throw std::invalid_argument("Protected RTP packets must share one SSRC");
+      }
+      sequences.push_back(layout.sequence_number);
+      views.push_back(effective);
+      layouts.push_back(layout);
+    }
+
+    bool found_base = false;
+    uint16_t base = 0;
+    for (uint16_t candidate : sequences) {
+      bool ok = true;
+      for (uint16_t seq : sequences) {
+        if (static_cast<uint16_t>(seq - candidate) >= 16) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) {
+        base = candidate;
+        found_base = true;
         break;
       }
     }
-    if (ok) {
-      base = candidate;
-      found_base = true;
-      break;
+    if (!found_base) {
+      throw std::invalid_argument("Protected sequence-number span exceeds short mask");
     }
-  }
-  if (!found_base) {
-    throw py::value_error("Protected sequence-number span exceeds short mask");
-  }
 
-  std::size_t protection_length = 0;
-  for (const auto& v : views) {
-    protection_length = std::max(protection_length, v.size - 12);
-  }
-  if (protection_length > 65535) {
-    throw py::value_error("RTP tail exceeds ULPFEC 16-bit protection length");
-  }
-  if (!max_payload_size_obj.is_none()) {
-    const std::size_t max_payload_size = max_payload_size_obj.cast<std::size_t>();
-    if (kFecHeaderSize + protection_length > max_payload_size) {
-      throw py::value_error("FEC payload exceeds caller MTU budget");
+    std::size_t protection_length = 0;
+    for (const auto& v : views) {
+      protection_length = std::max(protection_length, v.size - 12);
     }
+    if (protection_length > 65535) {
+      throw std::invalid_argument("RTP tail exceeds ULPFEC 16-bit protection length");
+    }
+    if (has_max_payload && kFecHeaderSize + protection_length > max_payload_size) {
+      throw std::invalid_argument("FEC payload exceeds caller MTU budget");
+    }
+
+    out.assign(kFecHeaderSize + protection_length, 0);
+    uint8_t first = 0;
+    uint8_t second = 0;
+    uint32_t timestamp = 0;
+    uint16_t length = 0;
+    uint16_t mask = 0;
+
+    uint8_t* parity = out.data() + kFecHeaderSize;
+    for (std::size_t i = 0; i < count; ++i) {
+      const auto& v = views[i];
+      const auto& l = layouts[i];
+      first ^= (v.data[0] & 0x3F);
+      second ^= v.data[1];
+      timestamp ^= read_be32(v.data + 4);
+      length ^= static_cast<uint16_t>(v.size - 12);
+      const uint16_t offset = static_cast<uint16_t>(l.sequence_number - base);
+      mask |= static_cast<uint16_t>(1U << (15U - offset));
+      xor_buffers(parity, v.data + 12, v.size - 12);
+    }
+
+    out[0] = first;
+    out[1] = second;
+    write_be16(out.data() + 2, base);
+    write_be32(out.data() + 4, timestamp);
+    write_be16(out.data() + 8, length);
+    write_be16(out.data() + 10, static_cast<uint16_t>(protection_length));
+    write_be16(out.data() + 12, mask);
   }
-
-  std::vector<uint8_t> out(kFecHeaderSize + protection_length, 0);
-  uint8_t first = 0;
-  uint8_t second = 0;
-  uint32_t timestamp = 0;
-  uint16_t length = 0;
-  uint16_t mask = 0;
-
-  uint8_t* parity = out.data() + kFecHeaderSize;
-  for (std::size_t i = 0; i < count; ++i) {
-    const auto& v = views[i];
-    const auto& l = layouts[i];
-    first ^= (v.data[0] & 0x3F);
-    second ^= v.data[1];
-    timestamp ^= read_be32(v.data + 4);
-    length ^= static_cast<uint16_t>(v.size - 12);
-    const uint16_t offset = static_cast<uint16_t>(l.sequence_number - base);
-    mask |= static_cast<uint16_t>(1U << (15U - offset));
-    xor_buffers(parity, v.data + 12, v.size - 12);
-  }
-
-  out[0] = first;
-  out[1] = second;
-  write_be16(out.data() + 2, base);
-  write_be32(out.data() + 4, timestamp);
-  write_be16(out.data() + 8, length);
-  write_be16(out.data() + 10, static_cast<uint16_t>(protection_length));
-  write_be16(out.data() + 12, mask);
 
   return py::bytes(reinterpret_cast<const char*>(out.data()), out.size());
 }
@@ -319,19 +342,19 @@ std::vector<uint16_t> parse_protected_sequences(const uint8_t* data,
                                                 std::size_t len,
                                                 uint16_t& protection_length) {
   if (len < kFecHeaderSize) {
-    throw py::value_error("Truncated ULPFEC payload");
+    throw std::invalid_argument("Truncated ULPFEC payload");
   }
   if (data[0] & 0xC0) {
-    throw py::value_error("Only E=0/L=0 ULPFEC payloads are supported");
+    throw std::invalid_argument("Only E=0/L=0 ULPFEC payloads are supported");
   }
   const uint16_t base = read_be16(data + 2);
   protection_length = read_be16(data + 10);
   const uint16_t mask = read_be16(data + 12);
   if (len != kFecHeaderSize + static_cast<std::size_t>(protection_length)) {
-    throw py::value_error("Truncated or multi-level ULPFEC payload");
+    throw std::invalid_argument("Truncated or multi-level ULPFEC payload");
   }
   if ((mask & 0x8000U) == 0) {
-    throw py::value_error("Level-0-only FEC mask must include sequence base");
+    throw std::invalid_argument("Level-0-only FEC mask must include sequence base");
   }
   std::vector<uint16_t> seqs;
   seqs.reserve(16);
@@ -344,10 +367,13 @@ std::vector<uint16_t> parse_protected_sequences(const uint8_t* data,
 }
 
 py::tuple protected_sequences_py(py::object fec_payload) {
-  const auto view = require_bytes(fec_payload, "Truncated ULPFEC payload");
-  uint16_t protection_length = 0;
-  const auto seqs = parse_protected_sequences(view.data, view.size,
-                                              protection_length);
+  const auto raw = copy_bytes(fec_payload, "Truncated ULPFEC payload");
+  std::vector<uint16_t> seqs;
+  {
+    py::gil_scoped_release release;
+    uint16_t protection_length = 0;
+    seqs = parse_protected_sequences(raw.data(), raw.size(), protection_length);
+  }
   py::tuple result(seqs.size());
   for (std::size_t i = 0; i < seqs.size(); ++i) {
     result[i] = py::int_(seqs[i]);
@@ -373,13 +399,7 @@ py::object recover_ulpfec_py(py::object fec_payload,
   }
   const uint32_t ssrc = static_cast<uint32_t>(ssrc_ll);
 
-  const auto fec_view = require_bytes(fec_payload, "Truncated ULPFEC payload");
-  uint16_t protection_length = 0;
-  const auto protected_seqs =
-      parse_protected_sequences(fec_view.data, fec_view.size, protection_length);
-
-  std::unordered_set<uint16_t> protected_set(protected_seqs.begin(),
-                                             protected_seqs.end());
+  const auto fec_raw = copy_bytes(fec_payload, "Truncated ULPFEC payload");
   const auto ids = parse_extension_ids(mutable_extension_ids);
 
   py::object iterable = received_packets;
@@ -388,75 +408,94 @@ py::object recover_ulpfec_py(py::object fec_payload,
     iterable = received_packets.attr("values")();
   }
 
-  std::unordered_map<uint16_t, std::vector<uint8_t>> received;
-  received.reserve(protected_seqs.size());
-
+  std::vector<std::vector<uint8_t>> received_raw;
   for (py::handle item : iterable) {
-    const auto raw =
-        require_bytes(item, "Expected a complete RTP v2 bytes packet");
-    const auto layout = parse_rtp_layout(raw.data, raw.size);
-    if (protected_set.count(layout.sequence_number) == 0) {
-      continue;
-    }
-    if (layout.ssrc != ssrc) {
-      throw py::value_error("Received protected packet has wrong SSRC");
-    }
-    std::vector<uint8_t> normalized;
-    if (!canonicalize_extensions_buf(raw.data, raw.size, ids, normalized)) {
-      normalized.assign(raw.data, raw.data + raw.size);
-    }
-    auto it = received.find(layout.sequence_number);
-    if (it != received.end()) {
-      if (it->second != normalized) {
-        throw py::value_error("Conflicting duplicate protected RTP packet");
+    received_raw.push_back(
+        copy_bytes(item, "Expected a complete RTP v2 bytes packet"));
+  }
+
+  std::vector<uint8_t> recovered;
+  bool recovered_ok = false;
+  {
+    py::gil_scoped_release release;
+
+    uint16_t protection_length = 0;
+    const auto protected_seqs = parse_protected_sequences(
+        fec_raw.data(), fec_raw.size(), protection_length);
+
+    std::unordered_set<uint16_t> protected_set(protected_seqs.begin(),
+                                               protected_seqs.end());
+    std::unordered_map<uint16_t, std::vector<uint8_t>> received;
+    received.reserve(protected_seqs.size());
+
+    for (const auto& raw : received_raw) {
+      const auto layout = parse_rtp_layout(raw.data(), raw.size());
+      if (protected_set.count(layout.sequence_number) == 0) {
+        continue;
       }
-    } else {
-      received.emplace(layout.sequence_number, std::move(normalized));
+      if (layout.ssrc != ssrc) {
+        throw std::invalid_argument("Received protected packet has wrong SSRC");
+      }
+      std::vector<uint8_t> normalized;
+      if (!canonicalize_extensions_buf(raw.data(), raw.size(), ids, normalized)) {
+        normalized = raw;
+      }
+      auto it = received.find(layout.sequence_number);
+      if (it != received.end()) {
+        if (it->second != normalized) {
+          throw std::invalid_argument("Conflicting duplicate protected RTP packet");
+        }
+      } else {
+        received.emplace(layout.sequence_number, std::move(normalized));
+      }
+    }
+
+    std::vector<uint16_t> missing;
+    for (uint16_t seq : protected_seqs) {
+      if (received.count(seq) == 0) {
+        missing.push_back(seq);
+      }
+    }
+    if (missing.size() == 1) {
+      uint8_t first = fec_raw[0];
+      uint8_t second = fec_raw[1];
+      uint32_t timestamp = read_be32(fec_raw.data() + 4);
+      uint16_t length = read_be16(fec_raw.data() + 8);
+      std::vector<uint8_t> parity(fec_raw.data() + kFecHeaderSize,
+                                  fec_raw.data() + fec_raw.size());
+
+      for (const auto& [seq, pkt] : received) {
+        (void)seq;
+        if (pkt.size() - 12 > protection_length) {
+          throw std::invalid_argument("Received RTP exceeds FEC protection length");
+        }
+        first ^= (pkt[0] & 0x3F);
+        second ^= pkt[1];
+        timestamp ^= read_be32(pkt.data() + 4);
+        length ^= static_cast<uint16_t>(pkt.size() - 12);
+        xor_buffers(parity.data(), pkt.data() + 12, pkt.size() - 12);
+      }
+      if (length > protection_length) {
+        throw std::invalid_argument("FEC does not fully protect recovered RTP length");
+      }
+
+      recovered.resize(12 + static_cast<std::size_t>(length));
+      recovered[0] = static_cast<uint8_t>(0x80U | first);
+      recovered[1] = second;
+      write_be16(recovered.data() + 2, missing[0]);
+      write_be32(recovered.data() + 4, timestamp);
+      write_be32(recovered.data() + 8, ssrc);
+      if (length > 0) {
+        std::memcpy(recovered.data() + 12, parity.data(), length);
+      }
+      parse_rtp_layout(recovered.data(), recovered.size());
+      recovered_ok = true;
     }
   }
 
-  std::vector<uint16_t> missing;
-  for (uint16_t seq : protected_seqs) {
-    if (received.count(seq) == 0) {
-      missing.push_back(seq);
-    }
-  }
-  if (missing.size() != 1) {
+  if (!recovered_ok) {
     return py::none();
   }
-
-  uint8_t first = fec_view.data[0];
-  uint8_t second = fec_view.data[1];
-  uint32_t timestamp = read_be32(fec_view.data + 4);
-  uint16_t length = read_be16(fec_view.data + 8);
-  std::vector<uint8_t> parity(fec_view.data + kFecHeaderSize,
-                              fec_view.data + fec_view.size);
-
-  for (const auto& [seq, pkt] : received) {
-    (void)seq;
-    if (pkt.size() - 12 > protection_length) {
-      throw py::value_error("Received RTP exceeds FEC protection length");
-    }
-    first ^= (pkt[0] & 0x3F);
-    second ^= pkt[1];
-    timestamp ^= read_be32(pkt.data() + 4);
-    length ^= static_cast<uint16_t>(pkt.size() - 12);
-    xor_buffers(parity.data(), pkt.data() + 12, pkt.size() - 12);
-  }
-  if (length > protection_length) {
-    throw py::value_error("FEC does not fully protect recovered RTP length");
-  }
-
-  std::vector<uint8_t> recovered(12 + static_cast<std::size_t>(length));
-  recovered[0] = static_cast<uint8_t>(0x80U | first);
-  recovered[1] = second;
-  write_be16(recovered.data() + 2, missing[0]);
-  write_be32(recovered.data() + 4, timestamp);
-  write_be32(recovered.data() + 8, ssrc);
-  if (length > 0) {
-    std::memcpy(recovered.data() + 12, parity.data(), length);
-  }
-  parse_rtp_layout(recovered.data(), recovered.size());
   return py::bytes(reinterpret_cast<const char*>(recovered.data()),
                    recovered.size());
 }
@@ -478,79 +517,90 @@ uint8_t require_red_pt(py::object pt_obj) {
 
 py::bytes wrap_red_payload_py(py::object payload, py::object block_pt_obj) {
   const uint8_t pt = require_red_pt(block_pt_obj);
-  const auto view = require_bytes(payload, "RED payload must be bytes");
-  std::string out(1 + view.size, '\0');
-  out[0] = static_cast<char>(pt);
-  if (view.size > 0) {
-    std::memcpy(out.data() + 1, view.data, view.size);
+  const auto raw = copy_bytes(payload, "RED payload must be bytes");
+  std::string out;
+  {
+    py::gil_scoped_release release;
+    out.resize(1 + raw.size(), '\0');
+    out[0] = static_cast<char>(pt);
+    if (!raw.empty()) {
+      std::memcpy(out.data() + 1, raw.data(), raw.size());
+    }
   }
   return py::bytes(out);
 }
 
 py::tuple unwrap_red_payload_py(py::object payload) {
-  const auto view =
-      require_bytes(payload, "Truncated RED primary block header");
-  if (view.size == 0) {
+  const auto raw = copy_bytes(payload, "Truncated RED primary block header");
+  if (raw.empty()) {
     throw py::value_error("Truncated RED primary block header");
   }
-  if (view.data[0] & 0x80) {
+  if (raw[0] & 0x80) {
     throw py::value_error("Only single-primary RED blocks are supported");
   }
   return py::make_tuple(
-      py::int_(view.data[0]),
-      py::bytes(reinterpret_cast<const char*>(view.data + 1), view.size - 1));
+      py::int_(raw[0]),
+      py::bytes(reinterpret_cast<const char*>(raw.data() + 1), raw.size() - 1));
 }
 
 py::bytes red_wrap_py(py::object packet, py::object red_pt_obj) {
-  const auto view =
-      require_bytes(packet, "Expected a complete RTP v2 bytes packet");
-  const auto layout = parse_rtp_layout(view.data, view.size);
+  const auto raw =
+      copy_bytes(packet, "Expected a complete RTP v2 bytes packet");
   const uint8_t red_pt = require_red_pt(red_pt_obj);
-  const uint8_t orig_pt = view.data[1] & 0x7F;
-  const std::size_t payload_len = layout.payload_end - layout.header_size;
-  const std::size_t tail_len = view.size - layout.payload_end;
+  std::string out;
+  {
+    py::gil_scoped_release release;
+    const auto layout = parse_rtp_layout(raw.data(), raw.size());
+    const uint8_t orig_pt = raw[1] & 0x7F;
+    const std::size_t payload_len = layout.payload_end - layout.header_size;
+    const std::size_t tail_len = raw.size() - layout.payload_end;
 
-  std::string out(view.size + 1, '\0');
-  uint8_t* dst = reinterpret_cast<uint8_t*>(out.data());
-  std::memcpy(dst, view.data, layout.header_size);
-  dst[1] = static_cast<uint8_t>((dst[1] & 0x80U) | red_pt);
-  dst[layout.header_size] = orig_pt;
-  if (payload_len > 0) {
-    std::memcpy(dst + layout.header_size + 1, view.data + layout.header_size,
-                payload_len);
-  }
-  if (tail_len > 0) {
-    std::memcpy(dst + layout.header_size + 1 + payload_len,
-                view.data + layout.payload_end, tail_len);
+    out.resize(raw.size() + 1, '\0');
+    uint8_t* dst = reinterpret_cast<uint8_t*>(out.data());
+    std::memcpy(dst, raw.data(), layout.header_size);
+    dst[1] = static_cast<uint8_t>((dst[1] & 0x80U) | red_pt);
+    dst[layout.header_size] = orig_pt;
+    if (payload_len > 0) {
+      std::memcpy(dst + layout.header_size + 1, raw.data() + layout.header_size,
+                  payload_len);
+    }
+    if (tail_len > 0) {
+      std::memcpy(dst + layout.header_size + 1 + payload_len,
+                  raw.data() + layout.payload_end, tail_len);
+    }
   }
   return py::bytes(out);
 }
 
 py::bytes red_unwrap_py(py::object packet) {
-  const auto view =
-      require_bytes(packet, "Expected a complete RTP v2 bytes packet");
-  const auto layout = parse_rtp_layout(view.data, view.size);
-  if (layout.payload_end <= layout.header_size) {
-    throw py::value_error("Truncated RED primary block header");
-  }
-  const uint8_t block_pt = view.data[layout.header_size];
-  if (block_pt & 0x80) {
-    throw py::value_error("Only single-primary RED blocks are supported");
-  }
-  const std::size_t inner_len = layout.payload_end - layout.header_size - 1;
-  const std::size_t tail_len = view.size - layout.payload_end;
+  const auto raw =
+      copy_bytes(packet, "Expected a complete RTP v2 bytes packet");
+  std::string out;
+  {
+    py::gil_scoped_release release;
+    const auto layout = parse_rtp_layout(raw.data(), raw.size());
+    if (layout.payload_end <= layout.header_size) {
+      throw std::invalid_argument("Truncated RED primary block header");
+    }
+    const uint8_t block_pt = raw[layout.header_size];
+    if (block_pt & 0x80) {
+      throw std::invalid_argument("Only single-primary RED blocks are supported");
+    }
+    const std::size_t inner_len = layout.payload_end - layout.header_size - 1;
+    const std::size_t tail_len = raw.size() - layout.payload_end;
 
-  std::string out(view.size - 1, '\0');
-  uint8_t* dst = reinterpret_cast<uint8_t*>(out.data());
-  std::memcpy(dst, view.data, layout.header_size);
-  dst[1] = static_cast<uint8_t>((dst[1] & 0x80U) | block_pt);
-  if (inner_len > 0) {
-    std::memcpy(dst + layout.header_size, view.data + layout.header_size + 1,
-                inner_len);
-  }
-  if (tail_len > 0) {
-    std::memcpy(dst + layout.header_size + inner_len,
-                view.data + layout.payload_end, tail_len);
+    out.resize(raw.size() - 1, '\0');
+    uint8_t* dst = reinterpret_cast<uint8_t*>(out.data());
+    std::memcpy(dst, raw.data(), layout.header_size);
+    dst[1] = static_cast<uint8_t>((dst[1] & 0x80U) | block_pt);
+    if (inner_len > 0) {
+      std::memcpy(dst + layout.header_size, raw.data() + layout.header_size + 1,
+                  inner_len);
+    }
+    if (tail_len > 0) {
+      std::memcpy(dst + layout.header_size + inner_len,
+                  raw.data() + layout.payload_end, tail_len);
+    }
   }
   return py::bytes(out);
 }
@@ -577,4 +627,3 @@ PYBIND11_MODULE(_rtp_fec_cpp, m) {
         py::arg("red_payload_type"));
   m.def("red_unwrap", &red_unwrap_py, py::arg("packet"));
 }
-

@@ -6,6 +6,7 @@ from pathlib import Path
 
 import numpy as np
 import pinocchio as pin
+import yaml
 
 PROJECT = Path(__file__).resolve().parents[1]
 SOURCE = PROJECT / "adapters" / "v23" / "src"
@@ -17,14 +18,13 @@ from solve_ik import solve_ik, _stack_tasks  # noqa: E402
 from tasks import FrameTask, JointTask  # noqa: E402
 
 
-INITIAL = {
-    "leg_1": 0.5, "leg_2": 1.2, "zhi": -0.6,
-    "Joint1_R": -1.44, "Joint2_R": -0.77, "Joint3_R": 1.44,
-    "Joint4_R": -1.57, "Joint5_R": 0.0, "Joint6_R": 0.0,
-    "Joint7_R": 0.0, "Joint1_L": 1.44, "Joint2_L": -0.77,
-    "Joint3_L": -1.44, "Joint4_L": -1.57, "Joint5_L": 0.0,
-    "Joint6_L": 0.0, "Joint7_L": 0.0,
-}
+def _configured_x1_joints_init() -> dict[str, float]:
+    ctrl_cfg = yaml.safe_load((PROJECT / "adapters/robots/x1/controller_v23.yml").read_text())
+    joints_init = ctrl_cfg.get("control", {}).get("joints_init") or {}
+    return {str(name): float(value) for name, value in joints_init.items()}
+
+
+INITIAL = _configured_x1_joints_init()
 
 
 class IkPosturePreferenceTests(unittest.TestCase):

@@ -95,18 +95,24 @@ class RobotHead(RobotJointGroup):
         return [current.get(index, -1.0) for index in self.head_joint_index]
 
 
+def _robot_client_id(robot: Any) -> int:
+    if hasattr(robot, "physics_client_id"):
+        return robot.physics_client_id
+    return getattr(robot, "physics_clent_id", 0)
+
+
 class RobotBase:
     def __init__(self, robot):
         self.robot = robot
         with self.robot.bullet_lock:
             base_pose = p.getBasePositionAndOrientation(
                 self.robot.robot_id,
-                physicsClientId=self.robot.physics_clent_id,
+                physicsClientId=_robot_client_id(self.robot),
             )
             inertial_pose = p.getDynamicsInfo(
                 self.robot.robot_id,
                 -1,
-                physicsClientId=self.robot.physics_clent_id,
+                physicsClientId=_robot_client_id(self.robot),
             )[3:5]
         self.trans = multiply_transforms(invert_transform(base_pose), inertial_pose)
 
@@ -115,7 +121,7 @@ class RobotBase:
         with self.robot.bullet_lock:
             base_pose = p.getBasePositionAndOrientation(
                 self.robot.robot_id,
-                physicsClientId=self.robot.physics_clent_id,
+                physicsClientId=_robot_client_id(self.robot),
             )
         return multiply_transforms(base_pose, self.trans)
 
@@ -124,19 +130,19 @@ class RobotBase:
         """World pose of physical base_link; +X forward, +Y left."""
         with self.robot.bullet_lock:
             pose = p.getBasePositionAndOrientation(
-                self.robot.robot_id, physicsClientId=self.robot.physics_clent_id)
+                self.robot.robot_id, physicsClientId=_robot_client_id(self.robot))
             inertial = p.getDynamicsInfo(
-                self.robot.robot_id, -1, physicsClientId=self.robot.physics_clent_id)[3:5]
+                self.robot.robot_id, -1, physicsClientId=_robot_client_id(self.robot))[3:5]
         return multiply_transforms(pose, invert_transform(inertial))
 
     def reset_control_pose(self, pose):
         with self.robot.bullet_lock:
             inertial = p.getDynamicsInfo(
-                self.robot.robot_id, -1, physicsClientId=self.robot.physics_clent_id)[3:5]
+                self.robot.robot_id, -1, physicsClientId=_robot_client_id(self.robot))[3:5]
             world_pose = multiply_transforms(pose, inertial)
             p.resetBasePositionAndOrientation(
                 self.robot.robot_id, world_pose[0], world_pose[1],
-                physicsClientId=self.robot.physics_clent_id)
+                physicsClientId=_robot_client_id(self.robot))
 
     def reset_base(self, pose) -> None:
         bullet_pose = multiply_transforms(pose, invert_transform(self.trans))
@@ -145,7 +151,7 @@ class RobotBase:
                 self.robot.robot_id,
                 bullet_pose[0],
                 bullet_pose[1],
-                physicsClientId=self.robot.physics_clent_id,
+                physicsClientId=_robot_client_id(self.robot),
             )
 
 
@@ -177,7 +183,7 @@ class RobotArm(RobotJointGroup):
                 self.robot.robot_id,
                 self.ee_index,
                 computeForwardKinematics=True,
-                physicsClientId=self.robot.physics_clent_id,
+                physicsClientId=_robot_client_id(self.robot),
             )[4:6]
 
     @property
@@ -185,7 +191,7 @@ class RobotArm(RobotJointGroup):
         return multiply_transforms(invert_transform(self.robot.base.pose), self.abs_ee_pose)
 
     def _create_ee_constraint(self) -> None:
-        client_id = self.robot.physics_clent_id
+        client_id = _robot_client_id(self.robot)
         with self.robot.bullet_lock:
             visual_shape_id = p.createVisualShape(
                 shapeType=p.GEOM_BOX,
@@ -253,13 +259,13 @@ class RobotArm(RobotJointGroup):
             p.changeConstraint(
                 self._target_base_constraint,
                 relative_pose[0],
-                physicsClientId=self.robot.physics_clent_id,
+                physicsClientId=_robot_client_id(self.robot),
             )
             p.changeConstraint(
                 self._target_ee_constraint,
                 [0.0, 0.0, 0.0],
                 delta_pose[1],
-                physicsClientId=self.robot.physics_clent_id,
+                physicsClientId=_robot_client_id(self.robot),
             )
 
 
@@ -350,7 +356,7 @@ class RobotCamera:
                 shadow=1,
                 renderer=p.ER_BULLET_HARDWARE_OPENGL,
                 flags=p.ER_NO_SEGMENTATION_MASK,
-                physicsClientId=self.robot.physics_clent_id,
+                physicsClientId=_robot_client_id(self.robot),
             )[2]
 
 
@@ -363,11 +369,14 @@ class AssembledRobot:
         configs,
         debug=False,
         with_ee_constraint=False,
-        physics_clent_id=0,
+        physics_client_id=0,
         initial_joints=None,
+        physics_clent_id=None,
     ):
+        if physics_clent_id is not None:
+            physics_client_id = physics_clent_id
         self.configs = copy.deepcopy(configs)
-        self.physics_clent_id = physics_clent_id
+        self.physics_client_id = physics_client_id
         if not hasattr(self, "_bullet_lock"):
             self._bullet_lock = threading.RLock()
         self._debug_joint_parameters: dict[int, int] = {}
@@ -377,6 +386,14 @@ class AssembledRobot:
         self._normalize_sim_configs()
         self.load_urdf(robot_urdf_path, debug)
         self.assemble_robot(with_ee_constraint)
+
+    @property
+    def physics_clent_id(self):
+        return self.physics_client_id
+
+    @physics_clent_id.setter
+    def physics_clent_id(self, value):
+        self.physics_client_id = value
 
     def _load_teleop_config(self, robot_urdf_path: str) -> dict[str, Any]:
         if isinstance(self.configs, dict) and "robot" in self.configs and "arms" in self.configs:
@@ -576,7 +593,7 @@ class AssembledRobot:
                 baseOrientation=base_pose["orientation"],
                 useFixedBase=use_fixed_base,
                 flags=flags,
-                physicsClientId=self.physics_clent_id,
+                physicsClientId=self.physics_client_id,
             )
         if self.robot_id < 0:
             raise RuntimeError(f"PyBullet failed to load URDF: {robot_urdf_path}")
@@ -589,20 +606,20 @@ class AssembledRobot:
 
         with self.bullet_lock:
             body_info = p.getBodyInfo(
-                self.robot_id, physicsClientId=self.physics_clent_id
+                self.robot_id, physicsClientId=self.physics_client_id
             )
             self.base_link_name = body_info[0].decode("utf-8") if body_info else ""
             if self.base_link_name:
                 self.link_name2id_dict[self.base_link_name] = -1
 
             joint_count = p.getNumJoints(
-                self.robot_id, physicsClientId=self.physics_clent_id
+                self.robot_id, physicsClientId=self.physics_client_id
             )
             for index in range(joint_count):
                 info = p.getJointInfo(
                     self.robot_id,
                     index,
-                    physicsClientId=self.physics_clent_id,
+                    physicsClientId=self.physics_client_id,
                 )
                 joint_name = info[1].decode("utf-8")
                 link_name = info[12].decode("utf-8")
@@ -629,7 +646,7 @@ class AssembledRobot:
                     parentFramePosition=[0.0, 0.0, 0.0],
                     childFramePosition=base_pose["position"],
                     childFrameOrientation=base_pose["orientation"],
-                    physicsClientId=self.physics_clent_id,
+                    physicsClientId=self.physics_client_id,
                 )
 
         if debug:
@@ -787,14 +804,14 @@ class AssembledRobot:
                 current = p.getJointState(
                     self.robot_id,
                     index,
-                    physicsClientId=self.physics_clent_id,
+                    physicsClientId=self.physics_client_id,
                 )[0]
                 parameter_id = p.addUserDebugParameter(
                     f"{index:3d} {name}",
                     lower,
                     upper,
                     current,
-                    physicsClientId=self.physics_clent_id,
+                    physicsClientId=self.physics_client_id,
                 )
                 if parameter_id >= 0:
                     self._debug_joint_parameters[index] = parameter_id
@@ -805,7 +822,7 @@ class AssembledRobot:
         with self.bullet_lock:
             positions = [
                 p.readUserDebugParameter(
-                    parameter_id, physicsClientId=self.physics_clent_id
+                    parameter_id, physicsClientId=self.physics_client_id
                 )
                 for parameter_id in self._debug_joint_parameters.values()
             ]
@@ -874,7 +891,7 @@ class AssembledRobot:
                             index,
                             mass=0.1,
                             lateralFriction=1000,
-                            physicsClientId=self.physics_clent_id,
+                            physicsClientId=self.physics_client_id,
                         )
                     if len(gripper.finger_index) == 2:
                         constraint_id = p.createConstraint(
@@ -886,14 +903,14 @@ class AssembledRobot:
                             jointAxis=[1.0, 0.0, 0.0],
                             parentFramePosition=[0.0, 0.0, 0.0],
                             childFramePosition=[0.0, 0.0, 0.0],
-                            physicsClientId=self.physics_clent_id,
+                            physicsClientId=self.physics_client_id,
                         )
                         p.changeConstraint(
                             constraint_id,
                             gearRatio=-1,
                             erp=0.1,
                             maxForce=50,
-                            physicsClientId=self.physics_clent_id,
+                            physicsClientId=self.physics_client_id,
                         )
 
         if "head" in self.configs:
@@ -982,7 +999,7 @@ class AssembledRobot:
                     index,
                     targetValue=position,
                     targetVelocity=0.0,
-                    physicsClientId=self.physics_clent_id,
+                    physicsClientId=self.physics_client_id,
                 )
 
     def get_joint_positions(self, indices: Sequence[int]) -> list[float]:
@@ -991,7 +1008,7 @@ class AssembledRobot:
                 p.getJointState(
                     self.robot_id,
                     index,
-                    physicsClientId=self.physics_clent_id,
+                    physicsClientId=self.physics_client_id,
                 )[0]
                 for index in indices
             ]
@@ -1018,7 +1035,7 @@ class AssembledRobot:
                 info = p.getJointInfo(
                     self.robot_id,
                     index,
-                    physicsClientId=self.physics_clent_id,
+                    physicsClientId=self.physics_client_id,
                 )
                 kwargs = {
                     "bodyUniqueId": self.robot_id,
@@ -1026,7 +1043,7 @@ class AssembledRobot:
                     "controlMode": p.POSITION_CONTROL,
                     "targetPosition": self._bounded_position(index, position),
                     "force": float(force[offset]) if force is not None else float(info[10]),
-                    "physicsClientId": self.physics_clent_id,
+                    "physicsClientId": self.physics_client_id,
                 }
                 velocity = float(max_vel[offset]) if max_vel is not None else float(info[11])
                 if velocity > 0.0:

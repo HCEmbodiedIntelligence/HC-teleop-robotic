@@ -198,11 +198,30 @@ class VrDataTests(unittest.TestCase):
             runtime._on_pose(packet, frame)
             runtime._on_safety_resume.assert_not_called()
 
-            hand_snapshot = {"protocol": "PICH", "protocol_version": 1, "hands": {"left": None, "right": None}}
+            # Controller physical A button still resumes as expected
+            ctrl_frame = dict(packet.as_dict(), hc_received_ns=457_000_000, input_mode="controller")
+            runtime._on_pose(packet, ctrl_frame)
+            runtime._on_safety_resume.assert_called_once_with("VR controller A button pressed")
+
+            hand_snapshot = {
+                "protocol": "PICH",
+                "protocol_version": 1,
+                "hands": {
+                    "left": {
+                        "tracked": True,
+                        "joints": [{"status": 2, "position": [0.1, 0.2, 0.3], "quaternion": [0, 0, 0, 1]} for _ in range(26)],
+                    },
+                    "right": None,
+                },
+            }
             runtime._on_hand(hand_snapshot)
             topics = [call.args[0] for call in runtime.ros.publish.call_args_list]
             self.assertIn("/vrdata", topics)
             self.assertIn("/vrhand", topics)
+            vrhand_msg = json.loads(runtime.ros.publish.call_args_list[-1].args[2]["data"])
+            self.assertIn("joint_positions", vrhand_msg["hands"]["left"])
+            self.assertEqual(len(vrhand_msg["hands"]["left"]["joint_positions"]), 78)
+            self.assertNotIn("joints", vrhand_msg["hands"]["left"])
 
 
 if __name__ == "__main__":

@@ -105,7 +105,7 @@ def _parse_cpu_list(text: str) -> set[int]:
 
 
 def _pin_control_actor_cpu() -> tuple[set[int] | None, set[int] | None]:
-    """可用时将控制 Actor 主循环绑定到隔离核 CPU 3，并让辅助线程远离该核。"""
+    """可用时将控制 Actor 主循环绑定到隔离核或高编号专用核，并让辅助线程远离该核。"""
     if not hasattr(os, "sched_getaffinity") or not hasattr(os, "sched_setaffinity"):
         return None, None
     choice = os.environ.get("HC_CONTROL_CPU", "auto").strip().lower()
@@ -120,9 +120,16 @@ def _pin_control_actor_cpu() -> tuple[set[int] | None, set[int] | None]:
     except OSError:
         return None, None
     if choice == "auto":
-        if 3 not in isolated or 3 not in online:
-            return None, None
-        target = 3
+        isolated_online = isolated & online
+        if 3 in isolated_online:
+            target = 3
+        elif isolated_online:
+            target = max(isolated_online)
+        else:
+            available = orig & online
+            if len(available) < 4:
+                return None, None
+            target = max(available)
     else:
         try:
             target = int(choice)
@@ -132,7 +139,7 @@ def _pin_control_actor_cpu() -> tuple[set[int] | None, set[int] | None]:
             return None, None
     if target not in orig and target not in isolated:
         return None, None
-    non_isolated = (online - isolated) & orig
+    non_isolated = ((online - isolated) & orig) - {target}
     if not non_isolated:
         non_isolated = orig - {target}
     if target not in orig:
@@ -142,6 +149,33 @@ def _pin_control_actor_cpu() -> tuple[set[int] | None, set[int] | None]:
     except OSError:
         return None, None
     return orig, (non_isolated or None)
+
+
+def _elevate_control_priority() -> int | None:
+    """尽力降低控制子进程 nice 值以减少视频/FFV1 编码期间的调度抢占。"""
+    if (
+        not hasattr(os, "getpriority")
+        or not hasattr(os, "setpriority")
+        or not hasattr(os, "PRIO_PROCESS")
+    ):
+        return None
+    choice = os.environ.get("HC_CONTROL_NICE", "-10").strip().lower()
+    if choice in {"off", "none", "false", ""}:
+        return None
+    try:
+        target_nice = int(choice)
+    except ValueError:
+        return None
+    if not -20 <= target_nice <= 19:
+        return None
+    try:
+        orig_nice = os.getpriority(os.PRIO_PROCESS, 0)
+        if target_nice >= orig_nice:
+            return None
+        os.setpriority(os.PRIO_PROCESS, 0, target_nice)
+        return orig_nice
+    except OSError:
+        return None
 
 
 class _RecordingIngress:
@@ -222,8 +256,14 @@ class ControlWorkerHost:
     def _wire_bridge(self, capture_spec: dict[str, Any] | None) -> None:
         if self.channels["observer_ros_enabled"]:
             self.bridge._observer_ros_publish = self.observer_ros_publish
-        self._original_revoke = self.bridge._revoke_locked
-        self.bridge._revoke_locked = self.revoke
+        self._original_revoke = None
+        add_revoke_hook = getattr(self.bridge, "add_revoke_hook", None)
+        if callable(add_revoke_hook):
+            add_revoke_hook(self._on_bridge_revoked)
+        else:
+            # Fallback only for minimal test stubs that omit add_revoke_hook().
+            self._original_revoke = self.bridge._revoke_locked
+            self.bridge._revoke_locked = self.revoke
         self.bridge._command_output_enabled = False
         self.bridge._revoke_locked()
 
@@ -274,11 +314,18 @@ class ControlWorkerHost:
             self.counters["observer_ros_dropped"] += 1
             return False
 
-    def revoke(self, *, keep_replay: bool = False) -> None:
+    def _on_bridge_revoked(self, _keep_replay: bool = False) -> None:
         self._vr_release_fence = None
-        self._original_revoke(keep_replay=keep_replay)
         with self.channels["core_epoch"].get_lock():
             self.channels["core_epoch"].value = self.bridge._output_epoch
+
+    def revoke(self, *, keep_replay: bool = False) -> None:
+        self._vr_release_fence = None
+        if self._original_revoke is not None:
+            self._original_revoke(keep_replay=keep_replay)
+            self._on_bridge_revoked(keep_replay)
+        else:
+            self.bridge._revoke_locked(keep_replay=keep_replay)
 
     def fence(self) -> tuple[Any, int, int]:
         return (
@@ -774,6 +821,7 @@ class ControlWorkerHost:
                 sys.setswitchinterval(0.001)
             except ValueError:
                 pass
+        orig_nice = _elevate_control_priority()
         orig_affinity, self.non_isolated_cpus = _pin_control_actor_cpu()
         if (
             orig_affinity is not None
@@ -805,6 +853,15 @@ class ControlWorkerHost:
             if orig_affinity is not None and hasattr(os, "sched_setaffinity"):
                 try:
                     os.sched_setaffinity(0, orig_affinity)
+                except OSError:
+                    pass
+            if (
+                orig_nice is not None
+                and hasattr(os, "setpriority")
+                and hasattr(os, "PRIO_PROCESS")
+            ):
+                try:
+                    os.setpriority(os.PRIO_PROCESS, 0, orig_nice)
                 except OSError:
                     pass
             if self.ipc_stop_w is not None:

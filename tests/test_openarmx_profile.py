@@ -1,4 +1,6 @@
+import io
 import tempfile
+import zipfile
 import unittest
 from pathlib import Path
 from xml.etree import ElementTree
@@ -56,7 +58,12 @@ class OpenArmXProfileTests(unittest.TestCase):
         self.assertAlmostEqual(float(np.linalg.det(mapping)), 1.0)
 
     def test_ready_archive_round_trips_through_profile_importer(self):
-        archive = (PROFILE / "openarmx_profile.zip").read_bytes()
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for item in sorted(PROFILE.rglob("*")):
+                if item.is_file() and item.suffix != ".zip" and "__pycache__" not in item.parts:
+                    zf.write(item, item.relative_to(PROFILE).as_posix())
+        archive = buffer.getvalue()
         with tempfile.TemporaryDirectory() as temp_dir:
             imported = RobotProfileManager(temp_dir).import_archive(
                 "openarmx_test",

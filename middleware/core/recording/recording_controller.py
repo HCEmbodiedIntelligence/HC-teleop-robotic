@@ -9,19 +9,62 @@ from ..protocol import envelope
 from ..uploads.upload_integration import upload_failure
 
 
+def _is_depth_topic(item: dict[str, Any]) -> bool:
+    topic = str(item.get("topic", "")).lower()
+    return "/depth/" in topic or topic.endswith("/depth")
+
+
+def _extract_clock_skew_info(
+    item_stat: dict[str, Any],
+    *,
+    max_skew: float,
+    wall_time_sec: float | None,
+) -> tuple[bool, float | None, float | None]:
+    state = item_stat.get("state", "no_data")
+    has_data = bool(item_stat.get("has_data", state != "no_data"))
+    hdr_sec = item_stat.get("header_stamp_sec")
+    if hdr_sec is None and item_stat.get("header_stamp_ns") is not None:
+        hdr_sec = float(item_stat["header_stamp_ns"]) / 1e9
+    if hdr_sec is not None:
+        hdr_sec = float(hdr_sec)
+
+    offset = item_stat.get("clock_offset_sec")
+    if offset is not None:
+        offset = float(offset)
+    elif hdr_sec is not None:
+        ref_wall = item_stat.get("wall_time_sec")
+        ref_wall = float(ref_wall) if ref_wall is not None else (
+            float(wall_time_sec) if wall_time_sec is not None else time.time()
+        )
+        offset = hdr_sec - ref_wall
+
+    if not has_data:
+        return False, hdr_sec, offset
+    skewed = (
+        state == "clock_skew"
+        or item_stat.get("clock_ok") is False
+        or (offset is not None and abs(offset) >= max_skew)
+    )
+    return skewed, hdr_sec, offset
+
+
 def check_recording_topics(
     subscriptions: list[dict[str, Any]],
     topic_health: dict[str, Any],
     *,
     detailed: bool = False,
+    max_clock_skew_sec: float | None = None,
+    wall_time_sec: float | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
-    """统一检查已勾选录制话题的健康度与频率达标情况。
+    """统一检查已勾选录制话题的健康度、时钟域一致性与深度流在线状态。
 
     返回 ``(recording_topics, checked, issues)``，供 ``/api/recording/precheck``
     与 ``/api/recording/start`` 共同复用，避免两套检查逻辑分叉。
     """
     from ..control.ros_bridge import DEFAULT_TOPIC_STANDARDS
+    from ..control.topic_health import resolve_max_clock_skew_sec
 
+    max_skew = resolve_max_clock_skew_sec(max_clock_skew_sec)
     recording_topics = [
         item
         for item in subscriptions
@@ -34,6 +77,7 @@ def check_recording_topics(
         topic = item["topic"]
         info = topic_health.get(topic)
         std = DEFAULT_TOPIC_STANDARDS.get(topic, {"target_hz": 10.0, "min_hz": 1.0})
+        is_depth = _is_depth_topic(item)
 
         if info is None:
             target_hz = float(item.get("target_hz", 0) or std["target_hz"])
@@ -47,53 +91,115 @@ def check_recording_topics(
                 "min_hz": min_hz,
                 "has_data": False,
                 "state": "no_data",
-                "message": "未检测到消息发布 (0 Hz)",
+                "message": "深度流缺失 (0 Hz)" if is_depth else "未检测到消息发布 (0 Hz)",
             }
         else:
             item_stat = dict(info)
 
+        item_stat["is_depth"] = is_depth
+        skewed, hdr_sec, offset = _extract_clock_skew_info(
+            item_stat, max_skew=max_skew, wall_time_sec=wall_time_sec
+        )
+        if skewed:
+            item_stat["state"] = "clock_skew"
+            item_stat["clock_ok"] = False
+            if offset is not None:
+                item_stat["clock_offset_sec"] = round(offset, 4)
+            if hdr_sec is not None:
+                item_stat["header_stamp_sec"] = round(hdr_sec, 6)
+
         checked.append(item_stat)
         state = item_stat.get("state", "no_data")
+        hz = float(item_stat.get("hz", 0.0))
+        min_hz = float(item.get("min_hz", 0) or item_stat.get("min_hz", std["min_hz"]))
 
-        if detailed:
-            if state == "no_data":
-                issues.append(
-                    {
-                        "topic": topic,
-                        "state": "no_data",
-                        "hz": 0.0,
-                        "min_hz": item_stat["min_hz"],
-                        "reason": f"{topic}: 未检测到消息发布 (0 Hz，标准: ≥ {item_stat['min_hz']:.1f} Hz)",
-                    }
-                )
-            elif state == "low_rate":
-                issues.append(
-                    {
-                        "topic": topic,
-                        "state": "low_rate",
-                        "hz": item_stat["hz"],
-                        "min_hz": item_stat["min_hz"],
-                        "reason": f"{topic}: 消息频率偏低 ({item_stat['hz']:.1f} Hz < 标准 {item_stat['min_hz']:.1f} Hz)",
-                    }
-                )
-        elif state != "ok":
-            hz = float(info.get("hz", 0.0)) if info else 0.0
-            min_hz = float(item.get("min_hz", 0) or (info.get("min_hz") if info else std["min_hz"]))
+        if skewed:
+            offset_desc = f"{offset:+.3f}s" if offset is not None else "未知偏差"
+            hdr_desc = f"header.stamp={hdr_sec:.3f}s, " if hdr_sec is not None else ""
+            prefix = "深度流时钟域异常" if is_depth else "时钟域异常"
+            issues.append(
+                {
+                    "topic": topic,
+                    "state": "clock_skew",
+                    "kind": "depth_clock_skew" if is_depth else "clock_skew",
+                    "is_depth": is_depth,
+                    "hz": hz,
+                    "min_hz": min_hz,
+                    "header_stamp_sec": hdr_sec,
+                    "clock_offset_sec": round(offset, 4) if offset is not None else None,
+                    "max_clock_skew_sec": max_skew,
+                    "reason": (
+                        f"{topic}: {prefix} ({hdr_desc}与墙钟偏差 {offset_desc}，超过 ±{max_skew:.1f}s 阈值)"
+                    ),
+                }
+            )
+        elif state == "no_data":
+            issues.append(
+                {
+                    "topic": topic,
+                    "state": "no_data",
+                    "kind": "depth_missing" if is_depth else "no_data",
+                    "is_depth": is_depth,
+                    "hz": 0.0,
+                    "min_hz": min_hz,
+                    "reason": (
+                        f"{topic}: 深度流缺失/未检测到消息发布 (0 Hz，标准: ≥ {min_hz:.1f} Hz)"
+                        if is_depth
+                        else (
+                            f"{topic}: 未检测到消息发布 (0 Hz，标准: ≥ {min_hz:.1f} Hz)"
+                            if detailed
+                            else f"{topic}: 未检测到消息发布 (0 Hz)"
+                        )
+                    ),
+                }
+            )
+        elif state == "low_rate" or (not detailed and state != "ok"):
             issues.append(
                 {
                     "topic": topic,
                     "state": state,
+                    "kind": "depth_low_rate" if is_depth else state,
+                    "is_depth": is_depth,
                     "hz": hz,
                     "min_hz": min_hz,
                     "reason": (
-                        f"{topic}: 未检测到消息发布 (0 Hz)"
-                        if hz == 0
-                        else f"{topic}: 频率不足 ({hz:.1f} Hz < 标准 {min_hz:.1f} Hz)"
+                        f"{topic}: 深度流消息频率偏低 ({hz:.1f} Hz < 标准 {min_hz:.1f} Hz)"
+                        if is_depth
+                        else (
+                            f"{topic}: 消息频率偏低 ({hz:.1f} Hz < 标准 {min_hz:.1f} Hz)"
+                            if detailed
+                            else f"{topic}: 频率不足 ({hz:.1f} Hz < 标准 {min_hz:.1f} Hz)"
+                        )
                     ),
                 }
             )
 
     return recording_topics, checked, issues
+
+
+def wait_for_recording_topics_ready(
+    runtime: Any,
+    required_topics: list[str] | None = None,
+    *,
+    timeout: float | None = None,
+) -> dict[str, Any]:
+    """Wait boundedly for required ROS recording topics before opening capture."""
+    rec_ros = getattr(runtime, "recording_ros", None)
+    waiter = getattr(rec_ros, "wait_for_required_topics", None) if rec_ros is not None else None
+    if not callable(waiter):
+        return {
+            "ready": True,
+            "waited_sec": 0.0,
+            "timeout_sec": 0.0,
+            "required_count": 0,
+            "ready_topics": [],
+            "missing_topics": [],
+            "reason": "",
+        }
+    result = waiter(required_topics, timeout=timeout)
+    if not result.get("ready", True) and hasattr(runtime, "_log"):
+        runtime._log("warning", result.get("reason", "录制启动就绪等待超时"))
+    return result
 
 
 def configure_publication_capture(runtime: Any, recorder: Any) -> None:
@@ -230,6 +336,7 @@ class RecordingController:
         try:
             if self._runtime.platform is None and self._runtime.recording_ros is not None:
                 self._runtime.recording_ros.prepare_recording()
+                wait_for_recording_topics_ready(self._runtime)
             filename = f"teleop_{time.strftime('%Y%m%d_%H%M%S')}.mcap"
             path = recorder.start(filename, self._runtime.session_profile_metadata)
             self._runtime._log("info", f"Recording started by VR X button: {filename}")

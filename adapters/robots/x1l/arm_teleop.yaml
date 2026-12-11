@@ -96,6 +96,22 @@ grippers:
   finger_retarget_max_velocity: 22.0
   # 实机标准接口：手部话题发送 10 个物理手指关节连续目标 + gripper_bin，不在 /action/joint_states 混入虚拟夹爪关节。
   include_sim_joints: false
+  # OmniHand O10 URDF-FK 对指捏合目标及对指/握拳经验阈值（[N-2] YAML 外部化，与默认内建表一致）。
+  hand_retargeting:
+    pinch_fk_targets:
+      index: [0.10, 0.84, 0.75, 0.41, 0.15]
+      middle: [0.33, 0.89, 0.81, 0.43, 0.00]
+      ring: [0.56, 0.97, 0.81, 0.46, 0.00]
+      pinky: [0.90, 1.00, 0.83, 0.52, 0.00]
+    thresholds:
+      pinch_distance_upper: 0.50
+      pinch_distance_span: 0.28
+      index_pinch_margin: 0.12
+      index_pinch_floor_weight: 0.90
+      dominance_margin: 0.10
+      dominance_span: 0.14
+      fist_suppress_start: 0.78
+      fist_suppress_span: 0.14
   right:
     # sim_joint 用于 PyBullet；finger_topic/finger_joint_names 用于真实灵巧手。
     sim_joint: R_ban

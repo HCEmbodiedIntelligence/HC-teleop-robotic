@@ -1,9 +1,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import math
+from typing import Any
 
 import numpy as np
-from sensor_msgs.msg import JointState, Joy
+try:
+    from sensor_msgs.msg import JointState, Joy
+except ModuleNotFoundError:
+    JointState = object  # type: ignore[misc,assignment]
+    Joy = object  # type: ignore[misc,assignment]
 
 from .pose_prediction import BoundedPosePredictor
 
@@ -104,19 +110,6 @@ class ArmRuntime:
 
 
 @dataclass
-class IkCandidate:
-    joints: np.ndarray
-    position_error: float
-    orientation_error: float
-    converged: bool
-    accepted: bool
-    minimum_limit_margin: float
-    damping: float
-    seed_name: str
-    score: float
-
-
-@dataclass
 class BodyRuntime:
     joint_names: list[str]
     joint_indices: list[int]
@@ -140,3 +133,142 @@ class BodyRuntime:
     smoothed_head_pose: tuple[np.ndarray, np.ndarray] | None = None
     yaw_offset: int | None = None
     reference_yaw: float | None = None
+
+
+@dataclass
+class CommandPipelineState:
+    """Command timing, solver overtake tracking, and status/frame caches."""
+
+    action_last_published_monotonic_ns: int = 0
+    action_publish_gap_over_50ms_total: int = 0
+    action_publish_gap_max_ms: float = 0.0
+    last_action_gap_warn_ns: int = 0
+    last_arm_output_stamp_ns: int = 0
+    manual_solver_stamp_ns: int = 0
+    manual_solver_seen: float = -math.inf
+    solver_overtake_pending: bool = False
+    control_tick_sample: dict[str, tuple[int, int]] | None = None
+    arm_base_frame_id: str | None = None
+    last_status_transition_key: tuple[Any, ...] | None = None
+
+
+@dataclass
+class ClutchHomingState:
+    """Clutch transition edge tracking and startup/gesture homing state."""
+
+    clutch_solver_held: bool = False
+    clutch_resume_pending: bool = False
+    prev_left_grip: bool = False
+    prev_resume_requested: bool = False
+    home_gesture_latched: bool = False
+    home_gesture_armed: bool = False
+    home_gesture_started_at: float | None = None
+    homing: bool = False
+    homing_velocity: dict[str, float] = field(default_factory=dict)
+    homing_last_time: float = 0.0
+    homing_target_reached_time: float | None = None
+    initial_homing_done: bool = False
+    motion_home_request_ns: int = 0
+    motion_home_done: bool = False
+
+
+@dataclass
+class CollisionState:
+    """Self-collision guard configuration, calibrated pairs, and latch status."""
+
+    cpp_guard: Any | None = None
+    enabled: bool = True
+    min_distance: float = 0.02
+    home_tolerance: float = 0.008
+    latch_until_release: bool = True
+    check_intra_arm: bool = False
+    check_inter_arm: bool = True
+    check_arm_body: bool = True
+    escape_epsilon: float = 1.0e-5
+    pairs: list[tuple[int, int]] = field(default_factory=list)
+    clearances: dict[tuple[int, int], float] = field(default_factory=dict)
+    links: set[int] = field(default_factory=set)
+    blocked: bool = False
+    pair: str = ""
+    distance: float = math.inf
+    rejections: int = 0
+    escape_mode: bool = False
+    wait_right_release: bool = False
+    wait_left_release: bool = False
+    last_log: float = 0.0
+    last_reset: float = 0.0
+
+
+@dataclass
+class HandRetargetState:
+    """Dexterous hand retargeting cache, VR targets, and publish rate state."""
+
+    retarget_sides: set[str] = field(default_factory=set)
+    retarget_config: dict[str, Any] | None = None
+    finger_limits: dict[str, list[tuple[float, float]]] = field(default_factory=dict)
+    open_closed: dict[str, tuple[np.ndarray, np.ndarray]] = field(default_factory=dict)
+    vr_targets: dict[str, tuple[np.ndarray, float, float]] = field(default_factory=dict)
+    smoothed_fingers: dict[str, np.ndarray] = field(default_factory=dict)
+    last_publish_time: dict[str, float] = field(default_factory=dict)
+    last_binary_state: dict[str, float] = field(default_factory=dict)
+
+
+@dataclass
+class TeleopState:
+    """Composed explicit runtime state attached at RobotArmTeleopNode.state."""
+
+    command: CommandPipelineState = field(default_factory=CommandPipelineState)
+    clutch_homing: ClutchHomingState = field(default_factory=ClutchHomingState)
+    collision: CollisionState = field(default_factory=CollisionState)
+    hand: HandRetargetState = field(default_factory=HandRetargetState)
+
+
+def _ensure_node_state(obj: Any) -> TeleopState:
+    state = obj.__dict__.get("state")
+    if not isinstance(state, TeleopState):
+        state = TeleopState()
+        obj.__dict__["state"] = state
+    return state
+
+
+class StateAlias:
+    """Backward-compatible property descriptor forwarding to node.state.<group>.<attr>."""
+
+    def __init__(self, group: str, attr: str) -> None:
+        self.group = group
+        self.attr = attr
+
+    def __get__(self, obj: Any, objtype: Any = None) -> Any:
+        if obj is None:
+            return self
+        return getattr(getattr(_ensure_node_state(obj), self.group), self.attr)
+
+    def __set__(self, obj: Any, value: Any) -> None:
+        setattr(getattr(_ensure_node_state(obj), self.group), self.attr, value)
+
+
+def state_group(node: Any, group: str) -> Any | None:
+    """Return composed state sub-group if present on node, else None for stubs."""
+    state = getattr(node, "state", None)
+    return getattr(state, group, None) if isinstance(state, TeleopState) else None
+
+
+def get_state_field(
+    node: Any, group: str, attr: str, legacy_attr: str, default: Any = None
+) -> Any:
+    """Read state field from node.state.<group>.<attr> with SimpleNamespace fallback."""
+    sub = state_group(node, group)
+    if sub is not None:
+        return getattr(sub, attr)
+    return getattr(node, legacy_attr, default)
+
+
+def set_state_field(
+    node: Any, group: str, attr: str, legacy_attr: str, value: Any
+) -> None:
+    """Write state field into node.state.<group>.<attr> with SimpleNamespace fallback."""
+    sub = state_group(node, group)
+    if sub is not None:
+        setattr(sub, attr, value)
+        return
+    setattr(node, legacy_attr, value)

@@ -108,7 +108,7 @@ def test_bad_intrinsics_remove_previously_valid_stream(metadata, fx):
 
 
 def test_info_source_priority_and_stale_source_fallback(metadata):
-    primary, fallback = metadata.config['camera_info_topics']['rgb']
+    primary, fallback, *_ = metadata.config['camera_info_topics']['rgb']
     metadata.camera_info('rgb', primary, info(fx=400.))
     metadata.camera_info('rgb', fallback, info(fx=410.))
     assert metadata.calibration(time.monotonic())['rgb']['fx'] == 400.
@@ -237,3 +237,65 @@ def test_other_profiles_do_not_guess_camera_mounts(monkeypatch):
     monkeypatch.delenv('HC_ROBOT_CONFIG_ROOT', raising=False)
     config = {'robot_profiles': {**PROFILE_CONFIG['robot_profiles'], 'active': 'openarmx'}}
     assert load_camera_metadata(config, ROOT / 'middleware') == {}
+
+
+
+def test_camera_metadata_rate_limits_publish_and_relay(monkeypatch):
+    monkeypatch.setenv('HC_RUNTIME_MODE', 'simulation')
+    monkeypatch.setenv('HC_CONTROL_BACKEND', 'v23')
+    monkeypatch.delenv('HC_ROBOT_NAME', raising=False)
+    monkeypatch.delenv('HC_ROBOT_CONFIG_ROOT', raising=False)
+
+    clock = [100.0]
+    monkeypatch.setattr('middleware.core.media.camera_metadata.time.monotonic', lambda: clock[0])
+
+    config = load_camera_metadata(PROFILE_CONFIG, ROOT / 'middleware')
+    meta = CameraMetadata(Node(), config)
+    assert meta.max_publish_hz == 30.0
+    assert meta.min_publish_interval_sec == pytest.approx(1.0 / 30.0)
+
+    rgb_topic = meta.config['camera_info_topics']['rgb'][0]
+    meta.camera_info('rgb', rgb_topic, info())
+    meta.joint_state(joints())
+
+    # 100 Hz publish() bursts over 1.0 s must be capped to <= 30 Hz
+    for step in range(100):
+        clock[0] = 100.0 + step * 0.01
+        meta.publish()
+    assert len(meta.publishers[CALIBRATION_TOPIC].messages) <= 30
+    assert len(meta.publishers[EXTRINSICS_TOPIC].messages) <= 30
+    assert len(meta.publishers[CALIBRATION_TOPIC].messages) >= 25
+
+    # Relay throttling respects custom max_publish_hz and keeps legacy_received fresh
+    custom_meta = CameraMetadata(Node(), {**config, 'max_publish_hz': 10.0})
+    custom_meta.joint_state(joints())
+    legacy_msg = String(data='{"schema":"hc_robot_camera_extrinsics/v1","legacy":true}')
+    relayed = 0
+    for step in range(60):
+        clock[0] = 200.0 + step * (1.0 / 60.0)
+        if custom_meta.relay(EXTRINSICS_TOPIC, legacy_msg):
+            relayed += 1
+        custom_meta.publish()
+    assert relayed <= 10
+    assert len(custom_meta.publishers[EXTRINSICS_TOPIC].messages) == relayed
+    assert custom_meta.legacy_received[EXTRINSICS_TOPIC] == pytest.approx(clock[0])
+
+    # None document does not consume rate-limit quota
+    empty_meta = CameraMetadata(Node(), {**config, 'min_publish_interval_sec': 0.5})
+    clock[0] = 300.0
+    empty_meta.publish()
+    assert empty_meta.publishers[CALIBRATION_TOPIC].messages == []
+    empty_meta.camera_info('rgb', rgb_topic, info())
+    clock[0] = 300.01
+    empty_meta.publish()
+    assert len(empty_meta.publishers[CALIBRATION_TOPIC].messages) == 1
+
+    # Invalid rate limits raise ValueError
+    for bad_cfg in (
+        {**config, 'max_publish_hz': 0.0},
+        {**config, 'max_publish_hz': float('nan')},
+        {**config, 'min_publish_interval_sec': -0.1},
+        {**config, 'min_publish_interval_sec': float('inf')},
+    ):
+        with pytest.raises(ValueError):
+            CameraMetadata(Node(), bad_cfg)

@@ -8,6 +8,7 @@ from collections import deque
 import os
 from pathlib import Path
 import signal
+import tempfile
 import uuid
 import math
 import xml.etree.ElementTree as ET
@@ -46,6 +47,10 @@ class SimulationService:
         self.web_viewers = set()
         self.demand_file = None
         self.viewer_frames = 0
+        self.frame_server = None
+        self.frame_sock_dir = None
+        self.frame_sock_path = None
+        self.frame_tasks = set()
 
     def set_viewer(self, viewer, enabled, render_mode='native'):
         if enabled:
@@ -99,21 +104,76 @@ class SimulationService:
                     available=not reason, unavailable_reason=reason,
                     pids=[p.pid for p in self.processes if p.returncode is None])
 
+    async def _handle_frame_client(self, reader, writer):
+        task = asyncio.current_task()
+        if task is not None:
+            self.frame_tasks.add(task)
+            task.add_done_callback(self.frame_tasks.discard)
+        try:
+            while True:
+                line = await reader.readline()
+                if not line:
+                    break
+                if not self.viewers:
+                    continue
+                try:
+                    payload = json.loads(line.decode(errors='replace').strip())
+                    if isinstance(payload, dict):
+                        self.latest_frame = payload
+                        self.viewer_frames += 1
+                except (ValueError, TypeError):
+                    pass
+        except asyncio.CancelledError:
+            raise
+        finally:
+            try:
+                writer.close()
+                await writer.wait_closed()
+            except OSError:
+                pass
+
+    async def _start_frame_server(self):
+        # Use a short /tmp path well under Linux's 107-byte AF_UNIX sun_path limit.
+        self.frame_sock_dir = tempfile.TemporaryDirectory(prefix='hc-sim-')
+        self.frame_sock_path = Path(self.frame_sock_dir.name) / 'f.sock'
+        self.frame_sock_path.unlink(missing_ok=True)
+        self.frame_server = await asyncio.start_unix_server(
+            self._handle_frame_client, path=str(self.frame_sock_path), limit=1024 * 1024
+        )
+        os.chmod(self.frame_sock_path, 0o600)
+
+    async def _stop_frame_server(self):
+        if self.frame_server is not None:
+            self.frame_server.close()
+            try:
+                await asyncio.wait_for(self.frame_server.wait_closed(), timeout=2)
+            except Exception:
+                pass
+            self.frame_server = None
+        for task in list(self.frame_tasks):
+            task.cancel()
+        if self.frame_tasks:
+            await asyncio.gather(*list(self.frame_tasks), return_exceptions=True)
+            self.frame_tasks.clear()
+        try:
+            if self.frame_sock_path is not None:
+                self.frame_sock_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        self.frame_sock_path = None
+        if self.frame_sock_dir is not None:
+            try:
+                self.frame_sock_dir.cleanup()
+            except OSError:
+                pass
+            self.frame_sock_dir = None
+
     async def _read(self, label, process):
         while True:
             line = await process.stdout.readline()
             if not line:
                 break
             text = line.decode(errors='replace').rstrip()
-            if text.startswith('HC_SIMULATION_FRAME '):
-                if not self.viewers:
-                    continue
-                try:
-                    self.latest_frame = json.loads(text.split(' ', 1)[1])
-                    self.viewer_frames += 1
-                except (ValueError, TypeError):
-                    pass
-                continue
             self.logs.append(f'[{label}] {text}'[-2000:])
             if 'HC_SIMULATION_READY' in text and self.state == 'starting':
                 self.state = 'running'
@@ -180,8 +240,15 @@ class SimulationService:
         env = os.environ.copy()
         for key in ('HC_CONTROLLER_CONFIG', 'HC_ARM_TELEOP_CONFIG'):
             env.pop(key, None)
+        try:
+            await self._start_frame_server()
+        except Exception as exc:
+            await self._stop_frame_server()
+            self.state, self.error = 'failed', str(exc)
+            raise SimulationError(f'启动失败：{exc}') from exc
         env.update(HC_ROBOT_CONFIG_ROOT=str(self.profiles.root), HC_ROBOT_NAME=name,
                    HC_MIDDLEWARE_CONFIG=str(self.store.path.resolve()), HC_TELEOP_MODE='sim',
+                   HC_SIMULATION_FRAME_SOCK=str(self.frame_sock_path),
                    # The gateway and both children share the isolated simulation domain.
                    ROS_DOMAIN_ID=str(domain_id), ROS_LOCALHOST_ONLY='1', HC_RUNTIME_MODE='simulation', PYTHONUNBUFFERED='1',
                    PYTHONPATH=f'{self.project}:{self.project / ".deps"}:' + env.get('PYTHONPATH', ''))
@@ -189,7 +256,8 @@ class SimulationService:
                    '--profile', str(profile)]
         # Browser display is independent from physics: every Dashboard simulator
         # runs DIRECT, and produces frames only while a viewer is subscribed.
-        command += ['--headless', '--viewer-demand-file', str(self.demand_file)]
+        command += ['--headless', '--viewer-demand-file', str(self.demand_file),
+                    '--viewer-frame-sock', str(self.frame_sock_path)]
         if options['debug_joints']:
             command.append('--init_debug')
         command += ['--ros-args']
@@ -255,6 +323,7 @@ class SimulationService:
                 reader.cancel()
         self.processes.clear()
         self.readers.clear()
+        await self._stop_frame_server()
         self.state = 'stopped'
         self._sync_viewer_demand()
         self.latest_frame = None
@@ -337,7 +406,7 @@ def register_simulation_routes(app, service):
                     raise ConfigError('需要 headless、with_control、debug_joints 三个布尔选项')
                 proposed = copy.deepcopy(service.store.value)
                 proposed['simulation'].update(value)
-                saved = service.store.save(proposed)
+                saved = await asyncio.to_thread(service.store.save, proposed)
                 return web.json_response(saved['simulation'])
             except (ConfigError, json.JSONDecodeError) as exc:
                 raise web.HTTPBadRequest(text=str(exc)) from exc

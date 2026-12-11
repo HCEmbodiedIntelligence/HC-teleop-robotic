@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import logging
 import os
 from typing import Any
 
@@ -9,6 +10,8 @@ from aiohttp import web
 
 from ..config import ConfigError, ConfigStore
 from .robot_profiles import RobotProfileError, RobotProfileManager, STANDARD_TOPICS
+
+logger = logging.getLogger(__name__)
 
 
 def register_profile_routes(
@@ -26,8 +29,8 @@ def register_profile_routes(
         if active:
             try:
                 active_topics = profiles.get_profile_topics(active)
-            except Exception:
-                pass
+            except (RobotProfileError, OSError, ValueError) as exc:
+                logger.warning("读取活动型号 %s 的标准话题失败: %s", active, exc)
         for value in values:
             value["active"] = value["id"] == active
         return web.json_response(
@@ -103,7 +106,7 @@ def register_profile_routes(
             proposed = copy.deepcopy(store.value)
             proposed["robot_profiles"]["active"] = profile_id
             # Reapplying the same package must also reload updated runtime settings.
-            saved = store.save(store.apply_profile(proposed))
+            saved = await asyncio.to_thread(lambda: store.save(store.apply_profile(proposed)))
         except ConfigError as exc:
             raise web.HTTPBadRequest(text=str(exc)) from exc
         runtime._on_safety_event(
@@ -140,7 +143,7 @@ def register_profile_routes(
             if cleared:
                 proposed = copy.deepcopy(store.value)
                 proposed["robot_profiles"]["active"] = ""
-                saved = store.save(proposed)
+                saved = await asyncio.to_thread(store.save, proposed)
                 runtime.config["robot_profiles"]["active"] = ""
             return web.json_response(
                 {"ok": True, "deleted": profile_id, "cleared_active": cleared}

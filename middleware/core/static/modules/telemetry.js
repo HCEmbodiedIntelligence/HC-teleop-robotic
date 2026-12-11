@@ -1,0 +1,606 @@
+import {
+  $,
+  $$,
+  config,
+  setLatestTopicHealth,
+  setState,
+  setText,
+  setWs,
+  setWsConnected,
+  ws,
+  wsConnected,
+} from './state.js';
+import { api, toast } from './api.js';
+import { cameraMonitorSummary, renderCameraStatus } from './camera.js';
+import { renderRecordingExport, renderRecordingRules, updateReadinessBanner } from './recording.js';
+import { renderStandardTopics } from './config.js';
+import { datasetPageVisible, loadDatasets } from './datasets.js';
+
+const STATUS_FALLBACK_POLL_MS = 3000;
+let statusPollTimer = null;
+let pendingVrPose = null;
+let vrPoseFramePending = false;
+let interventionPending = false;
+let interventionStatus = null;
+let interventionCapture = null;
+const jointMonitor = {command:new Map(), feedback:new Map()};
+let jointMonitorRenderTimer = null;
+let latestPipelineActionRate = null;
+const simulationFrameListeners = new Set();
+const simulationViewerState = { enabled: false, render_mode: 'web' };
+
+export function createSimulationWsBridge() {
+  return {
+    subscribe(listener) {
+      if (typeof listener !== 'function') return () => {};
+      simulationFrameListeners.add(listener);
+      return () => simulationFrameListeners.delete(listener);
+    },
+    setViewerEnabled(enabled, renderMode = 'web') {
+      simulationViewerState.enabled = Boolean(enabled);
+      simulationViewerState.render_mode = renderMode || 'web';
+      if (ws && ws.readyState === 1) {
+        try {
+          ws.send(JSON.stringify({
+            type: 'simulation_viewer',
+            data: { enabled: simulationViewerState.enabled, render_mode: simulationViewerState.render_mode },
+          }));
+        } catch (_) {}
+      }
+    },
+  };
+}
+
+export function renderControlRuntime(runtime) {
+  const el=$('#controlRuntimeStatus');
+  if(!el)return;
+  const labels={running:'运行中',failed:'启动失败',stopped:'已停止',unmanaged:'未托管，需手动重启遥操入口'};
+  el.textContent=runtime
+    ?`控制进程：${labels[runtime.state]||runtime.state}；模型：${runtime.profile_id||'未选择'}${runtime.error?`；${runtime.error}`:''}`
+    :'控制进程状态未知，尚未确认配置生效';
+}
+
+
+export function messageState(info) {
+  if(!info?.has_data)return ['无数据','0.0 Hz','error'];
+  if(info.state==='low_rate')return ['偏低',`${Number(info.hz||0).toFixed(1)} Hz`,'warning'];
+  return ['正常',`${Number(info.hz||0).toFixed(1)} Hz`,'running'];
+}
+
+export function renderIntervention(status,capture) {
+  interventionStatus=status;
+  interventionCapture=capture;
+  const state=status?.state||'OFF';
+  const needsRestart=Boolean(status?.state)&&typeof status.dagger_enabled!=='boolean';
+  const dagger=needsRestart?state!=='OFF':Boolean(status?.dagger_enabled);
+  const supported=!needsRestart&&(status?.required_peers||['motion','teleop']).every(peer=>Boolean(status?.peers?.[peer]));
+  const recording=status?.recording_enabled!==false;
+  const captureReady=!dagger||!recording||Boolean(capture?.ready);
+  for(const button of $$('.source-switch button'))button.disabled=interventionPending||state!=='OFF';
+  setText('#controlSourceHint',state==='OFF'?'选择普通控制源，或点击“开始模型控制”允许推理端下发动作。':
+    dagger?'DAgger 已开启：右 Grip 接管，松开交还模型。':'模型控制已开启，DAgger 关闭：手柄不会抢占模型。');
+  const homeButton=$('#interventionHome');
+  if(homeButton)homeButton.disabled=interventionPending||!dagger||state!=='MANUAL'||!status?.gripped;
+  const captureMode=$('#interventionCaptureMode');
+  if(captureMode) {
+    if(capture?.capture_mode)captureMode.value=capture.capture_mode;
+    captureMode.disabled=!recording||interventionPending||dagger;
+    renderInterventionCaptureHint();
+  }
+  const labels={OFF:'模型控制未开启',HOLD:'机器人已暂停',AUTO:'模型控制中',TAKEOVER:'正在接管',MANUAL:'手柄控制中',RETURNING:'等待模型控制授权',FAULT:'故障暂停',ESTOP:'急停暂停'};
+  setText('#interventionState',labels[state]||state);
+  const details=[dagger?'DAgger 已开启':'DAgger 已关闭'];
+  if(state==='OFF')details.push(supported?'点击“开始模型控制”，推理端即可下发动作；需要人工接管时再开启 DAgger。':'等待控制后端就绪（不要求头显在线）。');
+  else if(state==='AUTO')details.push('推理端可下发动作');
+  else if(state==='HOLD')details.push('点击“继续模型控制”恢复动作');
+  if(dagger) {
+    details.push(!recording?'自动录制已关闭；左 X 开始录制，左 Y 停止录制':capture?.capture_mode==='full_session'?'正在连续录制整个会话':`仅人工接管片段 · 可用片段 ${capture?.prepared_slots||0}`);
+    if(status?.preparing_capture)details.push('等待采集准备，暂不可接管');
+    if(!status?.input_valid)details.push('VR 未就绪，暂不可接管；模型控制不受影响');
+    else if(!status.input_armed)details.push('先松开右 Grip，再握持接管');
+    if(state==='MANUAL')details.push('保持右 Grip 时可回零；松开会取消回零并交还模型');
+    if(capture?.sources?.issues?.length)details.push('等待采集：'+capture.sources.issues.join('、'));
+  }
+  if(state==='FAULT'||state==='ESTOP')details.push(status?.reason||'', '排除故障后复位，再点击“继续模型控制”；复位本身不恢复动作');
+  if(capture?.error)details.push(capture.error);
+  if(status?.recording_error)details.push(status.recording_error);
+  if(status?.legacy_control?.recent_rejection)details.push('最近目标拒绝：'+status.legacy_control.recent_rejection);
+  setText('#interventionReadiness',needsRestart?'请在空闲时重启 HC 遥操作会话，以启用独立的模型控制和 DAgger 按钮。':interventionPending?'正在处理请求…':details.filter(Boolean).join(' · '));
+  for(const button of $$('[data-intervention]')) {
+    const action=button.dataset.intervention;
+    if(action==='start_model')button.textContent=state==='OFF'?'开始模型控制':'继续模型控制';
+    const allowed={
+      start_model:(state==='OFF'||state==='HOLD')&&supported&&captureReady&&!(dagger&&status?.input_valid&&status?.gripped),
+      enable_dagger:!dagger&&(state==='AUTO'||state==='HOLD')&&supported,
+      disable_dagger:!needsRestart&&dagger,
+      hold:!['OFF','HOLD','FAULT','ESTOP'].includes(state),
+      recover:['FAULT','ESTOP'].includes(state)&&!(dagger&&status?.input_valid&&status?.gripped),
+      disable:state!=='OFF',
+    };
+    button.disabled=interventionPending||!allowed[action];
+  }
+}
+
+export function bindInterventionControls() {
+  const homeButton=$('#interventionHome');
+  if(homeButton)homeButton.onclick=async()=>{
+    if(interventionPending||homeButton.disabled)return;
+    interventionPending=true;
+    setText('#interventionError','');
+    renderIntervention(interventionStatus,interventionCapture);
+    try {
+      await api('/api/teleop/home',{method:'POST'});
+    } catch(error) {
+      setText('#interventionError','回零未完成：'+error.message);
+    } finally {
+      interventionPending=false;
+      renderIntervention(interventionStatus,interventionCapture);
+    }
+  };
+  const captureMode=$('#interventionCaptureMode');
+  if(captureMode)captureMode.onchange=renderInterventionCaptureHint;
+  for(const button of $$('[data-intervention]'))button.onclick=async()=>{
+    if(interventionPending)return;
+    interventionPending=true;
+    setText('#interventionError','');
+    renderIntervention(interventionStatus,interventionCapture);
+    try {
+      const status=await api('/api/control/ownership');
+      // getRandomValues also works on the LAN HTTP origins used by the Dashboard.
+      const requestId=Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,'0')).join('');
+      const result=await api('/api/control/intervention/'+button.dataset.intervention, {
+        method:'POST', body:JSON.stringify({request_id:requestId, session_id:status.session_id,
+                                          ...(button.dataset.intervention==='enable_dagger'?{capture_mode:captureMode?.value||'corrections_only'}:{}),
+                                          expected_epoch:status.epoch})});
+      renderIntervention(result.ownership,result.capture);
+    } catch(error) {
+      setText('#interventionError','操作未完成：'+error.message);
+      toast(error.message,true);
+      try {
+        const status=await api('/api/control/ownership');
+        renderIntervention(status,status.capture);
+      } catch(_) {}
+    } finally {
+      interventionPending=false;
+      renderIntervention(interventionStatus,interventionCapture);
+    }
+  };
+}
+
+export function renderInterventionCaptureHint() {
+  if(interventionStatus?.recording_enabled===false) {
+    setText('#interventionCaptureHint','自动录制已关闭：接管与交还不会自动创建录制；手柄左 X 开始录制，左 Y 停止录制，与普通遥操作相同。');
+    return;
+  }
+  const full=$('#interventionCaptureMode')?.value==='full_session';
+  setText('#interventionCaptureHint',full?
+    '从启用 DAgger 到退出 DAgger 连续录制，包括模型动作执行、人工接管和暂停，并保留接管标记；使用“话题录制”中勾选的数据项。':
+    '自动录制开启时，每次人工接管（含接管回零）单独保存；使用“话题录制”中勾选的数据项。');
+}
+
+export function renderCommandMux(ros) {
+  const mux=ros.command_mux||{};
+  const source=mux.source||'vr';
+  const sourceLabel=source==='motion'?'Move / Servo':source==='exoskeleton'?'外骨骼':'VR / IK';
+  setText('#controlSourceState',sourceLabel);
+  setText('#controlSourceMeta',mux.output_enabled===false?'急停门控已关闭':'命令输出已使能');
+  const sourceState=$('#controlSourceState');
+  if(sourceState)sourceState.className=mux.output_enabled===false?'error':'running';
+  for(const button of $$('.source-switch button')) {
+    button.classList.toggle('active',button.dataset.source===source);
+    button.disabled=Boolean(ros.ownership && ros.ownership.state!=='OFF');
+  }
+  setText('#vrCommandTopic',mux.vr_topic||'/control/vr/joint_states');
+  setText('#exoCommandTopic',mux.exoskeleton_topic||'/control/exoskeleton/joint_states');
+  setText('#outputCommandTopic',mux.output_topic||'/action/joint_states');
+  setText('#muxForwarded',String(mux.forwarded||0));
+  setText('#hardwareReadyState',mux.hardware_ready===true?'就绪':mux.hardware_ready===false?'未就绪':'未知');
+  setText('#hardwareReadyAge',Number.isFinite(mux.hardware_ready_age)?mux.hardware_ready_age.toFixed(3)+' s':'未知');
+  setText('#muxRejected',String(mux.rejected||0));
+  const sourceStatus=(name,label)=>{
+    const age=mux.last_received_age?.[name];
+    const count=mux.received?.[name]||0;
+    return age!==null&&age!==undefined&&age<=1.8?`${label} · ${count} 帧`:`无数据 · ${count} 帧`;
+  };
+  setText('#vrSourceStatus',sourceStatus('vr','输入正常'));
+  setText('#exoSourceStatus',sourceStatus('exoskeleton','输入正常'));
+  const badge=$('#muxSafetyBadge');
+  if(badge){
+    badge.textContent=mux.output_enabled===false?'急停：禁止转发':`${sourceLabel} 已选中`;
+    badge.className=mux.output_enabled===false?'tag danger-tag':'tag';
+  }
+}
+
+export function renderJointMonitor() {
+  const body=$('#jointMonitorRows');
+  if(!body)return;
+  const names=[...new Set([...jointMonitor.command.keys(),...jointMonitor.feedback.keys()])];
+  body.textContent='';
+  if(!names.length){
+    const row=document.createElement('tr'),cell=document.createElement('td');
+    cell.colSpan=6; cell.className='empty-monitor'; cell.textContent='等待 JointState 消息…';
+    row.append(cell); body.append(row); setText('#jointMonitorCount','0 个关节'); return;
+  }
+  const format=value=>Number.isFinite(value)?value.toFixed(4):'--';
+  const degrees=value=>Number.isFinite(value)?(value*180/Math.PI).toFixed(2):'--';
+  for(const name of names){
+    const command=jointMonitor.command.get(name);
+    const feedback=jointMonitor.feedback.get(name);
+    const error=Number.isFinite(command)&&Number.isFinite(feedback)?command-feedback:NaN;
+    const row=document.createElement('tr');
+    for(const value of [name,format(command),degrees(command),format(feedback),degrees(feedback),degrees(error)]){
+      const cell=document.createElement('td'); cell.textContent=value; row.append(cell);
+    }
+    if(Number.isFinite(error)&&Math.abs(error)>0.08)row.className='joint-error';
+    body.append(row);
+  }
+  setText('#jointMonitorCount',`${names.length} 个关节`);
+}
+
+export function scheduleJointMonitorRender() {
+  if(jointMonitorRenderTimer!==null)return;
+  jointMonitorRenderTimer=setTimeout(()=>{
+    jointMonitorRenderTimer=null;
+    if(!$('#overview')?.classList.contains('hidden'))renderJointMonitor();
+  },100);
+}
+
+export function updateJointMonitor(event,kind) {
+  const names=event.payload?.name||[], positions=event.payload?.position||[];
+  if(!Array.isArray(names)||!Array.isArray(positions)||names.length!==positions.length)return;
+  const target=kind==='command'?jointMonitor.command:jointMonitor.feedback;
+  target.clear();
+  names.forEach((name,index)=>{
+    const value=positions[index];
+    if(typeof value==='number'&&Number.isFinite(value))target.set(String(name),value);
+  });
+  scheduleJointMonitorRender();
+}
+
+export function renderControlPipeline(ros) {
+  const health=ros.topic_health||{}, mux=ros.command_mux||{};
+  const arms=mux.channels?.arms;
+
+  const topicRate=(topic,target)=>{
+    const item=health[topic];
+    return {hz:item?.has_data?Number(item.hz||0):0,target,hasData:Boolean(item?.has_data),
+      gap:Number.isFinite(item?.max_gap_ms)?Number(item.max_gap_ms):null};
+  };
+  const armRate=(direction)=>({hz:Number(arms[direction+'_hz']||0),target:100,
+    hasData:arms['last_'+direction+'_age']!==null&&Number(arms['last_'+direction+'_age'])<=1.8,
+    gap:direction==='forwarded'&&Number.isFinite(arms.max_publication_gap_ms)?arms.max_publication_gap_ms:null});
+  const stages=[
+    ['pipelineVr',topicRate('/vrdata',60)],
+    ['pipelineSolver',topicRate('/control/solver/joint_targets',100)],
+    ['pipelineMux',arms?armRate('received'):{hz:0,target:100,hasData:false,gap:null}],
+    ['pipelineAction',arms?armRate('forwarded'):topicRate('/action/joint_states',100)],
+    ['pipelineFeedback',topicRate('/observation/joint_states',100)],
+  ];
+  const paused=mux.output_enabled===false;
+  for(const [id,item] of stages) {
+    const element=$('#'+id), rate=$('#'+id+'Rate'), meta=$('#'+id+'Meta');
+    if(!element||!rate)continue;
+    const ratio=item.target?item.hz/item.target:0;
+    const optionalUnavailable=id==='pipelineSolver'&&!item.hasData;
+    const state=optionalUnavailable?'neutral':!item.hasData?'bad':ratio>=.8?'good':ratio>=.5?'warn':'bad';
+    element.className=`pipeline-stage ${paused&&id!=='pipelineVr'?'idle':state}`;
+    rate.textContent=item.hasData?`${item.hz.toFixed(1)} Hz`:optionalUnavailable?'未监控':'无数据';
+    if(meta) {
+      const base=meta.dataset.base||(meta.dataset.base=meta.textContent);
+      meta.textContent=`${base}${item.gap!==null?` · 最大间隔 ${item.gap.toFixed(1)} ms`:''}`;
+    }
+  }
+
+  const vr=stages[0][1], solver=stages[1][1], input=stages[2][1], action=stages[3][1], feedback=stages[4][1];
+  latestPipelineActionRate=action.hasData?action.hz:null;
+  let state='good', label='链路稳定', diagnosis='控制命令与硬件反馈频率正常。';
+  if(ros.state!=='running') {state='bad';label='ROS 异常';diagnosis='ROS 2 中间件未正常运行。';}
+  else if(paused) {state='idle';label='输出已暂停';diagnosis='命令输出当前被急停门控关闭。';}
+  else if(!vr.hasData||vr.hz<30) {state='bad';label='VR 输入异常';diagnosis='VR 姿态数据不足，检查头显连接和跟踪状态。';}
+  else if(solver.hasData&&solver.hz<80) {state='warn';label='逆解掉速';diagnosis='VR 输入正常，但逆解输出未达到 80 Hz。';}
+  else if(!input.hasData) {state='idle';label='等待采样';diagnosis='正在计算命令仲裁的实时接收率。';}
+  else if(input.hasData&&input.hz<80) {state='warn';label='控制节点掉速';diagnosis='逆解正常，但控制节点送入命令仲裁的频率偏低。';}
+  else if(!action.hasData||action.hz<80) {state='bad';label='命令转发掉速';diagnosis='上游控制正常，但最终下发频率偏低，请检查命令仲裁。';}
+  else if(!feedback.hasData||feedback.hz<80) {state='bad';label='硬件反馈掉速';diagnosis='命令下发正常，但硬件反馈频率偏低。';}
+  const rejected=Number(mux.rejected||0), forwardedTotal=Number(mux.forwarded||0);
+  const total=rejected+forwardedTotal;
+  const rejectText=total?`各关节通道累计转发合计 ${forwardedTotal.toLocaleString()}，拒绝 ${rejected.toLocaleString()}。`:'';
+  const banner=$('#controlPipelineDiagnosis'), badge=$('#controlPipelineBadge');
+  if(banner){banner.className=`pipeline-diagnosis ${state}`;banner.querySelector('span').textContent=`${diagnosis} ${rejectText}`.trim();}
+  if(badge){badge.textContent=label;badge.className=`tag pipeline-badge ${state}`;}
+}
+
+export let safetyOutputEnabled=null;
+export let safetyRequestPending=false;
+export let safetyStatusReceivedAt=0;
+
+export function renderSafetyButton(ros, replayWaiting = false) {
+  const button=$('#stopButton');
+  if(!button)return;
+  const enabled=ros?.command_mux?.output_enabled;
+  const ownershipState=ros?.ownership?.state;
+  const handover=ownershipState==='TAKEOVER'||ownershipState==='RETURNING';
+  const effectiveEnabled=typeof enabled==='boolean'?(enabled||handover):null;
+  safetyOutputEnabled=ros?.state==='running'&&typeof effectiveEnabled==='boolean'?effectiveEnabled:null;
+  safetyStatusReceivedAt=Date.now();
+  button.disabled=safetyRequestPending||safetyOutputEnabled===null;
+  button.textContent=safetyRequestPending?'正在处理…':safetyOutputEnabled===null?'急停状态未知':safetyOutputEnabled?'急停':replayWaiting?'恢复遥操作':'解除急停';
+  button.className=safetyOutputEnabled===false?'primary':'danger';
+  button.title='状态来自中间件命令输出开关，不代表实体硬件急停按钮状态';
+}
+
+export async function toggleSafety() {
+  if(safetyRequestPending)return;
+  if(safetyOutputEnabled===null||Date.now()-safetyStatusReceivedAt>3000) {
+    renderSafetyButton({});
+    try {renderStatus(await api('/api/status'));}catch(error){toast(error.message,true);}
+    return;
+  }
+  const resume=safetyOutputEnabled===false;
+  safetyRequestPending=true;
+  const button=$('#stopButton'); button.disabled=true; button.textContent='正在处理…';
+  try {
+    await api(resume?'/api/safety/resume':'/api/safety/stop',{
+      method:'POST',body:JSON.stringify({reason:resume?'dashboard safety resume':'dashboard emergency stop'})});
+  } catch(error) {toast(error.message,true);}
+  finally {
+    // Never infer the new state from the click or a successful POST.
+    try {
+      const status=await api('/api/status');
+      safetyRequestPending=false;
+      renderStatus(status);
+    } catch(error) {
+      safetyRequestPending=false; renderSafetyButton({}); toast(error.message,true);
+    }
+  }
+}
+
+export function renderStatus(data) {
+  renderControlRuntime(data.control_runtime);
+  const ros=data.ros||{}, vr=data.vr||{}, cam=data.camera||{};
+  const domain = ros.domain_id ?? config?.ros?.domain_id ?? 0;
+  setState('#rosState',ros.state);
+  setText('#rosMeta',`${(ros.subscriptions||[]).length} 个订阅 · ${ros.messages||0} 条消息 · Domain ${domain}`);
+  renderCommandMux(ros);
+  renderControlPipeline(ros);
+  renderIntervention(ros.ownership, (data.recording?.status||data.recording)?.corrections);
+  renderSafetyButton(ros, data.replay?.requires_reset && data.safety_stop_active === false);
+  setState('#vrState', vr.state);
+  setText('#vrMeta',vr.timeout ? '位姿流已超时' : `v${vr.protocol_version||'--'} · ${vr.received||0} 包`);
+  renderCameraStatus(cam,ros.topic_health||{});
+  setState('#cameraState', cam.state);
+  setText(
+    '#cameraMeta',
+    cam.error || (cam.state === 'disabled' ? '未开启头显视频投射' : cameraMonitorSummary(cam,ros.topic_health?.[cam.topic]))
+  );
+  setText('#wsClients',data.websocket_clients||0);
+  const recording=data.recording||{};
+  const isRecording=Boolean(recording.recording);
+  if($('#recordingBadge')) {
+    $('#recordingBadge').className = isRecording ? 'recording-badge active' : 'recording-badge';
+    $('#recordingBadgeText').textContent = isRecording ? `正在录制 (${recording.messages||0} 条)` : '未录制';
+  }
+  if($('#startRecordingBtn')) $('#startRecordingBtn').disabled = isRecording;
+  if($('#stopRecordingBtn')) $('#stopRecordingBtn').disabled = !isRecording;
+  for (const id of ['#topicRecordingFormat', '#saveRecording']) {
+    if ($(id)) $(id).disabled = isRecording;
+  }
+  if($('#recordingMeta')) {
+    $('#recordingMeta').textContent = isRecording
+      ? `正在录制：已写入 ${recording.messages||0} 条消息到 ${recording.path||''}`
+      : `未录制 · 保存目录：${config?.ros?.recording?.directory || 'runtime/topic_recordings'}`;
+  }
+  renderRecordingExport(recording.status || recording);
+  if (typeof window !== "undefined") window.platformRecordingStatus?.(recording.status || recording);
+  setText('#vrPeer',vr.peer ? `${vr.peer[0]}:${vr.peer[1]}` : 'VR 未连接');
+  for (const name of ['Head','Left','Right']) {
+    const indicator=$('#track'+name);
+    if(indicator)indicator.className = vr.tracking?.[name.toLowerCase()] ? 'online' : 'offline';
+  }
+  if (ros.topic_health) {
+    setLatestTopicHealth(ros.topic_health);
+    const commandInfo=latestPipelineActionRate===null?messageState(ros.topic_health['/action/joint_states']):
+      latestPipelineActionRate>=80?['正常',`${latestPipelineActionRate.toFixed(1)} Hz`,'running']:
+      ['偏低',`${latestPipelineActionRate.toFixed(1)} Hz`,'warning'];
+    const feedbackInfo=messageState(ros.topic_health['/observation/joint_states']);
+    setState('#jointCommandState',commandInfo[0]);
+    setText('#jointCommandMeta',commandInfo[1]+' · /action/joint_states');
+    setState('#jointFeedbackState',feedbackInfo[0]);
+    setText('#jointFeedbackMeta',feedbackInfo[1]+' · /observation/joint_states');
+    updateReadinessBanner();
+    if (window.location.hash === '#topics' || (!window.location.hash && $('#topics')?.classList.contains('active'))) {
+      renderStandardTopics();
+      renderRecordingRules();
+    }
+  }
+  const replay = data.replay || {};
+  const isReplaying = replay.state === 'playing' || replay.state === 'paused';
+  const replayNeedsReset = Boolean(replay.requires_reset);
+  const replayHomeAvailable = replay.home_available ?? replayNeedsReset;
+  const replayPanel = $('#replayControlPanel');
+  if (replayPanel) {
+    if (isReplaying || replayHomeAvailable) {
+      replayPanel.classList.remove('hidden');
+      if ($('#replayStatusBadge')) {
+        $('#replayStatusBadge').className = replay.state === 'playing' ? 'recording-badge active' : 'recording-badge';
+        const replayLabels = {
+          playing: '正在重放', paused: '已暂停', error: '重放异常',
+          stopped: '重放已停止', completed: '重放完成', idle: '已恢复遥操作',
+        };
+        $('#replayStatusText').textContent = (replay.state === 'playing' && replay.aligning)
+          ? '对齐起始位姿…'
+          : (replayLabels[replay.state] || '');
+      }
+      if ($('#replayFileName')) $('#replayFileName').textContent = replay.filename || '';
+      if ($('#pauseResumeReplayBtn')) {
+        $('#pauseResumeReplayBtn').textContent = replay.state === 'paused' ? '▶️ 继续' : '⏸️ 暂停';
+        $('#pauseResumeReplayBtn').disabled = !isReplaying;
+      }
+      if ($('#stopReplayBtn')) $('#stopReplayBtn').disabled = !isReplaying;
+      const home = $('#replayHomeBtn');
+      if (home) {
+        home.hidden = !replayHomeAvailable;
+        home.disabled = isReplaying || Boolean(data.safety_stop_active) || home.dataset.pending === 'true';
+      }
+      const homeHint = $('#replayHomeHint');
+      if (homeHint) {
+        homeHint.hidden = !replayHomeAvailable || !data.safety_stop_active;
+      }
+      if ($('#replayProgressBar')) $('#replayProgressBar').style.width = `${replay.progress || 0}%`;
+      $('#replayProgress')?.setAttribute('aria-valuenow', replay.progress || 0);
+      if ($('#replayProgressText')) $('#replayProgressText').textContent = `${(replay.progress || 0).toFixed(1)}%`;
+      if ($('#replayTimeText')) $('#replayTimeText').textContent = `${(replay.current_time_sec || 0).toFixed(1)}s / ${(replay.duration_sec || 0).toFixed(1)}s`;
+      if ($('#replayMsgText')) $('#replayMsgText').textContent = `${(replay.current_message || 0).toLocaleString()} / ${(replay.total_messages || 0).toLocaleString()}`;
+      const speedSelect = $('#replaySpeedSelect');
+      if (speedSelect) {
+        const speed = Number(replay.speed) || 1;
+        speedSelect.querySelector('[data-custom-speed]')?.remove();
+        let option = Array.from(speedSelect.options).find(item => Number(item.value) === speed);
+        if (!option) {
+          option = new Option(`${speed}x`, String(speed));
+          option.dataset.customSpeed = '';
+          speedSelect.add(option);
+        }
+        speedSelect.value = option.value;
+        speedSelect.disabled = !isReplaying;
+      }
+      if ($('#replayLoopToggle')) {
+        $('#replayLoopToggle').checked = Boolean(replay.loop);
+        $('#replayLoopToggle').disabled = !isReplaying;
+      }
+    } else {
+      replayPanel.classList.add('hidden');
+    }
+  }
+}
+
+export function protocolLabel(version) {
+  return version===1 ? '协议 v1 · 不含手柄输入' : `协议 v${version||'--'}`;
+}
+
+export function renderController(side,input) {
+  const held=input.held||[];
+  const clamp=value=>Math.max(0,Math.min(1,Number(value)||0));
+  const number=value=>(Number(value)||0).toFixed(3);
+  const axis=value=>(value||[0,0]).map(number).join(', ');
+  if(!$(`#${side}Held`))return;
+  for(const name of ['Trigger','Grip']) {
+    const value=clamp(input[name.toLowerCase()]);
+    $(`#${side}${name}`).style.width=`${value*100}%`;
+    $(`#${side}${name}Value`).textContent=number(value);
+  }
+  $(`#${side}PrimaryAxis`).textContent=axis(input.primary_axis);
+  $(`#${side}SecondaryAxis`).textContent=axis(input.secondary_axis);
+}
+
+export function renderVrPose(pose) {
+  const tracking=pose.tracking||{};
+  for(const name of ['Head','Left','Right']) {
+    const indicator=$('#track'+name);
+    if(indicator)indicator.className=tracking[name.toLowerCase()]?'online':'offline';
+  }
+}
+
+export function queueVrPose(pose) {
+  pendingVrPose=pose;
+  if(vrPoseFramePending)return;
+  vrPoseFramePending=true;
+  requestAnimationFrame(()=>{
+    vrPoseFramePending=false;
+    if(pendingVrPose)renderVrPose(pendingVrPose);
+    pendingVrPose=null;
+  });
+}
+
+export function renderTeleopStatus(event) {
+  try {
+    const value=JSON.parse(event.payload?.data||'{}');
+    const names={hold:'保持',base_waist:'底盘 + 腰部',arms_grippers:'双臂 + 夹爪',both:'全部并发',homing:'双臂 + 腰部回零'};
+    const rearmNames={wait_feedback:'等待回零反馈',wait_reset:'准备复位 IK',wait_ack:'等待 IK 复位确认',wait_solver:'等待复位后的新 IK 解',wait_release:'请松开右 Grip',wait_press:'请重新按下右 Grip'};
+    const external=value.backend==='generic'||value.backend==='v23';
+    const solver=value.generic_controller||{};
+    const healthy=solver.solver_fresh&&solver.command_fresh;
+    const backendLabel=value.backend==='motion'?'Motion':value.backend==='v23'?'重构 v2.3':value.backend==='generic'?'原版通用 IK':'旧版 PyBullet IK';
+    const modeName=value.mode==='ik_rearming'?(rearmNames[solver.rearm_state]||'IK 重新武装'):(names[value.mode]||value.mode);
+    setText('#teleopMode',value.enabled?modeName:'已停用');
+    setText('#teleopBackend',external?`${backendLabel}${healthy?' 正常':' 未响应'}`:backendLabel);
+    setText('#teleopLeft',value.left_clutch?'已离合':'保持');
+    setText('#teleopRight',value.right_clutch?'已离合':'保持');
+    setText('#teleopFeedback',value.feedback_fresh?'正常':'超时');
+  } catch(_) {}
+}
+
+export function isPageVisible() {
+  if (typeof document === 'undefined') return true;
+  if (document.hidden === true) return false;
+  if (typeof document.visibilityState === 'string' && document.visibilityState !== 'visible') return false;
+  return true;
+}
+
+export async function refreshStatus() {
+  try { renderStatus(await api('/api/status')); } catch (_) { renderSafetyButton({}); }
+}
+
+export function updateStatusPolling({ immediate = false } = {}) {
+  if (statusPollTimer !== null) {
+    clearInterval(statusPollTimer);
+    statusPollTimer = null;
+  }
+  if (!isPageVisible()) return;
+  if (immediate) refreshStatus();
+  if (wsConnected) return;
+  statusPollTimer = setInterval(() => {
+    if (!wsConnected && isPageVisible()) refreshStatus();
+  }, STATUS_FALLBACK_POLL_MS);
+}
+
+export function connectWebSocket() {
+  const scheme=location.protocol==='https:'?'wss':'ws';
+  setWs(new WebSocket(`${scheme}://${location.host}/ws`));
+  ws.onopen=()=>{
+    setWsConnected(true);
+    $('#connectionDot').className='online';
+    $('#connectionText').textContent='网页已连接中间件';
+    updateStatusPolling();
+    if (simulationViewerState.enabled && ws?.readyState === 1) {
+      try {
+        ws.send(JSON.stringify({type:'simulation_viewer',data:{enabled:true,render_mode:simulationViewerState.render_mode}}));
+      } catch (_) {}
+    }
+  };
+  ws.onmessage=event=>{
+    try {
+      const value=JSON.parse(event.data);
+      if(value.type==='simulation_frame') {
+        simulationFrameListeners.forEach(listener => { try { listener(value); } catch (_) {} });
+        return;
+      }
+      if(value.type==='simulation_viewer_ack') return;
+      if(value.kind==='connected')renderStatus(value.payload);
+      else if(value.kind==='status'){if(isPageVisible())renderStatus(value.payload);}
+      else if(value.kind==='vr_pose')queueVrPose(value.payload||{});
+      else if(value.kind==='ros_message'&&value.topic==='/status/teleop')renderTeleopStatus(value);
+      else if(value.kind==='ros_message'&&value.topic==='/action/joint_states')updateJointMonitor(value,'command');
+      else if(value.kind==='ros_message'&&value.topic==='/observation/joint_states')updateJointMonitor(value,'feedback');
+      else if(value.kind==='control_source')api('/api/status').then(renderStatus).catch(()=>{});
+      else if(String(value.kind||'').startsWith('replay_') || value.kind==='safety_resume' || value.kind==='safety_stop') {
+        api('/api/status').then(renderStatus).catch(()=>{});
+        if(value.payload?.message) toast(value.payload.message, value.kind==='replay_error');
+      }
+      else if(value.kind==='recording_marked' || value.kind==='recording_mark_error') {
+        if(value.payload?.message) toast(value.payload.message, value.kind==='recording_mark_error');
+        if(datasetPageVisible()) loadDatasets().catch(()=>{});
+      }
+    } catch (_) {}
+  };
+  ws.onerror=()=>{
+    simulationFrameListeners.forEach(listener => { try { listener({type:'simulation_ws_error'}); } catch (_) {} });
+  };
+  ws.onclose=()=>{
+    setWsConnected(false);
+    $('#connectionDot').className='offline';
+    $('#connectionText').textContent='连接断开，正在重试';
+    updateStatusPolling();
+    setTimeout(connectWebSocket,1500);
+  };
+}

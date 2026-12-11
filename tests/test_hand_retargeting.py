@@ -593,3 +593,111 @@ def test_legacy_control_accepts_retargeted_x1_finger_targets():
     assert "/action/left_hand/joint_states" in published_topics
     assert "/action/right_hand/joint_states" in published_topics
     assert boundary.last_rejection == ""
+
+
+
+def test_compact_vrhand_format_matches_legacy_and_edge_cases():
+    from middleware.core.protocol import compact_hand_dict
+
+    x1_cfg = yaml.safe_load((ROOT / "adapters/robots/x1/arm_teleop.yaml").read_text())
+    for side in ("left", "right"):
+        g_cfg = x1_cfg["grippers"][side]
+        for kw in (
+            {},
+            {"index_splay": 0.35, "ring_splay": -0.32, "pinky_splay": -0.65},
+            {"index_curl": 1.0, "middle_curl": 1.0, "ring_curl": 1.0, "pinky_curl": 1.0, "thumb_curl": 1.0, "thumb_opp": 1.0, "thumb_abduct": 0.0, "index_pinching": True},
+            {"index_curl": 0.8, "thumb_opp": 0.9, "index_pinching": True, "pinch_finger": "index"},
+        ):
+            legacy = _make_synthetic_hand(side, **kw)
+            compact = compact_hand_dict(legacy)
+            sig_l = extract_hand_signals(side, legacy)
+            sig_c = extract_hand_signals(side, compact)
+            assert sig_l is not None and sig_c is not None
+            for key in sig_l:
+                assert sig_c[key] == sig_l[key]
+            tgt_l, cls_l = retarget_hand_to_joint_targets(
+                side, legacy, g_cfg["finger_joint_names"], g_cfg["finger_open"],
+                g_cfg["finger_closed"], joint_limits=g_cfg["finger_joint_limits"],
+            )
+            tgt_c, cls_c = retarget_hand_to_joint_targets(
+                side, compact, g_cfg["finger_joint_names"], g_cfg["finger_open"],
+                g_cfg["finger_closed"], joint_limits=g_cfg["finger_joint_limits"],
+            )
+            np.testing.assert_allclose(tgt_c, tgt_l, atol=1e-12)
+            assert cls_c == cls_l
+
+    # Edge cases: empty, untracked, malformed, NaN, missing required joints, zero-length bone
+    assert extract_hand_signals("right", {}) is None
+    assert extract_hand_signals("right", {"tracked": False}) is None
+    assert extract_hand_signals("right", {"tracked": True, "joints": []}) is None
+    assert extract_hand_signals("right", {"tracked": True, "joint_positions": [0.0] * 10, "joint_statuses": [2] * 26}) is None
+
+    nan_hand = _make_synthetic_hand("right")
+    nan_hand["joints"][5]["position"][0] = float("nan")
+    assert extract_hand_signals("right", nan_hand) is None
+    assert extract_hand_signals("right", compact_hand_dict(nan_hand)) is None
+
+    missing_req = _make_synthetic_hand("right")
+    missing_req["joints"][12]["status"] = 0
+    assert extract_hand_signals("right", missing_req) is None
+
+    collapsed = _make_synthetic_hand("right")
+    for j in collapsed["joints"]:
+        j["position"] = [0.0, 0.0, 0.0]
+    assert extract_hand_signals("right", collapsed) is None
+
+
+def test_x1l_yaml_hand_retargeting_parity_and_custom_override():
+    x1l_cfg = yaml.safe_load((ROOT / "adapters/robots/x1l/arm_teleop.yaml").read_text())
+    retarget_cfg = x1l_cfg["grippers"].get("hand_retargeting")
+    assert isinstance(retarget_cfg, dict)
+
+    cases = (
+        {},
+        {"index_splay": 0.35, "ring_splay": -0.32, "pinky_splay": -0.65},
+        {"index_curl": 0.85, "thumb_opp": 0.9, "index_pinching": True, "pinch_finger": "index"},
+        {"middle_curl": 0.85, "thumb_opp": 0.9, "pinch_finger": "middle"},
+        {"index_curl": 1.0, "middle_curl": 1.0, "ring_curl": 1.0, "pinky_curl": 1.0, "thumb_curl": 1.0, "thumb_opp": 1.0, "index_pinching": True},
+    )
+    for side in ("left", "right"):
+        g_cfg = x1l_cfg["grippers"][side]
+        for kw in cases:
+            hand_data = _make_synthetic_hand(side, **kw)
+            sig_default = extract_hand_signals(side, hand_data)
+            sig_yaml = extract_hand_signals(side, hand_data, retarget_config=retarget_cfg)
+            assert sig_default is not None and sig_yaml is not None
+            for k in sig_default:
+                assert abs(sig_yaml[k] - sig_default[k]) < 1e-6
+
+            tgt_default, cls_default = retarget_hand_to_joint_targets(
+                side,
+                hand_data,
+                g_cfg["finger_joint_names"],
+                g_cfg["finger_open"],
+                g_cfg["finger_closed"],
+                joint_limits=g_cfg["finger_joint_limits"],
+            )
+            tgt_yaml, cls_yaml = retarget_hand_to_joint_targets(
+                side,
+                hand_data,
+                g_cfg["finger_joint_names"],
+                g_cfg["finger_open"],
+                g_cfg["finger_closed"],
+                joint_limits=g_cfg["finger_joint_limits"],
+                retarget_config=retarget_cfg,
+            )
+            np.testing.assert_allclose(tgt_yaml, tgt_default, atol=1e-6)
+            assert abs(cls_yaml - cls_default) < 1e-6
+
+    pinch_hand = _make_synthetic_hand(
+        "right", index_curl=0.85, thumb_opp=0.9, index_pinching=True, pinch_finger="index"
+    )
+    sig_base = extract_hand_signals("right", pinch_hand)
+    custom_cfg = {
+        "pinch_fk_targets": {"index": [0.95, 0.25, 0.30, 0.95, 0.80]},
+        "thresholds": {"index_pinch_floor_weight": 0.2},
+    }
+    sig_custom = extract_hand_signals("right", pinch_hand, retarget_config=custom_cfg)
+    assert sig_base is not None and sig_custom is not None
+    assert abs(sig_custom["thumb_roll"] - sig_base["thumb_roll"]) > 0.1
+    assert abs(sig_custom["index_flex"] - sig_base["index_flex"]) > 0.1

@@ -234,7 +234,9 @@ def _camera_worker(connection, config: dict[str, Any], domain_id: int):
                     elif operation == "snapshot":
                         result = camera.latest()
                     elif operation == "snapshot_jpeg":
-                        result = camera.latest_jpeg(quality=int(value or 80))
+                        result = camera.latest_jpeg(
+                            quality=int(value) if value is not None else 80
+                        )
                     else:
                         raise ValueError("unknown camera operation")
                     send(("response", request_id, True, result))

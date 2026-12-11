@@ -4,6 +4,8 @@ set -euo pipefail
 
 COMPONENT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd -- "${COMPONENT_DIR}/.." && pwd)"
+source "${PROJECT_ROOT}/tools/runtime/common_env.sh"
+hc_init_runtime_paths "${PROJECT_ROOT}"
 source "${PROJECT_ROOT}/tools/runtime/motion_paths.sh"
 MIDDLEWARE_CONFIG="${HC_MIDDLEWARE_CONFIG:-${PROJECT_ROOT}/middleware/config.yaml}"
 LOG_DIR=""
@@ -18,11 +20,7 @@ cleanup() {
   if [[ "${_CLEANED}" -eq 1 ]]; then return; fi
   _CLEANED=1
   warn "正在关闭通用逆解与遥操作控制节点..."
-  local pid
-  for pid in "${PIDS[@]}"; do
-    kill -TERM "-${pid}" 2>/dev/null || kill -TERM "${pid}" 2>/dev/null || true
-  done
-  for pid in "${PIDS[@]}"; do wait "${pid}" 2>/dev/null || true; done
+  hc_stop_pids "${PIDS[@]}"
   log "通用控制层已退出；外部硬件适配项目未被触碰。"
 }
 trap cleanup EXIT
@@ -45,23 +43,16 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ -z "${LOG_DIR}" ]]; then
-  LOG_DIR="${PROJECT_ROOT}/runtime/control_logs/session_$(date +'%Y%m%d_%H%M%S')"
+  LOG_DIR="${HC_TELEOP_RUNTIME_DIR}/control_logs/session_$(date +'%Y%m%d_%H%M%S')"
 fi
 mkdir -p "${LOG_DIR}"
 
-if [[ -f /opt/ros/humble/setup.bash ]]; then
-  set +u
-  source /opt/ros/humble/setup.bash
-  set -u
-fi
+hc_source_ros_humble "${PROJECT_ROOT}" 0
 export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-$(PYTHONPATH="${PROJECT_ROOT}" /usr/bin/python3 -m adapters.core.runtime_config domain "${MIDDLEWARE_CONFIG}")}"
-export PYTHONUNBUFFERED=1
-export PYTHONPATH="${PROJECT_ROOT}:${PROJECT_ROOT}/.deps${PYTHONPATH:+:${PYTHONPATH}}"
+hc_setup_pythonpath "${PROJECT_ROOT}"
 export HC_MIDDLEWARE_CONFIG="${MIDDLEWARE_CONFIG}"
 
-PROFILE_DIR="$(/usr/bin/python3 -m middleware.profile_cli profile-dir --config "${MIDDLEWARE_CONFIG}")"
-ROBOT_CONFIG_ROOT="$(dirname -- "${PROFILE_DIR}")"
-ROBOT_NAME="$(basename -- "${PROFILE_DIR}")"
+hc_resolve_profile_vars "${MIDDLEWARE_CONFIG}"
 export HC_ROBOT_CONFIG_ROOT="${ROBOT_CONFIG_ROOT}"
 export HC_ROBOT_NAME="${ROBOT_NAME}"
 PROFILE_DIR="${ROBOT_CONFIG_ROOT}/${ROBOT_NAME}"
@@ -120,15 +111,34 @@ fi
 log "ROS_DOMAIN_ID=${ROS_DOMAIN_ID}"
 log "机器人配置: ${ROBOT_NAME} (${PROFILE_DIR})"
 log "启动 ${CONTROL_BACKEND} 逆解..."
+_wait_for_solver_startup() {
+  local solver_pid="$1"
+  local solver_log="$2"
+  local wait_ms="${HC_SOLVER_STARTUP_WAIT_MS:-2000}"
+  local min_ms="${HC_SOLVER_STARTUP_MIN_MS:-200}"
+  local step_ms=50
+  local elapsed_ms=0
+  while (( elapsed_ms < wait_ms )); do
+    if ! kill -0 "${solver_pid}" 2>/dev/null; then
+      err "${CONTROL_BACKEND} 逆解进程启动失败（已提前退出），请检查 ${solver_log}"
+      return 1
+    fi
+    if (( elapsed_ms >= min_ms )) && [[ -s "${solver_log}" ]]; then
+      return 0
+    fi
+    sleep 0.05
+    elapsed_ms=$(( elapsed_ms + step_ms ))
+  done
+  kill -0 "${solver_pid}" 2>/dev/null
+}
+
+SOLVER_LOG="${LOG_DIR}/${CONTROL_BACKEND}_solver.log"
 setsid /usr/bin/python3 "${PROJECT_ROOT}/tools/runtime/process_supervisor.py" --parent "$$" -- "${CONTROLLER_COMMAND[@]}" \
-  >"${LOG_DIR}/${CONTROL_BACKEND}_solver.log" 2>&1 &
-PIDS+=("$!")
-sleep 1
-if [[ -f "${MOTION_INSTALL}/setup.bash" ]]; then
-  set +u
-  source "${MOTION_INSTALL}/setup.bash"
-  set -u
-fi
+  >"${SOLVER_LOG}" 2>&1 &
+SOLVER_PID="$!"
+PIDS+=("${SOLVER_PID}")
+_wait_for_solver_startup "${SOLVER_PID}" "${SOLVER_LOG}"
+hc_source_motion_setup "${MOTION_INSTALL}"
 if [[ "${CONTROL_BACKEND}" == motion ]]; then
   setsid /usr/bin/python3 "${PROJECT_ROOT}/tools/runtime/process_supervisor.py" --parent "$$" -- /usr/bin/python3 -u "${PROJECT_ROOT}/adapters/nodes/motion_teleop_bridge.py" \
     >"${LOG_DIR}/motion_bridge.log" 2>&1 &
@@ -141,9 +151,6 @@ _resolve_teleop_cpu() {
     off|none|false|auto|"")
       return 0 ;;
     1)
-      # CPU 1 is owned by the EtherCAT SCHED_FIFO 90 real-time task (ecat_task)
-      # under isolcpus/nohz_full=1-3. Pinning SCHED_OTHER Python onto CPU 1
-      # starves RCU grace periods and triggers a fatal rcu_preempt stall.
       warn "拒绝将 VR 遥操作控制节点绑定到 CPU 1（被 EtherCAT 实时任务 ecat_task 独占），改用默认非隔离核" >&2
       return 0 ;;
   esac
@@ -154,10 +161,6 @@ TELEOP_COMMAND=(
   /usr/bin/python3 -u "${PROJECT_ROOT}/adapters/nodes/arm_controller.py"
   --config "${ARM_CONFIG}" --backend "${CONTROL_BACKEND}"
 )
-# Do NOT pin arm_controller.py to isolated CPU 1 (owned by EtherCAT SCHED_FIFO 90
-# ecat_task; sharing nohz_full CPU 1 with SCHED_OTHER Python triggers rcu_preempt
-# stalls that freeze the Jetson kernel). Heartbeat stability is guaranteed by the
-# 20 Hz heartbeat, 1.0 s timeout, and idle AUTO FK skip across normal CPUs.
 TELEOP_CPU="$(_resolve_teleop_cpu)"
 if [[ -n "${TELEOP_CPU}" ]]; then
   log "将 VR 遥操作控制节点绑定到 CPU ${TELEOP_CPU}"

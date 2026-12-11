@@ -3,6 +3,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="${SCRIPT_DIR}"
+source "${PROJECT_ROOT}/tools/runtime/common_env.sh"
+hc_init_runtime_paths "${PROJECT_ROOT}"
 source "${PROJECT_ROOT}/tools/runtime/motion_paths.sh"
 CONTROLLER_PREFIX="${HC_CONTROLLER_PREFIX:-${HOME}/miniconda3/envs/hc-teleop-controller}"
 MIDDLEWARE_CONFIG="${HC_MIDDLEWARE_CONFIG:-${SCRIPT_DIR}/middleware/config.yaml}"
@@ -22,9 +24,7 @@ if [[ "${MODE}" != "--check" && ! -f "${CONFIG_V23}" ]]; then
   exit 2
 fi
 
-set +u
-source /opt/ros/humble/setup.bash
-set -u
+hc_source_ros_humble "${PROJECT_ROOT}" 0
 
 _resolve_v23_cpu() {
   local cpu="${HC_V23_CPU-auto}"
@@ -58,10 +58,8 @@ PY
 }
 
 if [[ "${USE_V23_CPP}" != "0" && ( -x "${MOTION_CPP_BIN}" || -x "${V23_CPP_BIN}" ) ]]; then
-  if [[ -x "${MOTION_CPP_BIN}" && -f "${MOTION_INSTALL}/setup.bash" ]]; then
-    set +u
-    source "${MOTION_INSTALL}/setup.bash"
-    set -u
+  if [[ -x "${MOTION_CPP_BIN}" ]]; then
+    hc_source_motion_setup "${MOTION_INSTALL}"
   fi
   if [[ -x "${MOTION_CPP_BIN}" ]]; then
     CONTROLLER_COMMAND=("${MOTION_CPP_BIN}" --v23-config "${CONFIG_V23}")
@@ -85,7 +83,7 @@ if [[ ! -x "${CONTROLLER_PREFIX}/bin/python" ]]; then
     echo "Run through adapters/start.sh to use its validated system fallback." >&2
     exit 2
   fi
-  export PYTHONPATH="${SCRIPT_DIR}/.deps:${V23_DIR}/src:${PYTHONPATH:-}"
+  export PYTHONPATH="${HC_TELEOP_DEPS_DIR}:${V23_DIR}/src:${PYTHONPATH:-}"
   /usr/bin/python3 - <<'PY'
 import numpy
 import pinocchio

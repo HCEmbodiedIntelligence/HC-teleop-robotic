@@ -16,6 +16,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 import requests
 
+from ._http import request_json
 from ..base import (
     CheckpointSaver,
     ConnectionResult,
@@ -30,7 +31,6 @@ from ..base import (
     UploadResult,
     normalize_remote_path,
 )
-from ..qr_svg import qr_svg_data_uri
 
 ALIYUN_OPENAPI = "https://openapi.alipan.com"
 ALIYUN_WEB_API = "https://api.alipan.com"
@@ -244,6 +244,8 @@ class AliyunDriveProvider(StorageProvider):
                     "ALIYUN_QR_FAILED",
                     f"获取阿里云盘二维码失败：{payload.get('message') or resp.text[:160]}",
                 )
+            from ..qr_svg import qr_svg_data_uri
+
             return {
                 "mode": "qrcode",
                 "web_qr": True,
@@ -605,16 +607,15 @@ class AliyunDriveProvider(StorageProvider):
                 dev_id, sig = self._ensure_web_session(token)
                 headers["x-device-id"] = dev_id
                 headers["x-signature"] = sig
-        try:
-            resp = requests.post(
-                f"{base_url}{endpoint}",
-                headers=headers,
-                json=payload,
-                timeout=timeout,
-            )
-            data = resp.json() if resp.content else {}
-        except Exception as exc:
-            raise StorageError("ALIYUN_NETWORK_ERROR", f"请求阿里云盘失败：{exc}", retryable=True) from exc
+        resp, data = request_json(
+            requests.post,
+            f"{base_url}{endpoint}",
+            headers=headers,
+            json=payload,
+            timeout=timeout,
+            error_code="ALIYUN_NETWORK_ERROR",
+            error_label="请求阿里云盘失败",
+        )
         err_code = str(data.get("code") or "")
         if web_mode and allow_refresh and err_code in ("DeviceSessionSignatureInvalid", "UserDeviceOffline"):
             self._ensure_web_session(token, force=True)

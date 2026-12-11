@@ -1,11 +1,20 @@
 import unittest
 
+import os
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from adapters.core import collision_safety
 from adapters.core.collision_safety import (
     aabb_distance,
     build_protected_pairs,
+    calibrate_pybullet_clearances,
     calibrated_clearance,
     collision_deficit,
+    create_native_collision_guard,
     descendants,
+    evaluate_pybullet_collision,
     improves_collision_clearance,
     tree_distance,
 )
@@ -85,6 +94,72 @@ class CollisionSafetyTests(unittest.TestCase):
         self.assertTrue(improves_collision_clearance(current, improving, 1e-5))
         self.assertFalse(improves_collision_clearance(current, worsening, 1e-5))
         self.assertFalse(improves_collision_clearance(None, improving, 1e-5))
+
+    def test_no_humanoid_motion_server_fallback_import(self):
+        source = Path("adapters/core/collision_safety.py").read_text(encoding="utf-8")
+        self.assertNotIn("humanoid_motion_server", source)
+
+    def test_create_native_collision_guard_respects_disabled_flag(self):
+        with patch.dict(os.environ, {"HC_NATIVE_EXT": "0"}):
+            self.assertIsNone(
+                create_native_collision_guard(
+                    "robot.urdf", {}, [("a", "b")], 0.02, 0.008, 1e-5
+                )
+            )
+        self.assertIsNone(
+            create_native_collision_guard(None, {}, [("a", "b")], 0.02, 0.008, 1e-5)
+        )
+
+    def test_shared_pybullet_calibration_and_evaluation_cache_aabbs(self):
+        aabbs = {
+            0: ((0.0, 0.0, 0.0), (0.1, 0.1, 0.1)),
+            1: ((0.004, 0.0, 0.0), (0.104, 0.1, 0.1)),
+            2: ((0.5, 0.5, 0.5), (0.6, 0.6, 0.6)),
+        }
+        closest = {
+            (0, 1): [(0,) * 8 + (0.005,)],
+            (0, 2): [(0,) * 8 + (0.4,)],
+        }
+        aabb_calls: list[int] = []
+
+        def fake_get_aabb(_robot_id, link_idx, **_kwargs):
+            aabb_calls.append(link_idx)
+            return aabbs[link_idx]
+
+        def fake_closest(_a, _b, _dist, *, linkIndexA, linkIndexB, **_kwargs):
+            return closest.get((linkIndexA, linkIndexB), [])
+
+        fake_bullet = SimpleNamespace(
+            getAABB=fake_get_aabb, getClosestPoints=fake_closest
+        )
+        clearances, adjusted = calibrate_pybullet_clearances(
+            fake_bullet,
+            1,
+            0,
+            [(0, 1), (0, 2)],
+            0.02,
+            0.002,
+            collision_links={0, 1, 2},
+        )
+        self.assertEqual(adjusted, 1)
+        self.assertAlmostEqual(clearances[(0, 1)], 0.003)
+        self.assertEqual(clearances[(0, 2)], 0.02)
+        self.assertEqual(len(aabb_calls), 3)
+
+        # Tighten live distance on (0, 1) to 0.001 so it violates 0.003 clearance.
+        closest[(0, 1)] = [(0,) * 8 + (0.001,)]
+        aabb_calls.clear()
+        worst = evaluate_pybullet_collision(
+            fake_bullet,
+            1,
+            0,
+            clearances,
+            {0: "base", 1: "r1", 2: "l1"},
+            collision_links={0, 1, 2},
+        )
+        self.assertEqual(len(aabb_calls), 3)
+        self.assertEqual(worst, ("base", "r1", 0.001, 0.003))
+        self.assertIs(collision_safety.evaluate_pybullet_collision, evaluate_pybullet_collision)
 
 
 if __name__ == "__main__":

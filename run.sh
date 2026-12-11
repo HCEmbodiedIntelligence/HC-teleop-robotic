@@ -23,6 +23,32 @@ set -euo pipefail
 # ------------------------------------------------------------------------------
 # 解析脚本自身所在目录的绝对路径作为项目根目录，避免受执行时的当前工作目录影响
 PROJECT_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${PROJECT_ROOT}/tools/runtime/common_env.sh" ]]; then
+  source "${PROJECT_ROOT}/tools/runtime/common_env.sh"
+  hc_init_runtime_paths "${PROJECT_ROOT}"
+else
+  export HC_TELEOP_DEPS_DIR="${HC_TELEOP_DEPS_DIR:-${PROJECT_ROOT}/.deps}"
+  export HC_TELEOP_RUNTIME_DIR="${HC_TELEOP_RUNTIME_DIR:-${PROJECT_ROOT}/runtime}"
+  export HC_LEROBOT_VENV="${HC_LEROBOT_VENV:-${PROJECT_ROOT}/.venv-lerobot}"
+  hc_source_ros_humble() {
+    if [[ -f /opt/ros/humble/setup.bash ]]; then set +u; source /opt/ros/humble/setup.bash; set -u; fi
+  }
+  hc_setup_pythonpath() {
+    export PYTHONUNBUFFERED=1
+    export PYTHONPATH="${1}:${1}/upload_client:${HC_TELEOP_DEPS_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
+  }
+  hc_resolve_ros_domains() {
+    local domain_values
+    domain_values="$(/usr/bin/python3 -m middleware.core.runtime_mode "$1" --shell-values)"
+    read -r ROS_DOMAIN_ID HC_HARDWARE_DOMAIN_ID <<< "${domain_values}"
+    export ROS_DOMAIN_ID HC_HARDWARE_DOMAIN_ID
+  }
+  hc_resolve_profile_vars() {
+    PROFILE_DIR="$(/usr/bin/python3 -m middleware.profile_cli profile-dir --config "$1")"
+    ROBOT_CONFIG_ROOT="$(dirname -- "${PROFILE_DIR}")"
+    ROBOT_NAME="$(basename -- "${PROFILE_DIR}")"
+  }
+fi
 # 默认运行模式为 middleware（仅启动中间件，不自动拉起控制层和仿真器）
 MODE="middleware"
 # 中间件配置文件路径：优先使用环境变量 HC_MIDDLEWARE_CONFIG，否则默认为 middleware/config.yaml
@@ -186,7 +212,7 @@ fi
 # 仅读取系统已缓存的 Wi-Fi 扫描信息和信道占用统计（survey），绝不触发离信道主动扫描或修改网络配置，
 # 以免干扰正在进行的无线会话。若缺少工具/权限或执行超时，仅打印提示并继续启动，不阻塞主流程。
 if [[ "${MODE}" != sim && "${HC_WIFI_PREFLIGHT:-1}" != 0 && -f "${PROJECT_ROOT}/tools/diagnostics/wifi_preflight.py" ]]; then
-  PREFLIGHT_DIR="${PROJECT_ROOT}/runtime/network_preflight"
+  PREFLIGHT_DIR="${HC_TELEOP_RUNTIME_DIR}/network_preflight"
   if mkdir -p "${PREFLIGHT_DIR}"; then
     # 先写入同目录临时文件，成功后再原子重命名为 latest.json，防止生成不完整的 JSON 文件
     PREFLIGHT_TMP="$(mktemp "${PREFLIGHT_DIR}/.report.XXXXXX")"
@@ -268,20 +294,15 @@ export HC_EXTERNAL_STACK=1
 # 7. 加载 ROS 2 与 Fast DDS 网络隔离/传输环境
 # ------------------------------------------------------------------------------
 # ROS 2 的 setup.bash 内部可能引用未初始化变量，因此加载前临时关闭 -u 检查，加载后恢复
-set +u
-source /opt/ros/humble/setup.bash
-set -u
+hc_source_ros_humble "${PROJECT_ROOT}" 0
 
 export HC_MIDDLEWARE_CONFIG="${MIDDLEWARE_CONFIG}"
-# 配置 Python 模块搜索路径：项目根目录、上传客户端目录、本地依赖目录 .deps 以及已有 PYTHONPATH
-export PYTHONPATH="${PROJECT_ROOT}:${PROJECT_ROOT}/upload_client:${PROJECT_ROOT}/.deps${PYTHONPATH:+:${PYTHONPATH}}"
+hc_setup_pythonpath "${PROJECT_ROOT}"
 
 # 调用 runtime_mode 模块计算本次会话的 ROS 2 通信域：
 #   - simulation 模式：自动分配一个 100~220 之间且避开硬件域的随机仿真域，实现仿真与真机域隔离
 #   - teleop 模式：直接使用配置文件（或环境变量）指定的硬件域
-DOMAIN_VALUES="$(/usr/bin/python3 -m middleware.core.runtime_mode "${MIDDLEWARE_CONFIG}" --shell-values)"
-read -r ROS_DOMAIN_ID HC_HARDWARE_DOMAIN_ID <<< "${DOMAIN_VALUES}"
-export ROS_DOMAIN_ID HC_HARDWARE_DOMAIN_ID
+hc_resolve_ros_domains "${MIDDLEWARE_CONFIG}"
 
 # A bound workstation starts its existing managed Agent with the normal teleop stack.
 # Setting HC_TELEOP_DEVICE_CONFIG to an empty string explicitly selects LAN-only use.
@@ -343,10 +364,7 @@ fi
 # 8. 解析当前激活的机器人配置包（Profile）与模式参数合法性检查
 # ------------------------------------------------------------------------------
 # 通过 profile_cli 读取 config.yaml 中当前激活的机器人配置目录绝对路径
-PROFILE_DIR="$(/usr/bin/python3 -m middleware.profile_cli profile-dir --config "${MIDDLEWARE_CONFIG}")"
-# 拆分出机器人配置仓库根目录（父目录）与当前机器人名称（目录名）
-ROBOT_CONFIG_ROOT="$(dirname -- "${PROFILE_DIR}")"
-ROBOT_NAME="$(basename -- "${PROFILE_DIR}")"
+hc_resolve_profile_vars "${MIDDLEWARE_CONFIG}"
 if [[ "${HC_PLATFORM_RIGHT_GRIPPER_ONLY:-}" == 1 && "${ROBOT_NAME}" != HC_REALMAN ]]; then
   echo "Right-gripper isolation requires the HC_REALMAN profile." >&2
   exit 2
@@ -363,14 +381,13 @@ fi
 # ------------------------------------------------------------------------------
 # 若未通过 --log-dir 指定路径，则按当前时间戳在 runtime/teleop_logs 下新建会话目录
 if [[ -z "${LOG_DIR}" ]]; then
-  LOG_DIR="${PROJECT_ROOT}/runtime/teleop_logs/session_$(date +%Y%m%d_%H%M%S)"
+  LOG_DIR="${HC_TELEOP_RUNTIME_DIR}/teleop_logs/session_$(date +%Y%m%d_%H%M%S)"
 fi
 # 分别创建控制层和中间件日志子目录，并设置 700 权限（仅当前用户可访问）
 mkdir -p "${LOG_DIR}/control" "${LOG_DIR}/middleware"
 chmod 700 "${LOG_DIR}" "${LOG_DIR}/control" "${LOG_DIR}/middleware"
-mkdir -p "${PROJECT_ROOT}/runtime/teleop_logs"
-# 更新 latest 软链接指向最新一次会话日志目录，便于快速定位排查
-ln -sfn "${LOG_DIR}" "${PROJECT_ROOT}/runtime/teleop_logs/latest"
+mkdir -p "${HC_TELEOP_RUNTIME_DIR}/teleop_logs"
+ln -sfn "${LOG_DIR}" "${HC_TELEOP_RUNTIME_DIR}/teleop_logs/latest"
 
 # 组装传给 middleware/start.sh 的命令行参数
 MIDDLEWARE_ARGS=(
@@ -392,7 +409,7 @@ if [[ "${MODE}" == sim ]]; then
   SIM_ENTRY="${PROJECT_ROOT}/simulation/general_sim_robot_control_node_ros2.py"
 
   # 校验 PyBullet 依赖是否已通过 install.sh 安装到项目本地 .deps 目录
-  [[ -d "${PROJECT_ROOT}/.deps/pybullet-3.2.6.dist-info" ]] || {
+  [[ -d "${HC_TELEOP_DEPS_DIR}/pybullet-3.2.6.dist-info" ]] || {
     echo "Simulation dependencies not found. Run ${PROJECT_ROOT}/install.sh first." >&2
     exit 2
   }

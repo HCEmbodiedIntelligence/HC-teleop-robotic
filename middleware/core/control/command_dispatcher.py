@@ -49,6 +49,157 @@ class CommandDispatcher:
     """封装控制指令通道路由、发布点采集记账、实时目标合并转发及命令队列排空。"""
 
     @staticmethod
+    def expected_action_joints(bridge: Any) -> tuple[str, ...]:
+        """返回 command_mux.expected_joints 缓存的固定全量关节顺序（未配置返回空元组）。"""
+        mux_cfg = (getattr(bridge, "config", None) or {}).get("command_mux", {})
+        raw = mux_cfg.get("expected_joints")
+        if not raw:
+            return ()
+        raw_tuple = tuple(str(name) for name in raw if str(name))
+        if len(raw_tuple) != len(raw) or len(set(raw_tuple)) != len(raw_tuple):
+            raise ValueError("command_mux.expected_joints must contain unique non-empty names")
+        cached = getattr(bridge, "_expected_action_joints_cache", None)
+        if cached == raw_tuple:
+            return cached
+        bridge._expected_action_joints_cache = raw_tuple
+        bridge._expected_action_joints_set = frozenset(raw_tuple)
+        return raw_tuple
+
+    @staticmethod
+    def observe_joint_state(
+        bridge: Any,
+        message: Any,
+        *,
+        now_monotonic: float | None = None,
+    ) -> bool:
+        """缓存最新合法 /observation/joint_states 基线供缺轴补齐使用。"""
+        try:
+            names = tuple(getattr(message, "name", ()))
+            positions = getattr(message, "position", ())
+            if (
+                not names
+                or len(names) != len(positions)
+                or len(set(names)) != len(names)
+                or not all(names)
+            ):
+                return False
+            values = {name: float(val) for name, val in zip(names, positions)}
+            if not all(math.isfinite(val) for val in values.values()):
+                return False
+        except (AttributeError, TypeError, ValueError):
+            return False
+        now = time.monotonic() if now_monotonic is None else float(now_monotonic)
+        with bridge._lock:
+            bridge._mux_observation_joints = (values, now)
+        return True
+
+    @staticmethod
+    def normalize_action_joint_state(
+        bridge: Any,
+        message: Any,
+        *,
+        expected_joints: tuple[str, ...],
+        now_monotonic: float,
+    ) -> tuple[Any | None, dict[str, float] | None, str | None]:
+        """将 /action/joint_states 规范化为固定全量关节顺序，杜绝碎片或未知关节混入。"""
+        if getattr(bridge, "_mux_schema_epoch", None) != bridge._output_epoch:
+            bridge._mux_schema_epoch = bridge._output_epoch
+            bridge._mux_schema_last_targets = {}
+        try:
+            names = tuple(getattr(message, "name", ()))
+            positions = getattr(message, "position", ())
+            if (
+                not names
+                or len(names) != len(positions)
+                or len(set(names)) != len(names)
+                or not all(names)
+            ):
+                return None, None, "invalid_target"
+            incoming = {name: float(val) for name, val in zip(names, positions)}
+            if not all(math.isfinite(val) for val in incoming.values()):
+                return None, None, "invalid_target"
+        except (AttributeError, TypeError, ValueError):
+            return None, None, "invalid_target"
+
+        expected_set = getattr(bridge, "_expected_action_joints_set", None)
+        if expected_set is None or len(expected_set) != len(expected_joints):
+            expected_set = frozenset(expected_joints)
+            bridge._expected_action_joints_set = expected_set
+        if not all(name in expected_set for name in names):
+            return None, None, "unexpected_joint_schema"
+
+        last_targets = getattr(bridge, "_mux_schema_last_targets", None) or {}
+        obs_map: dict[str, float] = {}
+        obs_entry = getattr(bridge, "_mux_observation_joints", None)
+        if isinstance(obs_entry, tuple) and len(obs_entry) == 2:
+            raw_obs, obs_time = obs_entry
+            ready_timeout = float(getattr(bridge, "_ready_timeout", 0.5))
+            if isinstance(raw_obs, dict) and 0.0 <= now_monotonic - float(obs_time) <= ready_timeout:
+                obs_map = raw_obs
+
+        resolved: dict[str, float] = {}
+        for joint in expected_joints:
+            if joint in incoming:
+                resolved[joint] = incoming[joint]
+            elif joint in last_targets:
+                resolved[joint] = float(last_targets[joint])
+            elif joint in obs_map:
+                val = float(obs_map[joint])
+                if not math.isfinite(val):
+                    return None, None, "incomplete_joint_schema"
+                resolved[joint] = val
+            else:
+                return None, None, "incomplete_joint_schema"
+
+        if names == expected_joints:
+            return message, resolved, None
+
+        normalized = _copy_actor_message(message)
+        normalized.name = list(expected_joints)
+        normalized.position = [resolved[joint] for joint in expected_joints]
+        if hasattr(normalized, "velocity"):
+            normalized.velocity = []
+        if hasattr(normalized, "effort"):
+            normalized.effort = []
+        return normalized, resolved, None
+
+    @staticmethod
+    def record_action_publish_gap_locked(
+        bridge: Any,
+        publication_monotonic: float,
+    ) -> float | None:
+        """统计同 epoch 下 /action/joint_states 发布间隔 >50 ms 次数并限频告警。"""
+        if getattr(bridge, "_action_gap_epoch", None) != bridge._output_epoch:
+            bridge._action_gap_epoch = bridge._output_epoch
+            bridge._action_last_publish_monotonic = publication_monotonic
+            return None
+        prev = getattr(bridge, "_action_last_publish_monotonic", 0.0)
+        bridge._action_last_publish_monotonic = publication_monotonic
+        if not prev or publication_monotonic < prev:
+            return None
+        gap_ms = (publication_monotonic - prev) * 1000.0
+        if gap_ms > 50.0:
+            over_total = int(getattr(bridge, "_action_gap_over_50ms_total", 0)) + 1
+            bridge._action_gap_over_50ms_total = over_total
+            max_ms = max(float(getattr(bridge, "_action_gap_max_ms", 0.0)), gap_ms)
+            bridge._action_gap_max_ms = max_ms
+            actor_counts = getattr(bridge, "_actor_counts", None)
+            if actor_counts is not None:
+                actor_counts["action_gap_over_50ms"] += 1
+            last_warn = float(getattr(bridge, "_action_gap_last_warn_monotonic", 0.0))
+            if not last_warn or publication_monotonic - last_warn >= 2.0:
+                bridge._action_gap_last_warn_monotonic = publication_monotonic
+                topic = getattr(bridge, "_mux_output_topic", "/action/joint_states")
+                logging.getLogger(__name__).warning(
+                    "[action-gap] topic=%s gap_ms=%.1f over_50ms_total=%d max_gap_ms=%.1f",
+                    topic,
+                    gap_ms,
+                    over_total,
+                    max_ms,
+                )
+        return gap_ms
+
+    @staticmethod
     def complete_publication_capture(
         capture: Any,
         ticket: Any,
@@ -164,6 +315,10 @@ class CommandDispatcher:
         if bridge._public_api is not None and not bridge._legacy_enabled and source == "vr" and not bridge.ownership.active:
             # Ordinary Motion VR publishes independent arms and auxiliary targets.
             channel = "arms" if any(name in bridge._public_arm_names for name in names) else "other"
+            return channel, (source, channel)
+        if not bridge._legacy_enabled and CommandDispatcher.expected_action_joints(bridge):
+            # Keep independent arm/body subsets from blocking each other's timestamps.
+            channel = "arms" if len(names) >= 7 else "other"
             return channel, (source, channel)
         channel = bridge._command_channel(names)
         return channel, (source, tuple(names)) if bridge._legacy_enabled else source
@@ -331,51 +486,6 @@ class CommandDispatcher:
                     )
 
     @staticmethod
-    def _normalize_mux_joint_state(bridge: Any, message: Any) -> Any:
-        obs_names = getattr(bridge, "_mux_obs_names", ())
-        if not obs_names:
-            return message
-        names = list(getattr(message, "name", ()) or ())
-        positions = list(getattr(message, "position", ()) or ())
-        if not names or len(names) != len(positions):
-            return message
-        if not set(names).issubset(obs_names):
-            return message
-        incoming = {n: float(v) for n, v in zip(names, positions)}
-        last_cmd = getattr(bridge, "_mux_last_cmd", None)
-        if not isinstance(last_cmd, dict):
-            last_cmd = {}
-            bridge._mux_last_cmd = last_cmd
-        last_cmd.update(incoming)
-        if names == list(obs_names):
-            return message
-        obs_pos = getattr(bridge, "_mux_obs_positions", {}) or {}
-        arm_names = getattr(bridge, "_mux_arm_names", set()) or set()
-        filled_positions = []
-        for joint_name in obs_names:
-            if joint_name in incoming:
-                filled_positions.append(incoming[joint_name])
-            elif joint_name in arm_names:
-                filled_positions.append(float(last_cmd.get(joint_name, obs_pos.get(joint_name, 0.0))))
-            else:
-                filled_positions.append(float(obs_pos.get(joint_name, last_cmd.get(joint_name, 0.0))))
-        last_cmd.update(zip(obs_names, filled_positions))
-        try:
-            return type(message)(
-                header=message.header,
-                name=list(obs_names),
-                position=filled_positions,
-            )
-        except TypeError:
-            message.name = list(obs_names)
-            message.position = filled_positions
-            if getattr(message, "velocity", None):
-                message.velocity = []
-            if getattr(message, "effort", None):
-                message.effort = []
-            return message
-
-    @staticmethod
     def forward_live_command_body(
         bridge: Any,
         source: str,
@@ -403,10 +513,6 @@ class CommandDispatcher:
                 and stamp > 0
                 and -0.05 <= bridge._ros_now() - stamp <= 0.3
             )
-            if valid and not motion_hand:
-                message = CommandDispatcher._normalize_mux_joint_state(bridge, message)
-                names, positions = message.name, message.position
-                channel, stream = bridge._live_command_route(source, names, publish)
             if valid and bridge._public_api is not None and not motion_hand:
                 bridge._public_api.convert(
                     message.name,
@@ -554,6 +660,34 @@ class CommandDispatcher:
                 ):
                     bridge.ownership.fault(_HANDOVER_HOLD_SPEC[hold.mode]["deadline_reason"])
                     return False
+                is_whole_body_action = (
+                    not motion_hand
+                    and getattr(publish, "hand_side", None) not in ("left", "right")
+                    and channel not in ("left_hand", "right_hand")
+                )
+                expected_joints = (
+                    CommandDispatcher.expected_action_joints(bridge)
+                    if is_whole_body_action
+                    else ()
+                )
+                candidate_message = (
+                    prepared[0] if (bridge._legacy_enabled and bridge._boundary) else message
+                )
+                normalized_message = candidate_message
+                resolved_targets = None
+                if expected_joints:
+                    normalized_message, resolved_targets, schema_error = (
+                        CommandDispatcher.normalize_action_joint_state(
+                            bridge,
+                            candidate_message,
+                            expected_joints=expected_joints,
+                            now_monotonic=now,
+                        )
+                    )
+                    if schema_error is not None:
+                        bridge._mux_rejected += 1
+                        bridge._mux_rejection_reasons[source + ":" + schema_error] += 1
+                        return False
                 if motion_hand:
                     committed = bridge._boundary.feedback_fresh() and (
                         token is None or bridge.ownership.active and bridge.ownership.allows(token)
@@ -573,8 +707,13 @@ class CommandDispatcher:
                 bridge._source_stamps[stream] = stamp
                 if bridge._legacy_enabled and bridge._boundary:
                     message = prepared[0]
+                if normalized_message is not candidate_message and normalized_message is not None:
+                    message = normalized_message
+                    wire_cdr = None
                 commit_done = bridge._command_instant(timing)
                 send(message)
+                if resolved_targets is not None:
+                    bridge._mux_schema_last_targets.update(resolved_targets)
                 if grip_intent is not None:
                     bridge._grip_targets.sent(grip_intent)
                 if closes_hold:
@@ -587,6 +726,10 @@ class CommandDispatcher:
                 publish_done = bridge._command_instant(timing)
                 published, publication_ns = message, time.time_ns()
                 publication_monotonic = time.monotonic()
+                if is_whole_body_action:
+                    CommandDispatcher.record_action_publish_gap_locked(
+                        bridge, publication_monotonic
+                    )
                 if (
                     bridge.ownership.active
                     and token != bridge.ownership.right_gripper_token

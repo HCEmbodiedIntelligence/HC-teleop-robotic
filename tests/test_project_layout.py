@@ -137,6 +137,10 @@ class ProjectLayoutTests(unittest.TestCase):
         self.assertEqual(simulation["urdf_path"], "urdf/hc_tj_robot.urdf")
         self.assertEqual(len(simulation["arms"]), 2)
 
+    def test_no_zip_archives_checked_into_robot_profiles(self):
+        zips = sorted((self.root / "adapters" / "robots").rglob("*.zip"))
+        self.assertEqual(zips, [])
+
 
 if __name__ == "__main__":
     unittest.main()

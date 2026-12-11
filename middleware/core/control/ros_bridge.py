@@ -108,6 +108,7 @@ class RosBridge:
         self._takeover_hold = None
         self._permit_sender = None
         self._action_sink = lambda evidence: None
+        self._revoke_hooks: list[Callable[[bool], None]] = []
 
         from .control_ownership import ControlOwnership
 
@@ -137,17 +138,6 @@ class RosBridge:
         self._mux_output_topic = str(
             mux_config.get("output_topic", "/action/joint_states")
         )
-        self._mux_obs_names: tuple[str, ...] = ()
-        self._mux_obs_positions: dict[str, float] = {}
-        self._mux_last_cmd: dict[str, float] = {}
-        self._mux_arm_names: set[str] = set()
-        if self._public_api is not None and isinstance(getattr(self._public_api, "teleop", None), dict):
-            arms_cfg = self._public_api.teleop.get("arms", {})
-            if isinstance(arms_cfg, dict):
-                for side in ("right", "left"):
-                    side_cfg = arms_cfg.get(side)
-                    if isinstance(side_cfg, dict):
-                        self._mux_arm_names.update(str(n) for n in side_cfg.get("joint_names", ()) if n)
         self._command_output_enabled = True
         self._hardware_ready = False
         self._hardware_ready_last = -math.inf
@@ -550,6 +540,11 @@ class RosBridge:
             self._actor_targets.clear()
             self._actor_replay.clear()
 
+    def add_revoke_hook(self, hook: Callable[[bool], None]) -> None:
+        """Register a callback invoked under _lock whenever output authorization is revoked."""
+        if hook not in self._revoke_hooks:
+            self._revoke_hooks.append(hook)
+
     def _revoke_locked(self, *, keep_replay: bool = False) -> None:
         self._return_hold = None
         self._takeover_hold = None
@@ -565,6 +560,8 @@ class RosBridge:
             self._grip_targets.reset()
         if self._control_actor_mode:
             self._actor_clear_targets()
+        for hook in tuple(self._revoke_hooks):
+            hook(keep_replay)
 
     @staticmethod
     def _ownership_control_topic(topic: str) -> bool:

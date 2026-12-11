@@ -138,8 +138,8 @@ class SensorPreroll:
             if over_budget:
                 self.evicted_bytes += len(event['_raw'])
 
-    def remember(self, now, event, *, allow_extra: bool = False):
-        if allow_extra or event['topic'] in self.topics:
+    def remember(self, now, event):
+        if event['topic'] in self.topics:
             self.samples.append((now, event))
             self.buffered_bytes += len(event['_raw'])
             self._trim(now)

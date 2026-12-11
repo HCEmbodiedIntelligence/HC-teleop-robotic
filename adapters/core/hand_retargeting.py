@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from typing import Any, Sequence
 
 import numpy as np
@@ -46,6 +47,46 @@ _PINCH_FK_TARGETS: dict[str, tuple[float, float, float, float, float]] = {
     "pinky": (0.90, 1.00, 0.83, 0.52, 0.00),
 }
 
+_DEFAULT_RETARGET_THRESHOLDS: dict[str, float] = {
+    "pinch_distance_upper": 0.50,
+    "pinch_distance_span": 0.28,
+    "index_pinch_margin": 0.12,
+    "index_pinch_floor_weight": 0.90,
+    "dominance_margin": 0.10,
+    "dominance_span": 0.14,
+    "fist_suppress_start": 0.78,
+    "fist_suppress_span": 0.14,
+}
+
+
+def _resolve_retarget_config(
+    retarget_config: Mapping[str, Any] | None,
+) -> tuple[dict[str, tuple[float, float, float, float, float]], dict[str, float]]:
+    """Merge YAML retargeting parameters over OmniHand O10 calibrated defaults."""
+    pinch_targets = dict(_PINCH_FK_TARGETS)
+    thresholds = dict(_DEFAULT_RETARGET_THRESHOLDS)
+    if not isinstance(retarget_config, Mapping):
+        return pinch_targets, thresholds
+
+    raw_pinch = retarget_config.get("pinch_fk_targets")
+    if isinstance(raw_pinch, Mapping):
+        for finger in ("index", "middle", "ring", "pinky"):
+            vals = raw_pinch.get(finger)
+            if isinstance(vals, Sequence) and not isinstance(vals, (str, bytes)) and len(vals) == 5:
+                pinch_targets[finger] = tuple(float(v) for v in vals)  # type: ignore[assignment]
+
+    raw_thresholds = retarget_config.get("thresholds")
+    threshold_source: Mapping[str, Any] = (
+        raw_thresholds if isinstance(raw_thresholds, Mapping) else retarget_config
+    )
+    for key in _DEFAULT_RETARGET_THRESHOLDS:
+        if key in threshold_source and threshold_source[key] is not None:
+            thresholds[key] = float(threshold_source[key])
+    return pinch_targets, thresholds
+
+Vec3 = tuple[float, float, float]
+Vec2 = tuple[float, float]
+
 
 def _joint_suffix(name: str) -> str:
     text = str(name)
@@ -75,33 +116,89 @@ def _clip01(value: float) -> float:
     return float(value)
 
 
-def _normalize(vec: np.ndarray) -> np.ndarray | None:
-    norm = float(np.linalg.norm(vec))
+def _clamp(value: float, lo: float, hi: float) -> float:
+    if value <= lo:
+        return lo
+    if value >= hi:
+        return hi
+    return value
+
+
+def _sub3(a: Vec3, b: Vec3) -> Vec3:
+    return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
+
+
+def _dot3(a: Vec3, b: Vec3) -> float:
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+
+def _cross3(a: Vec3, b: Vec3) -> Vec3:
+    return (
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    )
+
+
+def _norm3(v: Vec3) -> float:
+    return math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+
+
+def _dist3(a: Vec3, b: Vec3) -> float:
+    dx = a[0] - b[0]
+    dy = a[1] - b[1]
+    dz = a[2] - b[2]
+    return math.sqrt(dx * dx + dy * dy + dz * dz)
+
+
+def _normalize3(v: Vec3) -> Vec3 | None:
+    norm = math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
     if not math.isfinite(norm) or norm < 1e-6:
         return None
-    return vec / norm
+    inv = 1.0 / norm
+    return (v[0] * inv, v[1] * inv, v[2] * inv)
 
 
-def _angle_between(v1: np.ndarray, v2: np.ndarray) -> float | None:
-    u1 = _normalize(v1)
-    u2 = _normalize(v2)
-    if u1 is None or u2 is None:
-        return None
-    dot = float(np.clip(np.dot(u1, u2), -1.0, 1.0))
-    return float(math.acos(dot))
+def _angle_between_unit(u1: Vec3, u2: Vec3) -> float:
+    dot = _clamp(u1[0] * u2[0] + u1[1] * u2[1] + u1[2] * u2[2], -1.0, 1.0)
+    return math.acos(dot)
 
 
 def _extract_positions(
     hand_data: dict[str, Any],
-) -> tuple[np.ndarray, list[int]] | None:
+) -> tuple[list[Vec3], list[int]] | None:
     if not isinstance(hand_data, dict) or not hand_data.get("tracked"):
         return None
+
+    flat_pos = hand_data.get("joint_positions")
+    flat_status = hand_data.get("joint_statuses")
+    if isinstance(flat_pos, (list, tuple)) and isinstance(flat_status, (list, tuple)):
+        if len(flat_pos) < 78 or len(flat_status) < 26:
+            return None
+        positions: list[Vec3] = []
+        statuses = [0] * 26
+        append_pos = positions.append
+        try:
+            for idx in range(26):
+                base = idx * 3
+                x = float(flat_pos[base])
+                y = float(flat_pos[base + 1])
+                z = float(flat_pos[base + 2])
+                if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
+                    return None
+                append_pos((x, y, z))
+                statuses[idx] = int(flat_status[idx])
+        except (TypeError, ValueError):
+            return None
+        return positions, statuses
+
     raw_joints = hand_data.get("joints")
     if not isinstance(raw_joints, list) or len(raw_joints) < 26:
         return None
 
-    positions = np.zeros((26, 3), dtype=float)
+    positions = []
     statuses = [0] * 26
+    append_pos = positions.append
     for idx in range(26):
         entry = raw_joints[idx]
         if not isinstance(entry, dict):
@@ -109,11 +206,17 @@ def _extract_positions(
         pos = entry.get("position")
         if not isinstance(pos, (list, tuple)) or len(pos) != 3:
             return None
-        vec = np.asarray(pos, dtype=float)
-        if not np.isfinite(vec).all():
+        try:
+            x = float(pos[0])
+            y = float(pos[1])
+            z = float(pos[2])
+            status = int(entry.get("status", 0))
+        except (TypeError, ValueError):
             return None
-        positions[idx] = vec
-        statuses[idx] = int(entry.get("status", 0))
+        if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
+            return None
+        append_pos((x, y, z))
+        statuses[idx] = status
     return positions, statuses
 
 
@@ -122,80 +225,83 @@ def _pos_valid(statuses: list[int], idx: int) -> bool:
 
 
 def _finger_curl(
-    positions: np.ndarray,
+    positions: list[Vec3],
     statuses: list[int],
     chain: tuple[int, int, int, int, int],
     ref_len: float,
 ) -> float:
     meta, prox, inter, dist, tip = chain
-    segments: list[np.ndarray] = []
-    pairs = ((meta, prox), (prox, inter), (inter, dist), (dist, tip))
-    for a, b in pairs:
-        if _pos_valid(statuses, a) and _pos_valid(statuses, b):
-            seg = _normalize(positions[b] - positions[a])
-            if seg is not None:
-                segments.append(seg)
-            else:
-                segments = []
-                break
-        else:
-            segments = []
-            break
+    if not (
+        _pos_valid(statuses, meta)
+        and _pos_valid(statuses, prox)
+        and _pos_valid(statuses, inter)
+        and _pos_valid(statuses, dist)
+        and _pos_valid(statuses, tip)
+    ):
+        if _pos_valid(statuses, PALM_INDEX) and _pos_valid(statuses, tip):
+            ratio = _dist3(positions[tip], positions[PALM_INDEX]) / max(ref_len, 0.04)
+            return _clip01((1.25 - ratio) / 0.65)
+        return 0.0
 
-    if len(segments) == 4:
-        a0 = _angle_between(segments[0], segments[1]) or 0.0
-        a1 = _angle_between(segments[1], segments[2]) or 0.0
-        a2 = _angle_between(segments[2], segments[3]) or 0.0
+    p_meta = positions[meta]
+    p_prox = positions[prox]
+    p_inter = positions[inter]
+    p_dist = positions[dist]
+    p_tip = positions[tip]
+
+    s0 = _normalize3(_sub3(p_prox, p_meta))
+    s1 = _normalize3(_sub3(p_inter, p_prox))
+    s2 = _normalize3(_sub3(p_dist, p_inter))
+    s3 = _normalize3(_sub3(p_tip, p_dist))
+    if s0 is not None and s1 is not None and s2 is not None and s3 is not None:
+        a0 = _angle_between_unit(s0, s1)
+        a1 = _angle_between_unit(s1, s2)
+        a2 = _angle_between_unit(s2, s3)
         ang_sum = a0 + a1 + 0.5 * a2
         angle_curl = _clip01((ang_sum - 0.16) / 1.95)
+        bone_len = _dist3(p_inter, p_prox) + _dist3(p_dist, p_inter) + _dist3(p_tip, p_dist)
         dist_curl = 0.0
-        if all(_pos_valid(statuses, idx) for idx in (prox, inter, dist, tip)):
-            bone_len = float(
-                np.linalg.norm(positions[inter] - positions[prox])
-                + np.linalg.norm(positions[dist] - positions[inter])
-                + np.linalg.norm(positions[tip] - positions[dist])
-            )
-            if bone_len > 1e-4:
-                chord_ratio = float(
-                    np.linalg.norm(positions[tip] - positions[prox]) / bone_len
-                )
-                dist_curl = _clip01((0.92 - chord_ratio) / 0.52)
+        if bone_len > 1e-4:
+            chord_ratio = _dist3(p_tip, p_prox) / bone_len
+            dist_curl = _clip01((0.92 - chord_ratio) / 0.52)
         return max(angle_curl, 0.85 * dist_curl)
 
     if _pos_valid(statuses, PALM_INDEX) and _pos_valid(statuses, tip):
-        ratio = float(np.linalg.norm(positions[tip] - positions[PALM_INDEX])) / max(
-            ref_len, 0.04
-        )
+        ratio = _dist3(p_tip, positions[PALM_INDEX]) / max(ref_len, 0.04)
         return _clip01((1.25 - ratio) / 0.65)
     return 0.0
 
 
 def _planar_direction(
-    positions: np.ndarray,
+    positions: list[Vec3],
     statuses: list[int],
     idx_a: int,
     idx_b: int,
-    e_forward: np.ndarray,
-    e_radial: np.ndarray,
-) -> np.ndarray | None:
+    e_forward: Vec3,
+    e_radial: Vec3,
+) -> Vec2 | None:
     if not (_pos_valid(statuses, idx_a) and _pos_valid(statuses, idx_b)):
         return None
-    vec = positions[idx_b] - positions[idx_a]
-    proj = np.array(
-        [float(np.dot(vec, e_forward)), float(np.dot(vec, e_radial))], dtype=float
-    )
-    return _normalize(proj)
+    vec = _sub3(positions[idx_b], positions[idx_a])
+    pf = _dot3(vec, e_forward)
+    pr = _dot3(vec, e_radial)
+    norm = math.hypot(pf, pr)
+    if not math.isfinite(norm) or norm < 1e-6:
+        return None
+    return (pf / norm, pr / norm)
 
 
-def _signed_angle_2d(ref: np.ndarray, target: np.ndarray) -> float:
+def _signed_angle_2d(ref: Vec2, target: Vec2) -> float:
     # Positive angle means target is rotated from ref toward +e_radial.
-    cross = float(ref[0] * target[1] - ref[1] * target[0])
-    dot = float(np.clip(np.dot(ref, target), -1.0, 1.0))
-    return float(math.atan2(cross, dot))
+    cross = ref[0] * target[1] - ref[1] * target[0]
+    dot = _clamp(ref[0] * target[0] + ref[1] * target[1], -1.0, 1.0)
+    return math.atan2(cross, dot)
 
 
 def extract_hand_signals(
-    side: str, hand_data: dict[str, Any]
+    side: str,
+    hand_data: dict[str, Any],
+    retarget_config: Mapping[str, Any] | None = None,
 ) -> dict[str, float] | None:
     """Extract normalized [0, 1] per-finger control signals from one /vrhand entry."""
     extracted = _extract_positions(hand_data)
@@ -207,35 +313,51 @@ def extract_hand_signals(
         if not _pos_valid(statuses, req):
             return None
 
-    e_forward = _normalize(positions[MIDDLE_INDICES[1]] - positions[WRIST_INDEX])
-    v_idx = positions[INDEX_INDICES[0]] - positions[WRIST_INDEX]
-    v_lit = positions[PINKY_INDICES[0]] - positions[WRIST_INDEX]
-    if e_forward is None:
+    p_wrist = positions[WRIST_INDEX]
+    p_idx_meta = positions[INDEX_INDICES[0]]
+    p_mid_prox = positions[MIDDLE_INDICES[1]]
+    p_lit_meta = positions[PINKY_INDICES[0]]
+
+    v_forward = _sub3(p_mid_prox, p_wrist)
+    raw_ref = _norm3(v_forward)
+    if not math.isfinite(raw_ref) or raw_ref < 1e-6:
         return None
+    e_forward = (v_forward[0] / raw_ref, v_forward[1] / raw_ref, v_forward[2] / raw_ref)
+
+    v_idx = _sub3(p_idx_meta, p_wrist)
+    v_lit = _sub3(p_lit_meta, p_wrist)
 
     # Unity left-handed cross product matching DorsalFistFollowGesture.
-    raw_dorsal = np.cross(v_lit, v_idx) if side == "left" else np.cross(v_idx, v_lit)
-    e_dorsal = _normalize(raw_dorsal)
+    raw_dorsal = _cross3(v_lit, v_idx) if side == "left" else _cross3(v_idx, v_lit)
+    e_dorsal = _normalize3(raw_dorsal)
     if e_dorsal is None:
         return None
-    e_palm = -e_dorsal
+    e_palm = (-e_dorsal[0], -e_dorsal[1], -e_dorsal[2])
 
-    radial_raw = positions[INDEX_INDICES[0]] - positions[PINKY_INDICES[0]]
-    radial_raw = radial_raw - np.dot(radial_raw, e_forward) * e_forward
-    radial_raw = radial_raw - np.dot(radial_raw, e_dorsal) * e_dorsal
-    e_radial = _normalize(radial_raw)
+    radial_base = _sub3(p_idx_meta, p_lit_meta)
+    proj_f = _dot3(radial_base, e_forward)
+    radial_ortho = (
+        radial_base[0] - proj_f * e_forward[0],
+        radial_base[1] - proj_f * e_forward[1],
+        radial_base[2] - proj_f * e_forward[2],
+    )
+    proj_d = _dot3(radial_ortho, e_dorsal)
+    e_radial = _normalize3(
+        (
+            radial_ortho[0] - proj_d * e_dorsal[0],
+            radial_ortho[1] - proj_d * e_dorsal[1],
+            radial_ortho[2] - proj_d * e_dorsal[2],
+        )
+    )
     if e_radial is None:
-        e_radial = _normalize(
-            np.cross(e_forward, e_dorsal)
+        e_radial = _normalize3(
+            _cross3(e_forward, e_dorsal)
             if side == "right"
-            else np.cross(e_dorsal, e_forward)
+            else _cross3(e_dorsal, e_forward)
         )
         if e_radial is None:
             return None
 
-    raw_ref = float(
-        np.linalg.norm(positions[MIDDLE_INDICES[1]] - positions[WRIST_INDEX])
-    )
     ref_len = min(0.14, max(0.055, raw_ref))
 
     index_flex = _finger_curl(positions, statuses, INDEX_INDICES, ref_len)
@@ -247,45 +369,52 @@ def extract_hand_signals(
     thumb_roll = 0.0
     thumb_abad = 0.0
     tm_meta, tm_prox, tm_dist, tm_tip = THUMB_INDICES
-    if all(_pos_valid(statuses, i) for i in THUMB_INDICES):
-        v_tm0 = _normalize(positions[tm_prox] - positions[tm_meta])
-        v_tm1 = _normalize(positions[tm_dist] - positions[tm_prox])
-        v_tm2 = _normalize(positions[tm_tip] - positions[tm_dist])
-        v_tm_span = _normalize(positions[tm_dist] - positions[tm_meta])
+    if (
+        _pos_valid(statuses, tm_meta)
+        and _pos_valid(statuses, tm_prox)
+        and _pos_valid(statuses, tm_dist)
+        and _pos_valid(statuses, tm_tip)
+    ):
+        p_tm_meta = positions[tm_meta]
+        p_tm_prox = positions[tm_prox]
+        p_tm_dist = positions[tm_dist]
+        p_tm_tip = positions[tm_tip]
+        v_tm0 = _normalize3(_sub3(p_tm_prox, p_tm_meta))
+        v_tm1 = _normalize3(_sub3(p_tm_dist, p_tm_prox))
+        v_tm2 = _normalize3(_sub3(p_tm_tip, p_tm_dist))
+        v_tm_span = _normalize3(_sub3(p_tm_dist, p_tm_meta))
         if v_tm_span is None:
             v_tm_span = v_tm0
         if v_tm0 is not None and v_tm1 is not None and v_tm2 is not None:
-            bend = (_angle_between(v_tm0, v_tm1) or 0.0) + 0.85 * (
-                _angle_between(v_tm1, v_tm2) or 0.0
+            bend = _angle_between_unit(v_tm0, v_tm1) + 0.85 * _angle_between_unit(
+                v_tm1, v_tm2
             )
             thumb_flex = _clip01((bend - 0.12) / 1.00)
 
         if v_tm_span is not None:
             # On OmniHand O10, thumb_abad (motor 1) is palmar opposition across the palm,
             # while thumb_roll (motor 0) is outward radial spread (0=tucked/OK, 1=max spread).
-            palm_comp = float(np.clip(np.dot(v_tm_span, e_palm), -1.0, 1.0))
+            palm_comp = _clamp(_dot3(v_tm_span, e_palm), -1.0, 1.0)
             opp_angle = math.asin(palm_comp)
             opp_palm = _clip01((opp_angle - 0.08) / 0.88)
 
             idx_base = (
                 positions[INDEX_INDICES[1]]
                 if _pos_valid(statuses, INDEX_INDICES[1])
-                else positions[INDEX_INDICES[0]]
+                else p_idx_meta
             )
             pinky_base = (
                 positions[PINKY_INDICES[1]]
                 if _pos_valid(statuses, PINKY_INDICES[1])
-                else positions[PINKY_INDICES[0]]
+                else p_lit_meta
             )
-            palm_width = max(0.04, float(np.linalg.norm(idx_base - pinky_base)))
-            ulnar_sweep = (
-                float(np.dot(idx_base - positions[tm_tip], e_radial)) / palm_width
-            )
+            palm_width = max(0.04, _dist3(idx_base, pinky_base))
+            ulnar_sweep = _dot3(_sub3(idx_base, p_tm_tip), e_radial) / palm_width
             opp_sweep = _clip01((ulnar_sweep + 0.15) / 0.85)
             thumb_abad = _clip01(max(opp_palm, 0.90 * opp_sweep))
 
-            fwd_comp = float(np.dot(v_tm_span, e_forward))
-            rad_comp = float(np.dot(v_tm_span, e_radial))
+            fwd_comp = _dot3(v_tm_span, e_forward)
+            rad_comp = _dot3(v_tm_span, e_radial)
             if math.hypot(fwd_comp, rad_comp) > 0.08:
                 spread_angle = math.atan2(rad_comp, max(fwd_comp, -0.3))
                 flat_roll = _clip01((spread_angle - 0.22) / 0.88)
@@ -316,96 +445,98 @@ def extract_hand_signals(
     if u_index is not None and u_middle is not None:
         splay_idx = _signed_angle_2d(u_middle, u_index)
         raw_idx_abad = _clip01((splay_idx - 0.06) / 0.26)
-        w_idx = _clip01(1.0 - index_flex / 0.70)
-        index_abad = raw_idx_abad * w_idx
+        index_abad = raw_idx_abad * _clip01(1.0 - index_flex / 0.70)
 
     if u_ring is not None and u_middle is not None:
         splay_ring = -_signed_angle_2d(u_middle, u_ring)
         raw_ring_abad = _clip01((splay_ring - 0.05) / 0.25)
-        w_ring = _clip01(1.0 - ring_flex / 0.70)
-        ring_abad = raw_ring_abad * w_ring
+        ring_abad = raw_ring_abad * _clip01(1.0 - ring_flex / 0.70)
 
     if u_pinky is not None and u_ring is not None:
         splay_pinky = -_signed_angle_2d(u_ring, u_pinky)
         raw_pinky_abad = _clip01((splay_pinky - 0.06) / 0.28)
-        w_pinky = _clip01(1.0 - pinky_flex / 0.70)
-        pinky_abad = raw_pinky_abad * w_pinky
+        pinky_abad = raw_pinky_abad * _clip01(1.0 - pinky_flex / 0.70)
+
+    pinch_targets, thresholds = _resolve_retarget_config(retarget_config)
+    pinch_upper = thresholds["pinch_distance_upper"]
+    pinch_span = max(thresholds["pinch_distance_span"], 1e-6)
+    idx_pinch_margin = thresholds["index_pinch_margin"]
+    idx_pinch_floor_weight = thresholds["index_pinch_floor_weight"]
+    dom_margin = thresholds["dominance_margin"]
+    dom_span = max(thresholds["dominance_span"], 1e-6)
+    fist_start = thresholds["fist_suppress_start"]
+    fist_span = max(thresholds["fist_suppress_span"], 1e-6)
 
     # Continuous URDF-FK-calibrated fingertip-to-thumbtip opposition coupling (指尖对指/捏合).
-    finger_tip_indices = {
-        "index": INDEX_INDICES[4],
-        "middle": MIDDLE_INDICES[4],
-        "ring": RING_INDICES[4],
-        "pinky": PINKY_INDICES[4],
-    }
-    tip_dists: dict[str, float] = {k: 10.0 for k in _PINCH_FK_TARGETS}
-    raw_w: dict[str, float] = {k: 0.0 for k in _PINCH_FK_TARGETS}
+    d_idx = d_mid = d_ring = d_pinky = 10.0
+    rw_idx = rw_mid = rw_ring = rw_pinky = 0.0
     if _pos_valid(statuses, tm_tip):
         thumb_tip_pos = positions[tm_tip]
-        for k, tip_idx in finger_tip_indices.items():
-            if _pos_valid(statuses, tip_idx):
-                d_k = (
-                    float(np.linalg.norm(thumb_tip_pos - positions[tip_idx]))
-                    / ref_len
-                )
-                tip_dists[k] = d_k
-                raw_w[k] = _clip01((0.50 - d_k) / 0.28)
+        if _pos_valid(statuses, INDEX_INDICES[4]):
+            d_idx = _dist3(thumb_tip_pos, positions[INDEX_INDICES[4]]) / ref_len
+            rw_idx = _clip01((pinch_upper - d_idx) / pinch_span)
+        if _pos_valid(statuses, MIDDLE_INDICES[4]):
+            d_mid = _dist3(thumb_tip_pos, positions[MIDDLE_INDICES[4]]) / ref_len
+            rw_mid = _clip01((pinch_upper - d_mid) / pinch_span)
+        if _pos_valid(statuses, RING_INDICES[4]):
+            d_ring = _dist3(thumb_tip_pos, positions[RING_INDICES[4]]) / ref_len
+            rw_ring = _clip01((pinch_upper - d_ring) / pinch_span)
+        if _pos_valid(statuses, PINKY_INDICES[4]):
+            d_pinky = _dist3(thumb_tip_pos, positions[PINKY_INDICES[4]]) / ref_len
+            rw_pinky = _clip01((pinch_upper - d_pinky) / pinch_span)
 
-    other_min = min(tip_dists["middle"], tip_dists["ring"], tip_dists["pinky"])
-    index_pinch_floor = bool(hand_data.get("index_pinching")) and (
-        tip_dists["index"] <= other_min + 0.12
-    )
+    other_min = min(d_mid, d_ring, d_pinky)
+    index_pinching_flag = bool(hand_data.get("index_pinching"))
+    index_pinch_floor = index_pinching_flag and (d_idx <= other_min + idx_pinch_margin)
     if index_pinch_floor:
-        raw_w["index"] = max(raw_w["index"], 0.90)
+        rw_idx = max(rw_idx, idx_pinch_floor_weight)
 
-    d_min = min(tip_dists.values())
-    w: dict[str, float] = {}
-    for k, d_k in tip_dists.items():
-        comp = _clip01(1.0 - (d_k - d_min - 0.10) / 0.14)
-        w[k] = raw_w[k] * comp
+    d_min = min(d_idx, d_mid, d_ring, d_pinky)
+    w_idx = rw_idx * _clip01(1.0 - (d_idx - d_min - dom_margin) / dom_span)
+    w_mid = rw_mid * _clip01(1.0 - (d_mid - d_min - dom_margin) / dom_span)
+    w_ring = rw_ring * _clip01(1.0 - (d_ring - d_min - dom_margin) / dom_span)
+    w_pinky = rw_pinky * _clip01(1.0 - (d_pinky - d_min - dom_margin) / dom_span)
     if index_pinch_floor:
-        w["index"] = max(w["index"], 0.90)
+        w_idx = max(w_idx, idx_pinch_floor_weight)
 
     min_finger_flex = min(index_flex, middle_flex, ring_flex, pinky_flex)
-    fist_suppress = _clip01((min_finger_flex - 0.78) / 0.14)
-    ew = {k: val * (1.0 - fist_suppress) for k, val in w.items()}
+    fist_suppress = 1.0 - _clip01((min_finger_flex - fist_start) / fist_span)
+    ew_idx = w_idx * fist_suppress
+    ew_mid = w_mid * fist_suppress
+    ew_ring = w_ring * fist_suppress
+    ew_pinky = w_pinky * fist_suppress
 
-    total_w = sum(ew.values())
+    total_w = ew_idx + ew_mid + ew_ring + ew_pinky
     if total_w > 1e-6:
-        blend = max(ew.values())
+        blend = max(ew_idx, ew_mid, ew_ring, ew_pinky)
+        t_idx = pinch_targets["index"]
+        t_mid = pinch_targets["middle"]
+        t_ring = pinch_targets["ring"]
+        t_pinky = pinch_targets["pinky"]
+        inv_w = 1.0 / total_w
         target_roll = (
-            sum(ew[k] * _PINCH_FK_TARGETS[k][0] for k in ew) / total_w
-        )
+            ew_idx * t_idx[0] + ew_mid * t_mid[0] + ew_ring * t_ring[0] + ew_pinky * t_pinky[0]
+        ) * inv_w
         target_abad = (
-            sum(ew[k] * _PINCH_FK_TARGETS[k][1] for k in ew) / total_w
-        )
+            ew_idx * t_idx[1] + ew_mid * t_mid[1] + ew_ring * t_ring[1] + ew_pinky * t_pinky[1]
+        ) * inv_w
         target_tmcp = (
-            sum(ew[k] * _PINCH_FK_TARGETS[k][2] for k in ew) / total_w
-        )
+            ew_idx * t_idx[2] + ew_mid * t_mid[2] + ew_ring * t_ring[2] + ew_pinky * t_pinky[2]
+        ) * inv_w
         thumb_roll = _clip01(thumb_roll + blend * (target_roll - thumb_roll))
         thumb_abad = _clip01(thumb_abad + blend * (target_abad - thumb_abad))
         thumb_flex = _clip01(thumb_flex + blend * (target_tmcp - thumb_flex))
 
-        index_flex = _clip01(
-            index_flex + ew["index"] * (_PINCH_FK_TARGETS["index"][3] - index_flex)
-        )
-        middle_flex = _clip01(
-            middle_flex + ew["middle"] * (_PINCH_FK_TARGETS["middle"][3] - middle_flex)
-        )
-        ring_flex = _clip01(
-            ring_flex + ew["ring"] * (_PINCH_FK_TARGETS["ring"][3] - ring_flex)
-        )
-        pinky_flex = _clip01(
-            pinky_flex + ew["pinky"] * (_PINCH_FK_TARGETS["pinky"][3] - pinky_flex)
-        )
-        index_abad = _clip01(
-            index_abad + ew["index"] * (_PINCH_FK_TARGETS["index"][4] - index_abad)
-        )
-        ring_abad = _clip01(ring_abad * (1.0 - ew["ring"]))
-        pinky_abad = _clip01(pinky_abad * (1.0 - ew["pinky"]))
+        index_flex = _clip01(index_flex + ew_idx * (t_idx[3] - index_flex))
+        middle_flex = _clip01(middle_flex + ew_mid * (t_mid[3] - middle_flex))
+        ring_flex = _clip01(ring_flex + ew_ring * (t_ring[3] - ring_flex))
+        pinky_flex = _clip01(pinky_flex + ew_pinky * (t_pinky[3] - pinky_flex))
+        index_abad = _clip01(index_abad + ew_idx * (t_idx[4] - index_abad))
+        ring_abad = _clip01(ring_abad * (1.0 - ew_ring))
+        pinky_abad = _clip01(pinky_abad * (1.0 - ew_pinky))
 
     mean_flex = (thumb_flex + index_flex + middle_flex + ring_flex + pinky_flex) / 5.0
-    closure = max(1.0 if hand_data.get("index_pinching") else 0.0, mean_flex)
+    closure = max(1.0 if index_pinching_flag else 0.0, mean_flex)
 
     return {
         "thumb_roll": thumb_roll,
@@ -454,14 +585,16 @@ def retarget_hand_to_joint_targets(
     open_positions: Sequence[float],
     closed_positions: Sequence[float],
     joint_limits: Sequence[Sequence[float]] | None = None,
+    retarget_config: Mapping[str, Any] | None = None,
 ) -> tuple[np.ndarray, float] | None:
     """Map one /vrhand snapshot into radian targets matching joint_names."""
-    signals = extract_hand_signals(side, hand_data)
+    signals = extract_hand_signals(side, hand_data, retarget_config=retarget_config)
     if signals is None:
         return None
 
-    targets = np.zeros(len(joint_names), dtype=float)
     use_limits = joint_limits is not None and len(joint_limits) == len(joint_names)
+    targets_list: list[float] = []
+    append_target = targets_list.append
     for idx, name in enumerate(joint_names):
         if use_limits:
             start_rad = float(joint_limits[idx][0])
@@ -472,11 +605,11 @@ def retarget_hand_to_joint_targets(
 
         t = _clip01(_signal_for_joint(name, signals))
         val = start_rad + t * (end_rad - start_rad)
-        lo = min(start_rad, end_rad)
-        hi = max(start_rad, end_rad)
-        targets[idx] = float(np.clip(val, lo, hi))
+        lo = start_rad if start_rad <= end_rad else end_rad
+        hi = end_rad if start_rad <= end_rad else start_rad
+        append_target(_clamp(val, lo, hi))
 
-    return targets, signals["closure"]
+    return np.array(targets_list, dtype=float), signals["closure"]
 
 
 def smooth_finger_targets(
@@ -503,7 +636,9 @@ def smooth_finger_targets(
 
     if limits is not None and len(limits) == len(smoothed):
         for idx, pair in enumerate(limits):
-            lo = min(float(pair[0]), float(pair[1]))
-            hi = max(float(pair[0]), float(pair[1]))
-            smoothed[idx] = float(np.clip(smoothed[idx], lo, hi))
+            p0 = float(pair[0])
+            p1 = float(pair[1])
+            lo = p0 if p0 <= p1 else p1
+            hi = p1 if p0 <= p1 else p0
+            smoothed[idx] = _clamp(float(smoothed[idx]), lo, hi)
     return smoothed

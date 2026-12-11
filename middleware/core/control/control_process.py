@@ -38,6 +38,17 @@ from .control_worker import (
 )
 
 
+def _clone_snapshot(value):
+    """浅层递归克隆快照容器（dict/list/tuple），避免持锁或全量 copy.deepcopy 开销。"""
+    if isinstance(value, dict):
+        return {k: _clone_snapshot(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_clone_snapshot(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(_clone_snapshot(v) for v in value)
+    return value
+
+
 class _ParentLiveness:
     """复用单个 poller 在每个检查点检测父进程 sentinel 存活状态。"""
 
@@ -148,21 +159,22 @@ class CoreProcessClient:
 
     def snapshot(self):
         with self._lock:
-            result = dict(self._cache)
+            cache = self._cache
             failure = self._failure
-            cp_info = dict(result.get("control_process") or {})
-            cp_info.update(
-                observer_ros_errors=self._observer_ros_errors,
-                observer_ros_last_error=self._observer_ros_last_error,
-                fallback_stop_completed=self._fallback_completed.is_set(),
-                fallback_stop_error=self._fallback_error,
-            )
-            result["control_process"] = cp_info
+            observer_ros_errors = self._observer_ros_errors
+            observer_ros_last_error = self._observer_ros_last_error
+            fallback_stop_completed = self._fallback_completed.is_set()
+            fallback_stop_error = self._fallback_error
+        result = _clone_snapshot(cache)
+        result.setdefault("control_process", {}).update(
+            observer_ros_errors=observer_ros_errors,
+            observer_ros_last_error=observer_ros_last_error,
+            fallback_stop_completed=fallback_stop_completed,
+            fallback_stop_error=fallback_stop_error,
+        )
         if failure:
             result.update(state="error", error=failure)
-            mux_info = dict(result.get("command_mux") or {})
-            mux_info["output_enabled"] = False
-            result["command_mux"] = mux_info
+            result.setdefault("command_mux", {})["output_enabled"] = False
         result["isolated_control_process"] = True
         return result
 
@@ -179,16 +191,32 @@ class CoreProcessClient:
             return self.boot, -1, -1
         return (self.boot, -1, -1) if self._failure else result
 
+    def _acquire_shared_lock(
+        self, shared, name: str, *, max_attempts: int = 3, attempt_timeout: float = 0.02
+    ):
+        """有界退避获取跨进程共享锁：容忍瞬时调度争抢，若子进程已死或预算耗尽则快速安全停机。"""
+        lock = shared.get_lock()
+        for attempt in range(max_attempts):
+            if self._failure:
+                return None
+            if lock.acquire(timeout=attempt_timeout):
+                return lock
+            if self.process is not None and not self.process.is_alive():
+                break
+            if attempt + 1 < max_attempts:
+                time.sleep(0.001)
+        self._failed(
+            "control shared " + name + " lock timed out; explicit restart required"
+        )
+        return None
+
     def _shared_value(self, name, value=None, *, write=False):
         """超时保护共享值访问，防止被强杀的子进程在孤儿锁上拖死父进程。"""
         if self._failure:
             raise RuntimeError(self._failure)
         shared = self.channels[name]
-        lock = shared.get_lock()
-        if not lock.acquire(timeout=0.02):
-            self._failed(
-                "control shared " + name + " lock timed out; explicit restart required"
-            )
+        lock = self._acquire_shared_lock(shared, name)
+        if lock is None:
             raise RuntimeError(self._failure)
         try:
             if self._failure:
@@ -203,11 +231,8 @@ class CoreProcessClient:
         if self._failure:
             return -1
         shared = self.channels["parent_generation"]
-        lock = shared.get_lock()
-        if not lock.acquire(timeout=0.02):
-            self._failed(
-                "control shared parent_generation lock timed out; explicit restart required"
-            )
+        lock = self._acquire_shared_lock(shared, "parent_generation")
+        if lock is None:
             return -1
         try:
             if self._failure:
@@ -217,9 +242,9 @@ class CoreProcessClient:
         finally:
             lock.release()
         with self._lock:
-            mux_info = dict(self._cache.get("command_mux") or {})
-            mux_info["output_enabled"] = False
-            self._cache = {**self._cache, "command_mux": mux_info}
+            mux = dict(self._cache.get("command_mux") or {})
+            mux["output_enabled"] = False
+            self._cache = {**self._cache, "command_mux": mux}
         return generation
 
     def _failed(self, reason):
@@ -398,18 +423,19 @@ class CoreProcessClient:
                 reply = self.channels["replies"].get(timeout=0.01)
                 self._cache_snapshot(reply.get("snapshot"))
                 with self._lock:
-                    updated = dict(self._cache)
+                    updates = {}
                     if "ownership" in reply:
-                        updated["ownership"] = reply["ownership"]
+                        updates["ownership"] = reply["ownership"]
                     if "authorization_fence" in reply:
-                        updated["authorization_fence"] = reply[
-                            "authorization_fence"
+                        updates["authorization_fence"] = reply["authorization_fence"]
+                    if "snapshot_monotonic_ns" in reply:
+                        updates["snapshot_monotonic_ns"] = reply[
+                            "snapshot_monotonic_ns"
                         ]
-                    updated["snapshot_monotonic_ns"] = reply.get(
-                        "snapshot_monotonic_ns",
-                        updated.get("snapshot_monotonic_ns", 0),
-                    )
-                    self._cache = updated
+                    elif "snapshot_monotonic_ns" not in self._cache:
+                        updates["snapshot_monotonic_ns"] = 0
+                    if updates:
+                        self._cache = {**self._cache, **updates}
                 with self._pending_lock:
                     pending = self._pending.get(reply["id"])
                     if pending is not None:

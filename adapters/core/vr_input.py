@@ -2,11 +2,51 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from middleware.core.protocol import observed_grip_axis
-from geometry_msgs.msg import PoseStamped
-from sensor_msgs.msg import Joy
+try:
+    from geometry_msgs.msg import PoseStamped
+    from sensor_msgs.msg import Joy
+except ModuleNotFoundError:
+    @dataclass
+    class _Stamp:
+        sec: int = 0
+        nanosec: int = 0
+
+    @dataclass
+    class _Header:
+        stamp: _Stamp = field(default_factory=_Stamp)
+        frame_id: str = ""
+
+    @dataclass
+    class _Point:
+        x: float = 0.0
+        y: float = 0.0
+        z: float = 0.0
+
+    @dataclass
+    class _Quaternion:
+        x: float = 0.0
+        y: float = 0.0
+        z: float = 0.0
+        w: float = 1.0
+
+    @dataclass
+    class _Pose:
+        position: _Point = field(default_factory=_Point)
+        orientation: _Quaternion = field(default_factory=_Quaternion)
+
+    @dataclass
+    class PoseStamped:
+        header: _Header = field(default_factory=_Header)
+        pose: _Pose = field(default_factory=_Pose)
+
+    @dataclass
+    class Joy:
+        header: _Header = field(default_factory=_Header)
+        axes: list[float] = field(default_factory=list)
+        buttons: list[int] = field(default_factory=list)
 
 
 @dataclass(frozen=True)

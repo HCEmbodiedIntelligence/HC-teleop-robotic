@@ -152,15 +152,15 @@ source /opt/ros/humble/setup.bash
 
 | 脚本 | 覆盖内容 |
 | --- | --- |
-| `dagger_body_base_boundaries.py` | 普通模式底盘前后左右及斜向、头部带动腰部和底盘、松手保持；DAgger AUTO/MANUAL/HOLD 下辅助轴保持 |
-| `dagger_command_boundaries.py` | 旧/未来/零时间戳、非法名称/维数/组、NaN/Inf/越限、旧控制权、绕过与回零入口 |
-| `dagger_fault_boundaries.py` | Grip 滞回、10 次短接管、暂停松手、三处跟踪丢失、断流、重复序号/冻结时间戳、无效四元数、急停 |
-| `dagger_aggressive.py` | 12 次竞争接管；VR 手柄位移峰峰值 24 cm、姿态范围约 70°、约 100 Hz 发包；程序幅度 0.3 rad |
-| `dagger_startup_boundaries.py` | 准备时按住 Grip、就绪后重新松手；12 次交替开启两种录制模式，检查启动超时 |
-| `dagger_concurrency_boundaries.py` | 8 请求并发启用、旧启停请求跨会话重放、旧 epoch、暂停/返回、退出/松手、急停/返回竞争和损坏 JSON |
-| `dagger_wire_boundaries.py` | 损坏报文、旧协议、NaN/Inf、越界 Grip、100 m 不可达位姿与极端摇杆 |
-| `dagger_full_session_boundaries.py` | 程序、人工、暂停混合完整会话；CRC、源时间、最终动作证据和 3 个接管区间回读 |
-| `dagger_timing_boundaries.py` | 30 次松手：UDP 发包、控制权放行、首条程序最终输出及仿真反馈分别计时 |
+| `dagger_run_boundaries.py --suite body_base` | 普通模式底盘前后左右及斜向、头部带动腰部和底盘、松手保持；DAgger AUTO/MANUAL/HOLD 下辅助轴保持 |
+| `dagger_run_boundaries.py --suite command` | 旧/未来/零时间戳、非法名称/维数/组、NaN/Inf/越限、旧控制权、绕过与回零入口 |
+| `dagger_run_boundaries.py --suite fault` | Grip 滞回、10 次短接管、暂停松手、三处跟踪丢失、断流、重复序号/冻结时间戳、无效四元数、急停 |
+| `dagger_run_boundaries.py --suite aggressive` | 12 次竞争接管；VR 手柄位移峰峰值 24 cm、姿态范围约 70°、约 100 Hz 发包；程序幅度 0.3 rad |
+| `dagger_run_boundaries.py --suite startup` | 准备时按住 Grip、就绪后重新松手；12 次交替开启两种录制模式，检查启动超时 |
+| `dagger_run_boundaries.py --suite concurrency` | 8 请求并发启用、旧启停请求跨会话重放、旧 epoch、暂停/返回、退出/松手、急停/返回竞争和损坏 JSON |
+| `dagger_run_boundaries.py --suite wire` | 损坏报文、旧协议、NaN/Inf、越界 Grip、100 m 不可达位姿与极端摇杆 |
+| `dagger_run_boundaries.py --suite full_session` | 程序、人工、暂停混合完整会话；CRC、源时间、最终动作证据和 3 个接管区间回读 |
+| `dagger_run_boundaries.py --suite timing` | 30 次松手：UDP 发包、控制权放行、首条程序最终输出及仿真反馈分别计时 |
 | `dagger_check_recordings.py` | 回读纠正 MCAP 的 CRC、动作证据、序号、片段边界、来源时间间隔、接收年龄及反馈误差 |
 
 例如 `--only command fault` 只运行指定批次。离线检查不启动机器人：

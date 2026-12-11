@@ -184,7 +184,7 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(lost_l1, 0)
         self.assertIsNotNone(pose_l1)
         self.assertFalse(stop_l1)
-        # Hand mode must NOT synthesize a virtual A resume bit on right_input.pressed_mask
+        # First valid frame must NOT emit virtual A resume bit on right_input
         self.assertEqual(pose_l1.right_input.pressed_mask & 1, 0)
         self.assertEqual(pose_l1.right_input.held_mask & 1, 0)
 
@@ -193,8 +193,8 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(lost_r1, 0)
         self.assertIsNotNone(pose_r1)
         self.assertFalse(stop_r1)
-        # Second packet must NOT re-emit virtual A
         self.assertEqual(pose_r1.right_input.pressed_mask & 1, 0)
+        self.assertEqual(pose_r1.right_input.held_mask & 1, 0)
         self.assertEqual(pose_r1.flags, HEAD_TRACKED_FLAG | LEFT_TRACKED_FLAG | RIGHT_TRACKED_FLAG)
 
         # Tick 2: Left buffered until Right arrives; arm follow + left index pinch enabled
@@ -263,6 +263,34 @@ class ProtocolTests(unittest.TestCase):
         restart_pkt = decode_hand_packet(_pack_hand_packet(hand_side=0, sequence=1, vr_timestamp=2.0))
         _, _, pose_re, _ = asm.ingest(restart_pkt, 11.0)
         self.assertEqual(pose_re.right_input.pressed_mask & 1, 0)
+        self.assertEqual(pose_re.right_input.held_mask & 1, 0)
+
+    def test_hand_compact_serialization_and_encode_vrhand_payload(self):
+        from middleware.core.protocol import compact_hand_dict, encode_vrhand_payload
+
+        asm = HandFrameAssembler()
+        left = decode_hand_packet(_pack_hand_packet(hand_side=0, sequence=1, vr_timestamp=1.0, wrist_pos=(-0.2, 1.0, 0.3)))
+        right = decode_hand_packet(_pack_hand_packet(hand_side=1, sequence=1, vr_timestamp=1.0, wrist_pos=(0.2, 1.0, 0.3)))
+        asm.ingest(left, 10.0)
+        asm.ingest(right, 10.001)
+
+        snap_legacy = asm.snapshot(10.002, 123_000_000)
+        snap_compact = asm.snapshot(10.002, 123_000_000, compact=True)
+        for side in ("left", "right"):
+            self.assertEqual(len(snap_compact["hands"][side]["joint_statuses"]), HAND_JOINT_COUNT)
+            self.assertEqual(len(snap_compact["hands"][side]["joint_positions"]), HAND_JOINT_COUNT * 3)
+            self.assertNotIn("joints", snap_compact["hands"][side])
+
+        encoded_from_legacy = encode_vrhand_payload(snap_legacy)
+        encoded_from_compact = encode_vrhand_payload(snap_compact)
+        decoded_legacy = json.loads(encoded_from_legacy)
+        decoded_compact = json.loads(encoded_from_compact)
+        self.assertEqual(decoded_legacy, decoded_compact)
+        self.assertEqual(
+            decoded_legacy["hands"]["left"]["joint_positions"][3:6],
+            list(left.joints[1].pose.position),
+        )
+        self.assertEqual(compact_hand_dict(snap_legacy["hands"]["right"]), snap_compact["hands"]["right"])
 
     def test_hand_palms_together_home_flags_and_pulse_synthesis(self):
         asm = HandFrameAssembler(home_settle_seconds=0.04, home_pulse_seconds=0.15)

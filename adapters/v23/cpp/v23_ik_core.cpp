@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cctype>
+#include <iostream>
 #include <limits>
 #include <stdexcept>
 #include <unordered_set>
@@ -552,8 +553,12 @@ ControllerV23::ControllerV23(const std::filesystem::path& config_path,
           }
         }
       }
+    } catch (const std::exception& exc) {
+      std::cerr << "[v23_ik_core] warning: failed to parse peer "
+                << arm_teleop_file.string() << ": " << exc.what() << "\n";
     } catch (...) {
-      // Match Python's tolerant peer arm_teleop.yaml parsing.
+      std::cerr << "[v23_ik_core] warning: unknown error parsing peer "
+                << arm_teleop_file.string() << "\n";
     }
   }
 

@@ -15,35 +15,6 @@ import pybullet as bullet
 from .teleop_state import ArmRuntime, BodyRuntime
 
 
-LEGACY_IK_DEFAULTS = {
-    "ik_iterations": 16,
-    "ik_position_tolerance": 0.01,
-    "ik_orientation_tolerance": 0.06,
-    "ik_damping_min": 0.05,
-    "ik_damping_max": 0.45,
-    "ik_singularity_threshold": 0.08,
-    "ik_limit_margin": 0.12,
-    "ik_reseed_limit_margin": 0.08,
-    "ik_failure_retry_interval": 0.2,
-    "ik_reseed_interval": 0.5,
-    "ik_reseed_target_position_delta": 0.005,
-    "ik_reseed_target_orientation_delta": 0.035,
-    "ik_reseed_perturbation": 0.3,
-    "ik_limit_avoidance_gain": 0.035,
-    "ik_posture_gain": 0.02,
-    "ik_home_posture_weight": 0.8,
-    "ik_candidate_home_weight": 0.5,
-    "ik_solution_limit_weight": 4.0,
-    "ik_min_progress_ratio": 0.001,
-    "ik_min_progress_absolute": 0.0001,
-    "ik_reseed_escape_progress_ratio": 0.05,
-    "ik_reseed_escape_max_regression": 0.25,
-    "ik_max_update": 0.08,
-    "max_joint_velocity": 1.8,
-    "max_joint_velocity_norm": 3.2,
-}
-
-
 def _timing_metric() -> dict[str, float | int]:
     return dict(
         samples=0,
@@ -245,54 +216,6 @@ def _validate_body_section(body: dict[str, Any]) -> None:
             raise ValueError(f"body.{key} must be finite and non-negative")
     if body.get("base_command_mode", "delta") not in {"delta", "velocity"}:
         raise ValueError("body.base_command_mode must be delta or velocity")
-
-
-def _validate_legacy_ik_section(control: dict[str, Any]) -> None:
-    for key in (
-        "ik_position_tolerance",
-        "ik_orientation_tolerance",
-        "ik_damping_min",
-        "ik_damping_max",
-        "ik_singularity_threshold",
-        "ik_max_update",
-        "ik_reseed_interval",
-        "ik_reseed_perturbation",
-        "ik_failure_retry_interval",
-        "max_joint_velocity",
-        "max_joint_velocity_norm",
-        "ik_reseed_target_position_delta",
-        "ik_reseed_target_orientation_delta",
-    ):
-        value = float(control.get(key, 0.0))
-        if not math.isfinite(value) or value <= 0.0:
-            raise ValueError(f"control.{key} must be finite and positive")
-    if float(control["ik_damping_max"]) < float(control["ik_damping_min"]):
-        raise ValueError("control.ik_damping_max must be >= ik_damping_min")
-    for key in ("ik_limit_margin", "ik_reseed_limit_margin"):
-        value = float(control.get(key, 0.0))
-        if not math.isfinite(value) or not 0.0 < value < 0.5:
-            raise ValueError(f"control.{key} must be in (0, 0.5)")
-    for key in (
-        "ik_limit_avoidance_gain",
-        "ik_posture_gain",
-        "ik_solution_limit_weight",
-        "ik_min_progress_ratio",
-        "ik_min_progress_absolute",
-        "ik_reseed_escape_progress_ratio",
-        "ik_reseed_escape_max_regression",
-    ):
-        value = float(control.get(key, -1.0))
-        if not math.isfinite(value) or value < 0.0:
-            raise ValueError(f"control.{key} must be finite and non-negative")
-    for key in ("ik_home_posture_weight", "ik_candidate_home_weight"):
-        if key in control:
-            value = float(control[key])
-            if not math.isfinite(value) or value < 0.0:
-                raise ValueError(f"control.{key} must be finite and non-negative")
-    if int(control.get("ik_iterations", 0)) <= 0:
-        raise ValueError("control.ik_iterations must be positive")
-
-
 def _validate_homing_and_urdf(config: dict[str, Any], config_path: Path) -> None:
     control = config["control"]
     home_threshold = float(control.get("home_gesture_threshold", 0.8))
@@ -376,8 +299,6 @@ def validate_teleop_config(
     _validate_control_section(control)
     _validate_collision_section(control)
     _validate_body_section(config["body"])
-    if not external_ik:
-        _validate_legacy_ik_section(control)
     _validate_homing_and_urdf(config, config_path)
 
 

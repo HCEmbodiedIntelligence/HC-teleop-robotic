@@ -2,15 +2,15 @@
   "schema_version": 1,
   "suites": {
     "fast_upload_client": {
-      "min_passed": 68,
+      "min_passed": 115,
       "max_skipped": 0
     },
     "fast_python_core": {
-      "min_passed": 800,
+      "min_passed": 1040,
       "max_skipped": 2
     },
     "ros2_isolated": {
-      "min_passed": 585,
+      "min_passed": 775,
       "max_skipped": 10
     }
   },

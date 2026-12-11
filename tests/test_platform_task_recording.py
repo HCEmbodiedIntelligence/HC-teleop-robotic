@@ -652,8 +652,6 @@ def test_both_local_uploads_only_selected_lerobot(tmp_path, monkeypatch):
     monkeypatch.setattr(service.upload.artifact_process, 'call', lambda function, *args: function(*args))
     monkeypatch.setattr('middleware.core.recording.artifact_jobs.enqueue_ready', lambda descriptor, cfg: {'queued': True})
     def exported():
-        import pyarrow as pa
-        import pyarrow.parquet as pq
         dataset = recorder.directory/'lerobot'/recorder.recorder.path.stem
         snapshot = json.loads(read_recording_metadata(recorder.recorder.path)['capture_snapshot'])
         features = {key: {field: value for field, value in feature.items()
@@ -663,8 +661,7 @@ def test_both_local_uploads_only_selected_lerobot(tmp_path, monkeypatch):
         (dataset/'data').mkdir()
         atomic_json(dataset/'meta/info.json', {'codebase_version':'v3.0','total_frames':1,
             'total_episodes':1,'fps':15,'robot_type':LOCAL['profile_id'], 'features':features})
-        pq.write_table(pa.table({'observation.state': [[1.0]], 'action': [[2.0]], 'timestamp': [0.0]}),
-                       dataset/'data/part.parquet')
+        (dataset/'data/part.parquet').write_bytes(b'PAR1synthetic-closed-filePAR1')
         atomic_json(progress_path(dataset), {'state':'completed'})
     monkeypatch.setattr(recorder.recorder, '_start_lerobot_export', exported)
     try:

@@ -2,8 +2,10 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+source "${SCRIPT_DIR}/tools/runtime/common_env.sh"
+hc_init_runtime_paths "${SCRIPT_DIR}"
 PYTHON_BIN="${PYTHON_BIN:-/usr/bin/python3}"
-DEPS_DIR="${SCRIPT_DIR}/.deps"
+DEPS_DIR="${HC_TELEOP_DEPS_DIR}"
 mkdir -p "${DEPS_DIR}"
 
 install_controller_environment() {
@@ -23,7 +25,9 @@ install_controller_environment() {
 }
 
 install_upload_client() {
-  "${PYTHON_BIN}" -m pip install --upgrade --target "${DEPS_DIR}" "${SCRIPT_DIR}/upload_client"
+  # Keep upload_client/ in-tree as the single source of truth; only install its runtime deps into DEPS_DIR.
+  rm -rf "${DEPS_DIR}/humanoid_upload" "${DEPS_DIR}"/humanoid_upload*.dist-info
+  "${PYTHON_BIN}" -m pip install --upgrade --target "${DEPS_DIR}" "jsonschema>=4.18,<5" "mcap>=1.1,<2"
 }
 
 if [[ "${1:-}" == "--upload" ]]; then
@@ -42,4 +46,4 @@ else
   install_upload_client
 fi
 
-echo "Installed project-local dependencies. Start with: ${SCRIPT_DIR}/run.sh"
+echo "Installed dependencies to ${DEPS_DIR}. Start with: ${SCRIPT_DIR}/run.sh"

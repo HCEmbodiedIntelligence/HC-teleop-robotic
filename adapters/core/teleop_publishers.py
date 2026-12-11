@@ -13,16 +13,17 @@ from sensor_msgs.msg import Joy
 from std_msgs.msg import String
 
 from .arm_teleop_config import _generic_pipeline_snapshot
+from .teleop_state import get_state_field, set_state_field
 from .arm_teleop_math import binary_trigger_state
 
 
 def arm_base_frame(node: Any) -> str:
-    cached = getattr(node, "_arm_base_frame_id", None)
+    cached = get_state_field(node, "command", "arm_base_frame_id", "_arm_base_frame_id", None)
     if cached is not None:
         return cached
     base_links = {config["base_link"] for config in node.config["arms"].values()}
     cached = next(iter(base_links)) if len(base_links) == 1 else "hc_tj_arm_bases"
-    node._arm_base_frame_id = cached
+    set_state_field(node, "command", "arm_base_frame_id", "_arm_base_frame_id", cached)
     return cached
 
 
@@ -227,12 +228,14 @@ def publish_status(node: Any, now: float, feedback_fresh: bool) -> None:
         node.collision_blocked,
         tuple(arm.active for arm in node.arms.values()),
     )
-    if (
-        now - node.last_status_publish < 0.2
-        and status_key == getattr(node, "_last_status_transition_key", None)
-    ):
+    last_transition_key = get_state_field(
+        node, "command", "last_status_transition_key", "_last_status_transition_key", None
+    )
+    if now - node.last_status_publish < 0.2 and status_key == last_transition_key:
         return
-    node._last_status_transition_key = status_key
+    set_state_field(
+        node, "command", "last_status_transition_key", "_last_status_transition_key", status_key
+    )
     node.last_status_publish = now
     left_clutch = node._input_fresh(
         node.arms["left"], now
@@ -247,11 +250,10 @@ def publish_status(node: Any, now: float, feedback_fresh: bool) -> None:
         "source_feedback_pending": node.source_feedback_pending,
         "backend": node.backend,
         "generic_controller": {
-            "solver_fresh": not node.external_ik
-            or now - node.solver_stamp <= float(node.control["joint_state_timeout"]),
+            "solver_fresh": now - node.solver_stamp
+            <= float(node.control["joint_state_timeout"]),
             "solver_messages": node.solver_message_count,
-            "command_fresh": not node.external_ik
-            or now - node.generic_command_stamp
+            "command_fresh": now - node.generic_command_stamp
             <= float(node.control["joint_state_timeout"]),
             "command_messages": node.generic_command_count,
             # Bounded counters/timings; formatting stays in this existing
@@ -261,8 +263,12 @@ def publish_status(node: Any, now: float, feedback_fresh: bool) -> None:
                 getattr(node, "_command_state_lock", None),
             ),
             "rearm_state": node.solver_rearm.state,
-            "clutch_hold": node._clutch_solver_held,
-            "clutch_resume_pending": node._clutch_resume_pending,
+            "clutch_hold": get_state_field(
+                node, "clutch_homing", "clutch_solver_held", "_clutch_solver_held", False
+            ),
+            "clutch_resume_pending": get_state_field(
+                node, "clutch_homing", "clutch_resume_pending", "_clutch_resume_pending", False
+            ),
             "hardware_ready": node.hardware_ready,
             "emits_measured_arm_holds": node.backend == "v23",
         },
@@ -343,9 +349,7 @@ def publish_status(node: Any, now: float, feedback_fresh: bool) -> None:
                 <= float(node.control["pose_timeout"]),
                 "position_error": round(arm.position_error, 5),
                 "orientation_error": round(arm.orientation_error, 5),
-                "ik_converged": arm.ik_converged
-                if node.backend == "legacy"
-                else None,
+                "ik_converged": None,
                 "ik_within_tolerance": arm.ik_within_tolerance,
                 "ik_rejections": arm.ik_rejections,
                 "ik_rejection_total": arm.ik_rejection_total,

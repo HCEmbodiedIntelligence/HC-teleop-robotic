@@ -11,6 +11,7 @@ from xml.etree import ElementTree
 
 CALIBRATION_TOPIC = '/observation/cameras/head/calibration'
 EXTRINSICS_TOPIC = '/observation/cameras/head/extrinsics'
+DEFAULT_MAX_PUBLISH_HZ = 30.0
 
 
 def load_camera_metadata(config, config_dir):
@@ -113,6 +114,20 @@ class CameraMetadata:
         self.infos = {}
         self.joints = None
         self.legacy_received = {}
+        if 'min_publish_interval_sec' in config and config.get('min_publish_interval_sec') is not None:
+            min_interval = float(config['min_publish_interval_sec'])
+            if not math.isfinite(min_interval) or min_interval < 0:
+                raise ValueError('camera_metadata.min_publish_interval_sec must be non-negative and finite')
+            self.min_publish_interval_sec = min_interval
+            self.max_publish_hz = (1.0 / min_interval) if min_interval > 0 else math.inf
+        else:
+            max_hz = float(config.get('max_publish_hz', DEFAULT_MAX_PUBLISH_HZ))
+            if not math.isfinite(max_hz) or max_hz <= 0:
+                raise ValueError('camera_metadata.max_publish_hz must be positive and finite')
+            self.max_publish_hz = max_hz
+            self.min_publish_interval_sec = 1.0 / max_hz
+        self._last_published = {}
+        self._last_relayed = {}
         self.publishers = {
             CALIBRATION_TOPIC: node.create_publisher(String, CALIBRATION_TOPIC, QoSProfile(
                 depth=1, reliability=ReliabilityPolicy.RELIABLE,
@@ -148,10 +163,21 @@ class CameraMetadata:
             JointState, '/observation/joint_states', self.joint_state, qos_profile_sensor_data))
         self.timer = node.create_timer(0.5, self.publish)
 
+    def _rate_limited(self, last_times, topic, now):
+        if self.min_publish_interval_sec <= 0:
+            return False
+        last = last_times.get(topic)
+        return last is not None and (now - last) < self.min_publish_interval_sec
+
     def relay(self, topic, message):
         # Existing HC_X1 drivers remain authoritative while they are publishing.
-        self.legacy_received[topic] = time.monotonic()
+        now = time.monotonic()
+        self.legacy_received[topic] = now
+        if self._rate_limited(self._last_relayed, topic, now):
+            return False
+        self._last_relayed[topic] = now
         self.publishers[topic].publish(message)
+        return True
 
     def camera_info(self, stream, topic, message):
         self.infos.setdefault(stream, {})[topic] = (message, time.monotonic())
@@ -252,6 +278,9 @@ class CameraMetadata:
         for topic, build in [(CALIBRATION_TOPIC, self.calibration), (EXTRINSICS_TOPIC, self.extrinsics)]:
             if now - self.legacy_received.get(topic, -math.inf) <= self.max_age:
                 continue
+            if self._rate_limited(self._last_published, topic, now):
+                continue
             document = build(now)
             if document is not None:
+                self._last_published[topic] = now
                 self.publishers[topic].publish(String(data=json.dumps(document, allow_nan=False, separators=(',', ':'))))

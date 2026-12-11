@@ -35,7 +35,12 @@ def finite_values(msg):
 
 
 def arm_values(b):
-    return {**{n:b.positions[n] for n in b.arms}, 'R_ban':.4, 'L_ban':.2}
+    values = {n: b.positions[n] for n in b.arms}
+    if 'R_ban' in b.sim_joints:
+        values['R_ban'] = .4
+    if 'L_ban' in b.sim_joints:
+        values['L_ban'] = .2
+    return values
 
 
 @pytest.mark.parametrize('manual', [False, True])
@@ -57,7 +62,7 @@ def test_body_fields_preserve_values_or_nan_without_copying_feedback(manual, bod
     assert original == before
     topic, sent = rig.wire[-1]
     assert topic == '/action/joint_states'
-    assert sent.name == list(b.arm_fields) and len(sent.position) == 21
+    assert sent.name == list(b.arm_fields) and len(sent.position) == len(b.arm_fields) == 19
     assert finite_values(sent) == values
     assert all(math.isnan(q) for n,q in zip(sent.name, sent.position) if n not in values)
     assert not set(b.model_only_joints).intersection(b.positions)

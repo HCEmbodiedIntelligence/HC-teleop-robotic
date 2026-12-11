@@ -9,6 +9,7 @@ from urllib.parse import quote, urlencode
 
 import requests
 
+from ._http import http_call, raise_for_http_error
 from ..base import (
     CheckpointSaver,
     ConnectionResult,
@@ -337,17 +338,17 @@ class OneDriveProvider(StorageProvider):
         token = self._access_token()
         api_base, _prefix = self._api_base_and_prefix()
         req_headers = {"Authorization": f"Bearer {token}", **(headers or {})}
-        try:
-            resp = requests.request(
-                method,
-                f"{api_base}{endpoint}",
-                headers=req_headers,
-                json=json_body,
-                data=data,
-                timeout=timeout,
-            )
-        except requests.RequestException as exc:
-            raise StorageError("ONEDRIVE_NETWORK_ERROR", f"连接 OneDrive 失败：{exc}", retryable=True) from exc
+        resp = http_call(
+            requests.request,
+            method,
+            f"{api_base}{endpoint}",
+            headers=req_headers,
+            json=json_body,
+            data=data,
+            timeout=timeout,
+            error_code="ONEDRIVE_NETWORK_ERROR",
+            error_label="连接 OneDrive 失败",
+        )
         if resp.status_code == 401 and allow_refresh and (
             self.tokens.get("refresh_token") or self.config.get("manual_refresh_token")
         ):

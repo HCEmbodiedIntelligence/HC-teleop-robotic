@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -12,6 +13,11 @@ from .bundle import manifest_for
 from .artifacts import ArtifactLocks, manifest_for_ready
 from .common import UploadError, canonical
 
+SCHEMA_VERSION = 2
+_REQUIRED_TABLES = frozenset(
+    {"jobs", "events", "platform_backoff", "cancellations", "artifact_jobs"}
+)
+
 
 class Queue:
     def __init__(self, directory):
@@ -20,42 +26,99 @@ class Queue:
         if self.directory.is_symlink():
             raise UploadError("QUEUE_PATH_INVALID")
         self.path = self.directory / "queue.sqlite3"
+        self._lock = threading.RLock()
+        self._db: sqlite3.Connection | None = None
+        self._tx_depth = 0
         with self.connect() as db:
-            db.execute("PRAGMA journal_mode=WAL")
-            db.execute("CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, dedup TEXT UNIQUE NOT NULL, "
-                       "export_key TEXT UNIQUE NOT NULL, payload TEXT NOT NULL, state TEXT NOT NULL, "
-                       "terminal INTEGER NOT NULL DEFAULT 0, next_at REAL NOT NULL DEFAULT 0)")
-            db.execute("CREATE TABLE IF NOT EXISTS events (sequence INTEGER PRIMARY KEY, job_id TEXT, "
-                       "at REAL, state TEXT, code TEXT)")
-            db.execute("CREATE TABLE IF NOT EXISTS platform_backoff (platform TEXT PRIMARY KEY, "
-                       "failures INTEGER NOT NULL, next_at REAL NOT NULL, code TEXT NOT NULL)")
-        with self.connect() as db:
-            db.execute("CREATE TABLE IF NOT EXISTS cancellations (job_id TEXT PRIMARY KEY)")
-            db.execute("CREATE TABLE IF NOT EXISTS artifact_jobs (artifact_id TEXT PRIMARY KEY, job_id TEXT NOT NULL)")
+            ver = int(db.execute("PRAGMA user_version").fetchone()[0])
+            tables = {
+                row[0]
+                for row in db.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                )
+            }
+            if ver < SCHEMA_VERSION or not _REQUIRED_TABLES.issubset(tables):
+                self._migrate_schema_locked(db)
             # Older cleanup paths could leave an artifact index after deleting
             # its job. Remove only those dangling rows so startup recovery can
             # safely enqueue the preserved descriptor again.
             db.execute("DELETE FROM artifact_jobs WHERE job_id NOT IN (SELECT id FROM jobs)")
-            # Earlier HC queues predate the artifact index. Rebuild without changing jobs or bindings.
-            for row in db.execute("SELECT id,payload FROM jobs"):
-                job = json.loads(row['payload'])
-                if job.get('artifact_id'):
-                    old = db.execute("SELECT job_id FROM artifact_jobs WHERE artifact_id=?", (job['artifact_id'],)).fetchone()
-                    if old and old[0] != row['id']:
-                        raise UploadError('ARTIFACT_IDENTITY_CONFLICT', '旧队列存在重复产物身份；保留现场并人工核对')
-                    db.execute("INSERT OR IGNORE INTO artifact_jobs VALUES(?,?)", (job['artifact_id'], row['id']))
         os.chmod(self.path, 0o600)
+
+    def _migrate_schema_locked(self, db: sqlite3.Connection) -> None:
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, dedup TEXT UNIQUE NOT NULL, "
+            "export_key TEXT UNIQUE NOT NULL, payload TEXT NOT NULL, state TEXT NOT NULL, "
+            "terminal INTEGER NOT NULL DEFAULT 0, next_at REAL NOT NULL DEFAULT 0)"
+        )
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS events (sequence INTEGER PRIMARY KEY, job_id TEXT, "
+            "at REAL, state TEXT, code TEXT)"
+        )
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS platform_backoff (platform TEXT PRIMARY KEY, "
+            "failures INTEGER NOT NULL, next_at REAL NOT NULL, code TEXT NOT NULL)"
+        )
+        db.execute("CREATE TABLE IF NOT EXISTS cancellations (job_id TEXT PRIMARY KEY)")
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS artifact_jobs (artifact_id TEXT PRIMARY KEY, job_id TEXT NOT NULL)"
+        )
+        db.execute("DELETE FROM artifact_jobs WHERE job_id NOT IN (SELECT id FROM jobs)")
+        # Earlier HC queues predate the artifact index. Rebuild without changing jobs or bindings.
+        for row in db.execute("SELECT id, payload FROM jobs"):
+            job = json.loads(row["payload"])
+            if job.get("artifact_id"):
+                old = db.execute(
+                    "SELECT job_id FROM artifact_jobs WHERE artifact_id=?",
+                    (job["artifact_id"],),
+                ).fetchone()
+                if old and old[0] != row["id"]:
+                    raise UploadError(
+                        "ARTIFACT_IDENTITY_CONFLICT",
+                        "旧队列存在重复产物身份；保留现场并人工核对",
+                    )
+                db.execute(
+                    "INSERT OR IGNORE INTO artifact_jobs VALUES(?,?)",
+                    (job["artifact_id"], row["id"]),
+                )
+        db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
+    def _ensure_connection_locked(self) -> sqlite3.Connection:
+        if self._db is None:
+            db = sqlite3.connect(self.path, timeout=5, check_same_thread=False)
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("PRAGMA synchronous=NORMAL")
+            db.execute("PRAGMA busy_timeout=5000")
+            self._db = db
+        return self._db
+
+    def close(self) -> None:
+        with self._lock:
+            if self._db is not None:
+                self._db.close()
+                self._db = None
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
     @contextmanager
     def connect(self):
-        db = sqlite3.connect(self.path, timeout=5)
-        db.row_factory = sqlite3.Row
-        db.execute("PRAGMA synchronous=FULL")
-        try:
-            with db:
-                yield db
-        finally:
-            db.close()
+        with self._lock:
+            db = self._ensure_connection_locked()
+            self._tx_depth += 1
+            outermost = self._tx_depth == 1
+            try:
+                if outermost:
+                    with db:
+                        yield db
+                else:
+                    yield db
+            finally:
+                self._tx_depth -= 1
 
     @contextmanager
     def worker_lock(self):
