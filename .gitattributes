@@ -4,3 +4,10 @@
 *.yml text eol=lf
 # Deployment patches preserve literal whitespace in their old/context lines.
 tools/deploy/hc_x1_camera_dds/*.patch -whitespace
+# Large 3D mesh assets under robot profiles (Git LFS filter; existing disk files kept intact).
+adapters/robots/**/meshes/*.stl filter=lfs diff=lfs merge=lfs -text
+adapters/robots/**/meshes/*.STL filter=lfs diff=lfs merge=lfs -text
+adapters/robots/**/meshes/*.dae filter=lfs diff=lfs merge=lfs -text
+adapters/robots/**/meshes/*.DAE filter=lfs diff=lfs merge=lfs -text
+adapters/robots/**/meshes/*.obj filter=lfs diff=lfs merge=lfs -text
+adapters/robots/**/meshes/*.OBJ filter=lfs diff=lfs merge=lfs -text

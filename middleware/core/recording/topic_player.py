@@ -261,7 +261,7 @@ class TopicPlayer:
                 raise FileNotFoundError(f"MCAP file not found: {filename}")
 
             from .public_servo import RECORDING_KEY, RECORDING_VERSION
-            from .public_servo_replay import PublicServoReplay
+            from .replay_alignment import PublicServoReplay
 
             recording_metadata = read_recording_metadata(target)
             active_api = self._get_active_api_metadata()
