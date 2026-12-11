@@ -6,7 +6,10 @@ import math
 from typing import Any
 
 import numpy as np
-import pybullet as bullet
+try:
+    import pybullet as bullet
+except ModuleNotFoundError:
+    bullet = None
 
 from .arm_teleop_math import (
     adaptive_damping,

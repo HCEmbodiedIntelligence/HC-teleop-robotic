@@ -69,11 +69,29 @@ echo "[fast-ci] (3/6) CI guardrail self-tests..."
 "${PYTHON_BIN}" -m unittest discover -s tools/ci -p 'test_*.py' -v
 
 echo "[fast-ci] (4/6) Frontend Node tests (tools/ci/fast_cjs_tests.txt)..."
-if command -v node >/dev/null 2>&1; then
+NODE_BIN="${HC_CI_NODE:-}"
+if [[ -z "${NODE_BIN}" ]]; then
+  if command -v node >/dev/null 2>&1 && node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 20 ? 0 : 1)' >/dev/null 2>&1; then
+    NODE_BIN="$(command -v node)"
+  else
+    for candidate in $(ls -d "${HOME}"/.nvm/versions/node/*/bin/node 2>/dev/null | sort -V); do
+      if "${candidate}" -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 20 ? 0 : 1)' >/dev/null 2>&1; then
+        NODE_BIN="${candidate}"
+      fi
+    done
+    if [[ -z "${NODE_BIN}" ]] && command -v node >/dev/null 2>&1; then
+      NODE_BIN="$(command -v node)"
+    fi
+  fi
+fi
+if [[ -z "${NODE_PATH:-}" && -d "/tmp/ci-node/node_modules" ]]; then
+  export NODE_PATH="/tmp/ci-node/node_modules"
+fi
+if [[ -n "${NODE_BIN}" ]]; then
   mapfile -t cjs_tests < <(read_manifest tools/ci/fast_cjs_tests.txt)
-  node --test "${cjs_tests[@]}"
+  "${NODE_BIN}" --test "${cjs_tests[@]}"
 else
-  echo "[fast-ci] ERROR: node is required to run frontend .cjs tests" >&2
+  echo "[fast-ci] ERROR: node (>=20 with --test) is required to run frontend .cjs tests" >&2
   exit 1
 fi
 

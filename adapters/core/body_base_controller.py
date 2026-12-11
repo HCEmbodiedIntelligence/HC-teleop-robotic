@@ -6,8 +6,18 @@ import math
 from typing import Any
 
 import numpy as np
-import pybullet as bullet
-from std_msgs.msg import Float64MultiArray
+try:
+    import pybullet as bullet
+except ModuleNotFoundError:
+    bullet = None
+try:
+    from std_msgs.msg import Float64MultiArray
+except ModuleNotFoundError:
+    from dataclasses import dataclass, field
+
+    @dataclass
+    class Float64MultiArray:
+        data: list[float] = field(default_factory=list)
 
 from .arm_teleop_math import (
     blend_three_layer_base_velocity,

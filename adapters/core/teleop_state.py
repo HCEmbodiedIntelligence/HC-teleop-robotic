@@ -3,7 +3,11 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 import numpy as np
-from sensor_msgs.msg import JointState, Joy
+try:
+    from sensor_msgs.msg import JointState, Joy
+except ModuleNotFoundError:
+    JointState = object  # type: ignore[misc,assignment]
+    Joy = object  # type: ignore[misc,assignment]
 
 from .pose_prediction import BoundedPosePredictor
 

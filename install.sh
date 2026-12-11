@@ -23,7 +23,9 @@ install_controller_environment() {
 }
 
 install_upload_client() {
-  "${PYTHON_BIN}" -m pip install --upgrade --target "${DEPS_DIR}" "${SCRIPT_DIR}/upload_client"
+  # Keep upload_client/ in-tree as the single source of truth; only install its runtime deps into .deps.
+  rm -rf "${DEPS_DIR}/humanoid_upload" "${DEPS_DIR}"/humanoid_upload*.dist-info
+  "${PYTHON_BIN}" -m pip install --upgrade --target "${DEPS_DIR}" "jsonschema>=4.18,<5" "mcap>=1.1,<2"
 }
 
 if [[ "${1:-}" == "--upload" ]]; then

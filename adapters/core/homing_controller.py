@@ -8,8 +8,33 @@ import math
 from typing import Any
 
 import numpy as np
-from sensor_msgs.msg import JointState
-from std_msgs.msg import Header, String
+try:
+    from sensor_msgs.msg import JointState
+    from std_msgs.msg import Header, String
+except ModuleNotFoundError:
+    from dataclasses import dataclass, field
+
+    @dataclass
+    class _HcStamp:
+        sec: int = 0
+        nanosec: int = 0
+
+    @dataclass
+    class Header:
+        stamp: _HcStamp = field(default_factory=_HcStamp)
+        frame_id: str = ""
+
+    @dataclass
+    class String:
+        data: str = ""
+
+    @dataclass
+    class JointState:
+        header: Header = field(default_factory=Header)
+        name: list[str] = field(default_factory=list)
+        position: list[float] = field(default_factory=list)
+        velocity: list[float] = field(default_factory=list)
+        effort: list[float] = field(default_factory=list)
 
 from .arm_teleop_math import ordered_homing_joint_names, sticks_outward
 from .body_base_controller import clear_body_reference

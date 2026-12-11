@@ -1,6 +1,6 @@
 # OpenArmX robot profile
 
-Import `openarmx_profile.zip` from the Dashboard robot configuration page, or
+Package this profile directory as a zip archive to import from the Dashboard robot configuration page, or
 select the already-installed `openarmx` profile. The archive includes the V10
 URDF, meshes, HC V2.3 controller config, arm teleoperation config, and upstream
 model license.
