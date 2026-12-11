@@ -97,3 +97,4 @@ tests/test_workstation_lan.py
 tests/test_workstation_platform_video.py
 tests/test_workstation_preferences.py
 tests/test_web_security.py
+tests/test_camera_streaming.py
