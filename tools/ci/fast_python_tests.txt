@@ -100,3 +100,4 @@ tests/test_web_security.py
 tests/test_camera_streaming.py
 tests/test_recording_batch1_hardening.py
 tests/test_batch2_storage_and_profiles.py
+tests/test_batch2_recording_and_layout.py
