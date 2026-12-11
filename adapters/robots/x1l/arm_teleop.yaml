@@ -207,7 +207,7 @@ control:
   rate_hz: 100.0
   vr_data_topic: /vrdata
   joint_state_topic: /observation/joint_states
-  command_topic: /action/joint_states
+  command_topic: /control/vr/joint_states
   generic_command_topic: /control/solver/joint_targets
   solver_topic: /status/solver/joint_states
   solver_reset_topic: /control/solver/reset

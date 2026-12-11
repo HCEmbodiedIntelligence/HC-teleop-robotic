@@ -316,6 +316,10 @@ class CommandDispatcher:
             # Ordinary Motion VR publishes independent arms and auxiliary targets.
             channel = "arms" if any(name in bridge._public_arm_names for name in names) else "other"
             return channel, (source, channel)
+        if not bridge._legacy_enabled and CommandDispatcher.expected_action_joints(bridge):
+            # Keep independent arm/body subsets from blocking each other's timestamps.
+            channel = "arms" if len(names) >= 7 else "other"
+            return channel, (source, channel)
         channel = bridge._command_channel(names)
         return channel, (source, tuple(names)) if bridge._legacy_enabled else source
 

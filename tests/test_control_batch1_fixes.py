@@ -715,3 +715,102 @@ def test_n1_vr_hand_targets_lock_concurrency():
     finally:
         teleop_mod.retarget_hand_to_joint_targets = original_retarget
 
+
+def test_d2_x1l_arm_teleop_uses_single_vr_source_topic():
+    x1l_cfg = yaml.safe_load((ROOT / "adapters/robots/x1l/arm_teleop.yaml").read_text())
+    assert x1l_cfg["control"]["command_topic"] == "/control/vr/joint_states"
+
+
+def test_d2_ros_bridge_runner_wires_observation_to_command_mux_18_joints():
+    pytest.importorskip("rclpy")
+    from builtin_interfaces.msg import Time
+    from rclpy.clock import ClockType
+    from sensor_msgs.msg import JointState
+    from middleware.core.control.ros_bridge import RosBridge
+    from middleware.core.control.ros_bridge_runner import RosBridgeRunner
+
+    x1l_mw = yaml.safe_load((ROOT / "adapters/robots/x1l/middleware.yaml").read_text())
+    expected_18 = x1l_mw["ros"]["command_mux"]["expected_joints"]
+    bridge = RosBridge(
+        {"command_mux": x1l_mw["ros"]["command_mux"], "enabled": False},
+        lambda *_a: None,
+    )
+    bridge._ownership_callback_group = None
+    bridge._command_callback_group = None
+    bridge._telemetry_callback_group = None
+    bridge.receive_hardware_ready(True)
+    now_ns = int(time.time() * 1e9)
+    bridge._ros_now = lambda: now_ns * 1e-9
+
+    class _FakeClock:
+        clock_type = ClockType.SYSTEM_TIME
+
+        def now(self):
+            return SimpleNamespace(
+                nanoseconds=now_ns,
+                to_msg=lambda: Time(sec=now_ns // 1_000_000_000, nanosec=now_ns % 1_000_000_000),
+            )
+
+    class _FakePub:
+        def __init__(self):
+            self.messages = []
+
+        def publish(self, msg):
+            self.messages.append(msg)
+
+    class _FakeNode:
+        def __init__(self):
+            self.subs = {}
+            self.pubs = {}
+
+        def get_clock(self):
+            return _FakeClock()
+
+        def create_publisher(self, _cls, topic, _qos):
+            pub = _FakePub()
+            self.pubs[topic] = pub
+            return pub
+
+        def create_subscription(self, _cls, topic, cb, _qos, **_kw):
+            self.subs[topic] = cb
+            return (topic, cb)
+
+        def create_timer(self, *_a, **_kw):
+            return None
+
+    runner = RosBridgeRunner(bridge)
+    runner.node = _FakeNode()
+    runner.control_node = _FakeNode()
+    runner.command_node = _FakeNode()
+    runner.telemetry_node = _FakeNode()
+    runner._setup_command_mux()
+
+    assert "/observation/joint_states" in runner.control_node.subs
+    assert "/control/vr/joint_states" in runner.command_node.subs
+    out_pub = runner.publishers[("/action/joint_states", "sensor_msgs/msg/JointState")]
+
+    obs_cb = runner.control_node.subs["/observation/joint_states"]
+    vr_cb = runner.command_node.subs["/control/vr/joint_states"]
+
+    obs_msg = JointState(name=list(expected_18), position=[0.4 + i * 0.01 for i in range(18)])
+    obs_msg.header.stamp = Time(sec=now_ns // 1_000_000_000, nanosec=now_ns % 1_000_000_000)
+    obs_cb(obs_msg)
+
+    # Send 4-waist target with newer stamp (now_ns), then 14-arm target with slightly earlier stamp.
+    waist_msg = JointState(name=list(expected_18[14:]), position=[0.91, 0.92, 0.93, 0.94])
+    waist_msg.header.stamp = Time(sec=now_ns // 1_000_000_000, nanosec=now_ns % 1_000_000_000)
+    vr_cb(waist_msg)
+
+    arm_ns = now_ns - 5_000_000
+    arm_msg = JointState(name=list(expected_18[:14]), position=[0.15] * 14)
+    arm_msg.header.stamp = Time(sec=arm_ns // 1_000_000_000, nanosec=arm_ns % 1_000_000_000)
+    vr_cb(arm_msg)
+
+    assert len(out_pub.messages) == 2
+    assert out_pub.messages[0].name == expected_18
+    assert out_pub.messages[0].position[14:] == pytest.approx([0.91, 0.92, 0.93, 0.94])
+    assert out_pub.messages[0].position[:14] == pytest.approx([0.4 + i * 0.01 for i in range(14)])
+    assert out_pub.messages[1].name == expected_18
+    assert out_pub.messages[1].position[:14] == pytest.approx([0.15] * 14)
+    assert out_pub.messages[1].position[14:] == pytest.approx([0.91, 0.92, 0.93, 0.94])
+

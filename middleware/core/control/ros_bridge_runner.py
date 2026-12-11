@@ -131,9 +131,11 @@ class RosBridgeRunner:
             HistoryPolicy,
             QoSProfile,
             ReliabilityPolicy,
+            qos_profile_sensor_data,
         )
         from sensor_msgs.msg import JointState
         from std_msgs.msg import Bool, Header, String
+        from .command_dispatcher import CommandDispatcher
         from .control_clock import ControlClock
 
         bridge = self.bridge
@@ -262,6 +264,25 @@ class RosBridgeRunner:
                 )
             )
             self.subscription_names.append(topic)
+
+        if CommandDispatcher.expected_action_joints(bridge):
+            observation_topic = str(
+                mux_config.get("observation_topic", "/observation/joint_states")
+            )
+
+            def observation_callback(message: Any) -> None:
+                CommandDispatcher.observe_joint_state(bridge, message)
+
+            self.subscriptions.append(
+                self.control_node.create_subscription(
+                    JointState,
+                    observation_topic,
+                    bridge._timed_callback("mux:observation", observation_callback),
+                    qos_profile_sensor_data,
+                    callback_group=bridge._ownership_callback_group,
+                )
+            )
+            self.subscription_names.append(observation_topic)
 
     def _setup_telemetry_subscriptions(self, get_message: Any, message_to_ordereddict: Any) -> None:
         from rclpy.qos import (
