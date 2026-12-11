@@ -105,17 +105,21 @@ def _resolve_recording_cpu_affinity(
         except OSError:
             isolated_text = ""
     try:
-        control_cpus = _parse_cpu_list(isolated_text)
+        isolated_cpus = _parse_cpu_list(isolated_text)
     except ValueError:
-        control_cpus = set()
+        isolated_cpus = set()
 
+    control_cpus = set(isolated_cpus)
     ctrl_choice = (
         os.environ.get("HC_CONTROL_CPU", "auto")
         if control_cpu_env is None
         else control_cpu_env
     ).strip().lower()
     if ctrl_choice == "auto":
-        control_cpus.add(3)
+        if isolated_cpus:
+            control_cpus.add(3 if 3 in isolated_cpus else max(isolated_cpus))
+        else:
+            control_cpus.add(max(allowed))
     elif ctrl_choice not in {"off", "none", "false", ""}:
         try:
             control_cpus.add(int(ctrl_choice))
@@ -327,7 +331,7 @@ class _StartupTopicAligner:
         max_wait_sec: float,
         *,
         max_buffer_bytes: int = 32 * 1024 * 1024,
-        lead_tolerance_ns: int = 0,
+        lead_tolerance_ns: int = 35_000_000,
     ) -> None:
         self.required_topics = set(required_topics)
         self.max_wait_sec = max(0.0, float(max_wait_sec))
@@ -425,6 +429,7 @@ def _mcap_writer_process(
     action_label_policy: dict | None = None,
     bulk_queue: Any = None,
     startup_align_timeout_sec: float = 0.0,
+    optional_align_topics: Any = None,
 ) -> None:
     """Write MCAP in a process isolated from WebRTC and the dashboard."""
     os.environ.update(background_environment())
@@ -540,7 +545,12 @@ def _mcap_writer_process(
             # Do not report a recording as active until the destination file
             # has actually been opened and the MCAP header has been written.
             ready_event.set()
-            required_align_topics = {topic for topic, _ in (recording_topics or ())}
+            excluded_align = set(optional_align_topics or ())
+            required_align_topics = {
+                topic
+                for topic, _ in (recording_topics or ())
+                if topic not in excluded_align
+            }
             aligner = (
                 _StartupTopicAligner(required_align_topics, startup_align_timeout_sec)
                 if startup_align_timeout_sec > 0.0 and len(required_align_topics) >= 2
@@ -826,6 +836,11 @@ class TopicRecorder(CorrectionSupport):
         self._servo_topics = {item['topic'] for item in topics or () if item.get('public_servo')}
         self._servo_ordinary_only = self._servo_topics | {item['topic'] for item in topics or ()
                                                        if item.get('public_grip_state')}
+        self._optional_align_topics = frozenset(
+            str(item['topic'])
+            for item in (topics or ())
+            if item.get('ordinary_public') or item.get('optional') or item.get('public_grip_state')
+        )
         selected = None if topics is None else {
             (str(item['topic']), str(item['type'])): bool(item.get('ordinary_public')) for item in topics}
         self._ordinary_topics = None if selected is None else tuple(selected)
@@ -884,17 +899,12 @@ class TopicRecorder(CorrectionSupport):
         self._capture_identity = None
         self.task_managed = False
         try:
-            self._startup_align_timeout_sec = max(
-                0.0,
-                float(
-                    config.get(
-                        "startup_align_timeout_sec",
-                        os.environ.get("HC_RECORDING_STARTUP_ALIGN_SEC", "0.0"),
-                    )
-                ),
-            )
+            raw_align = config.get("startup_align_timeout_sec")
+            if raw_align is None:
+                raw_align = os.environ.get("HC_RECORDING_STARTUP_ALIGN_SEC", "0.35")
+            self._startup_align_timeout_sec = max(0.0, float(raw_align))
         except (TypeError, ValueError):
-            self._startup_align_timeout_sec = 0.0
+            self._startup_align_timeout_sec = 0.35
         self._inspection_cache: dict[str, tuple[tuple[int, int], dict[str, Any]]] = {}
         self._inspection_process: Any = None
 
@@ -1094,6 +1104,7 @@ class TopicRecorder(CorrectionSupport):
                     (self.action_label_policy if self._capture_window.enabled() else None),
                     self._bulk_queue,
                     self._startup_align_timeout_sec,
+                    self._optional_align_topics,
                 ),
                 name="mcap-writer",
                 daemon=True,

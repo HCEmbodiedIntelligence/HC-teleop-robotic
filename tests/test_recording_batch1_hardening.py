@@ -90,6 +90,26 @@ def test_d1_cpu_affinity_excludes_cpu0_and_control_cores():
     )
     assert target == {1, 2, 4, 5, 6, 7}
 
+    # When isolated is empty and HC_CONTROL_CPU=auto, control_worker pins to max(allowed) (CPU 7)
+    target_no_iso = _resolve_recording_cpu_affinity(
+        allowed,
+        cpu_count=8,
+        isolated_text="",
+        control_cpu_env="auto",
+        recording_cpus_env="auto",
+    )
+    assert target_no_iso == {1, 2, 3, 4, 5, 6}
+
+    # When isolated lacks 3 (e.g. "6,7"), exclude isolated + max(isolated) + {0}
+    target_other_iso = _resolve_recording_cpu_affinity(
+        allowed,
+        cpu_count=8,
+        isolated_text="6,7",
+        control_cpu_env="auto",
+        recording_cpus_env="auto",
+    )
+    assert target_other_iso == {1, 2, 3, 4, 5}
+
     target_custom_ctrl = _resolve_recording_cpu_affinity(
         allowed,
         cpu_count=8,
@@ -226,7 +246,11 @@ def test_d3_startup_topic_aligner_trims_250ms_transition_frames_and_handles_time
         assert out == []
         emitted.extend(out)
 
-    # At +250ms, /head/color emits at 250ms and /left_arm/pose emits its first frame at 250ms
+    # Frame at +230ms (within default 35ms lead_tolerance_ns) is preserved alongside +250ms
+    assert aligner.offer(
+        {"topic": "/head/color", "stamp_ns": base_ns + 230_000_000, "_raw": b"rgb-230"},
+        now_mono=aligner.started_mono + 0.23,
+    ) == []
     assert aligner.offer(
         {"topic": "/head/color", "stamp_ns": base_ns + 250_000_000, "_raw": b"rgb-250"},
         now_mono=aligner.started_mono + 0.25,
@@ -236,10 +260,12 @@ def test_d3_startup_topic_aligner_trims_250ms_transition_frames_and_handles_time
         now_mono=aligner.started_mono + 0.25,
     )
     assert aligner.released is True
+    assert aligner.lead_tolerance_ns == 35_000_000
     assert aligner.summary["state"] == "aligned"
     assert aligner.summary["trimmed_events"] == 5
     assert aligner.summary["aligned_start_ns"] == base_ns + 250_000_000
     assert [(e["topic"], e["stamp_ns"]) for e in aligned] == [
+        ("/head/color", base_ns + 230_000_000),
         ("/head/color", base_ns + 250_000_000),
         ("/left_arm/pose", base_ns + 250_000_000),
     ]
@@ -255,6 +281,50 @@ def test_d3_startup_topic_aligner_trims_250ms_transition_frames_and_handles_time
     assert timeout_aligner.summary["state"] == "timeout"
     assert timeout_aligner.summary["missing_topics"] == ["/missing_depth"]
     assert "/missing_depth" in timeout_aligner.summary["reason"]
+
+
+def test_d3_topic_recorder_default_align_enabled_and_excludes_optional_topics(tmp_path):
+    from mcap.reader import make_reader
+    from middleware.core.recording.capture_window import read_capture_metadata
+
+    topics = [
+        {"topic": "/head/color", "type": "std_msgs/msg/String"},
+        {"topic": "/left_arm/pose", "type": "std_msgs/msg/String"},
+        {"topic": "/optional/diag", "type": "std_msgs/msg/String", "optional": True},
+        {"topic": "/public/mirror", "type": "std_msgs/msg/String", "ordinary_public": True},
+    ]
+    rec = TopicRecorder({"directory": str(tmp_path)}, tmp_path, topics=topics)
+    try:
+        assert rec._startup_align_timeout_sec == 0.35
+        assert rec._optional_align_topics == frozenset({"/optional/diag", "/public/mirror"})
+
+        rec_off = TopicRecorder({"directory": str(tmp_path), "startup_align_timeout_sec": 0}, tmp_path, topics=topics)
+        try:
+            assert rec_off._startup_align_timeout_sec == 0.0
+        finally:
+            rec_off.shutdown()
+
+        path = Path(rec.start("default_align.mcap"))
+        t0 = time.time_ns()
+        # Lead frames at t0 and t0+50ms before /left_arm/pose arrives at t0+250ms
+        assert rec.record({"kind": "ros_message", "topic": "/head/color", "msg_type": "std_msgs/msg/String", "_raw": b"c0", "stamp_ns": t0})
+        assert rec.record({"kind": "ros_message", "topic": "/head/color", "msg_type": "std_msgs/msg/String", "_raw": b"c50", "stamp_ns": t0 + 50_000_000})
+        assert rec.record({"kind": "ros_message", "topic": "/head/color", "msg_type": "std_msgs/msg/String", "_raw": b"c240", "stamp_ns": t0 + 240_000_000})
+        # Optional and ordinary_public never arrive; required /left_arm/pose arrives at t0+250ms
+        assert rec.record({"kind": "ros_message", "topic": "/left_arm/pose", "msg_type": "std_msgs/msg/String", "_raw": b"p250", "stamp_ns": t0 + 250_000_000})
+        rec.stop()
+
+        with path.open("rb") as stream:
+            reader = make_reader(stream)
+            meta = {entry.name: entry.metadata for entry in reader.iter_metadata()}
+            stream.seek(0)
+            msgs = [(c.topic, m.data) for _, c, m in make_reader(stream).iter_messages()]
+        align_meta = json.loads(meta["hc_teleop.startup_alignment"]["json"])
+        assert align_meta["state"] == "aligned"
+        assert align_meta["trimmed_events"] == 2
+        assert msgs == [("/head/color", b"c240"), ("/left_arm/pose", b"p250")]
+    finally:
+        rec.shutdown()
 
 
 # ---------------------------------------------------------------------------
