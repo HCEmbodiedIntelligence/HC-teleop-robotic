@@ -323,3 +323,78 @@ def run(cases, default, *, sim_class=Sim):
         sim.close()
     if any(r['result']!='PASS' for r in sim.results):
         raise SystemExit(1)
+
+
+class TimingSim(Sim):
+    wire_pressed = False
+
+    def packet_sent(self, packet, values, now):
+        pressed = values["grip"] >= 0.55
+        if pressed != self.wire_pressed:
+            self.add("wire_grip", pressed=pressed, send_mono=now, sequence=struct.unpack_from("<I", packet, 5)[0])
+            self.wire_pressed = pressed
+
+
+class WireSim(Sim):
+    def transform_packet(self, packet, values):
+        mode = values.get("wire")
+        if mode == "magic":
+            return b"FAIL" + packet[4:]
+        if mode == "version":
+            return packet[:4] + b"\x7f" + packet[5:]
+        if mode == "short":
+            return packet[:-1]
+        if mode == "long":
+            return packet + b"\0"
+        if mode == "legacy":
+            return packet[:4] + b"\x01" + packet[5:struct.calcsize("<4sBIdB21f")]
+        return packet
+
+
+def recover(s):
+    s.neutral()
+    s.wait(lambda: s.owner.get("input_valid") and not s.owner.get("gripped"), 5, "fresh release")
+    s.action("recover")
+    s.state("HOLD")
+    time.sleep(0.4)
+    assert s.owner["state"] == "HOLD"
+    s.action("return")
+    s.state("AUTO")
+    time.sleep(0.3)
+
+
+def input_fault(change):
+    def test(s):
+        s.program_start()
+        s.session()
+        s.manual()
+        start = time.monotonic()
+        s.set_vr(**change)
+        s.wait(lambda: s.owner.get("state") in ("FAULT", "ESTOP"), 3, "input fault")
+        delay = (time.monotonic() - start) * 1000
+        state = s.owner["state"]
+        reason = s.owner["reason"]
+        s.neutral()
+        time.sleep(0.35)
+        assert s.owner["state"] == state, "input recovery silently restarted AUTO"
+        start = time.monotonic()
+        before = s.joints.copy()
+        base = s.base.copy()
+        time.sleep(0.35)
+        s.static(start, before, base=base)
+        recover(s)
+        return dict(fault=state, reason=reason, observed_ms=delay, explicit_recovery_stays_hold=True)
+
+    return test
+
+
+def run_suite(cases, url, report, case_filter=None, *, sim_class=Sim):
+    sim = sim_class(url, report)
+    try:
+        sim.open()
+        for name, case in cases:
+            if not case_filter or name in case_filter:
+                sim.case(name, case)
+    finally:
+        sim.close()
+    return 1 if any(r["result"] != "PASS" for r in sim.results) else 0
