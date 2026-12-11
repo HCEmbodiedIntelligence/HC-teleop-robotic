@@ -17,3 +17,4 @@ tests/test_simulation_viewer_frontend.cjs
 tests/test_storage_frontend.cjs
 tests/test_table_columns.cjs
 upload_client/tests/test_upload_panel.cjs
+tests/test_status_polling_frontend.cjs
