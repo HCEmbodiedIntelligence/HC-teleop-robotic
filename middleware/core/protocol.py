@@ -391,41 +391,65 @@ class HandPacket:
                     return joint.pose, True
         return IDENTITY_POSE, False
 
-    def as_dict(self) -> dict[str, Any]:
+    def _scalar_fields(self) -> dict[str, Any]:
+        flags = self.flags
+        c_flags = self.control_flags
         return {
             "protocol_version": self.protocol_version,
             "hand_side": self.hand_side,
             "side": self.side_name,
             "sequence": self.sequence,
             "vr_timestamp": self.vr_timestamp,
-            "flags": self.flags,
-            "tracked": self.tracked,
-            "aim_valid": bool(self.flags & HAND_FLAG_AIM_VALID),
-            "index_pinching": self.index_pinching,
-            "middle_pinching": bool(self.flags & HAND_FLAG_MIDDLE_PINCHING),
-            "ring_pinching": bool(self.flags & HAND_FLAG_RING_PINCHING),
-            "little_pinching": bool(self.flags & HAND_FLAG_LITTLE_PINCHING),
-            "ray_touched": bool(self.flags & HAND_FLAG_RAY_TOUCHED),
-            "stop_packet": self.stop_packet,
-            "control_flags": self.control_flags,
-            "arm_follow_enabled": self.arm_follow_enabled,
-            "arm_follow_pressed": self.arm_follow_pressed,
-            "arm_follow_released": self.arm_follow_released,
-            "both_dorsal_up": self.both_dorsal_up,
-            "both_fist_armed": self.both_fist_armed,
-            "robot_home_triggered": self.robot_home_triggered,
-            "palms_together_holding": self.palms_together_holding,
+            "flags": flags,
+            "tracked": bool(flags & HAND_FLAG_TRACKED),
+            "aim_valid": bool(flags & HAND_FLAG_AIM_VALID),
+            "index_pinching": bool(flags & HAND_FLAG_INDEX_PINCHING),
+            "middle_pinching": bool(flags & HAND_FLAG_MIDDLE_PINCHING),
+            "ring_pinching": bool(flags & HAND_FLAG_RING_PINCHING),
+            "little_pinching": bool(flags & HAND_FLAG_LITTLE_PINCHING),
+            "ray_touched": bool(flags & HAND_FLAG_RAY_TOUCHED),
+            "stop_packet": bool(flags & HAND_FLAG_STOP_PACKET),
+            "control_flags": c_flags,
+            "arm_follow_enabled": bool(c_flags & HAND_CTRL_ARM_FOLLOW_ENABLED),
+            "arm_follow_pressed": bool(c_flags & HAND_CTRL_ARM_FOLLOW_PRESSED),
+            "arm_follow_released": bool(c_flags & HAND_CTRL_ARM_FOLLOW_RELEASED),
+            "both_dorsal_up": bool(c_flags & HAND_CTRL_BOTH_DORSAL_UP),
+            "both_fist_armed": bool(c_flags & HAND_CTRL_BOTH_FIST_ARMED),
+            "robot_home_triggered": bool(c_flags & HAND_CTRL_ROBOT_HOME_TRIGGERED),
+            "palms_together_holding": bool(c_flags & HAND_CTRL_PALMS_TOGETHER_HOLDING),
             "hand_scale": self.hand_scale,
             "joint_count": self.joint_count,
-            "head": self.head.as_dict(),
-            "joints": [
-                {
-                    "name": HAND_JOINT_NAMES[idx],
-                    **joint.as_dict(),
-                }
-                for idx, joint in enumerate(self.joints[: self.joint_count])
-            ],
         }
+
+    def as_dict(self) -> dict[str, Any]:
+        result = self._scalar_fields()
+        result["head"] = {
+            "position": list(self.head.position),
+            "quaternion": list(self.head.quaternion),
+        }
+        result["joints"] = [
+            {
+                "name": HAND_JOINT_NAMES[idx],
+                "status": joint.status,
+                "position": list(joint.pose.position),
+                "quaternion": list(joint.pose.quaternion),
+            }
+            for idx, joint in enumerate(self.joints[: self.joint_count])
+        ]
+        return result
+
+    def as_compact_dict(self) -> dict[str, Any]:
+        """Flat array representation for low-overhead /vrhand serialization."""
+        result = self._scalar_fields()
+        joints = self.joints[: self.joint_count]
+        statuses = [joint.status for joint in joints]
+        positions: list[float] = []
+        extend_pos = positions.extend
+        for joint in joints:
+            extend_pos(joint.pose.position)
+        result["joint_statuses"] = statuses
+        result["joint_positions"] = positions
+        return result
 
 
 def decode_hand_packet(packet: bytes) -> HandPacket:
@@ -505,7 +529,6 @@ class HandFrameAssembler:
         self._latest: list[tuple[HandPacket, float] | None] = [None, None]
         self._last_emitted_right_seq: int | None = None
         self._out_sequence: int = 0
-        self._session_resumed: bool = False
         self._prev_arm_follow: bool = False
         self._prev_pinch: list[bool] = [False, False]
         self._pending_arm_follow_pressed: bool = False
@@ -527,7 +550,6 @@ class HandFrameAssembler:
         self._home_pulse_end = None
         if clear_session:
             self._last_seq = [None, None]
-            self._session_resumed = False
 
     def on_sender_changed(self) -> None:
         self.reset(clear_session=True)
@@ -667,10 +689,6 @@ class HandFrameAssembler:
         left_primary = (-1.0, 0.0) if home_pulse_active else (0.0, 0.0)
         right_primary = (1.0, 0.0) if home_pulse_active else (0.0, 0.0)
 
-        if not self._session_resumed and head_valid:
-            self._session_resumed = True
-            right_pressed |= 1
-
         self._out_sequence = (self._out_sequence + 1) & 0xFFFFFFFF
         if side == 1:
             self._last_emitted_right_seq = packet.sequence
@@ -707,6 +725,7 @@ class HandFrameAssembler:
         received_ns: int,
         *,
         max_hand_age_s: float = 0.25,
+        compact: bool = False,
     ) -> dict[str, Any]:
         hands: dict[str, Any] = {}
         latest_pkt: HandPacket | None = None
@@ -719,7 +738,7 @@ class HandFrameAssembler:
             if (now - ts) > max_hand_age_s:
                 hands[side_name] = None
                 continue
-            hands[side_name] = pkt.as_dict()
+            hands[side_name] = pkt.as_compact_dict() if compact else pkt.as_dict()
             if latest_pkt is None or pkt.vr_timestamp >= latest_pkt.vr_timestamp:
                 latest_pkt = pkt
 
@@ -738,3 +757,51 @@ class HandFrameAssembler:
             },
             "hands": hands,
         }
+
+
+def compact_hand_dict(hand_data: dict[str, Any]) -> dict[str, Any]:
+    """Convert a nested per-joint hand dict into flat joint_statuses/joint_positions."""
+    if (
+        not isinstance(hand_data, dict)
+        or ("joint_positions" in hand_data and "joint_statuses" in hand_data)
+    ):
+        return hand_data
+    joints = hand_data.get("joints")
+    if not isinstance(joints, list):
+        return hand_data
+
+    statuses: list[int] = []
+    positions: list[float] = []
+    append_status = statuses.append
+    extend_pos = positions.extend
+    for entry in joints:
+        if not isinstance(entry, dict):
+            return hand_data
+        pos = entry.get("position")
+        if not isinstance(pos, (list, tuple)) or len(pos) != 3:
+            return hand_data
+        append_status(int(entry.get("status", 0)))
+        extend_pos(pos)
+
+    compact = {
+        key: value
+        for key, value in hand_data.items()
+        if key not in ("joints", "head")
+    }
+    compact["joint_statuses"] = statuses
+    compact["joint_positions"] = positions
+    return compact
+
+
+def encode_vrhand_payload(hand_snapshot: dict[str, Any]) -> str:
+    """Serialize /vrhand snapshot into compact JSON using flat joint arrays."""
+    hands = hand_snapshot.get("hands") if isinstance(hand_snapshot, dict) else None
+    if isinstance(hands, dict):
+        compact_hands = {
+            side: (compact_hand_dict(entry) if isinstance(entry, dict) else entry)
+            for side, entry in hands.items()
+        }
+        payload = {**hand_snapshot, "hands": compact_hands}
+    else:
+        payload = hand_snapshot
+    return json.dumps(payload, separators=(",", ":"))

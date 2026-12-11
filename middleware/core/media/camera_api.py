@@ -12,6 +12,32 @@ from aiohttp import web
 from .camera_process import CameraProcessService as CameraService
 
 
+def _encode_bgr_to_jpeg(frame: Any, quality: int) -> bytes:
+    import cv2
+
+    success, encoded = cv2.imencode(
+        ".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, int(quality)]
+    )
+    if not success:
+        raise RuntimeError("failed to encode frame")
+    return encoded.tobytes()
+
+
+async def _fetch_jpeg_frame(camera: Any, quality: int) -> bytes | None:
+    latest_jpeg = getattr(camera, "latest_jpeg", None)
+    if callable(latest_jpeg):
+        data = await asyncio.to_thread(latest_jpeg, quality)
+        if data is None:
+            return None
+        return data if isinstance(data, bytes) else bytes(data)
+    frame = await asyncio.to_thread(camera.latest)
+    if frame is None:
+        return None
+    if isinstance(frame, (bytes, bytearray, memoryview)):
+        return bytes(frame)
+    return await asyncio.to_thread(_encode_bgr_to_jpeg, frame, quality)
+
+
 def build_camera_services(
     camera_config: dict[str, Any], domain_id: int
 ) -> tuple[dict[str, CameraService], dict[str, list[CameraService]], CameraService | None]:
@@ -178,20 +204,13 @@ def register_camera_routes(app: web.Application, runtime: Any) -> None:
         _camera_id, camera = camera_for_request(request)
         if camera is None:
             raise web.HTTPServiceUnavailable(text="camera service is unavailable")
-        frame = await asyncio.to_thread(camera.latest)
-        if frame is None:
-            raise web.HTTPNotFound(text="no frame available")
         try:
-            import cv2
-
-            success, encoded = cv2.imencode(
-                ".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 85]
-            )
-            if not success:
-                raise RuntimeError("failed to encode frame")
-            return web.Response(body=encoded.tobytes(), content_type="image/jpeg")
+            jpeg_bytes = await _fetch_jpeg_frame(camera, 85)
         except Exception as exc:
-            raise web.HTTPInternalServerError(text=str(exc))
+            raise web.HTTPInternalServerError(text=str(exc)) from exc
+        if jpeg_bytes is None:
+            raise web.HTTPNotFound(text="no frame available")
+        return web.Response(body=jpeg_bytes, content_type="image/jpeg")
 
     async def get_camera_stream(request: web.Request) -> web.StreamResponse:
         _camera_id, camera = camera_for_request(request)
@@ -204,20 +223,14 @@ def register_camera_routes(app: web.Application, runtime: Any) -> None:
         )
         await response.prepare(request)
         try:
-            import cv2
-
             while True:
-                frame = await asyncio.to_thread(camera.latest)
-                if frame is not None:
-                    success, encoded = cv2.imencode(
-                        ".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 80]
+                jpeg_bytes = await _fetch_jpeg_frame(camera, 80)
+                if jpeg_bytes is not None:
+                    await response.write(
+                        b"--frame\r\nContent-Type: image/jpeg\r\n\r\n"
+                        + jpeg_bytes
+                        + b"\r\n"
                     )
-                    if success:
-                        await response.write(
-                            b"--frame\r\nContent-Type: image/jpeg\r\n\r\n"
-                            + encoded.tobytes()
-                            + b"\r\n"
-                        )
                 await asyncio.sleep(0.033)
         except (asyncio.CancelledError, ConnectionResetError):
             pass

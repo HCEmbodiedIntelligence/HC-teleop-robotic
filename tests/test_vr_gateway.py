@@ -249,7 +249,7 @@ class VrGatewayTests(unittest.TestCase):
                 time.sleep(0.005)
             self.assertEqual(gateway.status()["hand_port"], hand_port)
 
-            # Frame 1: initial Left+Right pair (arm follow OFF, virtual A resume ON)
+            # Frame 1: initial Left+Right pair (arm follow OFF, NO virtual A resume)
             t1 = time.monotonic()
             sender.sendto(_hand_packet(0, 1, t1, wrist_pos=(-0.2, 1.0, 0.3)), ("127.0.0.1", hand_port))
             sender.sendto(_hand_packet(1, 1, t1, wrist_pos=(0.2, 1.0, 0.3)), ("127.0.0.1", hand_port))
@@ -295,12 +295,13 @@ class VrGatewayTests(unittest.TestCase):
 
             first_decoded = decode_vr_frame(json.dumps(received_poses[0][1]), trigger_axis=0)
             self.assertIsNotNone(first_decoded)
-            self.assertTrue(first_decoded.resume_requested)
+            self.assertFalse(first_decoded.resume_requested)
             self.assertIn("head", first_decoded.poses)
             self.assertIn("left", first_decoded.poses)
 
             paired_decoded = decode_vr_frame(json.dumps(received_poses[1][1]), trigger_axis=0)
             self.assertIsNotNone(paired_decoded)
+            self.assertFalse(paired_decoded.resume_requested)
             self.assertIn("head", paired_decoded.poses)
             self.assertIn("left", paired_decoded.poses)
             self.assertIn("right", paired_decoded.poses)
@@ -485,6 +486,57 @@ class VrGatewayTests(unittest.TestCase):
                     f"expected 1 homing trigger for requires_grips_released={requires_grips_released}",
                 )
                 self.assertFalse(fake_node.home_gesture_latched)
+        finally:
+            gateway.stop()
+            sender.close()
+
+
+    def test_hand_mode_first_frame_with_both_hands_never_requests_resume(self) -> None:
+        from adapters.core.vr_input import decode_vr_frame
+
+        pose_port = _unused_udp_port()
+        hand_port = _unused_udp_port()
+        discovery_port = _unused_udp_port()
+        received_poses: list[dict] = []
+
+        gateway = VrGateway(
+            {
+                "enabled": True,
+                "listen_host": "127.0.0.1",
+                "pose_port": pose_port,
+                "hand_port": hand_port,
+                "discovery_port": discovery_port,
+                "outbound_host": "",
+                "outbound_port": _unused_udp_port(),
+                "pose_timeout_ms": 200,
+                "lease_timeout_s": 2.0,
+                "exclusive_mode": True,
+                "processing_queue_size": 16,
+                "web_pose_hz": 20,
+            },
+            lambda _pose, pose_dict: received_poses.append(pose_dict),
+            lambda _event, _outputs: None,
+            lambda _reason: None,
+        )
+        gateway.start()
+        sender = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            deadline = time.monotonic() + 2.0
+            while gateway.status()["state"] != "running" and time.monotonic() < deadline:
+                time.sleep(0.005)
+            t1 = time.monotonic()
+            sender.sendto(_hand_packet(0, 1, t1, wrist_pos=(-0.2, 1.0, 0.3)), ("127.0.0.1", hand_port))
+            sender.sendto(_hand_packet(1, 1, t1, wrist_pos=(0.2, 1.0, 0.3)), ("127.0.0.1", hand_port))
+            deadline = time.monotonic() + 2.0
+            while len(received_poses) < 2 and time.monotonic() < deadline:
+                time.sleep(0.005)
+            self.assertGreaterEqual(len(received_poses), 2)
+            for pose_dict in received_poses:
+                decoded = decode_vr_frame(json.dumps(pose_dict), trigger_axis=0)
+                self.assertIsNotNone(decoded)
+                self.assertFalse(decoded.resume_requested)
+                self.assertEqual(pose_dict["inputs"]["right"]["pressed_mask"] & 1, 0)
+                self.assertEqual(pose_dict["inputs"]["right"]["held_mask"] & 1, 0)
         finally:
             gateway.stop()
             sender.close()
