@@ -256,8 +256,14 @@ class ControlWorkerHost:
     def _wire_bridge(self, capture_spec: dict[str, Any] | None) -> None:
         if self.channels["observer_ros_enabled"]:
             self.bridge._observer_ros_publish = self.observer_ros_publish
-        self._original_revoke = self.bridge._revoke_locked
-        self.bridge._revoke_locked = self.revoke
+        self._original_revoke = None
+        add_revoke_hook = getattr(self.bridge, "add_revoke_hook", None)
+        if callable(add_revoke_hook):
+            add_revoke_hook(self._on_bridge_revoked)
+        else:
+            # Fallback only for minimal test stubs that omit add_revoke_hook().
+            self._original_revoke = self.bridge._revoke_locked
+            self.bridge._revoke_locked = self.revoke
         self.bridge._command_output_enabled = False
         self.bridge._revoke_locked()
 
@@ -308,11 +314,18 @@ class ControlWorkerHost:
             self.counters["observer_ros_dropped"] += 1
             return False
 
-    def revoke(self, *, keep_replay: bool = False) -> None:
+    def _on_bridge_revoked(self, _keep_replay: bool = False) -> None:
         self._vr_release_fence = None
-        self._original_revoke(keep_replay=keep_replay)
         with self.channels["core_epoch"].get_lock():
             self.channels["core_epoch"].value = self.bridge._output_epoch
+
+    def revoke(self, *, keep_replay: bool = False) -> None:
+        self._vr_release_fence = None
+        if self._original_revoke is not None:
+            self._original_revoke(keep_replay=keep_replay)
+            self._on_bridge_revoked(keep_replay)
+        else:
+            self.bridge._revoke_locked(keep_replay=keep_replay)
 
     def fence(self) -> tuple[Any, int, int]:
         return (

@@ -1,7 +1,9 @@
 """Low-overhead SingleThreadedExecutor that reuses one WaitSet in steady state."""
 from __future__ import annotations
 
+import logging
 import time
+import warnings
 from typing import Any
 
 from rclpy.clock import ClockType
@@ -17,6 +19,81 @@ from rclpy.executors import (
 )
 from rclpy.utilities import timeout_sec_to_nsec
 
+_LOGGER = logging.getLogger(__name__)
+_WARNED_FALLBACK_REASONS: set[str] = set()
+
+_REQUIRED_WAITSET_METHODS = (
+    "clear_entities",
+    "add_subscription",
+    "add_client",
+    "add_service",
+    "add_timer",
+    "add_guard_condition",
+    "wait",
+    "get_ready_entities",
+)
+_REQUIRED_EXECUTOR_ATTRS = (
+    "_context",
+    "_is_shutdown",
+    "_clock",
+    "_guard",
+    "_sigint_gc",
+    "_tasks_lock",
+    "_cb_iter",
+    "_last_kwargs",
+)
+_REQUIRED_EXECUTOR_CALLABLES = (
+    "_make_handler",
+    "_take_timer",
+    "_execute_timer",
+    "_take_subscription",
+    "_execute_subscription",
+    "_take_guard_condition",
+    "_execute_guard_condition",
+    "_take_client",
+    "_execute_client",
+    "_take_service",
+    "_execute_service",
+    "_execute_waitable",
+)
+
+
+def _warn_fallback_once(reason: str) -> None:
+    if reason in _WARNED_FALLBACK_REASONS:
+        return
+    _WARNED_FALLBACK_REASONS.add(reason)
+    message = (
+        f"CachedWaitSetExecutor falling back to standard SingleThreadedExecutor: {reason}"
+    )
+    _LOGGER.warning(message)
+    warnings.warn(message, RuntimeWarning, stacklevel=3)
+
+
+def probe_cached_wait_set_capabilities(executor: Any) -> str | None:
+    """Verify private rclpy attributes and WaitSet C-extension APIs before enabling caching."""
+    wait_set_cls = getattr(_rclpy, "WaitSet", None)
+    if wait_set_cls is None:
+        return "missing _rclpy.WaitSet"
+    for method in _REQUIRED_WAITSET_METHODS:
+        if not callable(getattr(wait_set_cls, method, None)):
+            return f"missing _rclpy.WaitSet.{method}"
+
+    for attr in _REQUIRED_EXECUTOR_ATTRS:
+        if not hasattr(executor, attr):
+            return f"missing executor.{attr}"
+    if not hasattr(getattr(executor, "_context", None), "handle"):
+        return "missing executor._context.handle"
+
+    has_humble_tasks = hasattr(executor, "_ready_tasks") and hasattr(executor, "_pending_tasks")
+    has_legacy_tasks = hasattr(executor, "_tasks")
+    if not (has_humble_tasks or has_legacy_tasks):
+        return "missing executor task queue (_ready_tasks/_pending_tasks or _tasks)"
+
+    for method in _REQUIRED_EXECUTOR_CALLABLES:
+        if not callable(getattr(executor, method, None)):
+            return f"missing callable executor.{method}"
+    return None
+
 
 class CachedWaitSetExecutor(SingleThreadedExecutor):
     """Reuse an rclpy WaitSet across spins when entity counts stay unchanged."""
@@ -25,6 +102,17 @@ class CachedWaitSetExecutor(SingleThreadedExecutor):
         super().__init__(context=context)
         self._cached_wait_set: Any = None
         self._cached_counts: tuple[int, int, int, int, int, int] | None = None
+        self._fallback_reason: str | None = probe_cached_wait_set_capabilities(self)
+        self._cached_wait_set_supported: bool = self._fallback_reason is None
+        if self._fallback_reason is not None:
+            _warn_fallback_once(self._fallback_reason)
+
+    def _demote_to_standard_executor(self, reason: str) -> None:
+        self._cached_wait_set_supported = False
+        self._fallback_reason = reason
+        self._cached_wait_set = None
+        self._cached_counts = None
+        _warn_fallback_once(reason)
 
     def _enter_entities(self, entities: list[Any], entered: list[Any]) -> list[Any]:
         handles = []
@@ -80,6 +168,12 @@ class CachedWaitSetExecutor(SingleThreadedExecutor):
         nodes: list[Any] | None = None,
         condition: Any = lambda: False,
     ):
+        if not getattr(self, '_cached_wait_set_supported', False):
+            yield from super()._wait_for_ready_callbacks(
+                timeout_sec=timeout_sec, nodes=nodes, condition=condition
+            )
+            return
+
         clock = getattr(self, '_clock', None)
         if getattr(clock, 'clock_type', None) != ClockType.STEADY_TIME:
             yield from super()._wait_for_ready_callbacks(
@@ -124,6 +218,16 @@ class CachedWaitSetExecutor(SingleThreadedExecutor):
                             srvs.append(s)
                     for gc in node.guards:
                         if can_execute(gc):
+                            if not hasattr(gc, '_executor_triggered'):
+                                self._demote_to_standard_executor(
+                                    "missing guard_condition._executor_triggered"
+                                )
+                                if not yielded_work:
+                                    yield from super()._wait_for_ready_callbacks(
+                                        timeout_sec=timeout_sec, nodes=nodes, condition=condition
+                                    )
+                                    return
+                                return
                             if gc._executor_triggered:
                                 try:
                                     gc.trigger()
@@ -301,6 +405,8 @@ class CachedWaitSetExecutor(SingleThreadedExecutor):
                 self._cached_counts = None
 
     def wait_for_ready_callbacks(self, *args: Any, **kwargs: Any):
+        if not getattr(self, '_cached_wait_set_supported', False):
+            return super().wait_for_ready_callbacks(*args, **kwargs)
         # Drain remaining handlers from an already-completed wait pass when the
         # caller switches from a blocking timeout_sec to a non-blocking poll.
         if (

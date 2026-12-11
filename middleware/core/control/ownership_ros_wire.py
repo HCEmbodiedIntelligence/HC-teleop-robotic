@@ -2,88 +2,155 @@
 from __future__ import annotations
 
 from collections import Counter, deque
-from .command_dispatcher import _copy_actor_message
 import json
 import threading
 import time
 from typing import Any
 
 from ..protocol import envelope
+from .command_dispatcher import _copy_actor_message
 
 
-def setup_ownership_ros(
-    bridge: Any,
-    node: Any,
-    publishers: dict[tuple[str, str], Any],
-    permit_pub: Any,
-    output_pub: Any,
-    subscriptions: list[Any],
-    *,
-    command_node: Any = None,
-    status_node: Any = None,
-) -> None:
-    """在私有 HC 控制链路上挂载控制权许可、确认、语义输入、受控目标和状态观测。"""
-    from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
-    from sensor_msgs.msg import JointState
-    from std_msgs.msg import Header, String
-    from .control_ownership import ControlToken
+class OwnershipRosWiring:
+    """将 ControlOwnership 状态机绑定到 ROS 2 发布器、订阅器与定时器。"""
 
-    mux_config = bridge.config.get("command_mux", {})
-    source_topic = str(mux_config.get("control_source_topic", "/control/source"))
-    source_qos = QoSProfile(
-        depth=1,
-        reliability=ReliabilityPolicy.RELIABLE,
-        durability=DurabilityPolicy.TRANSIENT_LOCAL,
-    )
-    control_source_publisher = node.create_publisher(String, source_topic, source_qos)
-    publishers[(source_topic, "std_msgs/msg/String")] = control_source_publisher
-    control_source_publisher.publish(String(data=bridge._command_source))
+    def __init__(
+        self,
+        bridge: Any,
+        node: Any,
+        publishers: dict[tuple[str, str], Any],
+        permit_pub: Any,
+        output_pub: Any,
+        subscriptions: list[Any],
+        *,
+        command_node: Any = None,
+        status_node: Any = None,
+    ) -> None:
+        from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+        from sensor_msgs.msg import JointState
+        from std_msgs.msg import String
+        from .control_ownership import ControlToken
 
-    observer_hook = (
-        getattr(bridge, "_observer_ros_publish", None)
-        if bridge._control_actor_mode
-        else None
-    )
-    observer_hook = observer_hook if callable(observer_hook) else None
-    state_pub = events_pub = action_pub = None
-    if observer_hook is None:
-        state_pub = node.create_publisher(
-            String,
-            "/status/control/ownership",
-            QoSProfile(
+        self._ControlToken = ControlToken
+        self._String = String
+        self.bridge = bridge
+        self.node = node
+        self.publishers = publishers
+        self.permit_pub = permit_pub
+        self.output_pub = output_pub
+
+        mux_config = bridge.config.get("command_mux", {})
+        source_topic = str(mux_config.get("control_source_topic", "/control/source"))
+        source_qos = QoSProfile(
+            depth=1,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+        )
+        self.control_source_publisher = node.create_publisher(String, source_topic, source_qos)
+        publishers[(source_topic, "std_msgs/msg/String")] = self.control_source_publisher
+        self.control_source_publisher.publish(String(data=bridge._command_source))
+
+        observer_hook = (
+            getattr(bridge, "_observer_ros_publish", None)
+            if bridge._control_actor_mode
+            else None
+        )
+        self.observer_hook = observer_hook if callable(observer_hook) else None
+        self.state_pub = self.events_pub = self.action_pub = None
+        if self.observer_hook is None:
+            status_qos = QoSProfile(
                 depth=1,
                 reliability=ReliabilityPolicy.RELIABLE,
                 durability=DurabilityPolicy.TRANSIENT_LOCAL,
+            )
+            self.state_pub = node.create_publisher(String, "/status/control/ownership", status_qos)
+            self.events_pub = node.create_publisher(String, "/events/control/intervention", 100)
+            self.action_pub = node.create_publisher(
+                String, "/internal/control/action_evidence", 100
+            )
+
+        self.previous_sink = bridge._action_sink
+        self.actor_evidence: deque[dict[str, Any]] = deque(maxlen=128)
+        bridge._action_sink = self.evidence_sink
+        bridge._permit_sender = self.send_permit
+
+        self._allowed_cache_key = (bridge._public_api, bridge._boundary)
+        self._allowed_public_names = self._build_allowed_public_names()
+        self._event_cursor = 0
+        self._state_last = 0.0
+        self._state_sequence = -1
+        self._diagnostic_last = time.monotonic()
+
+        with bridge._lock:
+            self._diagnostic_previous = self._rejection_counts()
+            self._clip_previous = (
+                bridge._boundary.diagnostics.get("arm_velocity_clipped", 0)
+                if bridge._legacy_enabled and bridge._boundary
+                else 0
+            )
+
+        status_executor_node = status_node if status_node is not None else node
+        status_executor_node.create_timer(
+            0.1 if bridge._control_actor_mode else 0.05,
+            bridge._timed_callback("ownership_status", self.publish_status),
+            callback_group=(
+                bridge._telemetry_callback_group
+                if status_node is not None
+                else bridge._ownership_callback_group
             ),
         )
-        events_pub = node.create_publisher(String, "/events/control/intervention", 100)
-        action_pub = node.create_publisher(
-            String, "/internal/control/action_evidence", 100
+
+        subscriptions.extend(
+            [
+                node.create_subscription(
+                    String,
+                    "/status/control/ack",
+                    bridge._timed_callback("ownership_ack", self.on_ack),
+                    100,
+                    callback_group=bridge._ownership_callback_group,
+                ),
+                node.create_subscription(
+                    String,
+                    "/events/teleop/clutch",
+                    bridge._timed_callback("ownership_input", self.on_semantic_input),
+                    100,
+                    callback_group=bridge._ownership_callback_group,
+                ),
+                (command_node or node).create_subscription(
+                    JointState,
+                    "/internal/control/joint_targets",
+                    bridge._timed_callback("owned_target", self.on_owned_target),
+                    10,
+                    callback_group=bridge._command_callback_group,
+                ),
+            ]
+        )
+        node.create_timer(
+            0.02,
+            bridge._timed_callback("ownership_tick", self.tick),
+            callback_group=bridge._ownership_callback_group,
         )
 
-    def publish_observer(topic: str, payload: dict[str, Any], publisher: Any) -> None:
-        if observer_hook is not None:
-            if observer_hook(topic, payload) is False:
-                bridge._actor_counts["observer_ros_dropped"] += 1
+    def publish_observer(self, topic: str, payload: dict[str, Any], publisher: Any) -> None:
+        if self.observer_hook is not None:
+            if self.observer_hook(topic, payload) is False:
+                self.bridge._actor_counts["observer_ros_dropped"] += 1
         else:
-            publisher.publish(String(data=json.dumps(payload, allow_nan=False)))
+            publisher.publish(self._String(data=json.dumps(payload, allow_nan=False)))
 
-    previous_sink = bridge._action_sink
-    actor_evidence: deque[dict[str, Any]] = deque(maxlen=128)
-
-    def evidence_sink(evidence: dict[str, Any]) -> None:
-        if bridge._control_actor_mode:
-            previous_sink(evidence)
-            if len(actor_evidence) == actor_evidence.maxlen:
-                bridge._actor_counts["dds_evidence_dropped"] += 1
-            actor_evidence.append(evidence)
+    def evidence_sink(self, evidence: dict[str, Any]) -> None:
+        self.previous_sink(evidence)
+        if self.bridge._control_actor_mode:
+            if len(self.actor_evidence) == self.actor_evidence.maxlen:
+                self.bridge._actor_counts["dds_evidence_dropped"] += 1
+            self.actor_evidence.append(evidence)
         else:
-            previous_sink(evidence)
-            publish_observer("/internal/control/action_evidence", evidence, action_pub)
+            self.publish_observer("/internal/control/action_evidence", evidence, self.action_pub)
 
-    bridge._action_sink = evidence_sink
+    def send_permit(self, token: Any, phase: str, cutoff_ns: int, active: bool) -> None:
+        from std_msgs.msg import Header
 
-    def send(token: Any, phase: str, cutoff_ns: int, active: bool) -> None:
+        bridge = self.bridge
         if (
             bridge._control_actor_mode
             and bridge._actor_thread_ident != threading.get_ident()
@@ -101,13 +168,14 @@ def setup_ownership_ros(
                 peers.get("teleop", ""),
             )
         )
-        permit_pub.publish(Header(stamp=node.get_clock().now().to_msg(), frame_id=key))
+        self.permit_pub.publish(
+            Header(stamp=self.node.get_clock().now().to_msg(), frame_id=key)
+        )
         if phase == "revoke" and bridge.ownership.state in {"OFF", "FAULT", "ESTOP"}:
-            bridge._publish_hardware_enable_locked(node, publishers, False)
+            bridge._publish_hardware_enable_locked(self.node, self.publishers, False)
 
-    bridge._permit_sender = send
-
-    def tick() -> None:
+    def tick(self) -> None:
+        bridge = self.bridge
         with bridge._lock:
             ownership = bridge.ownership
             ownership.watchdog()
@@ -119,7 +187,7 @@ def setup_ownership_ros(
                 ):
                     bridge._recovery = None
                     bridge._hardware_enable_sent_epoch = None
-                    bridge._publish_hardware_enable_locked(node, publishers, False)
+                    bridge._publish_hardware_enable_locked(self.node, self.publishers, False)
                 elif bridge._hardware_ready_last > recovery[1] and bridge.control_ready():
                     bridge._recovery = None
                     ownership.recover(control_ready=True)
@@ -130,7 +198,7 @@ def setup_ownership_ros(
             ):
                 if bridge._legacy_enabled:
                     bridge._status["last_feedback_failure"] = dict(
-                        stamp_ns=node.get_clock().now().nanoseconds,
+                        stamp_ns=self.node.get_clock().now().nanoseconds,
                         **bridge._boundary.status(),
                     )
                 ownership.fault("necessary robot feedback lost")
@@ -145,12 +213,15 @@ def setup_ownership_ros(
             ):
                 if bridge._command_source != ownership.token.source:
                     bridge._command_source = ownership.token.source
-                    control_source_publisher.publish(String(data=bridge._command_source))
+                    self.control_source_publisher.publish(
+                        self._String(data=bridge._command_source)
+                    )
                 bridge._source_cutoff = ownership.cutoff_ns * 1e-9
                 bridge._command_output_enabled = True
         bridge._tick_handover_holds()
 
-    def ack(msg: Any) -> None:
+    def on_ack(self, msg: Any) -> None:
+        bridge = self.bridge
         try:
             value = json.loads(msg.data)
             participant, instance = value["participant"], value["instance"]
@@ -160,7 +231,7 @@ def setup_ownership_ros(
                 or not instance
             ):
                 return
-            age = node.get_clock().now().nanoseconds - int(value["stamp_ns"])
+            age = self.node.get_clock().now().nanoseconds - int(value["stamp_ns"])
             max_ack_age_ns = max(
                 300_000_000,
                 int(getattr(bridge.ownership, "peer_heartbeat_timeout_ns", 300_000_000)),
@@ -170,32 +241,33 @@ def setup_ownership_ros(
             bridge.ownership.peer(participant, instance)
             if value.get("token"):
                 bridge.ownership.acknowledge(
-                    ControlToken.from_key(value["token"]),
+                    self._ControlToken.from_key(value["token"]),
                     value["phase"],
                     participant,
                     instance,
                     value.get("success") is True,
                     value.get("reason", ""),
                 )
-            tick()
+            self.tick()
         except (ValueError, KeyError, TypeError):
             return
 
-    def semantic_input(msg: Any) -> None:
-        entered_ns = node.get_clock().now().nanoseconds
+    def on_semantic_input(self, msg: Any) -> None:
+        bridge = self.bridge
+        entered_ns = self.node.get_clock().now().nanoseconds
         try:
             value = json.loads(msg.data)
             bridge.receive_intervention_input(value, callback_entry_ns=entered_ns)
-            tick()
+            self.tick()
         except (ValueError, KeyError, TypeError) as error:
             with bridge._lock:
                 bridge._status["last_input_callback_error"] = dict(
-                    stamp_ns=node.get_clock().now().nanoseconds,
+                    stamp_ns=self.node.get_clock().now().nanoseconds,
                     error=f"{type(error).__name__}: {error}",
                 )
-            return
 
-    def _build_allowed_public_names() -> frozenset[str] | None:
+    def _build_allowed_public_names(self) -> frozenset[str] | None:
+        bridge = self.bridge
         if not bridge._public_api:
             return None
         allowed = {
@@ -211,14 +283,11 @@ def setup_ownership_ros(
             )
         return frozenset(allowed)
 
-    allowed_cache_key = (bridge._public_api, bridge._boundary)
-    allowed_public_names = _build_allowed_public_names()
-
-    def owned_target(msg: Any) -> None:
-        nonlocal allowed_cache_key, allowed_public_names
+    def on_owned_target(self, msg: Any) -> None:
+        bridge = self.bridge
         try:
             key, frame = msg.header.frame_id.split("#", 1)
-            token = ControlToken.from_key(key)
+            token = self._ControlToken.from_key(key)
         except (ValueError, AttributeError):
             return
         if bridge._legacy_enabled:
@@ -228,21 +297,17 @@ def setup_ownership_ros(
         target.header.frame_id = frame
         if bridge._public_api:
             cache_key = (bridge._public_api, bridge._boundary)
-            if cache_key != allowed_cache_key:
-                allowed_cache_key = cache_key
-                allowed_public_names = _build_allowed_public_names()
-            if allowed_public_names is not None and not all(
-                name in allowed_public_names for name in target.name
+            if cache_key != self._allowed_cache_key:
+                self._allowed_cache_key = cache_key
+                self._allowed_public_names = self._build_allowed_public_names()
+            if self._allowed_public_names is not None and not all(
+                name in self._allowed_public_names for name in target.name
             ):
                 return
-        bridge.forward_live_command(token.source, target, output_pub.publish, token)
+        bridge.forward_live_command(token.source, target, self.output_pub.publish, token)
 
-    event_cursor = 0
-    state_last = 0.0
-    state_sequence = -1
-    diagnostic_last = time.monotonic()
-
-    def rejection_counts() -> Counter:
+    def _rejection_counts(self) -> Counter:
+        bridge = self.bridge
         counts = Counter(
             {
                 reason: count
@@ -266,27 +331,18 @@ def setup_ownership_ros(
             )
         return counts
 
-    with bridge._lock:
-        diagnostic_previous = rejection_counts()
-        clip_previous = (
-            bridge._boundary.diagnostics.get("arm_velocity_clipped", 0)
-            if bridge._legacy_enabled and bridge._boundary
-            else 0
-        )
-
-    def publish_status() -> None:
-        nonlocal event_cursor, state_last, state_sequence
-        nonlocal diagnostic_last, diagnostic_previous, clip_previous
+    def publish_status(self) -> None:
+        bridge = self.bridge
         wall_ns = bridge.ownership.ros_clock()
         with bridge._lock:
             ownership = bridge.ownership
             events = [
-                event for event in ownership.events if event["sequence"] > event_cursor
+                event for event in ownership.events if event["sequence"] > self._event_cursor
             ]
             now = time.monotonic()
             state = (
                 ownership.snapshot(wall_ns=wall_ns)
-                if now - state_last >= 0.1 or state_sequence != ownership.event_seq
+                if now - self._state_last >= 0.1 or self._state_sequence != ownership.event_seq
                 else None
             )
             sequence = ownership.event_seq
@@ -306,9 +362,9 @@ def setup_ownership_ros(
                 )
             diagnostic = None
             clip_diagnostic = None
-            if now - diagnostic_last >= 1.0:
-                counts = rejection_counts()
-                delta = counts - diagnostic_previous
+            if now - self._diagnostic_last >= 1.0:
+                counts = self._rejection_counts()
+                delta = counts - self._diagnostic_previous
                 if delta:
                     diagnostic = dict(
                         state=ownership.state,
@@ -320,91 +376,75 @@ def setup_ownership_ros(
                             recent_rejection=bridge._boundary.recent_rejection,
                             rejection_stamp_ns=bridge._boundary.last_rejection_ns,
                         )
-                diagnostic_previous, diagnostic_last = counts, now
+                self._diagnostic_previous, self._diagnostic_last = counts, now
                 if bridge._legacy_enabled and bridge._boundary:
                     arm_clips = int(
                         bridge._boundary.diagnostics.get("arm_velocity_clipped", 0)
                     )
-                    if arm_clips > clip_previous:
+                    if arm_clips > self._clip_previous:
                         clip_diagnostic = dict(
                             state=ownership.state,
                             epoch=ownership.epoch,
-                            count=arm_clips - clip_previous,
+                            count=arm_clips - self._clip_previous,
                             total=arm_clips,
                             last_clip=dict(bridge._boundary.last_clip),
                         )
-                        clip_previous = arm_clips
+                        self._clip_previous = arm_clips
                     bridge._boundary.arm_publish_gap_max_ms = 0.0
-        while actor_evidence:
-            evidence = actor_evidence.popleft()
-            publish_observer("/internal/control/action_evidence", evidence, action_pub)
+
+        while self.actor_evidence:
+            evidence = self.actor_evidence.popleft()
+            self.publish_observer("/internal/control/action_evidence", evidence, self.action_pub)
+
         errors = []
         for event in events:
             bridge.on_event(envelope("control_event", "ros_bridge", event), [])
-            publish_observer("/events/control/intervention", event, events_pub)
+            self.publish_observer("/events/control/intervention", event, self.events_pub)
             if event["kind"] in {
                 "recording_failed",
                 "heartbeat_timeout",
                 "manual_input_timeout",
             } or (event["kind"] == "revoked" and event["state"] in {"FAULT", "ESTOP"}):
                 errors.append(event)
-            event_cursor = event["sequence"]
+            self._event_cursor = event["sequence"]
+
         if errors and not bridge._control_actor_mode:
-            node.get_logger().error(
+            self.node.get_logger().error(
                 "[control-event] " + json.dumps(errors, allow_nan=False)
             )
         if diagnostic is not None:
             bridge.on_event(envelope("control_diagnostic", "ros_bridge", diagnostic), [])
             if not bridge._control_actor_mode:
-                node.get_logger().error(
+                self.node.get_logger().error(
                     "[control-diag] " + json.dumps(diagnostic, allow_nan=False)
                 )
         if clip_diagnostic is not None:
             bridge.on_event(envelope("control_clip", "ros_bridge", clip_diagnostic), [])
         if state is not None:
-            publish_observer("/status/control/ownership", state, state_pub)
-            state_last = now
-            state_sequence = sequence
+            self.publish_observer("/status/control/ownership", state, self.state_pub)
+            self._state_last = now
+            self._state_sequence = sequence
 
-    status_executor_node = status_node if status_node is not None else node
-    status_executor_node.create_timer(
-        0.1 if bridge._control_actor_mode else 0.05,
-        bridge._timed_callback("ownership_status", publish_status),
-        callback_group=(
-            bridge._telemetry_callback_group
-            if status_node is not None
-            else bridge._ownership_callback_group
-        ),
-    )
 
-    subscriptions.extend(
-        [
-            node.create_subscription(
-                String,
-                "/status/control/ack",
-                bridge._timed_callback("ownership_ack", ack),
-                100,
-                callback_group=bridge._ownership_callback_group,
-            ),
-            node.create_subscription(
-                String,
-                "/events/teleop/clutch",
-                bridge._timed_callback("ownership_input", semantic_input),
-                100,
-                callback_group=bridge._ownership_callback_group,
-            ),
-            (command_node or node).create_subscription(
-                JointState,
-                "/internal/control/joint_targets",
-                bridge._timed_callback("owned_target", owned_target),
-                10,
-                callback_group=bridge._command_callback_group,
-            ),
-        ]
+def setup_ownership_ros(
+    bridge: Any,
+    node: Any,
+    publishers: dict[tuple[str, str], Any],
+    permit_pub: Any,
+    output_pub: Any,
+    subscriptions: list[Any],
+    *,
+    command_node: Any = None,
+    status_node: Any = None,
+) -> OwnershipRosWiring:
+    """在私有 HC 控制链路上挂载控制权许可、确认、语义输入、受控目标和状态观测。"""
+    return OwnershipRosWiring(
+        bridge,
+        node,
+        publishers,
+        permit_pub,
+        output_pub,
+        subscriptions,
+        command_node=command_node,
+        status_node=status_node,
     )
-    node.create_timer(
-        0.02,
-        bridge._timed_callback("ownership_tick", tick),
-        callback_group=bridge._ownership_callback_group,
-    )
-

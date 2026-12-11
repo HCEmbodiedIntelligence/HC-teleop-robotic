@@ -108,6 +108,7 @@ class RosBridge:
         self._takeover_hold = None
         self._permit_sender = None
         self._action_sink = lambda evidence: None
+        self._revoke_hooks: list[Callable[[bool], None]] = []
 
         from .control_ownership import ControlOwnership
 
@@ -539,6 +540,11 @@ class RosBridge:
             self._actor_targets.clear()
             self._actor_replay.clear()
 
+    def add_revoke_hook(self, hook: Callable[[bool], None]) -> None:
+        """Register a callback invoked under _lock whenever output authorization is revoked."""
+        if hook not in self._revoke_hooks:
+            self._revoke_hooks.append(hook)
+
     def _revoke_locked(self, *, keep_replay: bool = False) -> None:
         self._return_hold = None
         self._takeover_hold = None
@@ -554,6 +560,8 @@ class RosBridge:
             self._grip_targets.reset()
         if self._control_actor_mode:
             self._actor_clear_targets()
+        for hook in tuple(self._revoke_hooks):
+            hook(keep_replay)
 
     @staticmethod
     def _ownership_control_topic(topic: str) -> bool:
