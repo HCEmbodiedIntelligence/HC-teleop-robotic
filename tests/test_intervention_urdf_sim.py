@@ -7,11 +7,13 @@ All ROS messages are existing standard types. Nothing connects to hardware.
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import importlib.util
 import json
 import itertools
 import math
 import os
 from pathlib import Path
+from types import ModuleType
 import sys
 import time
 
@@ -120,8 +122,23 @@ class UrdfSimRig(FakeRig):
         pass
 
 
+def _ros_pkg_executable_available(package: str, executable: str) -> bool:
+    try:
+        from ament_index_python.packages import PackageNotFoundError, get_package_prefix
+        prefix = Path(get_package_prefix(package))
+    except (ImportError, PackageNotFoundError, Exception):
+        return False
+    candidate = prefix / 'lib' / package / executable
+    return candidate.is_file() and os.access(candidate, os.X_OK)
+
+
 @pytest.mark.parametrize('profile_name', ['x1', 'openarmx'])
 def test_urdf_simulation_interventions_and_correction_capture(profile_name, tmp_path, monkeypatch):
+    if (
+        not _ros_pkg_executable_available('humanoid_motion_server', 'humanoid_motion_control_node')
+        or importlib.util.find_spec('humanoid_motion_interfaces') is None
+    ):
+        pytest.skip('requires built humanoid_motion_server colcon overlay (excluded from free CI per HANDOFF.md §2)')
     # The simulator selects its ROS command/state topics from the same backend as the gateway.
     monkeypatch.setenv('HC_CONTROL_BACKEND', 'motion')
     monkeypatch.setenv('HC_ROBOT_NAME', profile_name)
@@ -353,12 +370,19 @@ def test_urdf_simulation_interventions_and_correction_capture(profile_name, tmp_
             rig.node.destroy_timer(timer)
 
 
-def test_pose_router_handles_missed_revoke_without_retagging_old_pose():
+def test_pose_router_handles_missed_revoke_without_retagging_old_pose(monkeypatch):
     from types import SimpleNamespace
     from unittest.mock import Mock
     from geometry_msgs.msg import Pose, PoseArray
     from std_msgs.msg import Header
     from builtin_interfaces.msg import Time
+    if importlib.util.find_spec('humanoid_motion_interfaces') is None:
+        interfaces_mod = ModuleType('humanoid_motion_interfaces')
+        action_mod = ModuleType('humanoid_motion_interfaces.action')
+        action_mod.MoveJ = object
+        interfaces_mod.action = action_mod
+        monkeypatch.setitem(sys.modules, 'humanoid_motion_interfaces', interfaces_mod)
+        monkeypatch.setitem(sys.modules, 'humanoid_motion_interfaces.action', action_mod)
     from adapters.nodes.unified_motion_teleop import UnifiedMotionTeleopBridge as Bridge
     from middleware.core.control.control_ownership import ControlToken
 

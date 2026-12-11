@@ -19,8 +19,23 @@ from tests.correction_recording_support import service as RecordingService
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def _ros_pkg_executable_available(package: str, executable: str) -> bool:
+    try:
+        from ament_index_python.packages import PackageNotFoundError, get_package_prefix
+        prefix = Path(get_package_prefix(package))
+    except (ImportError, PackageNotFoundError, Exception):
+        return False
+    candidate = prefix / 'lib' / package / executable
+    return candidate.is_file() and os.access(candidate, os.X_OK)
+
+
 @pytest.mark.parametrize('capture_mode', ['corrections_only', 'full_session'])
 def test_real_motion_switches_short_corrections_and_rejects_old_generations(tmp_path, capture_mode):
+    if (
+        not _ros_pkg_executable_available('humanoid_driver_runtime', 'humanoid_driver_runtime_node')
+        or not _ros_pkg_executable_available('humanoid_motion_server', 'humanoid_motion_control_node')
+    ):
+        pytest.skip('requires built humanoid_driver_runtime and humanoid_motion_server colcon overlays (excluded from free CI per HANDOFF.md §2)')
     report = Path(os.environ.get('HC_INTERVENTION_REPORT', str(tmp_path/'rig')))
     with FakeRig(ROOT/'tests/fixtures/robot_api_six_dof', report) as rig:
         control = rig.bridge.ownership

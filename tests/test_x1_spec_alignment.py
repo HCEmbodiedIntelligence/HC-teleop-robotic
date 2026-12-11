@@ -91,9 +91,22 @@ def test_middleware_recording_subscriptions_match_22_spec_topics(profile_name):
     for side in ("left", "right"):
         assert arm_teleop_cfg["grippers"][side]["binary_state_joint"] == "gripper_bin"
 
+    subs_by_topic = {item["topic"]: item for item in middleware_cfg["ros"]["subscriptions"]}
+    hands_sub = subs_by_topic["/observation/hands/joint_states"]
+    if profile_name == "x1l":
+        assert hands_sub["enabled"] is True
+        assert hands_sub["outputs"] == ["websocket", "record"]
+        expected_topics = {
+            **EXPECTED_22_TOPICS,
+            "/observation/hands/joint_states": "sensor_msgs/msg/JointState",
+        }
+    else:
+        assert hands_sub["enabled"] is False
+        expected_topics = EXPECTED_22_TOPICS
+
     selected = recording_subscriptions(middleware_cfg["ros"])
     actual = {item["topic"]: item["type"] for item in selected}
-    assert actual == EXPECTED_22_TOPICS
+    assert actual == expected_topics
 
     # Even with runtime servo_j/robot_api injection fields populated, non-spec motion topics stay excluded.
     ros_with_public = {
@@ -111,7 +124,7 @@ def test_middleware_recording_subscriptions_match_22_spec_topics(profile_name):
         },
     }
     actual_with_public = {item["topic"]: item["type"] for item in recording_subscriptions(ros_with_public)}
-    assert actual_with_public == EXPECTED_22_TOPICS
+    assert actual_with_public == expected_topics
 
     # Dashboard topics must remain websocket-only and never enter MCAP recording.
     by_topic = {item["topic"]: item for item in middleware_cfg["ros"]["subscriptions"]}
@@ -141,7 +154,7 @@ def test_middleware_recording_subscriptions_match_22_spec_topics(profile_name):
         "/observation/right_arm/joint_states",
         "/action/left_arm/joint_states",
         "/action/right_arm/joint_states",
-        "/observation/hands/joint_states",
+        *(("/observation/hands/joint_states",) if profile_name == "x1" else ()),
         "/observation/head/pose",
         "/action/head/pose",
         "/observation/headset/pose",
