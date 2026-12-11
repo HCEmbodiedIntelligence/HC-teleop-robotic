@@ -3,10 +3,13 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const { JSDOM } = require('jsdom');
+const PLATFORM_FIXTURE_HTML = "    <section class=\"page hidden\" id=\"uploads\">\n      <article class=\"panel\" id=\"platformPanel\">\n        <div class=\"panel-title\"><div><h2>平台连接与上传设置</h2><p>所有录制都会先保存到本机，再根据任务和自动上传设置上传到平台。</p></div><a class=\"platform-page-link\" href=\"#topics\">配置本地保存格式 →</a></div>\n        <div class=\"platform-connection-row\">\n          <p class=\"platform-connection-status\" id=\"platformConnection\" role=\"status\">正在读取连接…</p>\n          <button id=\"platformReconnect\" type=\"button\" hidden disabled>重新连接</button>\n        </div>\n        <div class=\"platform-master-control\">\n          <div><strong>平台上传总开关</strong><small>关闭时不扫描、不重试、不发送心跳；本地录制继续可用。</small></div>\n          <label class=\"toggle\"><input id=\"platformEnabled\" type=\"checkbox\"><span></span><b id=\"platformEnabledLabel\">启用上传</b></label>\n        </div>\n        <p id=\"platformReconnectHint\" class=\"form-help\" hidden>已保存连接信息。断网或服务重启后，可直接重新连接，无需再次粘贴链接。</p>\n        <p id=\"platformConnectMessage\" role=\"alert\"></p>\n        <details><summary>连接设置</summary>\n          <p>首次连接、更换平台或凭据失效时，在平台“数据源 → 机器人接入 → 接入详情”复制新的连接链接。</p>\n          <label>连接链接<input id=\"platformLink\" type=\"password\" autocomplete=\"off\" placeholder=\"粘贴连接链接\"></label>\n          <button class=\"primary\" id=\"platformConnect\" type=\"button\">连接</button>\n        </details>\n        <div class=\"form-grid\">\n          <label>搜索任务<input id=\"platformSearch\" type=\"search\" placeholder=\"任务名称或编号\"></label>\n          <label>项目<select id=\"platformProject\"><option value=\"\">全部项目</option></select></label>\n          <label>平台采集任务<select id=\"platformTasks\"><option value=\"\">请选择采集任务</option></select></label>\n        </div>\n        <div class=\"recording-actions\"><button id=\"platformRefresh\">刷新</button><button id=\"platformPrev\" disabled>上一页</button><span id=\"platformPage\"></span><button id=\"platformNext\" disabled>下一页</button></div>\n        <p id=\"platformDescription\"></p>\n        <div class=\"form-grid\">\n          <div>\n            <label class=\"toggle\"><input id=\"platformAuto\" type=\"checkbox\"><span></span>录制结束后自动上传</label>\n            <p class=\"form-help\">仅对已选择平台任务的录制生效。关闭后仍保存到本机，可在下方记录中手动上传。</p>\n          </div>\n        </div>\n        <div class=\"platform-format-row\">\n          <label>上传格式<select id=\"platformUploadFormat\"><option value=\"mcap\">MCAP · 内嵌图像</option><option value=\"mcap_mp4\">MCAP＋MP4＋MKV · 原始包</option><option value=\"lerobot\">LeRobot v3 · MP4＋Parquet</option><option value=\"both\">MCAP 与 LeRobot · 上传两份</option></select></label>\n          <p id=\"platformFormatHint\">与本地保存格式独立；录制开始后固定。平台保留所选原件。双份上传有独立进度；上传 LeRobot 时须在本地启用 LeRobot 保存。</p>\n        </div>\n        <p class=\"form-help\">任务选择自动保存，网页与手柄录制共用，重启后保留。左手柄 X 开始录制，Y 结束录制；未选择平台任务时直接保存到本机。</p>\n        <p id=\"platformMessage\" role=\"status\"></p><p id=\"platformActive\" role=\"status\"></p>\n      </article>\n      <article class=\"panel\"><div class=\"panel-title\"><div><h2>录制上传记录</h2><p>各段录制使用开始时固定的任务和上传格式。</p></div></div><div class=\"table-wrap\"><table><thead><tr><th>录制</th><th>固定任务</th><th>上传格式</th><th>上传</th><th>平台处理</th><th>质检</th><th>说明</th><th>操作</th></tr></thead><tbody id=\"platformRecordings\"></tbody></table></div></article>\n    </section>\n  <dialog id=\"platformHistoryDialog\">\n    <form id=\"platformHistoryForm\" method=\"dialog\" style=\"max-width:580px;\" onsubmit=\"event.preventDefault();\">\n      <div class=\"dialog-title\">\n        <div>\n          <h2>为历史录制选择任务</h2>\n          <p id=\"platformHistoryName\" style=\"font-family:ui-monospace,Consolas,monospace;color:var(--muted);word-break:break-all;\"></p>\n        </div>\n        <button class=\"dialog-close\" type=\"button\" id=\"platformHistoryTitleClose\" onclick=\"document.getElementById('platformHistoryDialog').close()\">×</button>\n      </div>\n      <div style=\"margin-top:16px;\">\n        <p id=\"platformHistoryFormat\" class=\"platform-format-badge\" style=\"display:inline-block;margin:0 0 12px;padding:3px 10px;background:var(--bg);border:1px solid var(--line);border-radius:4px;font-size:12px;color:var(--text);\"></p>\n        <div class=\"form-grid\">\n          <label>搜索任务\n            <input id=\"platformHistorySearch\" type=\"search\" placeholder=\"输入任务名称或编号搜索\">\n          </label>\n        </div>\n        <div style=\"margin-top:12px;\">\n          <label>目标采集任务\n            <select id=\"platformHistoryTask\">\n              <option value=\"\">为此录制选择任务</option>\n            </select>\n          </label>\n          <div style=\"display:flex;justify-content:space-between;align-items:center;margin-top:8px;\">\n            <span id=\"platformHistoryPage\" style=\"font-size:12px;color:var(--muted);\"></span>\n            <div style=\"display:flex;gap:6px;\">\n              <button type=\"button\" id=\"platformHistoryPrev\" class=\"btn-sm\">上一页</button>\n              <button type=\"button\" id=\"platformHistoryNext\" class=\"btn-sm\">下一页</button>\n            </div>\n          </div>\n        </div>\n        <p class=\"form-help\" style=\"margin-top:14px;\">选择本次上传的目标任务。已有上传记录和原任务归属保持不变。</p>\n        <div id=\"platformHistoryError\" class=\"dialog-error\" role=\"alert\" style=\"margin-top:10px;\"></div>\n      </div>\n      <div class=\"dialog-actions\">\n        <button type=\"button\" id=\"platformHistoryClose\">取消</button>\n        <button type=\"button\" id=\"platformHistoryUpload\" class=\"primary\" disabled>选择并上传</button>\n      </div>\n    </form>\n  </dialog>";
+const withPlatformMarkup = html => html.includes('id="platformPanel"') ? html : html.replace('</body>', PLATFORM_FIXTURE_HTML + '\n</body>');
+
 
 test('task selection, visible refresh, offline retention and history are explicit', async () => {
   const root = path.resolve(__dirname, '../middleware/core/static');
-  const dom = new JSDOM(fs.readFileSync(path.join(root, 'index.html'), 'utf8'), {
+  const dom = new JSDOM(withPlatformMarkup(fs.readFileSync(path.join(root, 'index.html'), 'utf8')), {
     url: 'http://robot.example/', runScripts: 'outside-only', pretendToBeVisual: true,
   });
   const w = dom.window, doc = w.document;
@@ -123,7 +126,7 @@ test('task selection, visible refresh, offline retention and history are explici
 
 test('saved selection is restored, rapid changes stay ordered, and failed saves block a mismatched browser start', async () => {
   const root = path.resolve(__dirname, '../middleware/core/static');
-  const dom = new JSDOM(fs.readFileSync(path.join(root, 'index.html'), 'utf8'), {
+  const dom = new JSDOM(withPlatformMarkup(fs.readFileSync(path.join(root, 'index.html'), 'utf8')), {
     url: 'http://robot.example/', runScripts: 'outside-only', pretendToBeVisual: true,
   });
   const w = dom.window, doc = w.document;
@@ -172,7 +175,7 @@ test('saved selection is restored, rapid changes stay ordered, and failed saves 
 
 test('shared scheme details, pinned revision and independent receipt states remain visible', async () => {
   const root = path.resolve(__dirname, '../middleware/core/static');
-  const dom = new JSDOM(fs.readFileSync(path.join(root, 'index.html'), 'utf8'), {
+  const dom = new JSDOM(withPlatformMarkup(fs.readFileSync(path.join(root, 'index.html'), 'utf8')), {
     url: 'http://robot.example/', runScripts: 'outside-only', pretendToBeVisual: true,
   });
   const w = dom.window, doc = w.document;
@@ -221,7 +224,7 @@ test('shared scheme details, pinned revision and independent receipt states rema
 
 test('syncUploadFormatOptions updates backend even when select already defaults to mcap or after enabling uploads', async () => {
   const root = path.resolve(__dirname, '../middleware/core/static');
-  const dom = new JSDOM(fs.readFileSync(path.join(root, 'index.html'), 'utf8'), {
+  const dom = new JSDOM(withPlatformMarkup(fs.readFileSync(path.join(root, 'index.html'), 'utf8')), {
     url: 'http://robot.example/', runScripts: 'outside-only', pretendToBeVisual: true,
   });
   const w = dom.window, doc = w.document;

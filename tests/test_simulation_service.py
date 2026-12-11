@@ -48,7 +48,7 @@ class SimulationServiceTests(unittest.IsolatedAsyncioTestCase):
             # a bounded child, without requiring ROS or a graphics server.
             prefix = args[:args.index('--') + 1]
             return await real_spawn(*prefix, sys.executable, '-u', '-c',
-                'import time; print("HC_SIMULATION_READY", flush=True); print(\'HC_SIMULATION_FRAME {"positions":{"a":0.1},"base_pose":[[0,0,0],[0,0,0,1]]}\', flush=True); time.sleep(60)', **kwargs)
+                'import os, socket, time; print("HC_SIMULATION_READY", flush=True); print("b3Warning[examples/Importers/ImportURDFDemo/UrdfParser.cpp,123]: mock warning", flush=True); p = os.environ.get("HC_SIMULATION_FRAME_SOCK"); s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) if p else None; s.connect(p) if s else None; s.sendall((\'{"positions":{"a":0.1},"base_pose":[[0,0,0],[0,0,0,1]]}\' + chr(10)).encode()) if s else None; time.sleep(60)', **kwargs)
         self.spawn_patch = patch('middleware.core.robot.simulation.asyncio.create_subprocess_exec', side_effect=spawn)
         self.spawn_patch.start()
 
@@ -185,6 +185,8 @@ class SimulationServiceTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(status['display_mode'], 'local_viewer')
             self.assertIn('--headless', self.commands[0][0])
             self.assertIn('--viewer-demand-file', self.commands[0][0])
+            self.assertIn('--viewer-frame-sock', self.commands[0][0])
+            self.assertTrue(self.commands[0][1].get('HC_SIMULATION_FRAME_SOCK'))
             async def frame():
                 while True:
                     message = await ws.receive_json()

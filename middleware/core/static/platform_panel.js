@@ -377,6 +377,7 @@
   window.platformUploadHistory = openHistory;
   window.platformUploadBatch = openHistoryBatch;
   async function init() {
+    if (!el('platformEnabled')) return;
     el('platformEnabled').onchange = async () => {
       const enabled = el('platformEnabled').checked;
       el('platformEnabled').disabled = true;

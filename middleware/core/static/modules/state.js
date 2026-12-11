@@ -1,0 +1,147 @@
+// Shared application state, constants, and lightweight DOM helpers.
+export const DEFAULT_TOPIC_DESCRIPTIONS={
+  "/status/hardware/ready": "硬件就绪信号，供控制器判断是否允许下发命令",
+  "/status/teleop": "遥操作状态，包括离合、反馈有效性及控制状态",
+  "/tf": "各坐标系之间的动态变换，用于位姿转换与回放",
+  "/clock": "仿真时钟，用于区分仿真时间与实际录制时间",
+  "/vrdata": "原始头显和双手位姿、按键、跟踪状态及 VR 时间戳",
+  "/observation/base/pose": "底盘实际位置与朝向，用于轨迹和移动距离分析",
+  "/action/base/velocity": "底盘命令的结构化速度：前向、横向及偏航角速度",
+  "/observation/headset/pose": "头显在 VR 跟踪坐标系中的位姿，不是机器人头部反馈",
+  "/action/base/command": "最终底盘速度命令，顺序为偏航、前向、横向",
+  "/observation/joint_states": "机器人整机关节反馈",
+  "/action/joint_states": "最终下发给机器人的整机关节目标",
+  "/control/solver/joint_targets": "逆解控制器输出的关节目标，尚未经过最终命令仲裁",
+  "/control/solver/ee_targets": "发送到求解器任务坐标系的末端目标位姿",
+  "/action/ee_poses": "双臂末端目标位姿，顺序为右臂、左臂",
+  "/observation/ee_poses": "本地模型计算的双臂末端反馈位姿，顺序为右臂、左臂",
+  "/observation/left_arm/joint_states": "左机械臂实际关节反馈，按关节名称排列",
+  "/action/left_arm/joint_states": "左机械臂最终下发的关节目标，按关节名称排列",
+  "/observation/left_arm/ee_pose": "左臂末端反馈位姿，由控制节点本地模型计算",
+  "/action/left_arm/ee_pose": "左臂末端目标位姿，与末端反馈使用相同参考坐标系",
+  "/action/left_hand/joint_states": "左手夹爪或灵巧手的关节控制目标",
+  "/observation/right_arm/joint_states": "右机械臂实际关节反馈，按关节名称排列",
+  "/action/right_arm/joint_states": "右机械臂最终下发的关节目标，按关节名称排列",
+  "/observation/right_arm/ee_pose": "右臂末端反馈位姿，由控制节点本地模型计算",
+  "/action/right_arm/ee_pose": "右臂末端目标位姿，与末端反馈使用相同参考坐标系",
+  "/action/right_hand/joint_states": "右手夹爪或灵巧手的关节控制目标",
+  "/observation/waist/joint_states": "腰部实际关节反馈，X1 对应 leg_1、leg_2、zhi",
+  "/action/waist/joint_states": "腰部最终关节控制目标，X1 对应 leg_1、leg_2、zhi",
+  "/observation/cameras/head/color/compressed": "头部相机彩色图像压缩流，用于观察与录制",
+  "/observation/cameras/head/depth/compressed": "头部相机深度图像压缩流，用于观察与录制",
+  "/observation/cameras/overhead/color/compressed": "俯视相机彩色图像压缩流，用于观察与录制",
+  "/observation/cameras/overhead/depth/compressed": "俯视相机深度图像压缩流，用于观察与录制",
+  "/observation/cameras/d405_left/color/compressed": "左侧 D405相机彩色图像压缩流，用于观察与录制",
+  "/observation/cameras/d405_left/depth/compressed": "左侧 D405相机深度图像压缩流，用于观察与录制",
+  "/observation/cameras/d405_right/color/compressed": "右侧 D405相机彩色图像压缩流，用于观察与录制",
+  "/observation/cameras/d405_right/depth/compressed": "右侧 D405相机深度图像压缩流，用于观察与录制",
+  "/cameras/eye/color": "Isaac 头部相机原始彩色图像，用于头显投射与录制",
+  "/cameras/Bfront/color": "Bfront 相机原始彩色图像",
+  "/cameras/stereo/color/compressed": "双目相机拼接彩色压缩图像，用于双目观察与录制"
+};
+export const $ = (selector, root=document) => root.querySelector(selector);
+export const $$ = (selector, root=document) => [...root.querySelectorAll(selector)];
+export let config = null;
+export let profilesData = {active:'', profiles:[], standard_topics:{}};
+export let ws = null;
+export let wsConnected = false;
+export const titles = {overview:'状态监控', topics:'话题录制', datasets:'数据集管理', uploads:'上传管理', logs:'运行日志', config:'系统配置'};
+export let discoveredTopics = [];
+export let latestTopicHealth = {};
+export const standardTopicStandards = {
+  vr_frame: { target_hz: 60, min_hz: 30 },
+  joint_state: { target_hz: 100, min_hz: 50 },
+  joint_target: { target_hz: 100, min_hz: 50 },
+  joint_command: { target_hz: 100, min_hz: 50 },
+  ee_target: { target_hz: 60, min_hz: 30 },
+  ee_visual_target: { target_hz: 60, min_hz: 30 },
+  ee_actual: { target_hz: 60, min_hz: 30 },
+  solver_state: { target_hz: 100, min_hz: 50 },
+  base_move: { target_hz: 60, min_hz: 20 },
+  vr_frame: { target_hz: 60, min_hz: 20 },
+  joint_state: { target_hz: 100, min_hz: 20 },
+  joint_target: { target_hz: 100, min_hz: 20 },
+  joint_command: { target_hz: 100, min_hz: 20 },
+  ee_target: { target_hz: 60, min_hz: 20 },
+  ee_visual_target: { target_hz: 60, min_hz: 20 },
+  ee_actual: { target_hz: 60, min_hz: 20 },
+  solver_state: { target_hz: 100, min_hz: 20 },
+  base_move: { target_hz: 60, min_hz: 10 },
+};
+export const standardTopicTypes = {
+  vr_frame: 'std_msgs/msg/String',
+  joint_state:'sensor_msgs/msg/JointState', joint_target:'sensor_msgs/msg/JointState',
+  joint_command:'sensor_msgs/msg/JointState', ee_target:'geometry_msgs/msg/PoseArray',
+  ee_visual_target:'geometry_msgs/msg/PoseArray', ee_actual:'geometry_msgs/msg/PoseArray',
+  solver_state:'sensor_msgs/msg/JointState', base_move:'std_msgs/msg/Float64MultiArray',
+};
+
+export const STANDARD_ROS_TYPES = [
+  'sensor_msgs/msg/JointState',
+  'sensor_msgs/msg/Joy',
+  'sensor_msgs/msg/Imu',
+  'sensor_msgs/msg/Image',
+  'sensor_msgs/msg/CompressedImage',
+  'sensor_msgs/msg/LaserScan',
+  'sensor_msgs/msg/PointCloud2',
+  'geometry_msgs/msg/Pose',
+  'geometry_msgs/msg/PoseStamped',
+  'geometry_msgs/msg/PoseArray',
+  'geometry_msgs/msg/TransformStamped',
+  'geometry_msgs/msg/Twist',
+  'geometry_msgs/msg/TwistStamped',
+  'geometry_msgs/msg/WrenchStamped',
+  'std_msgs/msg/String',
+  'std_msgs/msg/Float64MultiArray',
+  'std_msgs/msg/Float32MultiArray',
+  'std_msgs/msg/Bool',
+  'std_msgs/msg/Int32',
+  'std_msgs/msg/Float64',
+  'tf2_msgs/msg/TFMessage',
+  'nav_msgs/msg/Odometry',
+  'trajectory_msgs/msg/JointTrajectory',
+];
+
+
+export function updateUploadPanel(page) {
+  if (page === 'uploads' && typeof window !== 'undefined') {
+    window.storageRefresh?.();
+    window.platformRefreshRecords?.();
+  }
+}
+
+export function setState(id, state) {
+  const el = $(id);
+  if(!el)return;
+  el.textContent = state || '--';
+  el.className = state === 'running' || state === '正常'
+    ? 'running'
+    : (state === 'error' || state === '无数据' ? 'error' : (state === '偏低' ? 'warning' : ''));
+}
+
+export function setText(id,value) {
+  const el=$(id);
+  if(el)el.textContent=value;
+}
+
+export function getPath(object,path) {
+  return path.split('.').reduce((value,key)=>value?.[key],object);
+}
+
+export function setPath(object,path,value) {
+  const keys=path.split('.');
+  const last=keys.pop();
+  const target=keys.reduce((value,key)=>value[key],object);
+  target[last]=value;
+}
+
+export let simulationLastState = null;
+export let datasetFormat = 'mcap';
+export function setConfig(value) { config = value; }
+export function setProfilesData(value) { profilesData = value; }
+export function setWs(value) { ws = value; }
+export function setWsConnected(value) { wsConnected = value; }
+export function setDiscoveredTopics(value) { discoveredTopics = value; }
+export function setLatestTopicHealth(value) { latestTopicHealth = value; }
+export function setSimulationLastState(value) { simulationLastState = value; }
+export function setDatasetFormat(value) { datasetFormat = value; }

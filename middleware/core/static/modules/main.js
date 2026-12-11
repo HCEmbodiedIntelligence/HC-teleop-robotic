@@ -1,0 +1,589 @@
+import {
+  $,
+  $$,
+  DEFAULT_TOPIC_DESCRIPTIONS,
+  config,
+  datasetFormat,
+  discoveredTopics,
+  profilesData,
+  setConfig,
+  setDatasetFormat,
+  setProfilesData,
+  setText,
+  titles,
+  updateUploadPanel,
+} from './state.js';
+import {
+  api,
+  configAction,
+  ensureAuthenticated,
+  notifyConfigApplied,
+  toast,
+} from './api.js';
+import {
+  bindInterventionControls,
+  connectWebSocket,
+  isPageVisible,
+  renderStatus,
+  toggleSafety,
+  updateStatusPolling,
+} from './telemetry.js';
+import { renderCameraCompatibilityHint } from './camera.js';
+import {
+  loadTopics,
+  openRecordingEditor,
+  renderRecordTypeOptions,
+  renderRecordingRules,
+  saveRecordingEditor,
+  updateRecordingFormatFields,
+} from './recording.js';
+import {
+  collectConfig,
+  configureProfileDialog,
+  loadProfiles,
+  renderConfig,
+  renderProfileDetail,
+  renderProfiles,
+  renderStandardTopics,
+} from './config.js';
+import {
+  addDatasetEditTags,
+  datasetFilters,
+  datasetFormatLabels,
+  datasetsData,
+  initDatasetMarqueeSelection,
+  loadDatasets,
+  openDatasetBatchEditDialog,
+  renderDatasetFormatTabs,
+  renderDatasetTable,
+  resetDatasetFilters,
+  restoreDatasetDownloadJobs,
+  saveDatasetBatchEdit,
+  saveDatasetEdit,
+  startDatasetDownload,
+  updateDatasetPolling,
+  updateSelectedDatasetCount,
+} from './datasets.js';
+import { bindSimulationControls, loadSimulation } from './simulation.js';
+
+export function route() {
+  const requested = location.hash.slice(1) || 'overview';
+  const page = titles[requested] ? requested : 'overview';
+  $$('.page').forEach(el => el.classList.toggle('hidden', el.id !== page));
+  $$('nav a').forEach(el => el.classList.toggle('active', el.dataset.page === page));
+  $('#pageTitle').textContent = titles[page];
+  if (page === 'topics') loadTopics();
+  updateDatasetPolling(page);
+  updateUploadPanel(page);
+  if (page === 'config') loadProfiles($('#robotProfileSelect')?.value);
+  if (page === 'logs') window.TeleopDiagnosticLogs?.panel?.refresh();
+}
+
+
+export async function init() {
+  restoreDatasetDownloadJobs();
+  bindInterventionControls();
+  route();
+  bindSimulationControls();
+  loadSimulation();
+  setInterval(()=>{if(isPageVisible())loadSimulation();},2000);
+  window.addEventListener('hashchange',route);
+  try {
+    if (typeof fetch === 'function') {
+      const authResp = await fetch('/api/auth/status', { credentials: 'same-origin' });
+      if (authResp?.ok) {
+        const authState = await authResp.json();
+        if (authState?.auth_required && !authState?.authenticated) {
+          await ensureAuthenticated();
+        }
+      }
+    }
+  } catch (_) {}
+  try {
+    setConfig(await api('/api/config'));
+    for(const item of config.ros?.subscriptions||[]) {
+      if(!item.description&&DEFAULT_TOPIC_DESCRIPTIONS[item.topic])item.description=DEFAULT_TOPIC_DESCRIPTIONS[item.topic];
+    }
+    renderConfig();
+    renderRecordTypeOptions();
+    setText('#cameraConfigError','');
+  } catch(error){setText('#cameraConfigError',`相机配置加载失败：${error.message}。请刷新页面重试。`);toast(error.message,true);}
+  try {setProfilesData(await api('/api/robot-profiles'));renderProfiles();renderStandardTopics();renderRecordingRules();}
+  catch(error){toast(error.message,true);}
+  connectWebSocket();
+  updateStatusPolling({ immediate: true });
+  $('#refreshTopics').onclick=loadTopics;
+  $('#recordTopic').onchange=()=>{
+    const match=discoveredTopics.find(item=>item.topic===$('#recordTopic').value.trim());
+    if(match?.types?.length)renderRecordTypeOptions(match.types[0]);
+  };
+  $('#addRecording').onclick=()=>openRecordingEditor();
+  $('#closeRecordingEdit').onclick=$('#cancelRecordingEdit').onclick=()=>$('#recordingEditDialog').close();
+  $('#recordingEditForm').onsubmit=saveRecordingEditor;
+  $('#refreshProfiles').onclick=()=>loadProfiles($('#robotProfileSelect').value);
+  $('#robotProfileSelect').onchange=renderProfileDetail;
+  $('#deleteProfile').onclick=async()=>{
+    const profileId=$('#robotProfileSelect').value;
+    if(!profileId)return;
+    const profile=profilesData.profiles.find(p=>p.id===profileId);
+    const name=profile?.display_name||profileId;
+    const isActive=profileId===profilesData.active;
+    const msg=isActive
+      ?`确认删除当前活动机器人配置 “${name}” (${profileId}) 及其全部模型和配置文件？\n注意：删除后当前活动配置将被清空。`
+      :`确认删除机器人配置 “${name}” (${profileId}) 及其全部模型和配置文件？`;
+    if(!confirm(msg))return;
+    try {
+      const result=await api(`/api/robot-profiles/${encodeURIComponent(profileId)}`,{method:'DELETE'});
+      if(result.cleared_active){
+        profilesData.active='';
+        if(config?.robot_profiles)config.robot_profiles.active='';
+      }
+      toast(`已删除机器人配置：${name}`);
+      await loadProfiles();
+    } catch(error){toast(`删除失败：${error.message}`,true);}
+  };
+  $('#activateProfile').onclick=()=>configAction(async()=>{
+    const profileId=$('#robotProfileSelect').value;
+    if(!profileId)return;
+    try {
+      const result=await api(`/api/robot-profiles/${encodeURIComponent(profileId)}/activate`,{method:'POST'});
+      profilesData.active=result.active;
+      setConfig(result.config);
+      renderConfig();
+      await loadProfiles(result.active);
+      notifyConfigApplied(result,'机器人配置已保存');
+    } catch(error){toast(`应用失败：${error.message}`,true);}
+  });
+  $('#saveConfig').onclick=()=>configAction(async()=>{
+    try {
+      const result=await api('/api/config',{method:'PUT',body:JSON.stringify(collectConfig())});
+      setConfig(result.config);
+      renderConfig();
+      notifyConfigApplied(result,'配置已保存');
+    }catch(error){toast(error.message,true);}
+  $('#cameraStreamCards')?.addEventListener('change',renderCameraCompatibilityHint);
+  $('[data-path="camera.fec.enabled"]')?.addEventListener('change',renderCameraCompatibilityHint);
+  });
+  $('#saveCameras').onclick=()=>configAction(async()=>{
+    try {
+      const result=await api('/api/config',{method:'PUT',body:JSON.stringify(collectConfig())});
+      setConfig(result.config);renderConfig();notifyConfigApplied(result,'四路相机话题绑定已保存');
+    }catch(error){toast(error.message,true);}
+  });
+  $('#saveRecording').onclick=()=>configAction(async()=>{
+    try {
+      const result=await api('/api/config',{method:'PUT',body:JSON.stringify(collectConfig())});
+      setConfig(result.config); renderConfig();
+      notifyConfigApplied(result,'录制配置已保存');
+    }catch(error){toast(error.message,true);}
+  });
+  if($('#topicRecordingFormat')) $('#topicRecordingFormat').onchange=updateRecordingFormatFields;
+  async function triggerStartRecording(force = false) {
+    try {
+      const selection = typeof window !== 'undefined' && window.platformRecordingSelection
+        ? await window.platformRecordingSelection()
+        : { mode: 'local' };
+      const result = await api('/api/recording/start', {
+        method: 'POST',
+        body: JSON.stringify({ force, selection }),
+      });
+      toast(`已开始话题录制：${result.path}`);
+      renderStatus(await api('/api/status'));
+    } catch (error) {
+      toast(`启动录制失败：${error.message}`, true);
+    }
+  }
+
+  if($('#startRecordingBtn')) {
+    $('#startRecordingBtn').onclick=async()=>{
+      try {
+        const precheck = await api('/api/recording/precheck', { method: 'POST' });
+        if (!precheck.ready) {
+          if (!precheck.topic_count) {
+            toast('尚未勾选任何需要录制的话题，请先在下方勾选待录制话题', true);
+            return;
+          }
+          const dialog = $('#precheckWarningDialog');
+          if (dialog) {
+            $('#precheckWarningSummary').textContent = `检测到 ${precheck.issues.length} 个待录制话题未检测到消息或频率未达标：`;
+            const tbody = $('#precheckIssueRows');
+            tbody.textContent = '';
+            for (const iss of precheck.issues) {
+              const tr = document.createElement('tr');
+              const tdTopic = document.createElement('td');
+              const code = document.createElement('code');
+              code.textContent = iss.topic;
+              tdTopic.append(code);
+              const tdHz = document.createElement('td');
+              tdHz.className = 'topic-rate ' + (iss.hz > 0 ? 'low' : 'none');
+              tdHz.textContent = `${Number(iss.hz || 0).toFixed(1)} Hz`;
+              const tdStd = document.createElement('td');
+              tdStd.className = 'topic-target-rate';
+              tdStd.textContent = `≥ ${Number(iss.min_hz || 0).toFixed(0)} Hz`;
+              const tdDiag = document.createElement('td');
+              const badge = document.createElement('span');
+              badge.className = 'topic-status-badge ' + (iss.hz > 0 ? 'status-low' : 'status-none');
+              badge.textContent = iss.state === 'no_data' ? '未检测到消息' : '频率偏低';
+              tdDiag.append(badge);
+              tr.append(tdTopic, tdHz, tdStd, tdDiag);
+              tbody.append(tr);
+            }
+            $('#confirmForceStartBtn').onclick = async () => {
+              dialog.close();
+              await triggerStartRecording(true);
+            };
+            dialog.showModal();
+            return;
+          }
+        }
+        await triggerStartRecording(false);
+      } catch(error) {
+        toast(`录制预检失败：${error.message}`, true);
+      }
+    };
+  }
+  if($('#stopRecordingBtn')) {
+    $('#stopRecordingBtn').onclick=async()=>{
+      try {
+        const result=await api('/api/recording/stop',{method:'POST'});
+        window.platformRecordingStopped?.();
+        toast(`话题录制已停止，本次共录制 ${result.status?.messages||0} 条消息`);
+        renderStatus(await api('/api/status'));
+      } catch(error){toast(`停止录制失败：${error.message}`,true);}
+    };
+  }
+  if($('#refreshDatasets')) $('#refreshDatasets').onclick = loadDatasets;
+  if($('#datasetSearchInput')) {
+    $('#datasetSearchInput').oninput = () => {
+      datasetFilters.query = $('#datasetSearchInput').value;
+      renderDatasetTable();
+    };
+    $('#datasetSearchInput').onkeydown = (e) => {
+      if (e.key === 'Escape' && datasetFilters.query) {
+        datasetFilters.query = '';
+        $('#datasetSearchInput').value = '';
+        renderDatasetTable();
+      }
+    };
+  }
+  if($('#datasetFilterRobot')) {
+    $('#datasetFilterRobot').onchange = () => {
+      datasetFilters.robot = $('#datasetFilterRobot').value;
+      renderDatasetTable();
+    };
+  }
+  if($('#datasetFilterStatus')) {
+    $('#datasetFilterStatus').onchange = () => {
+      datasetFilters.status = $('#datasetFilterStatus').value;
+      renderDatasetTable();
+    };
+  }
+  if($('#datasetFilterTag')) {
+    $('#datasetFilterTag').onchange = () => {
+      datasetFilters.tag = $('#datasetFilterTag').value;
+      renderDatasetTable();
+    };
+  }
+  if($('#datasetFilterDuration')) {
+    $('#datasetFilterDuration').onchange = () => {
+      datasetFilters.duration = $('#datasetFilterDuration').value;
+      renderDatasetTable();
+    };
+  }
+  if($('#datasetFilterTime')) {
+    $('#datasetFilterTime').onchange = () => {
+      datasetFilters.time = $('#datasetFilterTime').value;
+      if (datasetFilters.time !== 'custom') {
+        datasetFilters.dateFrom = '';
+        datasetFilters.dateTo = '';
+      }
+      renderDatasetTable();
+    };
+  }
+  if($('#datasetFilterDateFrom')) {
+    $('#datasetFilterDateFrom').onchange = () => {
+      datasetFilters.dateFrom = $('#datasetFilterDateFrom').value;
+      renderDatasetTable();
+    };
+  }
+  if($('#datasetFilterDateTo')) {
+    $('#datasetFilterDateTo').onchange = () => {
+      datasetFilters.dateTo = $('#datasetFilterDateTo').value;
+      renderDatasetTable();
+    };
+  }
+  if($('#datasetSortSelect')) {
+    $('#datasetSortSelect').onchange = () => {
+      datasetFilters.sort = $('#datasetSortSelect').value || 'time_desc';
+      renderDatasetTable();
+    };
+  }
+  if($('#datasetFilterReset')) {
+    $('#datasetFilterReset').onclick = resetDatasetFilters;
+  }
+  if($('#closeDatasetEdit')) $('#closeDatasetEdit').onclick = () => $('#datasetEditDialog')?.close?.();
+  if($('#cancelDatasetEdit')) $('#cancelDatasetEdit').onclick = () => $('#datasetEditDialog')?.close?.();
+  if($('#datasetEditAddTagBtn')) {
+    $('#datasetEditAddTagBtn').onclick = () => addDatasetEditTags($('#datasetEditTagInput')?.value || '');
+  }
+  if($('#datasetEditTagInput')) {
+    $('#datasetEditTagInput').onkeydown = (e) => {
+      if (e.key === 'Enter' || e.key === ',' || e.key === '，') {
+        e.preventDefault();
+        addDatasetEditTags($('#datasetEditTagInput').value);
+      }
+    };
+  }
+  if($('#datasetEditForm')) $('#datasetEditForm').onsubmit = saveDatasetEdit;
+
+  if($('#batchEditDatasets')) $('#batchEditDatasets').onclick = openDatasetBatchEditDialog;
+  if($('#datasetBatchTaskMode')) {
+    $('#datasetBatchTaskMode').onchange = () => {
+      if ($('#datasetBatchTaskValue')) $('#datasetBatchTaskValue').hidden = $('#datasetBatchTaskMode').value !== 'set';
+    };
+  }
+  if($('#datasetBatchRobotMode')) {
+    $('#datasetBatchRobotMode').onchange = () => {
+      if ($('#datasetBatchRobotValue')) $('#datasetBatchRobotValue').hidden = $('#datasetBatchRobotMode').value !== 'set';
+    };
+  }
+  if($('#closeDatasetBatchEdit')) $('#closeDatasetBatchEdit').onclick = () => $('#datasetBatchEditDialog')?.close?.();
+  if($('#cancelDatasetBatchEdit')) $('#cancelDatasetBatchEdit').onclick = () => $('#datasetBatchEditDialog')?.close?.();
+  if($('#datasetBatchEditForm')) $('#datasetBatchEditForm').onsubmit = saveDatasetBatchEdit;
+
+  $$('[data-dataset-format]').forEach(button => {
+    button.onclick = async () => {
+      const selected = button.dataset.datasetFormat;
+      if (!datasetFormatLabels[selected] || selected === datasetFormat) return;
+      setDatasetFormat(selected);
+      renderDatasetFormatTabs(datasetsData.format_counts);
+      if ($('#datasetsSummary')) $('#datasetsSummary').textContent = `正在加载 ${datasetFormatLabels[selected]} 数据集…`;
+      await loadDatasets();
+    };
+  });
+  if($('#selectAllDatasets')) {
+    $('#selectAllDatasets').onchange = () => {
+      const checked = $('#selectAllDatasets').checked;
+      $$('#datasetRows input[type=checkbox]:not(:disabled)').forEach(cb => {
+        cb.checked = checked;
+      });
+      updateSelectedDatasetCount();
+    };
+  }
+  initDatasetMarqueeSelection();
+
+  if($('#batchDeleteDatasets')) {
+    $('#batchDeleteDatasets').onclick = async () => {
+      const selected = $$('#datasetRows input[type=checkbox]:checked')
+        .map(cb => cb.dataset.filename)
+        .filter(Boolean);
+      if (!selected.length) return;
+      if (!confirm(`确认批量删除选中的 ${selected.length} 个数据集文件？此操作不可恢复。`)) return;
+      try {
+        const res = await api('/api/recordings/batch-delete', {
+          method: 'POST',
+          body: JSON.stringify({ filenames: selected }),
+        });
+        toast(`已批量删除 ${res.deleted?.length || 0} 个数据集文件`);
+        await loadDatasets();
+      } catch (err) {
+        toast(`批量删除失败：${err.message}`, true);
+      }
+    };
+  }
+  if($('#batchConvertLerobot')) {
+    $('#batchConvertLerobot').onclick = async () => {
+      const selected = $$('#datasetRows input[type=checkbox]:checked')
+        .map(cb => cb.dataset.filename);
+      if (!selected.length) return;
+      try {
+        const res = await api('/api/recordings/batch-convert-lerobot', {
+          method: 'POST', body: JSON.stringify({ filenames: selected }),
+        });
+        const skipped = res.skipped?.length || 0;
+        toast(`已加入 LeRobot 转换队列 ${res.accepted?.length || 0} 个${skipped ? `，跳过 ${skipped} 个` : ''}`);
+        await loadDatasets();
+      } catch (err) { toast(`批量转换失败：${err.message}`, true); }
+    };
+  }
+  if($('#batchDownloadDatasets')) {
+    $('#batchDownloadDatasets').onclick = () => {
+      const selected = $$('#datasetRows input[type=checkbox]:checked').map(cb => cb.dataset.filename);
+      return startDatasetDownload(selected, false);
+    };
+  }
+  if($('#batchUploadDatasets')) {
+    $('#batchUploadDatasets').onclick = async () => {
+      const checked = $$('#datasetRows input[type=checkbox]:checked');
+      if (!checked.length) return;
+      const targets = checked.map(cb => ({
+        id: cb.dataset.filename,
+        identity: cb.dataset.filename,
+        name: cb.dataset.displayName || cb.dataset.filename,
+        format: cb.dataset.sourceFormat === 'LEROBOT_V3' ? 'LeRobot' : cb.dataset.sourceFormat || 'MCAP',
+        source_format: cb.dataset.sourceFormat || 'MCAP',
+      }));
+      if (typeof window !== 'undefined' && window.storageUploadDatasets) {
+        await window.storageUploadDatasets(targets);
+      } else {
+        await window.platformUploadBatch?.(targets, targets[0].source_format);
+      }
+    };
+  }
+  if($('#importMcapBtn') && $('#importMcapInput')) {
+    $('#importMcapBtn').onclick = () => $('#importMcapInput').click();
+    $('#importMcapInput').onchange = async () => {
+      const file = $('#importMcapInput').files?.[0];
+      if (!file) return;
+      const formData = new FormData();
+      formData.append('file', file);
+      try {
+        const res = await fetch('/api/recordings/upload', {
+          method: 'POST',
+          body: formData,
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || '上传失败');
+        toast(`成功导入 MCAP 数据集：${data.filename}`);
+        await loadDatasets();
+      } catch (err) {
+        toast(`导入失败：${err.message}`, true);
+      } finally {
+        $('#importMcapInput').value = '';
+      }
+    };
+  }
+
+  if($('#startReplayForm')) {
+    $('#startReplayForm').onsubmit = async (e) => {
+      e.preventDefault();
+      const filename = $('#startReplayFilename').value;
+      const mode = $('#startReplayMode').value;
+      const speed = parseFloat($('#startReplaySpeed').value) || 1.0;
+      const loop = $('#startReplayLoop').checked;
+
+      try {
+        await api('/api/replay/start', {
+          method: 'POST',
+          body: JSON.stringify({
+            filename,
+            speed,
+            loop,
+            mode,
+          }),
+        });
+        $('#startReplayDialog').close();
+        toast(`已开始重放 ${filename} (${speed}x) · 遥操作已自动暂停以防冲突`);
+        renderStatus(await api('/api/status'));
+      } catch (err) {
+        toast(`启动重放失败：${err.message}`, true);
+      }
+    };
+  }
+
+  if($('#pauseResumeReplayBtn')) {
+    $('#pauseResumeReplayBtn').onclick = async () => {
+      const isPaused = $('#pauseResumeReplayBtn').textContent.includes('继续');
+      try {
+        await api(isPaused ? '/api/replay/resume' : '/api/replay/pause', { method: 'POST' });
+        renderStatus(await api('/api/status'));
+      } catch (err) {
+        toast(`操作失败：${err.message}`, true);
+      }
+    };
+  }
+
+  if($('#stopReplayBtn')) {
+    $('#stopReplayBtn').onclick = async () => {
+      try {
+        await api('/api/replay/stop', { method: 'POST' });
+        toast('重放已停止');
+        renderStatus(await api('/api/status'));
+      } catch (err) {
+        toast(`停止失败：${err.message}`, true);
+      }
+    };
+  }
+
+  const replayHomeBtn = $('#replayHomeBtn');
+  if (replayHomeBtn) {
+    replayHomeBtn.onclick = async () => {
+      if (replayHomeBtn.disabled || !window.confirm('请确认机器人周围安全。执行后机器人将回到配置的初始位姿。')) return;
+      replayHomeBtn.dataset.pending = 'true';
+      replayHomeBtn.disabled = true;
+      try {
+        await api('/api/replay/home', {method: 'POST'});
+        toast('回初始位姿指令已提交');
+      } catch (error) {
+        toast(error.message, true);
+      } finally {
+        delete replayHomeBtn.dataset.pending;
+        replayHomeBtn.disabled = false;
+        try { renderStatus(await api('/api/status')); } catch (_) {}
+      }
+    };
+  }
+
+  if($('#replaySpeedSelect')) {
+    $('#replaySpeedSelect').onchange = async () => {
+      const speed = parseFloat($('#replaySpeedSelect').value) || 1.0;
+      const filename = $('#replayFileName').textContent;
+      if (!filename) return;
+      try {
+        await api('/api/replay/start', {
+          method: 'POST',
+          body: JSON.stringify({
+            filename,
+            speed,
+            loop: $('#replayLoopToggle').checked,
+          }),
+        });
+        renderStatus(await api('/api/status'));
+      } catch (err) {
+        toast(`更改倍速失败：${err.message}`, true);
+      }
+    };
+  }
+
+  if($('#replayLoopToggle')) {
+    $('#replayLoopToggle').onchange = async () => {
+      const loop = $('#replayLoopToggle').checked;
+      const speed = parseFloat($('#replaySpeedSelect').value) || 1.0;
+      const filename = $('#replayFileName').textContent;
+      if (!filename) return;
+      try {
+        await api('/api/replay/start', {
+          method: 'POST',
+          body: JSON.stringify({
+            filename,
+            speed,
+            loop,
+          }),
+        });
+        renderStatus(await api('/api/status'));
+      } catch (err) {
+        toast(`更改循环模式失败：${err.message}`, true);
+      }
+    };
+  }
+
+  if($('#stopButton'))$('#stopButton').onclick=toggleSafety;
+  const setControlSource=async source=>{
+    try {
+      const label=source==='motion'?'Move / Servo':source==='exoskeleton'?'外骨骼':'VR / IK';
+      await api('/api/teleop/source',{method:'POST',body:JSON.stringify({source})});
+      renderStatus(await api('/api/status'));
+      toast(`控制源已切换为 ${label}`);
+    }catch(error){toast(error.message,true);}
+  };
+  if($('#sourceVr'))$('#sourceVr').onclick=()=>setControlSource('vr');
+  if($('#sourceMotion'))$('#sourceMotion').onclick=()=>setControlSource('motion');
+  if($('#sourceExoskeleton'))$('#sourceExoskeleton').onclick=()=>setControlSource('exoskeleton');
+  document.addEventListener('visibilitychange', () => {
+    updateDatasetPolling(location.hash.slice(1));
+    updateStatusPolling({ immediate: isPageVisible() });
+  });
+  configureProfileDialog();
+}
+
+init();
