@@ -1,3 +1,7 @@
+// AUTO-GENERATED from middleware/core/static/modules/*.js via build_app_bundle.mjs.
+// Edit modules/*.js instead of this file directly, then run build_app_bundle.mjs.
+// --- modules/state.js ---
+// Shared application state, constants, and lightweight DOM helpers.
 const DEFAULT_TOPIC_DESCRIPTIONS={
   "/status/hardware/ready": "硬件就绪信号，供控制器判断是否允许下发命令",
   "/status/teleop": "遥操作状态，包括离合、反馈有效性及控制状态",
@@ -44,20 +48,9 @@ let config = null;
 let profilesData = {active:'', profiles:[], standard_topics:{}};
 let ws = null;
 let wsConnected = false;
-let authPromptPromise = null;
-let statusPollTimer = null;
-const STATUS_FALLBACK_POLL_MS = 3000;
-let pendingVrPose = null;
-let vrPoseFramePending = false;
-let interventionPending = false;
-let interventionStatus = null;
-let interventionCapture = null;
 const titles = {overview:'状态监控', topics:'话题录制', datasets:'数据集管理', uploads:'上传管理', logs:'运行日志', config:'系统配置'};
 let discoveredTopics = [];
 let latestTopicHealth = {};
-const jointMonitor = {command:new Map(), feedback:new Map()};
-let jointMonitorRenderTimer = null;
-let latestPipelineActionRate = null;
 const standardTopicStandards = {
   vr_frame: { target_hz: 60, min_hz: 30 },
   joint_state: { target_hz: 100, min_hz: 50 },
@@ -112,12 +105,62 @@ const STANDARD_ROS_TYPES = [
   'trajectory_msgs/msg/JointTrajectory',
 ];
 
+
+function updateUploadPanel(page) {
+  if (page === 'uploads' && typeof window !== 'undefined') {
+    window.storageRefresh?.();
+    window.platformRefreshRecords?.();
+  }
+}
+
+function setState(id, state) {
+  const el = $(id);
+  if(!el)return;
+  el.textContent = state || '--';
+  el.className = state === 'running' || state === '正常'
+    ? 'running'
+    : (state === 'error' || state === '无数据' ? 'error' : (state === '偏低' ? 'warning' : ''));
+}
+
+function setText(id,value) {
+  const el=$(id);
+  if(el)el.textContent=value;
+}
+
+function getPath(object,path) {
+  return path.split('.').reduce((value,key)=>value?.[key],object);
+}
+
+function setPath(object,path,value) {
+  const keys=path.split('.');
+  const last=keys.pop();
+  const target=keys.reduce((value,key)=>value[key],object);
+  target[last]=value;
+}
+
+let simulationLastState = null;
+let datasetFormat = 'mcap';
+function setConfig(value) { config = value; }
+function setProfilesData(value) { profilesData = value; }
+function setWs(value) { ws = value; }
+function setWsConnected(value) { wsConnected = value; }
+function setDiscoveredTopics(value) { discoveredTopics = value; }
+function setLatestTopicHealth(value) { latestTopicHealth = value; }
+function setSimulationLastState(value) { simulationLastState = value; }
+function setDatasetFormat(value) { datasetFormat = value; }
+
+// --- modules/api.js ---
+let authPromptPromise = null;
+
 function toast(message, error=false) {
   const el = $('#toast');
   el.textContent = message;
   el.className = error ? 'show error' : 'show';
   clearTimeout(toast.timer);
   toast.timer = setTimeout(() => el.className='', 3200);
+}
+if (typeof window !== 'undefined') {
+  window.toast = toast;
 }
 
 async function submitAuthToken(token) {
@@ -270,15 +313,6 @@ async function api(url, options={}) {
   return response.json();
 }
 
-function renderControlRuntime(runtime) {
-  const el=$('#controlRuntimeStatus');
-  if(!el)return;
-  const labels={running:'运行中',failed:'启动失败',stopped:'已停止',unmanaged:'未托管，需手动重启遥操入口'};
-  el.textContent=runtime
-    ?`控制进程：${labels[runtime.state]||runtime.state}；模型：${runtime.profile_id||'未选择'}${runtime.error?`；${runtime.error}`:''}`
-    :'控制进程状态未知，尚未确认配置生效';
-}
-
 function notifyConfigApplied(result,message) {
   renderControlRuntime(result.control_runtime);
   const runtime=result.control_runtime;
@@ -299,39 +333,51 @@ async function configAction(action) {
   finally {buttons.forEach((button,index)=>button.disabled=disabled[index]);}
 }
 
-function updateUploadPanel(page) {
-  if (page === 'uploads' && typeof window !== 'undefined') {
-    window.storageRefresh?.();
-    window.platformRefreshRecords?.();
-  }
+// --- modules/telemetry.js ---
+const STATUS_FALLBACK_POLL_MS = 3000;
+let statusPollTimer = null;
+let pendingVrPose = null;
+let vrPoseFramePending = false;
+let interventionPending = false;
+let interventionStatus = null;
+let interventionCapture = null;
+const jointMonitor = {command:new Map(), feedback:new Map()};
+let jointMonitorRenderTimer = null;
+let latestPipelineActionRate = null;
+const simulationFrameListeners = new Set();
+const simulationViewerState = { enabled: false, render_mode: 'web' };
+
+function createSimulationWsBridge() {
+  return {
+    subscribe(listener) {
+      if (typeof listener !== 'function') return () => {};
+      simulationFrameListeners.add(listener);
+      return () => simulationFrameListeners.delete(listener);
+    },
+    setViewerEnabled(enabled, renderMode = 'web') {
+      simulationViewerState.enabled = Boolean(enabled);
+      simulationViewerState.render_mode = renderMode || 'web';
+      if (ws && ws.readyState === 1) {
+        try {
+          ws.send(JSON.stringify({
+            type: 'simulation_viewer',
+            data: { enabled: simulationViewerState.enabled, render_mode: simulationViewerState.render_mode },
+          }));
+        } catch (_) {}
+      }
+    },
+  };
 }
 
-function route() {
-  const requested = location.hash.slice(1) || 'overview';
-  const page = titles[requested] ? requested : 'overview';
-  $$('.page').forEach(el => el.classList.toggle('hidden', el.id !== page));
-  $$('nav a').forEach(el => el.classList.toggle('active', el.dataset.page === page));
-  $('#pageTitle').textContent = titles[page];
-  if (page === 'topics') loadTopics();
-  updateDatasetPolling(page);
-  updateUploadPanel(page);
-  if (page === 'config') loadProfiles($('#robotProfileSelect')?.value);
-  if (page === 'logs') window.TeleopDiagnosticLogs?.panel?.refresh();
-}
-
-function setState(id, state) {
-  const el = $(id);
+function renderControlRuntime(runtime) {
+  const el=$('#controlRuntimeStatus');
   if(!el)return;
-  el.textContent = state || '--';
-  el.className = state === 'running' || state === '正常'
-    ? 'running'
-    : (state === 'error' || state === '无数据' ? 'error' : (state === '偏低' ? 'warning' : ''));
+  const labels={running:'运行中',failed:'启动失败',stopped:'已停止',unmanaged:'未托管，需手动重启遥操入口'};
+  el.textContent=runtime
+    ?`控制进程：${labels[runtime.state]||runtime.state}；模型：${runtime.profile_id||'未选择'}${runtime.error?`；${runtime.error}`:''}`
+    :'控制进程状态未知，尚未确认配置生效';
 }
 
-function setText(id,value) {
-  const el=$(id);
-  if(el)el.textContent=value;
-}
 
 function messageState(info) {
   if(!info?.has_data)return ['无数据','0.0 Hz','error'];
@@ -670,7 +716,7 @@ function renderStatus(data) {
     if(indicator)indicator.className = vr.tracking?.[name.toLowerCase()] ? 'online' : 'offline';
   }
   if (ros.topic_health) {
-    latestTopicHealth = ros.topic_health;
+    setLatestTopicHealth(ros.topic_health);
     const commandInfo=latestPipelineActionRate===null?messageState(ros.topic_health['/action/joint_states']):
       latestPipelineActionRate>=80?['正常',`${latestPipelineActionRate.toFixed(1)} Hz`,'running']:
       ['偏低',`${latestPipelineActionRate.toFixed(1)} Hz`,'warning'];
@@ -828,16 +874,26 @@ function updateStatusPolling({ immediate = false } = {}) {
 
 function connectWebSocket() {
   const scheme=location.protocol==='https:'?'wss':'ws';
-  ws=new WebSocket(`${scheme}://${location.host}/ws`);
+  setWs(new WebSocket(`${scheme}://${location.host}/ws`));
   ws.onopen=()=>{
-    wsConnected=true;
+    setWsConnected(true);
     $('#connectionDot').className='online';
     $('#connectionText').textContent='网页已连接中间件';
     updateStatusPolling();
+    if (simulationViewerState.enabled && ws?.readyState === 1) {
+      try {
+        ws.send(JSON.stringify({type:'simulation_viewer',data:{enabled:true,render_mode:simulationViewerState.render_mode}}));
+      } catch (_) {}
+    }
   };
   ws.onmessage=event=>{
     try {
       const value=JSON.parse(event.data);
+      if(value.type==='simulation_frame') {
+        simulationFrameListeners.forEach(listener => { try { listener(value); } catch (_) {} });
+        return;
+      }
+      if(value.type==='simulation_viewer_ack') return;
       if(value.kind==='connected')renderStatus(value.payload);
       else if(value.kind==='status'){if(isPageVisible())renderStatus(value.payload);}
       else if(value.kind==='vr_pose')queueVrPose(value.payload||{});
@@ -855,8 +911,11 @@ function connectWebSocket() {
       }
     } catch (_) {}
   };
+  ws.onerror=()=>{
+    simulationFrameListeners.forEach(listener => { try { listener({type:'simulation_ws_error'}); } catch (_) {} });
+  };
   ws.onclose=()=>{
-    wsConnected=false;
+    setWsConnected(false);
     $('#connectionDot').className='offline';
     $('#connectionText').textContent='连接断开，正在重试';
     updateStatusPolling();
@@ -864,17 +923,7 @@ function connectWebSocket() {
   };
 }
 
-function getPath(object,path) {
-  return path.split('.').reduce((value,key)=>value?.[key],object);
-}
-
-function setPath(object,path,value) {
-  const keys=path.split('.');
-  const last=keys.pop();
-  const target=keys.reduce((value,key)=>value[key],object);
-  target[last]=value;
-}
-
+// --- modules/camera.js ---
 const headsetCameraSlots = [
   ['head', '头部相机'], ['overhead', '俯视相机'],
   ['d405_left', '左腕相机'], ['d405_right', '右腕相机'],
@@ -1026,28 +1075,7 @@ function renderCameraStatus(camera,health={}) {
   }
 }
 
-function renderConfig() {
-  $$('[data-path]').forEach(input=>{
-    const value=getPath(config,input.dataset.path);
-    if(input.type==='checkbox') input.checked=Boolean(value);
-    else input.value=value??'';
-  });
-  if($('#topicRecordingDirectory')) {
-    $('#topicRecordingDirectory').value = config?.ros?.recording?.directory || 'runtime/topic_recordings';
-  }
-  const recordingConfig=config?.ros?.recording || {};
-  if($('#topicRecordingFormat')) $('#topicRecordingFormat').value=recordingConfig.format || 'mcap';
-  if($('#topicRecordingLerobotFps')) $('#topicRecordingLerobotFps').value=recordingConfig.lerobot_fps ?? 15;
-  if($('#topicRecordingLerobotTask')) $('#topicRecordingLerobotTask').value=recordingConfig.lerobot_task || '遥操作';
-  updateRecordingFormatFields();
-  renderCameraStreams();
-  renderCameraCompatibilityHint();
-  renderRecordingRules();
-  renderStandardTopics();
-  renderConfigInterface();
-  renderRuntimeDomain(simulationLastState);
-}
-
+// --- modules/recording.js ---
 function updateRecordingFormatFields() {
   const format=$('#topicRecordingFormat')?.value;
   const usesLeRobot=['lerobot','both'].includes(format);
@@ -1311,6 +1339,69 @@ function renderRecordingRules() {
   }
 }
 
+
+function renderRecordTypeOptions(selectedType=undefined) {
+  const select=$('#recordType');
+  if(!select)return;
+  const current=selectedType===undefined?(select.value||''):selectedType;
+  const types=new Set(STANDARD_ROS_TYPES);
+  if(current)types.add(current);
+  for(const item of discoveredTopics) {
+    for(const type of item.types||[])types.add(type);
+  }
+  select.textContent='';
+  const placeholder=document.createElement('option');
+  placeholder.value=''; placeholder.textContent='请选择消息类型';
+  select.append(placeholder);
+  for(const type of [...types].sort()) {
+    const option=document.createElement('option');
+    option.value=type;
+    option.textContent=type;
+    select.append(option);
+  }
+  select.value=types.has(current)?current:'';
+}
+
+async function loadTopics() {
+  try {
+    setDiscoveredTopics(await api('/api/ros/topics'));
+    renderCameraTopicOptions();
+    const topicOptions=$('#rosTopicOptions');
+    topicOptions.textContent='';
+    for(const item of discoveredTopics) {
+      const option=document.createElement('option');
+      option.value=item.topic;
+      topicOptions.append(option);
+    }
+    renderRecordTypeOptions();
+    toast(discoveredTopics.length?`发现 ${discoveredTopics.length} 个 ROS 2 话题`:'未发现 ROS 2 话题');
+  } catch(error) { toast(error.message,true); }
+}
+
+// --- modules/config.js ---
+function renderConfig() {
+  $$('[data-path]').forEach(input=>{
+    const value=getPath(config,input.dataset.path);
+    if(input.type==='checkbox') input.checked=Boolean(value);
+    else input.value=value??'';
+  });
+  if($('#topicRecordingDirectory')) {
+    $('#topicRecordingDirectory').value = config?.ros?.recording?.directory || 'runtime/topic_recordings';
+  }
+  const recordingConfig=config?.ros?.recording || {};
+  if($('#topicRecordingFormat')) $('#topicRecordingFormat').value=recordingConfig.format || 'mcap';
+  if($('#topicRecordingLerobotFps')) $('#topicRecordingLerobotFps').value=recordingConfig.lerobot_fps ?? 15;
+  if($('#topicRecordingLerobotTask')) $('#topicRecordingLerobotTask').value=recordingConfig.lerobot_task || '遥操作';
+  updateRecordingFormatFields();
+  renderCameraStreams();
+  renderCameraCompatibilityHint();
+  renderRecordingRules();
+  renderStandardTopics();
+  renderConfigInterface();
+  renderRuntimeDomain(simulationLastState);
+}
+
+
 function collectConfig() {
   $$('[data-path]').forEach(input=>{
     let value=input.type==='checkbox'?input.checked:input.value;
@@ -1451,7 +1542,7 @@ function renderProfiles(preselect='') {
 
 async function loadProfiles(preselect='') {
   try {
-    profilesData=await api('/api/robot-profiles');
+    setProfilesData(await api('/api/robot-profiles'));
     profilesData.standard_topics={vr_frame:config?.vr?.data_topic||'/vrdata',...profilesData.standard_topics};
     renderProfiles(preselect);
   } catch(error) {
@@ -1459,48 +1550,78 @@ async function loadProfiles(preselect='') {
   }
 }
 
-function renderRecordTypeOptions(selectedType=undefined) {
-  const select=$('#recordType');
-  if(!select)return;
-  const current=selectedType===undefined?(select.value||''):selectedType;
-  const types=new Set(STANDARD_ROS_TYPES);
-  if(current)types.add(current);
-  for(const item of discoveredTopics) {
-    for(const type of item.types||[])types.add(type);
-  }
-  select.textContent='';
-  const placeholder=document.createElement('option');
-  placeholder.value=''; placeholder.textContent='请选择消息类型';
-  select.append(placeholder);
-  for(const type of [...types].sort()) {
-    const option=document.createElement('option');
-    option.value=type;
-    option.textContent=type;
-    select.append(option);
-  }
-  select.value=types.has(current)?current:'';
-}
 
-async function loadTopics() {
-  try {
-    discoveredTopics=await api('/api/ros/topics');
-    renderCameraTopicOptions();
-    const topicOptions=$('#rosTopicOptions');
-    topicOptions.textContent='';
-    for(const item of discoveredTopics) {
-      const option=document.createElement('option');
-      option.value=item.topic;
-      topicOptions.append(option);
+function configureProfileDialog() {
+  const dialog=$('#importProfileDialog');
+  const form=$('#importProfileForm');
+  const errorBox=$('#importProfileError');
+  const clearError=()=>{
+    if(errorBox){
+      errorBox.textContent='';
+      errorBox.classList.add('hidden');
     }
-    renderRecordTypeOptions();
-    toast(discoveredTopics.length?`发现 ${discoveredTopics.length} 个 ROS 2 话题`:'未发现 ROS 2 话题');
-  } catch(error) { toast(error.message,true); }
+  };
+  const close=()=>{
+    clearError();
+    dialog.close();
+  };
+  $('#openImportProfile').onclick=()=>{
+    clearError();
+    dialog.showModal();
+  };
+  $('#closeImportProfile').onclick=close;
+  $('#cancelImportProfile').onclick=close;
+  form.onsubmit=async event=>{
+    event.preventDefault();
+    clearError();
+    const button=$('#submitImportProfile');
+    button.disabled=true;
+    button.textContent='正在校验…';
+    try {
+      const result=await api('/api/robot-profiles/import',{method:'POST',body:new FormData(form)});
+      form.reset();
+      close();
+      await loadProfiles(result.profile.id);
+      toast(`已导入 ${result.profile.display_name||result.profile.id}`);
+    } catch(error) {
+      let msg = error.message;
+      if (msg.includes('already exists')) {
+        const id = msg.replace('robot profile already exists:', '').trim();
+        msg = `导入失败：配置 ID “${id}” 已存在。若需重新导入，请先在主界面点击“删除配置”删除旧配置，或在上方填写不同的“配置 ID”。`;
+      } else {
+        msg = `导入失败：${msg}`;
+      }
+      if(errorBox){
+        errorBox.textContent=msg;
+        errorBox.classList.remove('hidden');
+      }
+      toast(msg,true);
+    } finally {
+      button.disabled=false;
+      button.textContent='校验并导入';
+    }
+  };
 }
 
+
+function renderRuntimeDomain(value) {
+  const field=$('#runtimeRosDomain'), hint=$('#runtimeRosDomainHint');
+  if(!field||!hint)return;
+  const actual=value?.ros_domain_id;
+  field.value=Number.isInteger(actual)?String(actual):'—';
+  if(!Number.isInteger(actual)) {hint.textContent='尚未取得运行时域，请检查服务连接';return;}
+  const configured=config?.ros?.domain_id;
+  if(value.runtime_mode==='teleop') {
+    hint.textContent=`真机遥操实际使用域 ${actual}`+(Number.isInteger(configured)&&configured!==actual?`；启动参数覆盖了保存的默认域 ${configured}`:'');
+  } else {
+    hint.textContent=`隔离仿真实际使用域 ${actual}；启动指定的真机域 ${value.hardware_domain_id??'—'} 不用于仿真`;
+  }
+}
+
+// --- modules/datasets.js ---
 let datasetsData = { files: [] };
 let datasetLoading = false;
 let datasetPollTimer = null;
-let datasetFormat = 'mcap';
 const datasetFormatLabels = {mcap: 'MCAP', lerobot: 'LeRobot', bundle: 'MCAP＋MP4＋MKV'};
 const DATASET_QUALITY_LABELS = {good: '合格', review: '待复查', discard: '废弃'};
 const DATASET_PRESET_TAGS = ['高质量', '待复查', 'DAgger', '测试', '异常'];
@@ -3303,62 +3424,10 @@ function openStartReplayDialog(file) {
   dialog.showModal();
 }
 
-function configureProfileDialog() {
-  const dialog=$('#importProfileDialog');
-  const form=$('#importProfileForm');
-  const errorBox=$('#importProfileError');
-  const clearError=()=>{
-    if(errorBox){
-      errorBox.textContent='';
-      errorBox.classList.add('hidden');
-    }
-  };
-  const close=()=>{
-    clearError();
-    dialog.close();
-  };
-  $('#openImportProfile').onclick=()=>{
-    clearError();
-    dialog.showModal();
-  };
-  $('#closeImportProfile').onclick=close;
-  $('#cancelImportProfile').onclick=close;
-  form.onsubmit=async event=>{
-    event.preventDefault();
-    clearError();
-    const button=$('#submitImportProfile');
-    button.disabled=true;
-    button.textContent='正在校验…';
-    try {
-      const result=await api('/api/robot-profiles/import',{method:'POST',body:new FormData(form)});
-      form.reset();
-      close();
-      await loadProfiles(result.profile.id);
-      toast(`已导入 ${result.profile.display_name||result.profile.id}`);
-    } catch(error) {
-      let msg = error.message;
-      if (msg.includes('already exists')) {
-        const id = msg.replace('robot profile already exists:', '').trim();
-        msg = `导入失败：配置 ID “${id}” 已存在。若需重新导入，请先在主界面点击“删除配置”删除旧配置，或在上方填写不同的“配置 ID”。`;
-      } else {
-        msg = `导入失败：${msg}`;
-      }
-      if(errorBox){
-        errorBox.textContent=msg;
-        errorBox.classList.remove('hidden');
-      }
-      toast(msg,true);
-    } finally {
-      button.disabled=false;
-      button.textContent='校验并导入';
-    }
-  };
-}
-
+// --- modules/simulation.js ---
 let simulationView=null;
 let simulationViewAbort=null;
 let simulationViewGeneration=0;
-let simulationLastState=null;
 async function toggleSimulationView() {
   const enabled=$('#simulationViewEnabled').checked;
   const generation=++simulationViewGeneration;
@@ -3371,7 +3440,7 @@ async function toggleSimulationView() {
   try {
     const module=await import('/static/simulation_viewer.js?v=1');
     if(controller.signal.aborted||generation!==simulationViewGeneration)return;
-    simulationView=module.mountSimulationViewer({container:$('#simulationViewCanvas'),status:$('#simulationViewStatus'),signal:controller.signal});
+    simulationView=module.mountSimulationViewer({container:$('#simulationViewCanvas'),status:$('#simulationViewStatus'),signal:controller.signal,wsBridge:createSimulationWsBridge()});
     if(simulationLastState)simulationView.updateState(simulationLastState);
   } catch(error) {
     if(!controller.signal.aborted)$('#simulationViewStatus').textContent=`无法打开三维视图：${error.message}`;
@@ -3379,23 +3448,11 @@ async function toggleSimulationView() {
 }
 let simulationBusy=false;
 let simulationActionError='';
-function renderRuntimeDomain(value) {
-  const field=$('#runtimeRosDomain'), hint=$('#runtimeRosDomainHint');
-  if(!field||!hint)return;
-  const actual=value?.ros_domain_id;
-  field.value=Number.isInteger(actual)?String(actual):'—';
-  if(!Number.isInteger(actual)) {hint.textContent='尚未取得运行时域，请检查服务连接';return;}
-  const configured=config?.ros?.domain_id;
-  if(value.runtime_mode==='teleop') {
-    hint.textContent=`真机遥操实际使用域 ${actual}`+(Number.isInteger(configured)&&configured!==actual?`；启动参数覆盖了保存的默认域 ${configured}`:'');
-  } else {
-    hint.textContent=`隔离仿真实际使用域 ${actual}；启动指定的真机域 ${value.hardware_domain_id??'—'} 不用于仿真`;
-  }
-}
+
 async function loadSimulation() {
   try {
     const value=await api('/api/simulation');
-    simulationLastState=value;simulationView?.updateState(value);renderRuntimeDomain(value);
+    setSimulationLastState(value);simulationView?.updateState(value);renderRuntimeDomain(value);
     const states={stopped:'已停止',starting:'启动中',running:'运行中',stopping:'停止中',failed:'启动失败 / 已退出'};
     if(!simulationBusy)$('#simulationState').textContent=states[value.state]||value.state;
     $('#simulationProfile').textContent=`运行模式：${value.runtime_mode==='teleop'?'真机遥操':'隔离仿真'} · 显示：${$('#simulationViewEnabled').checked?'网页三维已开启':'网页三维已关闭'} · ROS 域：${value.ros_domain_id??'—'} · 当前配置：${value.active_profile||'未选择'}${value.profile_id&&value.state!=='stopped'?` · 仿真模型：${value.profile_id}`:''}`;
@@ -3455,6 +3512,21 @@ function bindSimulationControls() {
   }
 }
 
+// --- modules/main.js ---
+function route() {
+  const requested = location.hash.slice(1) || 'overview';
+  const page = titles[requested] ? requested : 'overview';
+  $$('.page').forEach(el => el.classList.toggle('hidden', el.id !== page));
+  $$('nav a').forEach(el => el.classList.toggle('active', el.dataset.page === page));
+  $('#pageTitle').textContent = titles[page];
+  if (page === 'topics') loadTopics();
+  updateDatasetPolling(page);
+  updateUploadPanel(page);
+  if (page === 'config') loadProfiles($('#robotProfileSelect')?.value);
+  if (page === 'logs') window.TeleopDiagnosticLogs?.panel?.refresh();
+}
+
+
 async function init() {
   restoreDatasetDownloadJobs();
   bindInterventionControls();
@@ -3475,7 +3547,7 @@ async function init() {
     }
   } catch (_) {}
   try {
-    config=await api('/api/config');
+    setConfig(await api('/api/config'));
     for(const item of config.ros?.subscriptions||[]) {
       if(!item.description&&DEFAULT_TOPIC_DESCRIPTIONS[item.topic])item.description=DEFAULT_TOPIC_DESCRIPTIONS[item.topic];
     }
@@ -3483,7 +3555,7 @@ async function init() {
     renderRecordTypeOptions();
     setText('#cameraConfigError','');
   } catch(error){setText('#cameraConfigError',`相机配置加载失败：${error.message}。请刷新页面重试。`);toast(error.message,true);}
-  try {profilesData=await api('/api/robot-profiles');renderProfiles();renderStandardTopics();renderRecordingRules();}
+  try {setProfilesData(await api('/api/robot-profiles'));renderProfiles();renderStandardTopics();renderRecordingRules();}
   catch(error){toast(error.message,true);}
   connectWebSocket();
   updateStatusPolling({ immediate: true });
@@ -3523,7 +3595,7 @@ async function init() {
     try {
       const result=await api(`/api/robot-profiles/${encodeURIComponent(profileId)}/activate`,{method:'POST'});
       profilesData.active=result.active;
-      config=result.config;
+      setConfig(result.config);
       renderConfig();
       await loadProfiles(result.active);
       notifyConfigApplied(result,'机器人配置已保存');
@@ -3532,7 +3604,7 @@ async function init() {
   $('#saveConfig').onclick=()=>configAction(async()=>{
     try {
       const result=await api('/api/config',{method:'PUT',body:JSON.stringify(collectConfig())});
-      config=result.config;
+      setConfig(result.config);
       renderConfig();
       notifyConfigApplied(result,'配置已保存');
     }catch(error){toast(error.message,true);}
@@ -3542,13 +3614,13 @@ async function init() {
   $('#saveCameras').onclick=()=>configAction(async()=>{
     try {
       const result=await api('/api/config',{method:'PUT',body:JSON.stringify(collectConfig())});
-      config=result.config;renderConfig();notifyConfigApplied(result,'四路相机话题绑定已保存');
+      setConfig(result.config);renderConfig();notifyConfigApplied(result,'四路相机话题绑定已保存');
     }catch(error){toast(error.message,true);}
   });
   $('#saveRecording').onclick=()=>configAction(async()=>{
     try {
       const result=await api('/api/config',{method:'PUT',body:JSON.stringify(collectConfig())});
-      config=result.config; renderConfig();
+      setConfig(result.config); renderConfig();
       notifyConfigApplied(result,'录制配置已保存');
     }catch(error){toast(error.message,true);}
   });
@@ -3730,7 +3802,7 @@ async function init() {
     button.onclick = async () => {
       const selected = button.dataset.datasetFormat;
       if (!datasetFormatLabels[selected] || selected === datasetFormat) return;
-      datasetFormat = selected;
+      setDatasetFormat(selected);
       renderDatasetFormatTabs(datasetsData.format_counts);
       if ($('#datasetsSummary')) $('#datasetsSummary').textContent = `正在加载 ${datasetFormatLabels[selected]} 数据集…`;
       await loadDatasets();

@@ -111,10 +111,33 @@ fi
 log "ROS_DOMAIN_ID=${ROS_DOMAIN_ID}"
 log "机器人配置: ${ROBOT_NAME} (${PROFILE_DIR})"
 log "启动 ${CONTROL_BACKEND} 逆解..."
+_wait_for_solver_startup() {
+  local solver_pid="$1"
+  local solver_log="$2"
+  local wait_ms="${HC_SOLVER_STARTUP_WAIT_MS:-2000}"
+  local min_ms="${HC_SOLVER_STARTUP_MIN_MS:-200}"
+  local step_ms=50
+  local elapsed_ms=0
+  while (( elapsed_ms < wait_ms )); do
+    if ! kill -0 "${solver_pid}" 2>/dev/null; then
+      err "${CONTROL_BACKEND} 逆解进程启动失败（已提前退出），请检查 ${solver_log}"
+      return 1
+    fi
+    if (( elapsed_ms >= min_ms )) && [[ -s "${solver_log}" ]]; then
+      return 0
+    fi
+    sleep 0.05
+    elapsed_ms=$(( elapsed_ms + step_ms ))
+  done
+  kill -0 "${solver_pid}" 2>/dev/null
+}
+
+SOLVER_LOG="${LOG_DIR}/${CONTROL_BACKEND}_solver.log"
 setsid /usr/bin/python3 "${PROJECT_ROOT}/tools/runtime/process_supervisor.py" --parent "$$" -- "${CONTROLLER_COMMAND[@]}" \
-  >"${LOG_DIR}/${CONTROL_BACKEND}_solver.log" 2>&1 &
-PIDS+=("$!")
-sleep 1
+  >"${SOLVER_LOG}" 2>&1 &
+SOLVER_PID="$!"
+PIDS+=("${SOLVER_PID}")
+_wait_for_solver_startup "${SOLVER_PID}" "${SOLVER_LOG}"
 hc_source_motion_setup "${MOTION_INSTALL}"
 if [[ "${CONTROL_BACKEND}" == motion ]]; then
   setsid /usr/bin/python3 "${PROJECT_ROOT}/tools/runtime/process_supervisor.py" --parent "$$" -- /usr/bin/python3 -u "${PROJECT_ROOT}/adapters/nodes/motion_teleop_bridge.py" \

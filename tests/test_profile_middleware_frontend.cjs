@@ -26,7 +26,7 @@ test('applying a package replaces stale GUI settings before a later save', async
     loadProfiles=async()=>{};
     toast=()=>{};
   `,context);
-  const handler=source.match(/\$\('#activateProfile'\)\.onclick=async\(\)=>\{[\s\S]*?\n  \};/)[0];
+  const handler=source.match(/\$\('#activateProfile'\)\.onclick=\(\)=>configAction\(async\(\)=>\{[\s\S]*?\n  \}\);/)[0];
   vm.runInContext(handler,context);
   await get('#activateProfile').onclick();
   assert.equal(vm.runInContext('config.robot_profiles.active',context),'b');

@@ -19,6 +19,7 @@ from std_msgs.msg import Bool, Float64MultiArray
 from std_srvs.srv import Trigger
 import argparse
 import fcntl
+import socket
 
 from robot_utils.robot_module import AssembledRobot
 
@@ -31,7 +32,7 @@ from robot_utils.utils import (
 
 class SimRobotController(Node, AssembledRobot):
     def __init__(self, config_path, init_debug=True, headless=False, stream_viewer=False,
-                 viewer_demand_file=None):
+                 viewer_demand_file=None, viewer_frame_sock=None):
         # Initialize ROS2 node
         Node.__init__(self, "sim_robot_controller_node")
 
@@ -57,7 +58,7 @@ class SimRobotController(Node, AssembledRobot):
         client_id = p.connect(p.DIRECT if headless else p.GUI, options=options)
         if client_id < 0:
             raise RuntimeError("Unable to connect to PyBullet")
-        self.physics_clent_id = client_id
+        self.physics_client_id = client_id
         self.physics_stop = threading.Event()
         self.physics_thread = None
         self.manual_rendering = forwarded_display
@@ -65,6 +66,8 @@ class SimRobotController(Node, AssembledRobot):
         self.target_ee_poses = None
         self.stream_viewer = stream_viewer
         self.viewer_demand_file = viewer_demand_file
+        self.viewer_frame_sock = viewer_frame_sock or os.environ.get("HC_SIMULATION_FRAME_SOCK") or None
+        self._frame_sock = None
         self.next_viewer_frame = 0.0
         self.get_logger().info(f"PyBullet connect finished in {time.monotonic() - started:.3f}s")
         try:
@@ -119,7 +122,7 @@ class SimRobotController(Node, AssembledRobot):
             self.configs,
             init_debug,
             with_ee_constraint,
-            self.physics_clent_id,
+            self.physics_client_id,
         )
         self.get_logger().info(f"PyBullet model assembled in {time.monotonic() - model_started:.3f}s")
         self.reset_home()
@@ -130,8 +133,8 @@ class SimRobotController(Node, AssembledRobot):
         self.actual_ee_frame_ids = [None] * len(self.arms)
         self.feedback_joint_indices = []
         self.feedback_joint_names = []
-        for index in range(p.getNumJoints(self.robot_id, physicsClientId=self.physics_clent_id)):
-            info = p.getJointInfo(self.robot_id, index, physicsClientId=self.physics_clent_id)
+        for index in range(p.getNumJoints(self.robot_id, physicsClientId=self.physics_client_id)):
+            info = p.getJointInfo(self.robot_id, index, physicsClientId=self.physics_client_id)
             if info[2] != p.JOINT_FIXED:
                 self.feedback_joint_indices.append(index)
                 self.feedback_joint_names.append(info[1].decode("utf-8"))
@@ -229,14 +232,15 @@ class SimRobotController(Node, AssembledRobot):
 
     def _start_physics(self):
         # Start physics after rendering has been restored successfully.
+        client_id = SimRobotController._client_id(self)
         def physics_sim():
             try:
                 next_frame = next_debug = 0.0
                 while rclpy.ok() and not self.physics_stop.is_set():
                     with self.bullet_lock:
-                        if not p.isConnected(self.physics_clent_id):
+                        if not p.isConnected(client_id):
                             break
-                        p.stepSimulation(physicsClientId=self.physics_clent_id)
+                        p.stepSimulation(physicsClientId=client_id)
                         now = time.monotonic()
                         if self.visualization_enabled and now >= next_debug:
                             self._draw_visualizations()
@@ -246,7 +250,7 @@ class SimRobotController(Node, AssembledRobot):
                             # or on the ROS executor handling control and feedback.
                             p.configureDebugVisualizer(
                                 p.COV_ENABLE_SINGLE_STEP_RENDERING, 1,
-                                physicsClientId=self.physics_clent_id)
+                                physicsClientId=client_id)
                             # Measure the quiet period after the frame completes;
                             # a slow X11 frame must not cause continuous rendering.
                             next_frame = time.monotonic() + 0.2
@@ -259,12 +263,54 @@ class SimRobotController(Node, AssembledRobot):
         self.physics_thread = threading.Thread(target=physics_sim, daemon=True)
         self.physics_thread.start()
 
+    @property
+    def physics_clent_id(self):
+        return self.physics_client_id
+
+    @physics_clent_id.setter
+    def physics_clent_id(self, value):
+        self.physics_client_id = value
+
+    def _client_id(self):
+        if hasattr(self, "physics_client_id"):
+            return self.physics_client_id
+        return getattr(self, "physics_clent_id", 0)
+
+    def _emit_viewer_frame(self, frame):
+        payload = json.dumps(frame, separators=(",", ":"), allow_nan=False)
+        sock_path = getattr(self, "viewer_frame_sock", None) or os.environ.get("HC_SIMULATION_FRAME_SOCK")
+        if not sock_path:
+            print("HC_SIMULATION_FRAME " + payload, flush=True)
+            return
+        sock = getattr(self, "_frame_sock", None)
+        try:
+            if sock is None:
+                sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                sock.settimeout(0.05)
+                sock.connect(sock_path)
+                self._frame_sock = sock
+            sock.sendall((payload + "\n").encode("utf-8"))
+        except OSError:
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+            self._frame_sock = None
+
     def close_simulation(self):
         self.physics_stop.set()
         if self.physics_thread is not None and self.physics_thread.is_alive():
             self.physics_thread.join(timeout=2)
-        if p.isConnected(physicsClientId=self.physics_clent_id):
-            p.disconnect(physicsClientId=self.physics_clent_id)
+        sock = getattr(self, "_frame_sock", None)
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+            self._frame_sock = None
+        if p.isConnected(physicsClientId=self.physics_client_id):
+            p.disconnect(physicsClientId=self.physics_client_id)
 
     def reset_service_callback(self, request, response):
         print(
@@ -303,10 +349,11 @@ class SimRobotController(Node, AssembledRobot):
         joint_state = JointState()
         joint_state.header.stamp = self.get_clock().now().to_msg()
         joint_state.name = list(self.feedback_joint_names)
+        client_id = SimRobotController._client_id(self)
         with self.bullet_lock:
             states = p.getJointStates(
                 self.robot_id, self.feedback_joint_indices,
-                physicsClientId=self.physics_clent_id)
+                physicsClientId=client_id)
         joint_state.position = [state[0] for state in states]
         joint_state.velocity = [state[1] for state in states]
         self.joint_state_pub.publish(joint_state)
@@ -316,11 +363,11 @@ class SimRobotController(Node, AssembledRobot):
             demand_file is not None and os.path.isfile(demand_file))
         if viewer_enabled and time.monotonic() >= self.next_viewer_frame:
             with self.bullet_lock:
-                root_pose = p.getBasePositionAndOrientation(self.robot_id, physicsClientId=self.physics_clent_id)
+                root_pose = p.getBasePositionAndOrientation(self.robot_id, physicsClientId=client_id)
                 markers = self._viewer_markers(root_pose)
             frame = {'positions': dict(zip(joint_state.name, joint_state.position)),
                      'base_pose': root_pose, 'markers': markers}
-            print('HC_SIMULATION_FRAME ' + json.dumps(frame, separators=(',', ':'), allow_nan=False), flush=True)
+            SimRobotController._emit_viewer_frame(self, frame)
             self.next_viewer_frame = time.monotonic() + 1.0 / 30.0
 
     def _viewer_markers(self, root_pose):
@@ -335,6 +382,7 @@ class SimRobotController(Node, AssembledRobot):
 
         markers = {'base': serializable(self.base.pose)}
         targets = self.target_ee_poses
+        client_id = SimRobotController._client_id(self)
         bases = self.configs.get('controller_indices', {}).get('base', [])
         for index, arm in enumerate(self.arms):
             side = ('right', 'left')[index] if index < 2 else str(index)
@@ -343,7 +391,7 @@ class SimRobotController(Node, AssembledRobot):
                 base_index = bases[index]
                 base_pose = (p.getLinkState(
                     self.robot_id, base_index, computeForwardKinematics=True,
-                    physicsClientId=self.physics_clent_id)[4:6]
+                    physicsClientId=client_id)[4:6]
                     if base_index != -1 else self.base.pose)
                 markers['ee_target_' + side] = serializable(multiply_transforms(
                     base_pose, pose_msg_to_list(targets[index])))
@@ -356,7 +404,7 @@ class SimRobotController(Node, AssembledRobot):
         if camera_index is not None:
             camera_pose = (p.getLinkState(
                 self.robot_id, camera_index, computeForwardKinematics=True,
-                physicsClientId=self.physics_clent_id)[4:6]
+                physicsClientId=client_id)[4:6]
                 if camera_index != -1 else root_pose)
             markers['camera_actual'] = serializable(camera_pose)
         if self.head_tracking_poses is not None:
@@ -378,7 +426,7 @@ class SimRobotController(Node, AssembledRobot):
             self.base_frame_ids,
             line_width=2.0,
             line_length=0.16,
-            physics_client_id=self.physics_clent_id,
+            physics_client_id=self.physics_client_id,
         )
         for index, arm in enumerate(self.arms):
             self.actual_ee_frame_ids[index] = debug_draw_pose(
@@ -386,7 +434,7 @@ class SimRobotController(Node, AssembledRobot):
                 self.actual_ee_frame_ids[index],
                 line_width=3.0,
                 line_length=0.18,
-                physics_client_id=self.physics_clent_id,
+                physics_client_id=self.physics_client_id,
             )
         self._draw_target_ee()
 
@@ -443,7 +491,7 @@ class SimRobotController(Node, AssembledRobot):
                         target_pose,
                         line_width=5.0,
                         line_length=0.3,
-                        physics_client_id=self.physics_clent_id,
+                        physics_client_id=self.physics_client_id,
                     )
                 else:
                     self.target_ee_frame_ids[i] = debug_draw_pose(
@@ -451,7 +499,7 @@ class SimRobotController(Node, AssembledRobot):
                         self.target_ee_frame_ids[i],
                         line_width=5.0,
                         line_length=0.3,
-                        physics_client_id=self.physics_clent_id,
+                        physics_client_id=self.physics_client_id,
                     )
 
     def head_tracking_callback(self, msg):
@@ -472,7 +520,7 @@ class SimRobotController(Node, AssembledRobot):
                          *(self.head_frame_ids[1] or []),
                          *self.head_text_ids, self.head_error_id]:
                 if item >= 0:
-                    p.removeUserDebugItem(item, physicsClientId=self.physics_clent_id)
+                    p.removeUserDebugItem(item, physicsClientId=self.physics_client_id)
             self.head_frame_ids = [None, None]
             self.head_text_ids = [-1, -1]
             self.head_error_id = -1
@@ -480,24 +528,24 @@ class SimRobotController(Node, AssembledRobot):
             return
         # Match the controller's getBasePositionAndOrientation reference.
         root = p.getBasePositionAndOrientation(
-            self.robot_id, physicsClientId=self.physics_clent_id)
+            self.robot_id, physicsClientId=self.physics_client_id)
         poses = [multiply_transforms(root, pose) for pose in self.head_tracking_poses]
         for i, (pose, label, color) in enumerate(zip(
                 poses, ("HEAD ACTUAL", "HEAD TARGET"), ((0, 1, 1), (1, 0.65, 0)))):
             self.head_frame_ids[i] = debug_draw_pose(
                 pose, self.head_frame_ids[i], line_width=2.0 if i == 0 else 5.0,
                 line_length=0.12 if i == 0 else 0.20,
-                physics_client_id=self.physics_clent_id)
+                physics_client_id=self.physics_client_id)
             position = list(pose[0])
             position[2] += 0.06 + i * 0.06
             self.head_text_ids[i] = p.addUserDebugText(
                 label, position, textColorRGB=color, textSize=1.2,
                 replaceItemUniqueId=self.head_text_ids[i],
-                physicsClientId=self.physics_clent_id)
+                physicsClientId=self.physics_client_id)
         self.head_error_id = p.addUserDebugLine(
             poses[0][0], poses[1][0], lineColorRGB=[1, 0.65, 0], lineWidth=2,
             replaceItemUniqueId=self.head_error_id,
-            physicsClientId=self.physics_clent_id)
+            physicsClientId=self.physics_client_id)
 
     def target_base_move_callback(self, msg):
         if len(msg.data) != 3 or not np.isfinite(msg.data).all():
@@ -573,7 +621,7 @@ class SimRobotController(Node, AssembledRobot):
                 [[0.0, 0.0, ground_z], [0.0, 0.0, 0.0, 1.0]],
                 line_width=2.5,
                 line_length=0.4,
-                physics_client_id=self.physics_clent_id,
+                physics_client_id=self.physics_client_id,
             )
 
     def load_ground_plane(self, z=0.0):
@@ -593,12 +641,12 @@ class SimRobotController(Node, AssembledRobot):
             plane_urdf = os.path.join(dpath, "plane.urdf")
             if os.path.isfile(plane_urdf):
                 try:
-                    p.setAdditionalSearchPath(dpath, physicsClientId=self.physics_clent_id)
+                    p.setAdditionalSearchPath(dpath, physicsClientId=self.physics_client_id)
                     plane_id = p.loadURDF(
                         "plane.urdf",
                         basePosition=[0.0, 0.0, z],
                         useFixedBase=True,
-                        physicsClientId=self.physics_clent_id,
+                        physicsClientId=self.physics_client_id,
                     )
                     self.get_logger().info(f"Loaded reference ground plane (plane.urdf) at z={z}")
                     return plane_id
@@ -610,20 +658,20 @@ class SimRobotController(Node, AssembledRobot):
             col_id = p.createCollisionShape(
                 p.GEOM_BOX,
                 halfExtents=[50.0, 50.0, 0.05],
-                physicsClientId=self.physics_clent_id,
+                physicsClientId=self.physics_client_id,
             )
             vis_id = p.createVisualShape(
                 p.GEOM_BOX,
                 halfExtents=[50.0, 50.0, 0.05],
                 rgbaColor=[0.82, 0.82, 0.85, 1.0],
-                physicsClientId=self.physics_clent_id,
+                physicsClientId=self.physics_client_id,
             )
             plane_id = p.createMultiBody(
                 baseMass=0,
                 baseCollisionShapeIndex=col_id,
                 baseVisualShapeIndex=vis_id,
                 basePosition=[0.0, 0.0, z - 0.05],
-                physicsClientId=self.physics_clent_id,
+                physicsClientId=self.physics_client_id,
             )
             self.get_logger().info(f"Created procedural reference ground box at z={z}")
             return plane_id
@@ -647,6 +695,7 @@ def main(args=None):
     parser.add_argument("--headless", action="store_true")
     parser.add_argument("--stream-viewer", action="store_true")
     parser.add_argument("--viewer-demand-file", help="Stream frames only while this file exists")
+    parser.add_argument("--viewer-frame-sock", help="Unix domain socket path for out-of-band viewer frames")
 
     arguments, ros_arguments = parser.parse_known_args(args)
     # One PyBullet ROS publisher per user/domain, including CLI launches.
@@ -678,6 +727,7 @@ def main(args=None):
             headless=arguments.headless,
             stream_viewer=arguments.stream_viewer,
             viewer_demand_file=arguments.viewer_demand_file,
+            viewer_frame_sock=arguments.viewer_frame_sock,
         )
         print("HC_SIMULATION_READY", flush=True)
         rclpy.spin(robot)

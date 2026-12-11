@@ -5,9 +5,9 @@ const graphics = () => Promise.all([
   import('./vendor/three/STLLoader.js'),
 ]);
 
-export function mountSimulationViewer({container, status, signal, loadGraphics = graphics}) {
+export function mountSimulationViewer({container, status, signal, loadGraphics = graphics, wsBridge = null}) {
   let disposed = false, scene, renderer, controls, camera, robot, modelAbort;
-  let ws, reconnect, frameRequest, resizeObserver, modelEpoch = 0, profile = null, state;
+  let ws, reconnect, unsubscribeBridge = null, frameRequest, resizeObserver, modelEpoch = 0, profile = null, state;
   let THREE, STLLoader, joints = new Map(), markerObjects = new Map();
   let latestFrame = null, dirty = true, baseInertial;
   const setStatus = text => { if (!disposed) status.textContent = text; };
@@ -31,14 +31,36 @@ export function mountSimulationViewer({container, status, signal, loadGraphics =
   function dispose() {
     if (disposed) return;
     disposed = true; clearModel(); clearTimeout(reconnect);
-    if (ws?.readyState === 1) ws.send(JSON.stringify({type:'simulation_viewer',data:{enabled:false,render_mode:'web'}}));
-    ws?.close(); cancelAnimationFrame(frameRequest);
+    if (wsBridge) {
+      wsBridge.setViewerEnabled?.(false, 'web');
+      unsubscribeBridge?.();
+      unsubscribeBridge = null;
+    } else {
+      if (ws?.readyState === 1) ws.send(JSON.stringify({type:'simulation_viewer',data:{enabled:false,render_mode:'web'}}));
+      ws?.close();
+    }
+    cancelAnimationFrame(frameRequest);
     resizeObserver?.disconnect(); controls?.dispose(); release(scene);
     renderer?.dispose(); renderer?.forceContextLoss(); container.replaceChildren();
     signal?.removeEventListener('abort', dispose);
   }
+  function handleFrameMessage(message) {
+    if (message?.type === 'simulation_ws_error') {
+      setStatus('三维连接中断，正在重连…');
+      return;
+    }
+    if (message?.type !== 'simulation_frame' || state?.state !== 'running') return;
+    if (message.data?.profile_id !== profile) return;
+    latestFrame = message.data;
+  }
   function connect() {
     if (disposed) return;
+    if (wsBridge) {
+      unsubscribeBridge?.();
+      unsubscribeBridge = wsBridge.subscribe(handleFrameMessage);
+      wsBridge.setViewerEnabled?.(true, 'web');
+      return;
+    }
     ws = new WebSocket(`${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/ws`);
     ws.onopen = () => {
       if (disposed) { ws.close(); return; }
@@ -47,9 +69,7 @@ export function mountSimulationViewer({container, status, signal, loadGraphics =
     ws.onmessage = event => {
       let message;
       try { message = JSON.parse(event.data); } catch { return; }
-      if (message.type !== 'simulation_frame' || state?.state !== 'running') return;
-      if (message.data?.profile_id !== profile) return;
-      latestFrame = message.data;
+      handleFrameMessage(message);
     };
     ws.onclose = () => { if (!disposed) reconnect = setTimeout(connect, 1500); };
     ws.onerror = () => setStatus('三维连接中断，正在重连…');
