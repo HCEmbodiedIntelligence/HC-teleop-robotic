@@ -628,3 +628,115 @@ def test_v23_cpp_ros2_node_live_e2e_openarmx_and_x1_intervention():
             _, stderr2 = proc2.communicate(timeout=3)
     # ControlRuntime waits for this exact startup readiness marker in v23_solver.log.
     assert b"reconstructed controller_v2_3 started:" in stderr2
+
+
+def test_cpp_extensions_multithreaded_concurrency_and_lru_cache():
+    """Verify GIL-released C++ helpers are thread-safe and collision hull cache obeys 256 LRU cap."""
+    from concurrent.futures import ThreadPoolExecutor
+    import math
+    from adapters.core import _collision_guard_cpp
+    from adapters.core import arm_teleop_math as m
+    from middleware.core.media import rtp_fec
+    from middleware.core.recording import recording_cdr
+
+    # 1. Multithreaded _rtp_fec_cpp parity
+    def run_fec_worker(tid: int):
+        ssrc = 0x55667788
+        pkts = []
+        for idx in range(6):
+            seq = (6000 + tid * 20 + idx) & 0xFFFF
+            hdr = struct.pack("!BBHII", 0x80, 96, seq, 90000 + idx * 3000, ssrc)
+            pkts.append(hdr + bytes([(tid + idx + 1) & 0xFF] * 80))
+        fec_cpp = rtp_fec.encode_ulpfec(pkts, mutable_extension_ids=[3])
+        fec_py = rtp_fec._py_encode_ulpfec(pkts, mutable_extension_ids=[3])
+        assert fec_cpp == fec_py
+        rec_cpp = rtp_fec.recover_ulpfec(fec_cpp, pkts[1:], ssrc, mutable_extension_ids=[3])
+        rec_py = rtp_fec._py_recover_ulpfec(fec_py, pkts[1:], ssrc, mutable_extension_ids=[3])
+        assert rec_cpp == rec_py == pkts[0]
+        wrapped_cpp = rtp_fec.red_wrap(pkts[0], 116)
+        wrapped_py = rtp_fec._py_red_wrap(pkts[0], 116)
+        assert wrapped_cpp == wrapped_py
+        assert rtp_fec.red_unwrap(wrapped_cpp) == pkts[0]
+        assert rtp_fec._py_red_unwrap(wrapped_cpp) == pkts[0]
+        return len(fec_cpp)
+
+    # 2. Multithreaded _recording_cdr_cpp parity
+    def run_cdr_worker(tid: int):
+        names = [f"Joint{i}_R" for i in range(1, 8)]
+        pos = [0.05 * (i + tid) for i in range(7)]
+        raw = recording_cdr.serialize_joint_state(1795654000 + tid, 1000 + tid, "base_link", names, pos)
+        raw_py = recording_cdr._py_serialize_joint_state(1795654000 + tid, 1000 + tid, "base_link", names, pos)
+        assert raw == raw_py
+        trimmed = recording_cdr.trim_joint_state_cdr(raw + b"\x00\x00\x00\x00")
+        assert trimmed == raw == recording_cdr._py_trim_joint_state_cdr(raw + b"\x00\x00\x00\x00")
+        dec = recording_cdr.read_joint_state(raw)
+        assert dec == recording_cdr._py_read_joint_state(raw)
+        assert list(dec.name) == names
+        assert list(dec.position) == pos
+        rebuilt = recording_cdr.position_label(dec.header_prefix, names, [v * 2.0 for v in pos])
+        rebuilt_py = recording_cdr._py_position_label(dec.header_prefix, names, [v * 2.0 for v in pos])
+        assert rebuilt == rebuilt_py
+        assert list(recording_cdr.read_joint_state(rebuilt).position) == pytest.approx([v * 2.0 for v in pos])
+        return len(raw)
+
+    # 3. Multithreaded _arm_teleop_math_cpp parity
+    M = [[0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
+    def run_math_worker(tid: int):
+        angle = 0.1 * (tid + 1)
+        q1 = m.quaternion_from_axis_angle([0.0, 0.0, 1.0], angle)
+        q2 = m.quaternion_from_axis_angle([0.0, 1.0, 0.0], angle * 0.5)
+        np.testing.assert_allclose(m.quaternion_multiply(q1, q2), m._py_quaternion_multiply(q1, q2), atol=1e-12)
+        cp, cq = m.stabilize_pose([0.2, 0.1, 0.3], q1, [0.0, 0.0, 0.0], q2, 0.002, 0.01, 0.4, 0.05, 0.1)
+        pp, pq = m._py_stabilize_pose([0.2, 0.1, 0.3], q1, [0.0, 0.0, 0.0], q2, 0.002, 0.01, 0.4, 0.05, 0.1)
+        np.testing.assert_allclose(cp, pp, atol=1e-12)
+        np.testing.assert_allclose(cq, pq, atol=1e-12)
+        assert abs(m.mapped_relative_yaw(q1, q2, M) - m._py_mapped_relative_yaw(q1, q2, M)) < 1e-12
+        jla = m.joint_limit_avoidance([0.1 * tid, -0.2], [-1.0, -1.0], [1.0, 1.0], 0.15)
+        jla_py = m._py_joint_limit_avoidance([0.1 * tid, -0.2], [-1.0, -1.0], [1.0, 1.0], 0.15)
+        np.testing.assert_allclose(jla, jla_py, atol=1e-12)
+        return float(math.sin(angle))
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        f_fec = [pool.submit(run_fec_worker, i) for i in range(16)]
+        f_cdr = [pool.submit(run_cdr_worker, i) for i in range(16)]
+        f_math = [pool.submit(run_math_worker, i) for i in range(16)]
+        for fut in f_fec + f_cdr + f_math:
+            fut.result()
+
+    # 4. Single-flight + 256-entry LRU cache bound on _collision_guard_cpp
+    stl_path = str(PROJECT / "adapters" / "robots" / "x1" / "meshes" / "base_link.STL")
+    _collision_guard_cpp.clear_convex_hull_cache()
+    assert _collision_guard_cpp.convex_hull_cache_stats() == (0, 256)
+
+    # Concurrent calls on identical (path, quantized scale) must yield a single cache entry
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futs = [
+            pool.submit(
+                _collision_guard_cpp.warm_convex_hull_cache,
+                stl_path,
+                1.0 + (1e-12 if i % 2 else 0.0),
+                1.0,
+                1.0,
+            )
+            for i in range(16)
+        ]
+        assert all(f.result() is True for f in futs)
+    assert _collision_guard_cpp.convex_hull_cache_stats() == (1, 256)
+
+    # Insert > 256 distinct scale keys concurrently; size must stay bounded at 256
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futs = [
+            pool.submit(
+                _collision_guard_cpp.warm_convex_hull_cache,
+                stl_path,
+                0.5 + 0.001 * i,
+                0.5 + 0.001 * i,
+                0.5 + 0.001 * i,
+            )
+            for i in range(275)
+        ]
+        assert all(f.result() is True for f in futs)
+    size, cap = _collision_guard_cpp.convex_hull_cache_stats()
+    assert cap == 256
+    assert size == 256
+    _collision_guard_cpp.clear_convex_hull_cache()

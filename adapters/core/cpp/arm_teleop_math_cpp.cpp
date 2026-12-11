@@ -7,7 +7,9 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -73,7 +75,6 @@ bool try_read_fixed_vec(const py::handle& obj, double (&out)[N]) {
       PyErr_Clear();
     }
   }
-  // General fallback via NumPy array coercion.
   py::array_t<double, py::array::c_style | py::array::forcecast> arr;
   try {
     arr = py::array_t<double, py::array::c_style | py::array::forcecast>::ensure(obj);
@@ -147,37 +148,52 @@ bool try_read_mat3(const py::handle& obj, Eigen::Matrix3d& out) {
   return true;
 }
 
-Eigen::Matrix3d require_mat3(const py::handle& obj, const char* err_msg) {
+Eigen::Matrix3d extract_mat3(const py::handle& obj, const char* err_msg) {
   Eigen::Matrix3d m;
   if (!try_read_mat3(obj, m) || !m.allFinite()) {
-    throw py::value_error(err_msg);
+    throw std::invalid_argument(err_msg);
   }
   return m;
 }
 
-Eigen::Vector3d require_vec3(const py::handle& obj) {
+Eigen::Vector3d extract_vec3(const py::handle& obj,
+                             const char* err_msg = "expected a 3-element sequence") {
   double v[3];
   if (!try_read_fixed_vec<3>(obj, v)) {
-    throw py::value_error("expected a 3-element sequence");
+    throw std::invalid_argument(err_msg);
   }
   return Eigen::Vector3d(v[0], v[1], v[2]);
+}
+
+Eigen::Vector4d extract_raw_quat(const py::handle& obj) {
+  double v[4];
+  if (!try_read_fixed_vec<4>(obj, v)) {
+    throw std::invalid_argument("invalid quaternion");
+  }
+  return Eigen::Vector4d(v[0], v[1], v[2], v[3]);
+}
+
+std::vector<double> extract_vec1d(const py::handle& obj, const char* err_msg) {
+  auto arr = py::array_t<double, py::array::c_style | py::array::forcecast>::ensure(obj);
+  if (!arr || arr.ndim() != 1) {
+    throw std::invalid_argument(err_msg);
+  }
+  const py::ssize_t n = arr.shape(0);
+  const double* ptr = arr.data();
+  return std::vector<double>(ptr, ptr + n);
 }
 
 Eigen::Vector4d normalize_quat_core(double x, double y, double z, double w) {
   const double norm = std::sqrt(x * x + y * y + z * z + w * w);
   if (!std::isfinite(norm) || norm < 1e-9) {
-    throw py::value_error("invalid quaternion");
+    throw std::invalid_argument("invalid quaternion");
   }
   const double inv = 1.0 / norm;
   return Eigen::Vector4d(x * inv, y * inv, z * inv, w * inv);
 }
 
-Eigen::Vector4d require_quat(const py::handle& obj) {
-  double v[4];
-  if (!try_read_fixed_vec<4>(obj, v)) {
-    throw py::value_error("invalid quaternion");
-  }
-  return normalize_quat_core(v[0], v[1], v[2], v[3]);
+inline Eigen::Vector4d normalize_quat_vec(const Eigen::Vector4d& q) {
+  return normalize_quat_core(q[0], q[1], q[2], q[3]);
 }
 
 inline Eigen::Vector4d quat_mul_core(const Eigen::Vector4d& q1,
@@ -250,7 +266,7 @@ Eigen::Vector4d quat_from_axis_angle_core(const Eigen::Vector3d& axis,
                                           double angle) {
   const double norm = axis.norm();
   if (!std::isfinite(norm) || norm < 1e-9) {
-    throw py::value_error("axis must be a finite non-zero 3D vector");
+    throw std::invalid_argument("axis must be a finite non-zero 3D vector");
   }
   const Eigen::Vector3d u = axis / norm;
   const double half = angle * 0.5;
@@ -303,81 +319,139 @@ inline py::array_t<double> to_np_mat3(const Eigen::Matrix3d& m) {
   return out;
 }
 
+inline py::array_t<double> to_np_vec_dyn(const std::vector<double>& vec) {
+  py::array_t<double> out(vec.size());
+  if (!vec.empty()) {
+    std::memcpy(out.mutable_data(), vec.data(), vec.size() * sizeof(double));
+  }
+  return out;
+}
+
 // ---------- Exported functions ----------
 
 double binary_trigger_state_py(double trigger, double threshold = 0.5) {
+  py::gil_scoped_release release;
   if (!is_finite(trigger) || !is_finite(threshold)) {
-    throw py::value_error("trigger mapping values must be finite");
+    throw std::invalid_argument("trigger mapping values must be finite");
   }
   if (threshold < 0.0 || threshold > 1.0) {
-    throw py::value_error("trigger threshold must be in [0, 1]");
+    throw std::invalid_argument("trigger threshold must be in [0, 1]");
   }
   return clamp_d(trigger, 0.0, 1.0) >= threshold ? 1.0 : 0.0;
 }
 
 py::array_t<double> normalize_quaternion_py(py::object value) {
-  return to_np_vec4(require_quat(value));
+  const Eigen::Vector4d raw = extract_raw_quat(value);
+  Eigen::Vector4d out;
+  {
+    py::gil_scoped_release release;
+    out = normalize_quat_vec(raw);
+  }
+  return to_np_vec4(out);
 }
 
 py::array_t<double> quaternion_multiply_py(py::object left, py::object right) {
-  return to_np_vec4(quat_mul_core(require_quat(left), require_quat(right)));
+  const Eigen::Vector4d l_raw = extract_raw_quat(left);
+  const Eigen::Vector4d r_raw = extract_raw_quat(right);
+  Eigen::Vector4d out;
+  {
+    py::gil_scoped_release release;
+    out = quat_mul_core(normalize_quat_vec(l_raw), normalize_quat_vec(r_raw));
+  }
+  return to_np_vec4(out);
 }
 
 py::array_t<double> quaternion_inverse_py(py::object value) {
-  return to_np_vec4(quat_inv_core(require_quat(value)));
+  const Eigen::Vector4d raw = extract_raw_quat(value);
+  Eigen::Vector4d out;
+  {
+    py::gil_scoped_release release;
+    out = quat_inv_core(normalize_quat_vec(raw));
+  }
+  return to_np_vec4(out);
 }
 
 py::array_t<double> quaternion_from_axis_angle_py(py::object axis,
                                                   double angle) {
-  double v[3];
-  if (!try_read_fixed_vec<3>(axis, v)) {
-    throw py::value_error("axis must be a finite non-zero 3D vector");
+  const Eigen::Vector3d axis_vec =
+      extract_vec3(axis, "axis must be a finite non-zero 3D vector");
+  Eigen::Vector4d out;
+  {
+    py::gil_scoped_release release;
+    out = quat_from_axis_angle_core(axis_vec, angle);
   }
-  return to_np_vec4(
-      quat_from_axis_angle_core(Eigen::Vector3d(v[0], v[1], v[2]), angle));
+  return to_np_vec4(out);
 }
 
 py::array_t<double> quaternion_to_matrix_py(py::object value) {
-  return to_np_mat3(quat_to_mat_core(require_quat(value)));
+  const Eigen::Vector4d raw = extract_raw_quat(value);
+  Eigen::Matrix3d out;
+  {
+    py::gil_scoped_release release;
+    out = quat_to_mat_core(normalize_quat_vec(raw));
+  }
+  return to_np_mat3(out);
 }
 
 py::array_t<double> matrix_to_quaternion_py(py::object matrix) {
-  return to_np_vec4(
-      mat_to_quat_core(require_mat3(matrix, "rotation matrix must be finite 3x3")));
+  const Eigen::Matrix3d mat =
+      extract_mat3(matrix, "rotation matrix must be finite 3x3");
+  Eigen::Vector4d out;
+  {
+    py::gil_scoped_release release;
+    out = mat_to_quat_core(mat);
+  }
+  return to_np_vec4(out);
 }
 
 py::array_t<double> orientation_error_py(py::object target,
                                          py::object current) {
-  return to_np_vec3(
-      orientation_error_core(require_quat(target), require_quat(current)));
+  const Eigen::Vector4d t_raw = extract_raw_quat(target);
+  const Eigen::Vector4d c_raw = extract_raw_quat(current);
+  Eigen::Vector3d out;
+  {
+    py::gil_scoped_release release;
+    out = orientation_error_core(normalize_quat_vec(t_raw),
+                                 normalize_quat_vec(c_raw));
+  }
+  return to_np_vec3(out);
 }
 
 double mapped_relative_yaw_py(py::object orientation,
                               py::object reference_orientation,
                               py::object axis_mapping) {
   const Eigen::Matrix3d M =
-      require_mat3(axis_mapping, "axis_mapping must be finite 3x3");
-  const Eigen::Vector4d rel =
-      quat_mul_core(require_quat(orientation),
-                    quat_inv_core(require_quat(reference_orientation)));
-  const Eigen::Matrix3d mapped = M * quat_to_mat_core(rel) * M.transpose();
-  const Eigen::Vector4d q = mat_to_quat_core(mapped);
-  const double x = q[0], y = q[1], z = q[2], w = q[3];
-  return std::atan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z));
+      extract_mat3(axis_mapping, "axis_mapping must be finite 3x3");
+  const Eigen::Vector4d ori_raw = extract_raw_quat(orientation);
+  const Eigen::Vector4d ref_raw = extract_raw_quat(reference_orientation);
+  {
+    py::gil_scoped_release release;
+    const Eigen::Vector4d rel = quat_mul_core(
+        normalize_quat_vec(ori_raw), quat_inv_core(normalize_quat_vec(ref_raw)));
+    const Eigen::Matrix3d mapped = M * quat_to_mat_core(rel) * M.transpose();
+    const Eigen::Vector4d q = mat_to_quat_core(mapped);
+    const double x = q[0], y = q[1], z = q[2], w = q[3];
+    return std::atan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z));
+  }
 }
 
 double mapped_relative_pitch_py(py::object orientation,
                                 py::object reference_orientation,
                                 py::object axis_mapping) {
   const Eigen::Matrix3d M =
-      require_mat3(axis_mapping, "axis_mapping must be finite 3x3");
-  const Eigen::Vector3d src_fwd = M.transpose().col(0);
-  auto pitch = [&](const Eigen::Vector4d& q) -> double {
-    const Eigen::Vector3d fwd = M * (quat_to_mat_core(q) * src_fwd);
-    return std::atan2(-fwd[2], std::hypot(fwd[0], fwd[1]));
-  };
-  return pitch(require_quat(orientation)) -
-         pitch(require_quat(reference_orientation));
+      extract_mat3(axis_mapping, "axis_mapping must be finite 3x3");
+  const Eigen::Vector4d ori_raw = extract_raw_quat(orientation);
+  const Eigen::Vector4d ref_raw = extract_raw_quat(reference_orientation);
+  {
+    py::gil_scoped_release release;
+    const Eigen::Vector3d src_fwd = M.transpose().col(0);
+    auto pitch = [&](const Eigen::Vector4d& q) -> double {
+      const Eigen::Vector3d fwd = M * (quat_to_mat_core(q) * src_fwd);
+      return std::atan2(-fwd[2], std::hypot(fwd[0], fwd[1]));
+    };
+    return pitch(normalize_quat_vec(ori_raw)) -
+           pitch(normalize_quat_vec(ref_raw));
+  }
 }
 
 py::tuple stabilize_pose_py(py::object target_position,
@@ -389,59 +463,64 @@ py::tuple stabilize_pose_py(py::object target_position,
                             double filter_alpha,
                             std::optional<double> max_linear_step,
                             std::optional<double> max_angular_step) {
-  if (position_deadband < 0.0 || orientation_deadband < 0.0) {
-    throw py::value_error("pose deadbands must be non-negative");
-  }
-  if (!(filter_alpha > 0.0 && filter_alpha <= 1.0)) {
-    throw py::value_error("filter_alpha must be in (0, 1]");
-  }
-
-  const Eigen::Vector3d t_pos = require_vec3(target_position);
-  const Eigen::Vector3d p_pos = require_vec3(previous_position);
-  const Eigen::Vector3d pos_delta = t_pos - p_pos;
-  const double pos_dist = pos_delta.norm();
+  const Eigen::Vector3d t_pos = extract_vec3(target_position);
+  const Eigen::Vector3d p_pos = extract_vec3(previous_position);
+  const Eigen::Vector4d prev_raw = extract_raw_quat(previous_orientation);
+  const Eigen::Vector4d targ_raw = extract_raw_quat(target_orientation);
 
   Eigen::Vector3d out_pos;
-  if (pos_dist <= position_deadband) {
-    out_pos = p_pos;
-  } else {
-    Eigen::Vector3d step_delta =
-        pos_delta * (filter_alpha * (pos_dist - position_deadband) / pos_dist);
-    if (max_linear_step.has_value() && *max_linear_step > 0.0) {
-      const double step_norm = step_delta.norm();
-      if (step_norm > *max_linear_step) {
-        step_delta *= (*max_linear_step / step_norm);
-      }
-    }
-    out_pos = p_pos + step_delta;
-  }
-
-  const Eigen::Vector4d prev_q = require_quat(previous_orientation);
-  const Eigen::Vector4d targ_q = require_quat(target_orientation);
-  const Eigen::Vector3d rot_delta = orientation_error_core(targ_q, prev_q);
-  const double rot_angle = rot_delta.norm();
-
   Eigen::Vector4d out_q;
-  if (rot_angle <= orientation_deadband) {
-    out_q = prev_q;
-  } else {
-    double step_angle = filter_alpha * (rot_angle - orientation_deadband);
-    if (max_angular_step.has_value() && *max_angular_step > 0.0) {
-      step_angle = std::min(step_angle, *max_angular_step);
+  {
+    py::gil_scoped_release release;
+    if (position_deadband < 0.0 || orientation_deadband < 0.0) {
+      throw std::invalid_argument("pose deadbands must be non-negative");
     }
-    const Eigen::Vector4d step =
-        quat_from_axis_angle_core(rot_delta / rot_angle, step_angle);
-    out_q = quat_mul_core(step, prev_q);
+    if (!(filter_alpha > 0.0 && filter_alpha <= 1.0)) {
+      throw std::invalid_argument("filter_alpha must be in (0, 1]");
+    }
+    const Eigen::Vector4d prev_q = normalize_quat_vec(prev_raw);
+    const Eigen::Vector4d targ_q = normalize_quat_vec(targ_raw);
+
+    const Eigen::Vector3d pos_delta = t_pos - p_pos;
+    const double pos_dist = pos_delta.norm();
+    if (pos_dist <= position_deadband) {
+      out_pos = p_pos;
+    } else {
+      Eigen::Vector3d step_delta =
+          pos_delta * (filter_alpha * (pos_dist - position_deadband) / pos_dist);
+      if (max_linear_step.has_value() && *max_linear_step > 0.0) {
+        const double step_norm = step_delta.norm();
+        if (step_norm > *max_linear_step) {
+          step_delta *= (*max_linear_step / step_norm);
+        }
+      }
+      out_pos = p_pos + step_delta;
+    }
+
+    const Eigen::Vector3d rot_delta = orientation_error_core(targ_q, prev_q);
+    const double rot_angle = rot_delta.norm();
+    if (rot_angle <= orientation_deadband) {
+      out_q = prev_q;
+    } else {
+      double step_angle = filter_alpha * (rot_angle - orientation_deadband);
+      if (max_angular_step.has_value() && *max_angular_step > 0.0) {
+        step_angle = std::min(step_angle, *max_angular_step);
+      }
+      const Eigen::Vector4d step =
+          quat_from_axis_angle_core(rot_delta / rot_angle, step_angle);
+      out_q = quat_mul_core(step, prev_q);
+    }
   }
   return py::make_tuple(to_np_vec3(out_pos), to_np_vec4(out_q));
 }
 
 bool sticks_outward_py(double left_x, double right_x, double threshold) {
+  py::gil_scoped_release release;
   if (!is_finite(left_x) || !is_finite(right_x) || !is_finite(threshold)) {
     return false;
   }
   if (!(threshold > 0.0 && threshold <= 1.0)) {
-    throw py::value_error("stick threshold must be in (0, 1]");
+    throw std::invalid_argument("stick threshold must be in (0, 1]");
   }
   return left_x <= -threshold && right_x >= threshold;
 }
@@ -453,47 +532,53 @@ py::tuple joystick_base_velocity_py(double stick_x,
                                     double max_lateral_velocity,
                                     double forward_direction = 1.0,
                                     double lateral_direction = -1.0) {
-  if (!is_finite(stick_x) || !is_finite(stick_y) || !is_finite(deadzone) ||
-      !is_finite(max_linear_velocity) || !is_finite(max_lateral_velocity) ||
-      !is_finite(forward_direction) || !is_finite(lateral_direction)) {
-    throw py::value_error("joystick base mapping values must be finite");
+  double lin = 0.0, lat = 0.0;
+  {
+    py::gil_scoped_release release;
+    if (!is_finite(stick_x) || !is_finite(stick_y) || !is_finite(deadzone) ||
+        !is_finite(max_linear_velocity) || !is_finite(max_lateral_velocity) ||
+        !is_finite(forward_direction) || !is_finite(lateral_direction)) {
+      throw std::invalid_argument("joystick base mapping values must be finite");
+    }
+    if (!(deadzone >= 0.0 && deadzone < 1.0)) {
+      throw std::invalid_argument("joystick deadzone must be in [0, 1)");
+    }
+    if (max_linear_velocity < 0.0 || max_lateral_velocity < 0.0) {
+      throw std::invalid_argument("joystick velocity limits must be non-negative");
+    }
+    if ((forward_direction != -1.0 && forward_direction != 1.0) ||
+        (lateral_direction != -1.0 && lateral_direction != 1.0)) {
+      throw std::invalid_argument("joystick directions must be -1 or 1");
+    }
+    auto shape = [deadzone](double v) -> double {
+      v = clamp_d(v, -1.0, 1.0);
+      const double av = std::abs(v);
+      if (av <= deadzone) return 0.0;
+      return std::copysign((av - deadzone) / (1.0 - deadzone), v);
+    };
+    lin = shape(stick_y) * max_linear_velocity * forward_direction;
+    lat = shape(stick_x) * max_lateral_velocity * lateral_direction;
   }
-  if (!(deadzone >= 0.0 && deadzone < 1.0)) {
-    throw py::value_error("joystick deadzone must be in [0, 1)");
-  }
-  if (max_linear_velocity < 0.0 || max_lateral_velocity < 0.0) {
-    throw py::value_error("joystick velocity limits must be non-negative");
-  }
-  if ((forward_direction != -1.0 && forward_direction != 1.0) ||
-      (lateral_direction != -1.0 && lateral_direction != 1.0)) {
-    throw py::value_error("joystick directions must be -1 or 1");
-  }
-  auto shape = [deadzone](double v) -> double {
-    v = clamp_d(v, -1.0, 1.0);
-    const double av = std::abs(v);
-    if (av <= deadzone) return 0.0;
-    return std::copysign((av - deadzone) / (1.0 - deadzone), v);
-  };
-  return py::make_tuple(shape(stick_y) * max_linear_velocity * forward_direction,
-                        shape(stick_x) * max_lateral_velocity * lateral_direction);
+  return py::make_tuple(lin, lat);
 }
 
 double joystick_yaw_velocity_py(double stick_yaw,
                                 double deadzone,
                                 double max_angular_velocity,
                                 double yaw_direction = -1.0) {
+  py::gil_scoped_release release;
   if (!is_finite(stick_yaw) || !is_finite(deadzone) ||
       !is_finite(max_angular_velocity) || !is_finite(yaw_direction)) {
-    throw py::value_error("joystick yaw mapping values must be finite");
+    throw std::invalid_argument("joystick yaw mapping values must be finite");
   }
   if (!(deadzone >= 0.0 && deadzone < 1.0)) {
-    throw py::value_error("joystick deadzone must be in [0, 1)");
+    throw std::invalid_argument("joystick deadzone must be in [0, 1)");
   }
   if (max_angular_velocity < 0.0) {
-    throw py::value_error("max_angular_velocity must be non-negative");
+    throw std::invalid_argument("max_angular_velocity must be non-negative");
   }
   if (yaw_direction != -1.0 && yaw_direction != 1.0) {
-    throw py::value_error("yaw_direction must be -1 or 1");
+    throw std::invalid_argument("yaw_direction must be -1 or 1");
   }
   const double val = clamp_d(stick_yaw, -1.0, 1.0);
   const double aval = std::abs(val);
@@ -506,12 +591,13 @@ double adaptive_damping_py(double smallest_singular_value,
                            double minimum,
                            double maximum,
                            double singularity_threshold) {
+  py::gil_scoped_release release;
   if (!is_finite(smallest_singular_value) || !is_finite(minimum) ||
       !is_finite(maximum) || !is_finite(singularity_threshold)) {
-    throw py::value_error("adaptive damping values must be finite");
+    throw std::invalid_argument("adaptive damping values must be finite");
   }
   if (minimum <= 0.0 || maximum < minimum || singularity_threshold <= 0.0) {
-    throw py::value_error("invalid adaptive damping bounds");
+    throw std::invalid_argument("invalid adaptive damping bounds");
   }
   if (smallest_singular_value >= singularity_threshold) {
     return minimum;
@@ -525,46 +611,48 @@ py::array_t<double> joint_limit_avoidance_py(py::object joints,
                                              py::object lower,
                                              py::object upper,
                                              double margin_fraction) {
-  auto q = py::array_t<double, py::array::c_style | py::array::forcecast>::ensure(joints);
-  auto lo = py::array_t<double, py::array::c_style | py::array::forcecast>::ensure(lower);
-  auto hi = py::array_t<double, py::array::c_style | py::array::forcecast>::ensure(upper);
-  if (!q || !lo || !hi || q.ndim() != 1 || lo.ndim() != 1 || hi.ndim() != 1 ||
-      q.shape(0) != lo.shape(0) || q.shape(0) != hi.shape(0)) {
-    throw py::value_error("joint limit arrays must be matching vectors");
+  const std::vector<double> q =
+      extract_vec1d(joints, "joint limit arrays must be matching vectors");
+  const std::vector<double> lo =
+      extract_vec1d(lower, "joint limit arrays must be matching vectors");
+  const std::vector<double> hi =
+      extract_vec1d(upper, "joint limit arrays must be matching vectors");
+  if (q.size() != lo.size() || q.size() != hi.size()) {
+    throw std::invalid_argument("joint limit arrays must be matching vectors");
   }
-  const py::ssize_t n = q.shape(0);
-  const double* qp = q.data();
-  const double* lop = lo.data();
-  const double* hip = hi.data();
-  for (py::ssize_t i = 0; i < n; ++i) {
-    if (!is_finite(qp[i]) || !is_finite(lop[i]) || !is_finite(hip[i])) {
-      throw py::value_error("joint limit arrays must be finite");
+
+  std::vector<double> out_vec(q.size());
+  {
+    py::gil_scoped_release release;
+    const std::size_t n = q.size();
+    for (std::size_t i = 0; i < n; ++i) {
+      if (!is_finite(q[i]) || !is_finite(lo[i]) || !is_finite(hi[i])) {
+        throw std::invalid_argument("joint limit arrays must be finite");
+      }
+    }
+    if (!(margin_fraction > 0.0 && margin_fraction < 0.5)) {
+      throw std::invalid_argument("margin_fraction must be in (0, 0.5)");
+    }
+    for (std::size_t i = 0; i < n; ++i) {
+      const double span = hi[i] - lo[i];
+      if (span <= 0.0) {
+        throw std::invalid_argument("joint upper limits must exceed lower limits");
+      }
+      const double nl = (q[i] - lo[i]) / span;
+      const double nh = (hi[i] - q[i]) / span;
+      double val = 0.0;
+      if (nl < margin_fraction) {
+        const double t = 1.0 - std::max(nl, 0.0) / margin_fraction;
+        val += t * t;
+      }
+      if (nh < margin_fraction) {
+        const double t = 1.0 - std::max(nh, 0.0) / margin_fraction;
+        val -= t * t;
+      }
+      out_vec[i] = clamp_d(val, -1.0, 1.0);
     }
   }
-  if (!(margin_fraction > 0.0 && margin_fraction < 0.5)) {
-    throw py::value_error("margin_fraction must be in (0, 0.5)");
-  }
-  py::array_t<double> out(n);
-  double* op = out.mutable_data();
-  for (py::ssize_t i = 0; i < n; ++i) {
-    const double span = hip[i] - lop[i];
-    if (span <= 0.0) {
-      throw py::value_error("joint upper limits must exceed lower limits");
-    }
-    const double nl = (qp[i] - lop[i]) / span;
-    const double nh = (hip[i] - qp[i]) / span;
-    double val = 0.0;
-    if (nl < margin_fraction) {
-      const double t = 1.0 - std::max(nl, 0.0) / margin_fraction;
-      val += t * t;
-    }
-    if (nh < margin_fraction) {
-      const double t = 1.0 - std::max(nh, 0.0) / margin_fraction;
-      val -= t * t;
-    }
-    op[i] = clamp_d(val, -1.0, 1.0);
-  }
-  return out;
+  return to_np_vec_dyn(out_vec);
 }
 
 py::tuple relative_target_py(py::object vr_position,
@@ -578,26 +666,37 @@ py::tuple relative_target_py(py::object vr_position,
                              double max_displacement,
                              bool orientation_enabled) {
   const Eigen::Matrix3d M =
-      require_mat3(axis_mapping, "axis_mapping must be finite 3x3");
-  const Eigen::Vector3d vr_p = require_vec3(vr_position);
-  const Eigen::Vector3d ref_vr_p = require_vec3(reference_vr_position);
-  const Eigen::Vector3d ref_rb_p = require_vec3(reference_robot_position);
-
-  Eigen::Vector3d delta = M * (vr_p - ref_vr_p) * position_scale;
-  const double length = delta.norm();
-  if (max_displacement > 0.0 && length > max_displacement) {
-    delta *= (max_displacement / length);
-  }
-  const Eigen::Vector3d target_pos = ref_rb_p + delta;
-
-  Eigen::Vector4d target_q = require_quat(reference_robot_orientation);
+      extract_mat3(axis_mapping, "axis_mapping must be finite 3x3");
+  const Eigen::Vector3d vr_p = extract_vec3(vr_position);
+  const Eigen::Vector3d ref_vr_p = extract_vec3(reference_vr_position);
+  const Eigen::Vector3d ref_rb_p = extract_vec3(reference_robot_position);
+  const Eigen::Vector4d ref_rb_q_raw = extract_raw_quat(reference_robot_orientation);
+  Eigen::Vector4d vr_q_raw = Eigen::Vector4d::UnitW();
+  Eigen::Vector4d ref_vr_q_raw = Eigen::Vector4d::UnitW();
   if (orientation_enabled) {
-    const Eigen::Vector4d vr_delta =
-        quat_mul_core(require_quat(vr_orientation),
-                      quat_inv_core(require_quat(reference_vr_orientation)));
-    const Eigen::Matrix3d mapped_delta =
-        M * quat_to_mat_core(vr_delta) * M.transpose();
-    target_q = quat_mul_core(mat_to_quat_core(mapped_delta), target_q);
+    vr_q_raw = extract_raw_quat(vr_orientation);
+    ref_vr_q_raw = extract_raw_quat(reference_vr_orientation);
+  }
+
+  Eigen::Vector3d target_pos;
+  Eigen::Vector4d target_q;
+  {
+    py::gil_scoped_release release;
+    Eigen::Vector3d delta = M * (vr_p - ref_vr_p) * position_scale;
+    const double length = delta.norm();
+    if (max_displacement > 0.0 && length > max_displacement) {
+      delta *= (max_displacement / length);
+    }
+    target_pos = ref_rb_p + delta;
+    target_q = normalize_quat_vec(ref_rb_q_raw);
+    if (orientation_enabled) {
+      const Eigen::Vector4d vr_delta = quat_mul_core(
+          normalize_quat_vec(vr_q_raw),
+          quat_inv_core(normalize_quat_vec(ref_vr_q_raw)));
+      const Eigen::Matrix3d mapped_delta =
+          M * quat_to_mat_core(vr_delta) * M.transpose();
+      target_q = quat_mul_core(mat_to_quat_core(mapped_delta), target_q);
+    }
   }
   return py::make_tuple(to_np_vec3(target_pos), to_np_vec4(target_q));
 }
@@ -607,36 +706,35 @@ py::array_t<double> clamp_step_py(py::object target,
                                   py::object lower,
                                   py::object upper,
                                   double max_step) {
-  auto t = py::array_t<double, py::array::c_style | py::array::forcecast>::ensure(target);
-  auto p = py::array_t<double, py::array::c_style | py::array::forcecast>::ensure(previous);
-  auto lo = py::array_t<double, py::array::c_style | py::array::forcecast>::ensure(lower);
-  auto hi = py::array_t<double, py::array::c_style | py::array::forcecast>::ensure(upper);
-  if (!t || !p || !lo || !hi || t.ndim() != 1 || p.ndim() != 1 ||
-      lo.ndim() != 1 || hi.ndim() != 1 || t.shape(0) != p.shape(0) ||
-      t.shape(0) != lo.shape(0) || t.shape(0) != hi.shape(0)) {
-    throw py::value_error("clamp_step inputs must be matching 1D sequences");
+  const std::vector<double> t =
+      extract_vec1d(target, "clamp_step inputs must be matching 1D sequences");
+  const std::vector<double> p =
+      extract_vec1d(previous, "clamp_step inputs must be matching 1D sequences");
+  const std::vector<double> lo =
+      extract_vec1d(lower, "clamp_step inputs must be matching 1D sequences");
+  const std::vector<double> hi =
+      extract_vec1d(upper, "clamp_step inputs must be matching 1D sequences");
+  if (t.size() != p.size() || t.size() != lo.size() || t.size() != hi.size()) {
+    throw std::invalid_argument("clamp_step inputs must be matching 1D sequences");
   }
-  const py::ssize_t n = t.shape(0);
-  const double* tp = t.data();
-  const double* pp = p.data();
-  const double* lop = lo.data();
-  const double* hip = hi.data();
 
-  double max_abs = 0.0;
-  for (py::ssize_t i = 0; i < n; ++i) {
-    const double ad = std::abs(tp[i] - pp[i]);
-    if (ad > max_abs) max_abs = ad;
+  std::vector<double> out_vec(t.size());
+  {
+    py::gil_scoped_release release;
+    const std::size_t n = t.size();
+    double max_abs = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+      const double ad = std::abs(t[i] - p[i]);
+      if (ad > max_abs) max_abs = ad;
+    }
+    const double scale =
+        (max_abs > max_step && max_abs > 1e-12) ? (max_step / max_abs) : 1.0;
+    for (std::size_t i = 0; i < n; ++i) {
+      const double limited = p[i] + (t[i] - p[i]) * scale;
+      out_vec[i] = clamp_d(limited, lo[i], hi[i]);
+    }
   }
-  const double scale =
-      (max_abs > max_step && max_abs > 1e-12) ? (max_step / max_abs) : 1.0;
-
-  py::array_t<double> out(n);
-  double* op = out.mutable_data();
-  for (py::ssize_t i = 0; i < n; ++i) {
-    const double limited = pp[i] + (tp[i] - pp[i]) * scale;
-    op[i] = clamp_d(limited, lop[i], hip[i]);
-  }
-  return out;
+  return to_np_vec_dyn(out_vec);
 }
 
 double head_yaw_orientation_velocity_py(double relative_yaw,
@@ -647,6 +745,7 @@ double head_yaw_orientation_velocity_py(double relative_yaw,
                                         double slow_max_velocity,
                                         double max_angular_velocity,
                                         double yaw_direction) {
+  py::gil_scoped_release release;
   if (!is_finite(relative_yaw)) return 0.0;
   const double abs_yaw = std::abs(relative_yaw);
   if (abs_yaw <= deadzone_rad || deadzone_rad >= active_threshold_rad) {
@@ -675,56 +774,77 @@ py::tuple hands_reach_assist_velocity_py(py::sequence hand_offsets,
   const py::ssize_t count = py::len(hand_offsets);
   if (count == 0) return py::make_tuple(0.0, 0.0);
 
-  double sum_vx = 0.0, sum_vy = 0.0;
-  int active_vx = 0, active_vy = 0;
-  int valid = 0;
-
+  std::vector<std::array<double, 2>> offsets;
+  offsets.reserve(static_cast<std::size_t>(count));
   for (py::ssize_t i = 0; i < count; ++i) {
     py::sequence pair = hand_offsets[i].cast<py::sequence>();
-    const double dx = pair[0].cast<double>();
-    const double dy = pair[1].cast<double>();
-    if (!is_finite(dx) || !is_finite(dy)) continue;
-    ++valid;
-
-    double vx = 0.0;
-    if (dx > deadzone_forward) {
-      vx = std::min(gain_forward * (dx - deadzone_forward), max_linear_velocity);
-    } else if (dx < -deadzone_backward) {
-      vx = std::max(gain_backward * (dx + deadzone_backward), -max_linear_velocity);
-    }
-    sum_vx += vx;
-    if (std::abs(vx) > 1e-4) ++active_vx;
-
-    double vy = 0.0;
-    if (dy > deadzone_lateral) {
-      vy = std::min(gain_lateral * (dy - deadzone_lateral), max_lateral_velocity);
-    } else if (dy < -deadzone_lateral) {
-      vy = std::max(gain_lateral * (dy + deadzone_lateral), -max_lateral_velocity);
-    }
-    sum_vy += vy;
-    if (std::abs(vy) > 1e-4) ++active_vy;
+    offsets.push_back({pair[0].cast<double>(), pair[1].cast<double>()});
   }
 
-  if (valid == 0) return py::make_tuple(0.0, 0.0);
-  const double avg_vx = active_vx > 0 ? (sum_vx / static_cast<double>(active_vx)) : 0.0;
-  const double avg_vy = active_vy > 0 ? (sum_vy / static_cast<double>(active_vy)) : 0.0;
+  double avg_vx = 0.0, avg_vy = 0.0;
+  {
+    py::gil_scoped_release release;
+    double sum_vx = 0.0, sum_vy = 0.0;
+    int active_vx = 0, active_vy = 0;
+    int valid = 0;
+    for (const auto& pair : offsets) {
+      const double dx = pair[0];
+      const double dy = pair[1];
+      if (!is_finite(dx) || !is_finite(dy)) continue;
+      ++valid;
+
+      double vx = 0.0;
+      if (dx > deadzone_forward) {
+        vx = std::min(gain_forward * (dx - deadzone_forward), max_linear_velocity);
+      } else if (dx < -deadzone_backward) {
+        vx = std::max(gain_backward * (dx + deadzone_backward), -max_linear_velocity);
+      }
+      sum_vx += vx;
+      if (std::abs(vx) > 1e-4) ++active_vx;
+
+      double vy = 0.0;
+      if (dy > deadzone_lateral) {
+        vy = std::min(gain_lateral * (dy - deadzone_lateral), max_lateral_velocity);
+      } else if (dy < -deadzone_lateral) {
+        vy = std::max(gain_lateral * (dy + deadzone_lateral), -max_lateral_velocity);
+      }
+      sum_vy += vy;
+      if (std::abs(vy) > 1e-4) ++active_vy;
+    }
+    if (valid > 0) {
+      avg_vx = active_vx > 0 ? (sum_vx / static_cast<double>(active_vx)) : 0.0;
+      avg_vy = active_vy > 0 ? (sum_vy / static_cast<double>(active_vy)) : 0.0;
+    }
+  }
   return py::make_tuple(avg_vx, avg_vy);
 }
 
 py::tuple rotate_velocity_to_base_frame_py(double forward,
                                            double lateral,
                                            double heading_yaw) {
-  const double c = std::cos(heading_yaw);
-  const double s = std::sin(heading_yaw);
-  return py::make_tuple(c * forward - s * lateral, s * forward + c * lateral);
+  double vx = 0.0, vy = 0.0;
+  {
+    py::gil_scoped_release release;
+    const double c = std::cos(heading_yaw);
+    const double s = std::sin(heading_yaw);
+    vx = c * forward - s * lateral;
+    vy = s * forward + c * lateral;
+  }
+  return py::make_tuple(vx, vy);
 }
 
 py::tuple project_displacement_to_heading_frame_py(double dx,
                                                    double dy,
                                                    double heading_yaw) {
-  const double c = std::cos(heading_yaw);
-  const double s = std::sin(heading_yaw);
-  return py::make_tuple(c * dx + s * dy, -s * dx + c * dy);
+  double fwd = 0.0, lat = 0.0;
+  {
+    py::gil_scoped_release release;
+    const double c = std::cos(heading_yaw);
+    const double s = std::sin(heading_yaw);
+    fwd = c * dx + s * dy;
+    lat = -s * dx + c * dy;
+  }
+  return py::make_tuple(fwd, lat);
 }
 
 py::tuple blend_three_layer_base_velocity_py(py::object cmd_vel_user,
@@ -746,12 +866,16 @@ py::tuple blend_three_layer_base_velocity_py(py::object cmd_vel_user,
   const double a_fwd = as[0].cast<double>();
   const double a_lat = as[1].cast<double>();
 
-  const double fwd = clamp_d(u[0] + alpha_reach * a_fwd,
-                             -max_linear_velocity, max_linear_velocity);
-  const double lat = clamp_d(u[1] + alpha_reach * a_lat,
-                             -max_lateral_velocity, max_lateral_velocity);
-  const double yaw = clamp_d(u[2] + alpha_head * cmd_vel_head,
-                             -max_angular_velocity, max_angular_velocity);
+  double yaw = 0.0, fwd = 0.0, lat = 0.0;
+  {
+    py::gil_scoped_release release;
+    fwd = clamp_d(u[0] + alpha_reach * a_fwd,
+                  -max_linear_velocity, max_linear_velocity);
+    lat = clamp_d(u[1] + alpha_reach * a_lat,
+                  -max_lateral_velocity, max_lateral_velocity);
+    yaw = clamp_d(u[2] + alpha_head * cmd_vel_head,
+                  -max_angular_velocity, max_angular_velocity);
+  }
   return py::make_tuple(yaw, fwd, lat);
 }
 
@@ -760,20 +884,29 @@ py::array_t<double> clutch_base_axis_mapping_py(py::object axis_mapping,
                                                 py::object root_orientation,
                                                 py::object task_orientation) {
   const Eigen::Matrix3d M =
-      require_mat3(axis_mapping, "axis_mapping must be finite 3x3");
-  const Eigen::Matrix3d R_head = quat_to_mat_core(require_quat(head_orientation));
-  const Eigen::Vector3d forward = M * R_head.col(2);
-  if (std::hypot(forward[0], forward[1]) < 1e-4) {
-    throw py::value_error("headset forward has no usable horizontal heading");
+      extract_mat3(axis_mapping, "axis_mapping must be finite 3x3");
+  const Eigen::Vector4d head_q_raw = extract_raw_quat(head_orientation);
+  const Eigen::Vector4d root_q_raw = extract_raw_quat(root_orientation);
+  const Eigen::Vector4d task_q_raw = extract_raw_quat(task_orientation);
+
+  Eigen::Matrix3d out;
+  {
+    py::gil_scoped_release release;
+    const Eigen::Matrix3d R_head = quat_to_mat_core(normalize_quat_vec(head_q_raw));
+    const Eigen::Vector3d forward = M * R_head.col(2);
+    if (std::hypot(forward[0], forward[1]) < 1e-4) {
+      throw std::invalid_argument("headset forward has no usable horizontal heading");
+    }
+    const double yaw = std::atan2(forward[1], forward[0]);
+    const double c = std::cos(yaw), s = std::sin(yaw);
+    Eigen::Matrix3d heading_inv;
+    heading_inv << c, s, 0.0, -s, c, 0.0, 0.0, 0.0, 1.0;
+    const Eigen::Matrix3d base_to_task =
+        quat_to_mat_core(normalize_quat_vec(task_q_raw)).transpose() *
+        quat_to_mat_core(normalize_quat_vec(root_q_raw));
+    out = base_to_task * heading_inv * M;
   }
-  const double yaw = std::atan2(forward[1], forward[0]);
-  const double c = std::cos(yaw), s = std::sin(yaw);
-  Eigen::Matrix3d heading_inv;
-  heading_inv << c, s, 0.0, -s, c, 0.0, 0.0, 0.0, 1.0;
-  const Eigen::Matrix3d base_to_task =
-      quat_to_mat_core(require_quat(task_orientation)).transpose() *
-      quat_to_mat_core(require_quat(root_orientation));
-  return to_np_mat3(base_to_task * heading_inv * M);
+  return to_np_mat3(out);
 }
 
 }  // namespace
@@ -870,4 +1003,3 @@ PYBIND11_MODULE(_arm_teleop_math_cpp, m) {
         py::arg("axis_mapping"), py::arg("head_orientation"),
         py::arg("root_orientation"), py::arg("task_orientation"));
 }
-
