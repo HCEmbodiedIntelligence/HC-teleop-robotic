@@ -30,6 +30,24 @@ else
   export HC_TELEOP_DEPS_DIR="${HC_TELEOP_DEPS_DIR:-${PROJECT_ROOT}/.deps}"
   export HC_TELEOP_RUNTIME_DIR="${HC_TELEOP_RUNTIME_DIR:-${PROJECT_ROOT}/runtime}"
   export HC_LEROBOT_VENV="${HC_LEROBOT_VENV:-${PROJECT_ROOT}/.venv-lerobot}"
+  hc_source_ros_humble() {
+    if [[ -f /opt/ros/humble/setup.bash ]]; then set +u; source /opt/ros/humble/setup.bash; set -u; fi
+  }
+  hc_setup_pythonpath() {
+    export PYTHONUNBUFFERED=1
+    export PYTHONPATH="${1}:${1}/upload_client:${HC_TELEOP_DEPS_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
+  }
+  hc_resolve_ros_domains() {
+    local domain_values
+    domain_values="$(/usr/bin/python3 -m middleware.core.runtime_mode "$1" --shell-values)"
+    read -r ROS_DOMAIN_ID HC_HARDWARE_DOMAIN_ID <<< "${domain_values}"
+    export ROS_DOMAIN_ID HC_HARDWARE_DOMAIN_ID
+  }
+  hc_resolve_profile_vars() {
+    PROFILE_DIR="$(/usr/bin/python3 -m middleware.profile_cli profile-dir --config "$1")"
+    ROBOT_CONFIG_ROOT="$(dirname -- "${PROFILE_DIR}")"
+    ROBOT_NAME="$(basename -- "${PROFILE_DIR}")"
+  }
 fi
 # 默认运行模式为 middleware（仅启动中间件，不自动拉起控制层和仿真器）
 MODE="middleware"
