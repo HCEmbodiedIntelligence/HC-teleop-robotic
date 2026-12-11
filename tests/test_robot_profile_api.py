@@ -231,19 +231,29 @@ class RobotProfileApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(len(content), 0)
 
         # Finalization owns the source until its immutable inventory is written.
+        # When platform uploads are disabled, /api/platform/recordings omits items,
+        # so poll batch-delete briefly while finalization is still settling.
         import asyncio
+        del_data = {"deleted": [], "failed": []}
         for _ in range(100):
             records = await (await self.client.get('/api/platform/recordings')).json()
-            if all(item['state'] not in ('finalizing', 'upload_pending') for item in records['items']):
+            if not records.get('disabled') and any(
+                item['state'] in ('finalizing', 'upload_pending') for item in records['items']
+            ):
+                await asyncio.sleep(.02)
+                continue
+            del_res = await self.client.post(
+                "/api/recordings/batch-delete",
+                json={"filenames": ["ds_test.mcap"]},
+            )
+            self.assertEqual(del_res.status, 200)
+            del_data = await del_res.json()
+            if "ds_test.mcap" in del_data["deleted"]:
                 break
-            await asyncio.sleep(.02)
-        # Batch delete
-        del_res = await self.client.post(
-            "/api/recordings/batch-delete",
-            json={"filenames": ["ds_test.mcap"]},
-        )
-        self.assertEqual(del_res.status, 200)
-        del_data = await del_res.json()
+            if any("仍在整理" in item.get("error", "") for item in del_data.get("failed", [])):
+                await asyncio.sleep(.02)
+                continue
+            break
         self.assertIn("ds_test.mcap", del_data["deleted"])
 
     async def test_replay_apis(self):

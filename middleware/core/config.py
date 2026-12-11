@@ -41,6 +41,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "motion_topic": "/control/motion/joint_targets",
             "motion_permit_topic": "/control/motion/permit",
             "hardware_ready_timeout_sec": 0.5,
+            "expected_joints": [],
         },
         "subscriptions": [],
         "recording": {
@@ -536,6 +537,15 @@ def validate_config(config: dict[str, Any]) -> dict[str, Any]:
         "/control/teleop/enabled", value.get("safety", {}).get("stop_topic", "/control/emergency_stop")
     }:
         raise ConfigError("hardware_enable_topic must differ from VR enable and emergency stop")
+    expected_joints = command_mux.get("expected_joints", [])
+    if not isinstance(expected_joints, list) or any(
+        not isinstance(joint, str) or not joint.strip() for joint in expected_joints
+    ):
+        raise ConfigError("ros.command_mux.expected_joints must be a list of non-empty strings")
+    cleaned_joints = [joint.strip() for joint in expected_joints]
+    if len(set(cleaned_joints)) != len(cleaned_joints):
+        raise ConfigError("ros.command_mux.expected_joints must not contain duplicate joint names")
+    command_mux["expected_joints"] = cleaned_joints
 
     server = value.get("server")
     if not isinstance(server, dict):

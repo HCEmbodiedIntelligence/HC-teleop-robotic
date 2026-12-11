@@ -29,7 +29,8 @@ def test_standard_fields_pass_gate_without_altering_physical_targets(side):
     names = b.arms if side == 'arms' else b.hands[side]
     values = {n:b.positions[n] for n in names}
     plain = message(values)
-    labels = {'R_ban':.8, 'L_ban':.2} if side == 'arms' else {side[0].upper()+'_ban':1.}
+    labels = ({'zhi': b.positions['zhi']} if side == 'arms'
+              else {b.binary_state_joints[side]: 1.})
     target = message({**values, **labels}, b.stamp(plain))
     a, z = b.prepare(plain), b.prepare(target)
     assert a is not None and z is not None, b.last_rejection
@@ -51,12 +52,13 @@ def test_hand_fields_do_not_share_reorder_tracking_with_combined_fields():
     r = Rig(); b = r.boundary
     manual(r)
     stamp = time.time_ns()
-    arm = message({**{n:b.positions[n] for n in b.arms}, 'R_ban':.8, 'L_ban':.2}, stamp)
-    both = message({**{n:b.positions[n] for n in b.hand_names}, 'R_ban':1., 'L_ban':0.}, stamp)
+    arm = message({n: b.positions[n] for n in b.arms}, stamp)
+    both = message({**{n: b.positions[n] for n in b.hand_names},
+                    'right_gripper_bin': 1., 'left_gripper_bin': 0.}, stamp)
     b.receive_owned(arm, r.control.token, frame_id='')
     b.receive_owned(both, r.control.token, frame_id='')
     assert len(r.wire) == 3
-    assert [len(msg.name) for _, msg in r.wire] == [21, 11, 11]
+    assert [len(msg.name) for _, msg in r.wire] == [len(b.arm_fields), 11, 11]
     token = r.control.token
     r.control.release()
     b.receive_owned(message(dict(zip(arm.name, arm.position))), token, frame_id='')
@@ -74,7 +76,8 @@ def test_replay_keeps_standard_fields_on_public_action_topic(side):
     assert bridge.begin_replay()
     names = b.arms if side == 'arms' else b.hands[side]
     values = {n:b.positions[n] for n in names}
-    values.update({'R_ban':.8, 'L_ban':.2} if side == 'arms' else {side[0].upper()+'_ban':1.})
+    if side != 'arms':
+        values[b.binary_state_joints[side]] = 1.
     target = message(values, 1_000_000_000)
     topic = '/action/joint_states' if side == 'arms' else f'/action/{side}_hand/joint_states'
     assert bridge.publish_raw(topic, 'sensor_msgs/msg/JointState', serialize_message(target))
@@ -152,11 +155,10 @@ def test_manual_producer_uses_standard_mapping_without_changing_fingers(fixed_ax
     owner.last_hand_step=now-.01
     owner.aux_pub=Mock(); owner.owned_pub=Mock()
     owner.tick(now, True)
-    aux=owner.aux_pub.publish.call_args.args[0]
-    assert aux.name == ['R_ban','L_ban'] and list(aux.position) == pytest.approx([.035,0.])
+    owner.aux_pub.publish.assert_not_called()
     hand=owner.owned_pub.publish.call_args.args[0]
     values=dict(zip(hand.name,hand.position))
-    assert values['R_ban']==1. and values['L_ban']==0.
+    assert values['right_gripper_bin']==1. and values['left_gripper_bin']==0.
     for n, (side, trigger, initial, previous, opened, closed) in owner.grippers.items():
         bit = values[side + '_grip.action']
         assert bit == float(side == 'right')

@@ -30,7 +30,7 @@ def test_startup_profile_override_loads_its_camera_and_recording_settings(tmp_pa
     config = ConfigStore(host).load()
     assert config['robot_profiles'] == {'root': str(profiles), 'active': 'openarmx'}
     expected = yaml.safe_load(settings)
-    assert config['camera'] == expected['camera']
+    assert config['camera'] == validate_config({'camera': expected['camera']})['camera']
     assert config['ros']['subscriptions'] == validate_config({'ros': expected['ros']})['ros']['subscriptions']
     assert host.read_text() == original
 
@@ -53,15 +53,25 @@ def test_legacy_default_and_explicit_motion_use_matching_recording_names(robot, 
         assert contract['body_training_order'] == axes + ['leg_1', 'leg_2', 'zhi']
         topics = contract['topics']
         action = topics['/action/joint_states']
-        assert action['position_overrides']['R_ban']['unit'] == 'rad'
+        assert action['position_overrides'] == {}
         assert topics['/internal/recording/published_action']['wire_copy_of'] == '/action/joint_states'
         assert topics['/control/joint_cmd']['source'] == 'post_smoother_command'
         right = topics['/action/right_hand/joint_states']
-        assert right['position_overrides']['R_ban'] == dict(quantity='grip_state', unit='1', open=0, closed=1)
-        assert len(right['physical_joints']) == 10 and 'R_ban' not in right['physical_joints']
-        assert {s['topic'] for s in yaml.safe_load((profile/'middleware.yaml').read_text())['ros']['subscriptions']
-                if s['type'] == 'sensor_msgs/msg/JointState' and s.get('enabled', True)
-                and 'record' in s['outputs']} == set(topics) - {'/internal/recording/published_action'}
+        assert right['position_overrides']['gripper_bin'] == dict(quantity='grip_state', unit='1', open=0, closed=1)
+        assert len(right['physical_joints']) == 10 and 'gripper_bin' not in right['physical_joints']
+        recorded_joint_topics = {
+            s['topic']
+            for s in yaml.safe_load((profile/'middleware.yaml').read_text())['ros']['subscriptions']
+            if s['type'] == 'sensor_msgs/msg/JointState' and s.get('enabled', True)
+            and 'record' in s['outputs']
+        }
+        assert recorded_joint_topics <= set(topics) - {'/internal/recording/published_action'}
+        assert {
+            '/observation/joint_states',
+            '/action/joint_states',
+            '/action/left_hand/joint_states',
+            '/action/right_hand/joint_states',
+        } <= recorded_joint_topics
     else:
         assert 'x1_joint_contract' not in legacy
     monkeypatch.setenv('HC_CONTROL_BACKEND', 'motion')

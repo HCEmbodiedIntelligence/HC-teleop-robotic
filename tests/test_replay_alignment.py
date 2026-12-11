@@ -155,8 +155,6 @@ def test_ros_bridge_replay_alignment_and_capture_in_process():
         assert bridge.begin_replay()
         goal = {n: float(boundary.positions[n]) for n in boundary.arm_fields if n in boundary.positions}
         goal["Joint1_R"] = goal["Joint1_R"] + 0.45
-        goal["R_ban"] = 0.0
-        goal["L_ban"] = 0.0
         target_msg = _joint(goal, time.time_ns())
         st = bridge.start_replay_alignment(serialize_message(target_msg))
         assert st["state"] == "aligning"
@@ -204,8 +202,6 @@ def test_start_replay_alignment_skips_wait_when_already_at_start_pose():
     assert bridge.begin_replay()
     goal = {n: float(boundary.positions[n]) for n in boundary.arm_fields if n in boundary.positions}
     goal["Joint1_R"] += 0.01  # Within 0.03 rad start tolerance.
-    goal["R_ban"] = 0.0
-    goal["L_ban"] = 0.0
     st = bridge.start_replay_alignment(serialize_message(_joint(goal, time.time_ns())))
     assert st["state"] == "aligned"
     assert st["max_diff_rad"] <= 0.03

@@ -160,7 +160,7 @@ def test_groups_follow_every_bundled_profile(backend, monkeypatch):
         source = yaml.safe_load((root / 'adapters/robots' / profile / 'arm_teleop.yaml').read_text())
         for side in ('left', 'right'):
             expected = source['arms'][side]['joint_names']
-            if backend == 'motion':
+            if backend == 'motion' and (root / 'adapters/robots' / profile / 'motion').is_dir():
                 expected = [f'{side}_joint_{i}' for i in range(1,len(expected)+1)]
             assert groups[side + '_arm'] == expected
         assert bool(groups.get('waist')) == bool(source.get('body', {}).get('waist_joint_names'))

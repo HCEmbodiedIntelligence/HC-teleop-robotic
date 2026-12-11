@@ -108,7 +108,7 @@ def test_bad_intrinsics_remove_previously_valid_stream(metadata, fx):
 
 
 def test_info_source_priority_and_stale_source_fallback(metadata):
-    primary, fallback = metadata.config['camera_info_topics']['rgb']
+    primary, fallback, *_ = metadata.config['camera_info_topics']['rgb']
     metadata.camera_info('rgb', primary, info(fx=400.))
     metadata.camera_info('rgb', fallback, info(fx=410.))
     assert metadata.calibration(time.monotonic())['rgb']['fx'] == 400.
