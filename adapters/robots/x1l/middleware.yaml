@@ -144,7 +144,8 @@ ros:
     outputs:
     - websocket
     - record
-    max_hz: 0.0
+    target_hz: 30.0
+    max_hz: 30.0
     event_max_hz: 10.0
     qos_reliability: reliable
   - topic: /action/left_hand/joint_states
@@ -154,7 +155,8 @@ ros:
     outputs:
     - websocket
     - record
-    max_hz: 0.0
+    target_hz: 30.0
+    max_hz: 30.0
     event_max_hz: 10.0
     qos_reliability: reliable
   - topic: /observation/cameras/head/color/compressed
@@ -181,7 +183,8 @@ ros:
     enabled: true
     outputs:
     - record
-    max_hz: 0.0
+    target_hz: 30.0
+    max_hz: 30.0
     event_max_hz: 0.0
     qos_reliability: reliable
   - topic: /observation/cameras/head/extrinsics
@@ -190,7 +193,8 @@ ros:
     enabled: true
     outputs:
     - record
-    max_hz: 0.0
+    target_hz: 30.0
+    max_hz: 30.0
     event_max_hz: 0.0
     qos_reliability: reliable
   - topic: /observation/cameras/left_wrist/color/compressed
@@ -217,7 +221,8 @@ ros:
     enabled: true
     outputs:
     - record
-    max_hz: 0.0
+    target_hz: 30.0
+    max_hz: 30.0
     event_max_hz: 0.0
     qos_reliability: reliable
   - topic: /observation/cameras/left_wrist/extrinsics
@@ -226,7 +231,8 @@ ros:
     enabled: true
     outputs:
     - record
-    max_hz: 0.0
+    target_hz: 30.0
+    max_hz: 30.0
     event_max_hz: 0.0
     qos_reliability: reliable
   - topic: /observation/cameras/right_wrist/color/compressed
@@ -253,7 +259,8 @@ ros:
     enabled: true
     outputs:
     - record
-    max_hz: 0.0
+    target_hz: 30.0
+    max_hz: 30.0
     event_max_hz: 0.0
     qos_reliability: reliable
   - topic: /observation/cameras/right_wrist/extrinsics
@@ -262,7 +269,8 @@ ros:
     enabled: true
     outputs:
     - record
-    max_hz: 0.0
+    target_hz: 30.0
+    max_hz: 30.0
     event_max_hz: 0.0
     qos_reliability: reliable
   - topic: /status/base
@@ -548,6 +556,25 @@ ros:
     motion_topic: /control/motion/joint_targets
     motion_permit_topic: /control/motion/permit
     hardware_ready_timeout_sec: 0.5
+    expected_joints:
+    - Joint1_R
+    - Joint2_R
+    - Joint3_R
+    - Joint4_R
+    - Joint5_R
+    - Joint6_R
+    - Joint7_R
+    - Joint1_L
+    - Joint2_L
+    - Joint3_L
+    - Joint4_L
+    - Joint5_L
+    - Joint6_L
+    - Joint7_L
+    - JGJ_Joint
+    - QGJ_Joint
+    - YGJ_Joint
+    - QG_Joint
   intervention:
     legacy_topics: false
     automatic_recording: true

@@ -112,6 +112,7 @@ from .teleop_state import (
 )
 from middleware.core.robot.binary_grip import configured_grippers
 from .teleop_tick_pipeline import (
+    build_full_schema_joint_state,
     command_seed,
     control_tick,
     control_tick_body,
@@ -123,6 +124,8 @@ from .teleop_tick_pipeline import (
     gripper_position,
     publish_generic_grippers,
     publish_motion_aux,
+    record_action_publish_gap,
+    should_enforce_full_joint_schema,
     trigger_value,
     update_arm,
     update_arm_target,
@@ -145,6 +148,8 @@ class RobotArmTeleopNode(Node):
         self._command_node = command_node
         self._command_state_lock = threading.RLock()
         self._model_lock = threading.RLock()
+        self._vr_hand_targets_lock = threading.Lock()
+        self._command_publish_lock = threading.Lock()
         self.config_path = Path(config_path).expanduser().resolve()
         with self.config_path.open(encoding="utf-8") as stream:
             self.config = yaml.safe_load(stream)
@@ -237,6 +242,11 @@ class RobotArmTeleopNode(Node):
         self._last_arm_output_stamp_ns = 0
         self._manual_solver_stamp_ns = 0
         self._manual_solver_seen = -math.inf
+        self._solver_overtake_pending = False
+        self._action_last_published_monotonic_ns = 0
+        self._action_publish_gap_over_50ms_total = 0
+        self._action_publish_gap_max_ms = 0.0
+        self._last_action_gap_warn_ns = 0
         self.generic_command_pipeline = _generic_pipeline_metrics()
         self.control_tick_metrics = dict(
             ticks=0,
@@ -812,8 +822,9 @@ class RobotArmTeleopNode(Node):
         if frame is None:
             return
         if frame.input_mode == "controller":
-            self._vr_hand_targets.clear()
-            self._smoothed_hand_fingers.clear()
+            with self._vr_hand_targets_lock:
+                self._vr_hand_targets.clear()
+                self._smoothed_hand_fingers.clear()
         head = frame.poses.get("head")
         if getattr(self, "head_planar_follower", None) is not None and (
             head is None or self._read_pose(head) is None
@@ -863,6 +874,7 @@ class RobotArmTeleopNode(Node):
         if not isinstance(hands, dict):
             return
         now = self._monotonic()
+        computed: dict[str, tuple[np.ndarray, float, float]] = {}
         for side in list(self._hand_retarget_sides):
             hand_data = hands.get(side)
             if not isinstance(hand_data, dict):
@@ -879,7 +891,10 @@ class RobotArmTeleopNode(Node):
             )
             if result is not None:
                 targets, closure = result
-                self._vr_hand_targets[side] = (targets, closure, now)
+                computed[side] = (targets, closure, now)
+        if computed:
+            with self._vr_hand_targets_lock:
+                self._vr_hand_targets.update(computed)
 
     def _resume_teleop(self, reason: str = "VR controller A button pressed") -> None:
         if self.control_source == "vr" and (not self.enabled or not self.homing):
@@ -925,6 +940,8 @@ class RobotArmTeleopNode(Node):
         self.idle_holds.clear()
         self._cancel_solver_clutch()
         with (getattr(self, "_command_state_lock", None) or nullcontext()):
+            self._solver_overtake_pending = False
+            self._action_last_published_monotonic_ns = 0
             self._release_all(send_base_zero=True)
             self.arms["right"].joy = None  # A cached release cannot rearm the solver.
             for arm in self.arms.values():
@@ -991,12 +1008,26 @@ class RobotArmTeleopNode(Node):
                     and not (self.intervention and self.intervention.active)):
                 # Hold the arms at measured positions while waiting for the IK reset/Grip.
                 names = self.arms["right"].joint_names + self.arms["left"].joint_names
-                hold = JointState(
-                    name=list(names),
-                    position=[joint_state_next[name] for name in names],
-                )
-                hold.header.stamp = self.get_clock().now().to_msg()
-                self.command_pub.publish(hold)
+                hold_stamp = self.get_clock().now().to_msg()
+                publish_lock = getattr(self, "_command_publish_lock", None) or nullcontext()
+                if should_enforce_full_joint_schema(self):
+                    with state_lock:
+                        hold, _ = build_full_schema_joint_state(
+                            self,
+                            {name: joint_state_next[name] for name in names},
+                            hold_stamp,
+                        )
+                else:
+                    hold = JointState(
+                        name=list(names),
+                        position=[joint_state_next[name] for name in names],
+                    )
+                    hold.header.stamp = hold_stamp
+                if hold is not None:
+                    with publish_lock:
+                        publish_started_ns = time.monotonic_ns()
+                        self.command_pub.publish(hold)
+                        record_action_publish_gap(self, publish_started_ns)
         if (
             not self.initial_homing_done
             and self.hardware_ready
@@ -1265,6 +1296,8 @@ class RobotArmTeleopNode(Node):
         arm.reseed_target_orientation = None
 
     def _release_all(self, *, send_base_zero: bool, discard_pending_hold: bool = True) -> None:
+        self._solver_overtake_pending = False
+        self._action_last_published_monotonic_ns = 0
         if discard_pending_hold:
             self.idle_holds.pending = None
             self.idle_holds.clear_latched()
@@ -1371,15 +1404,27 @@ class RobotArmTeleopNode(Node):
         # is moving. Model collision queries execute outside the command lock.
         if check_motion and not self._collision_command_allowed(values, self._monotonic()):
             return
-        with self._command_state_lock:
-            if not self._measured_hold_due(stamp_ns) or auxiliary != self._hold_auxiliary_targets():
-                return
-            target = JointState(name=list(values), position=list(values.values()))
-            target.header.stamp = stamp
+        publish_lock = getattr(self, "_command_publish_lock", None) or nullcontext()
+        with publish_lock:
+            with self._command_state_lock:
+                if not self._measured_hold_due(stamp_ns) or auxiliary != self._hold_auxiliary_targets():
+                    return
+                if should_enforce_full_joint_schema(self):
+                    target, published_values = build_full_schema_joint_state(self, values, stamp)
+                    if target is None or published_values is None:
+                        return
+                else:
+                    target = JointState(name=list(values), position=list(values.values()))
+                    target.header.stamp = stamp
+                    published_values = values
+            publish_started_ns = time.monotonic_ns()
             self.command_pub.publish(target)
-            self.idle_holds.sent(self._monotonic())
-            self._last_arm_output_stamp_ns = stamp_ns
-            self.last_command.update(values)
+            with self._command_state_lock:
+                record_action_publish_gap(self, publish_started_ns)
+                self.idle_holds.sent(self._monotonic())
+                self._last_arm_output_stamp_ns = stamp_ns
+                self._solver_overtake_pending = False
+                self.last_command.update(published_values)
 
     def _publish_independent_body(self, values: dict[str, float], now: float) -> None:
         # These are new waist/neck targets from this control tick. They retain
@@ -1392,13 +1437,25 @@ class RobotArmTeleopNode(Node):
                 return  # The normal solver output already carries these joints.
         if not self._collision_command_allowed(values, now):
             return
-        with self._command_state_lock:
-            if not self._ordinary_vr_arm_output_allowed() or self._hold_sample_fresh(self.joint_state_source_ns):
-                return
-            target = JointState(name=list(values), position=list(values.values()))
-            target.header.stamp = self.get_clock().now().to_msg()
+        publish_lock = getattr(self, "_command_publish_lock", None) or nullcontext()
+        with publish_lock:
+            with self._command_state_lock:
+                if not self._ordinary_vr_arm_output_allowed() or self._hold_sample_fresh(self.joint_state_source_ns):
+                    return
+                stamp = self.get_clock().now().to_msg()
+                if should_enforce_full_joint_schema(self):
+                    target, published_values = build_full_schema_joint_state(self, values, stamp)
+                    if target is None or published_values is None:
+                        return
+                else:
+                    target = JointState(name=list(values), position=list(values.values()))
+                    target.header.stamp = stamp
+                    published_values = values
+            publish_started_ns = time.monotonic_ns()
             self.command_pub.publish(target)
-            self.last_command.update(values)
+            with self._command_state_lock:
+                record_action_publish_gap(self, publish_started_ns)
+                self.last_command.update(published_values)
 
     def _clutch_value_pressed(self, arm: ArmRuntime) -> bool:
         index = int(self.control["clutch_axis"])

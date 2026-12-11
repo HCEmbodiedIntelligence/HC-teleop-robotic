@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter, deque
-import copy
+from .command_dispatcher import _copy_actor_message
 import json
 import threading
 import time
@@ -195,7 +195,27 @@ def setup_ownership_ros(
                 )
             return
 
+    def _build_allowed_public_names() -> frozenset[str] | None:
+        if not bridge._public_api:
+            return None
+        allowed = {
+            bridge._public_api.joints[n]["public_name"]
+            for group, names in bridge._public_api.groups.items()
+            if group.endswith(("_arm", "_gripper"))
+            for n in names
+        }
+        if bridge._boundary:
+            allowed.update(
+                bridge._public_api.joints[n]["public_name"]
+                for n in bridge._boundary.gripper_publishers
+            )
+        return frozenset(allowed)
+
+    allowed_cache_key = (bridge._public_api, bridge._boundary)
+    allowed_public_names = _build_allowed_public_names()
+
     def owned_target(msg: Any) -> None:
+        nonlocal allowed_cache_key, allowed_public_names
         try:
             key, frame = msg.header.frame_id.split("#", 1)
             token = ControlToken.from_key(key)
@@ -204,21 +224,16 @@ def setup_ownership_ros(
         if bridge._legacy_enabled:
             bridge._boundary.receive_owned(msg, token, frame_id=frame)
             return
-        target = copy.deepcopy(msg)
+        target = _copy_actor_message(msg)
         target.header.frame_id = frame
         if bridge._public_api:
-            allowed = {
-                bridge._public_api.joints[n]["public_name"]
-                for group, names in bridge._public_api.groups.items()
-                if group.endswith(("_arm", "_gripper"))
-                for n in names
-            }
-            if bridge._boundary:
-                allowed.update(
-                    bridge._public_api.joints[n]["public_name"]
-                    for n in bridge._boundary.gripper_publishers
-                )
-            if not set(target.name) <= allowed:
+            cache_key = (bridge._public_api, bridge._boundary)
+            if cache_key != allowed_cache_key:
+                allowed_cache_key = cache_key
+                allowed_public_names = _build_allowed_public_names()
+            if allowed_public_names is not None and not all(
+                name in allowed_public_names for name in target.name
+            ):
                 return
         bridge.forward_live_command(token.source, target, output_pub.publish, token)
 
