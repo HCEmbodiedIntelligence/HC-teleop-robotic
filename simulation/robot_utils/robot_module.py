@@ -95,18 +95,24 @@ class RobotHead(RobotJointGroup):
         return [current.get(index, -1.0) for index in self.head_joint_index]
 
 
+def _robot_client_id(robot: Any) -> int:
+    if hasattr(robot, "physics_client_id"):
+        return robot.physics_client_id
+    return getattr(robot, "physics_clent_id", 0)
+
+
 class RobotBase:
     def __init__(self, robot):
         self.robot = robot
         with self.robot.bullet_lock:
             base_pose = p.getBasePositionAndOrientation(
                 self.robot.robot_id,
-                physicsClientId=self.robot.physics_client_id,
+                physicsClientId=_robot_client_id(self.robot),
             )
             inertial_pose = p.getDynamicsInfo(
                 self.robot.robot_id,
                 -1,
-                physicsClientId=self.robot.physics_client_id,
+                physicsClientId=_robot_client_id(self.robot),
             )[3:5]
         self.trans = multiply_transforms(invert_transform(base_pose), inertial_pose)
 
@@ -115,7 +121,7 @@ class RobotBase:
         with self.robot.bullet_lock:
             base_pose = p.getBasePositionAndOrientation(
                 self.robot.robot_id,
-                physicsClientId=self.robot.physics_client_id,
+                physicsClientId=_robot_client_id(self.robot),
             )
         return multiply_transforms(base_pose, self.trans)
 
@@ -124,19 +130,19 @@ class RobotBase:
         """World pose of physical base_link; +X forward, +Y left."""
         with self.robot.bullet_lock:
             pose = p.getBasePositionAndOrientation(
-                self.robot.robot_id, physicsClientId=self.robot.physics_client_id)
+                self.robot.robot_id, physicsClientId=_robot_client_id(self.robot))
             inertial = p.getDynamicsInfo(
-                self.robot.robot_id, -1, physicsClientId=self.robot.physics_client_id)[3:5]
+                self.robot.robot_id, -1, physicsClientId=_robot_client_id(self.robot))[3:5]
         return multiply_transforms(pose, invert_transform(inertial))
 
     def reset_control_pose(self, pose):
         with self.robot.bullet_lock:
             inertial = p.getDynamicsInfo(
-                self.robot.robot_id, -1, physicsClientId=self.robot.physics_client_id)[3:5]
+                self.robot.robot_id, -1, physicsClientId=_robot_client_id(self.robot))[3:5]
             world_pose = multiply_transforms(pose, inertial)
             p.resetBasePositionAndOrientation(
                 self.robot.robot_id, world_pose[0], world_pose[1],
-                physicsClientId=self.robot.physics_client_id)
+                physicsClientId=_robot_client_id(self.robot))
 
     def reset_base(self, pose) -> None:
         bullet_pose = multiply_transforms(pose, invert_transform(self.trans))
@@ -145,7 +151,7 @@ class RobotBase:
                 self.robot.robot_id,
                 bullet_pose[0],
                 bullet_pose[1],
-                physicsClientId=self.robot.physics_client_id,
+                physicsClientId=_robot_client_id(self.robot),
             )
 
 
@@ -177,7 +183,7 @@ class RobotArm(RobotJointGroup):
                 self.robot.robot_id,
                 self.ee_index,
                 computeForwardKinematics=True,
-                physicsClientId=self.robot.physics_client_id,
+                physicsClientId=_robot_client_id(self.robot),
             )[4:6]
 
     @property
@@ -185,7 +191,7 @@ class RobotArm(RobotJointGroup):
         return multiply_transforms(invert_transform(self.robot.base.pose), self.abs_ee_pose)
 
     def _create_ee_constraint(self) -> None:
-        client_id = self.robot.physics_client_id
+        client_id = _robot_client_id(self.robot)
         with self.robot.bullet_lock:
             visual_shape_id = p.createVisualShape(
                 shapeType=p.GEOM_BOX,
@@ -253,13 +259,13 @@ class RobotArm(RobotJointGroup):
             p.changeConstraint(
                 self._target_base_constraint,
                 relative_pose[0],
-                physicsClientId=self.robot.physics_client_id,
+                physicsClientId=_robot_client_id(self.robot),
             )
             p.changeConstraint(
                 self._target_ee_constraint,
                 [0.0, 0.0, 0.0],
                 delta_pose[1],
-                physicsClientId=self.robot.physics_client_id,
+                physicsClientId=_robot_client_id(self.robot),
             )
 
 
@@ -350,7 +356,7 @@ class RobotCamera:
                 shadow=1,
                 renderer=p.ER_BULLET_HARDWARE_OPENGL,
                 flags=p.ER_NO_SEGMENTATION_MASK,
-                physicsClientId=self.robot.physics_client_id,
+                physicsClientId=_robot_client_id(self.robot),
             )[2]
 
 
