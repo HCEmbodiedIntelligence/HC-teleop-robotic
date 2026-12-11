@@ -104,7 +104,13 @@ from .teleop_publishers import (
     publish_target_poses,
 )
 from .teleop_state import (
-    ArmRuntime, BodyRuntime, MeasuredHoldCadence, measured_arm_feedback_fresh,
+    ArmRuntime,
+    BodyRuntime,
+    MeasuredHoldCadence,
+    StateAlias,
+    TeleopState,
+    get_state_field,
+    measured_arm_feedback_fresh,
 )
 from middleware.core.robot.binary_grip import configured_grippers
 from .teleop_tick_pipeline import (
@@ -131,6 +137,71 @@ from .vr_input import decode_vr_frame
 
 class RobotArmTeleopNode(Node):
     """Profile-driven bimanual teleop node with a two-clutch state machine."""
+
+    # Backward-compatible attribute aliases backed by self.state.
+    _last_arm_output_stamp_ns = StateAlias("command", "last_arm_output_stamp_ns")
+    _manual_solver_stamp_ns = StateAlias("command", "manual_solver_stamp_ns")
+    _manual_solver_seen = StateAlias("command", "manual_solver_seen")
+    _solver_overtake_pending = StateAlias("command", "solver_overtake_pending")
+    _action_last_published_monotonic_ns = StateAlias(
+        "command", "action_last_published_monotonic_ns"
+    )
+    _action_publish_gap_over_50ms_total = StateAlias(
+        "command", "action_publish_gap_over_50ms_total"
+    )
+    _action_publish_gap_max_ms = StateAlias("command", "action_publish_gap_max_ms")
+    _last_action_gap_warn_ns = StateAlias("command", "last_action_gap_warn_ns")
+    _control_tick_sample = StateAlias("command", "control_tick_sample")
+    _arm_base_frame_id = StateAlias("command", "arm_base_frame_id")
+    _last_status_transition_key = StateAlias("command", "last_status_transition_key")
+
+    _clutch_solver_held = StateAlias("clutch_homing", "clutch_solver_held")
+    _clutch_resume_pending = StateAlias("clutch_homing", "clutch_resume_pending")
+    _prev_left_grip = StateAlias("clutch_homing", "prev_left_grip")
+    _prev_resume_requested = StateAlias("clutch_homing", "prev_resume_requested")
+    home_gesture_latched = StateAlias("clutch_homing", "home_gesture_latched")
+    home_gesture_armed = StateAlias("clutch_homing", "home_gesture_armed")
+    home_gesture_started_at = StateAlias("clutch_homing", "home_gesture_started_at")
+    homing = StateAlias("clutch_homing", "homing")
+    homing_velocity = StateAlias("clutch_homing", "homing_velocity")
+    homing_last_time = StateAlias("clutch_homing", "homing_last_time")
+    homing_target_reached_time = StateAlias(
+        "clutch_homing", "homing_target_reached_time"
+    )
+    initial_homing_done = StateAlias("clutch_homing", "initial_homing_done")
+    motion_home_request_ns = StateAlias("clutch_homing", "motion_home_request_ns")
+    motion_home_done = StateAlias("clutch_homing", "motion_home_done")
+
+    _cpp_collision_guard = StateAlias("collision", "cpp_guard")
+    collision_enabled = StateAlias("collision", "enabled")
+    collision_min_distance = StateAlias("collision", "min_distance")
+    collision_home_tolerance = StateAlias("collision", "home_tolerance")
+    collision_latch_until_release = StateAlias("collision", "latch_until_release")
+    collision_check_intra_arm = StateAlias("collision", "check_intra_arm")
+    collision_check_inter_arm = StateAlias("collision", "check_inter_arm")
+    collision_check_arm_body = StateAlias("collision", "check_arm_body")
+    collision_escape_epsilon = StateAlias("collision", "escape_epsilon")
+    collision_pairs = StateAlias("collision", "pairs")
+    collision_clearances = StateAlias("collision", "clearances")
+    collision_links = StateAlias("collision", "links")
+    collision_blocked = StateAlias("collision", "blocked")
+    collision_pair = StateAlias("collision", "pair")
+    collision_distance = StateAlias("collision", "distance")
+    collision_rejections = StateAlias("collision", "rejections")
+    collision_escape_mode = StateAlias("collision", "escape_mode")
+    collision_wait_right_release = StateAlias("collision", "wait_right_release")
+    collision_wait_left_release = StateAlias("collision", "wait_left_release")
+    last_collision_log = StateAlias("collision", "last_log")
+    last_collision_reset = StateAlias("collision", "last_reset")
+
+    _hand_retarget_sides = StateAlias("hand", "retarget_sides")
+    _hand_retarget_config = StateAlias("hand", "retarget_config")
+    _hand_finger_limits = StateAlias("hand", "finger_limits")
+    _gripper_open_closed = StateAlias("hand", "open_closed")
+    _vr_hand_targets = StateAlias("hand", "vr_targets")
+    _smoothed_hand_fingers = StateAlias("hand", "smoothed_fingers")
+    _hand_last_publish_time = StateAlias("hand", "last_publish_time")
+    _hand_last_binary_state = StateAlias("hand", "last_binary_state")
 
     def __init__(
         self,
@@ -202,6 +273,7 @@ class RobotArmTeleopNode(Node):
         self._init_intervention_and_diagnostics()
 
     def _init_runtime_state(self) -> None:
+        self.state = TeleopState()
         self.enabled = bool(self.control.get("enabled_on_start", True))
         if os.environ.get("HC_CONTROL_START_DISABLED") == "1":
             self.enabled = False
@@ -813,14 +885,26 @@ class RobotArmTeleopNode(Node):
     def _vr_data_callback(self, message: String) -> None:
         if getattr(self, "intervention", None):
             self.intervention.observe(message.data)
-        frame = decode_vr_frame(message.data, trigger_axis=int(self.config["grippers"]["trigger_axis"]),
-                                tag_right_grip=getattr(self, "tag_right_grip", False))
+        grippers_cfg = (getattr(self, "config", None) or {}).get("grippers") or {}
+        trigger_axis = int(grippers_cfg.get("trigger_axis", 0))
+        frame = decode_vr_frame(
+            message.data,
+            trigger_axis=trigger_axis,
+            tag_right_grip=getattr(self, "tag_right_grip", False),
+        )
         if frame is None:
             return
         if frame.input_mode == "controller":
-            with self._vr_hand_targets_lock:
-                self._vr_hand_targets.clear()
-                self._smoothed_hand_fingers.clear()
+            hand_lock = getattr(self, "_vr_hand_targets_lock", None) or nullcontext()
+            vr_targets = get_state_field(self, "hand", "vr_targets", "_vr_hand_targets", None)
+            smoothed = get_state_field(
+                self, "hand", "smoothed_fingers", "_smoothed_hand_fingers", None
+            )
+            with hand_lock:
+                if isinstance(vr_targets, dict):
+                    vr_targets.clear()
+                if isinstance(smoothed, dict):
+                    smoothed.clear()
         head = frame.poses.get("head")
         if getattr(self, "head_planar_follower", None) is not None and (
             head is None or self._read_pose(head) is None
@@ -834,21 +918,25 @@ class RobotArmTeleopNode(Node):
             self._stop_base_if_pending()
         if head is not None:
             self._head_pose_callback(head)
+        arms = getattr(self, "arms", None)
+        if not isinstance(arms, dict):
+            return
         for side in ("left", "right"):
+            arm = arms.get(side)
+            if arm is None:
+                continue
             pose = frame.poses.get(side)
             if pose is not None:
-                self._arm_pose_callback(
-                    self.arms[side], pose, sample_time=frame.sample_time
-                )
+                self._arm_pose_callback(arm, pose, sample_time=frame.sample_time)
             else:
-                self.arms[side].pose = None
-                self.arms[side].pose_stamp = float("-inf")
-                self.arms[side].predictor.reset()
+                arm.pose = None
+                arm.pose_stamp = float("-inf")
+                arm.predictor.reset()
             joy = frame.inputs.get(side)
             if joy is not None:
-                self._joy_callback(self.arms[side], joy, trigger_present=side in frame.trigger_present)
+                self._joy_callback(arm, joy, trigger_present=side in frame.trigger_present)
         self._publish_hand_triggers(frame.inputs, frame.trigger_present)
-        resume_rising = frame.resume_requested and not self._prev_resume_requested
+        resume_rising = frame.resume_requested and not getattr(self, "_prev_resume_requested", False)
         self._prev_resume_requested = frame.resume_requested
         if (
             frame.resume_requested

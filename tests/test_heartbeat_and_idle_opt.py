@@ -206,8 +206,10 @@ def test_intervention_teleop_heartbeat_rate_and_auto_permit_tolerance(monkeypatc
     fake_node = SimpleNamespace(
         control={},
         backend="v23",
+        grip_controllers={"right": "right", "left": "left"},
         config={
             "grippers": {
+                "trigger_axis": 0,
                 "right": {"finger_topic": "/action/right_hand/joint_states"},
                 "left": {"finger_topic": "/action/left_hand/joint_states"},
             }
