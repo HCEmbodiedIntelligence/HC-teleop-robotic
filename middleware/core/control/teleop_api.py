@@ -91,7 +91,7 @@ def register_teleop_routes(
 
         proposed = copy.deepcopy(store.value)
         proposed["ros"]["command_mux"]["source"] = source
-        store.save(proposed)
+        await asyncio.to_thread(store.save, proposed)
         runtime.config["ros"]["command_mux"]["source"] = source
         accepted = runtime.ros.set_control_source(source)
         runtime.ros.publish(

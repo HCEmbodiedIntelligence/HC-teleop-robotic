@@ -327,7 +327,12 @@ def resolve_server_security(config: dict[str, Any] | None) -> dict[str, Any]:
             if ks.startswith("/") and vs.count("/") == 2:
                 ws_ros_publish_topic_types[ks] = vs
 
+    enable_generic_storage = _parse_bool_env(
+        "HC_ENABLE_GENERIC_STORAGE", bool(server.get("enable_generic_storage", True))
+    )
+
     return {
+        "enable_generic_storage": enable_generic_storage,
         "allowed_origins": tuple(allowed_origins),
         "trusted_proxies": tuple(trusted_proxies),
         "public_base_url": public_base_url,
@@ -540,6 +545,8 @@ def validate_config(config: dict[str, Any]) -> dict[str, Any]:
         raise ConfigError("server.host must be a non-empty string")
     server["host"] = host.strip()
     _port(server.get("port"), "server.port")
+    if "enable_generic_storage" in server and type(server["enable_generic_storage"]) is not bool:
+        raise ConfigError("server.enable_generic_storage must be boolean")
     if "allowed_origins" in server:
         raw_origins = server["allowed_origins"]
         if not isinstance(raw_origins, list):

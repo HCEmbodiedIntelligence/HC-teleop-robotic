@@ -11,6 +11,7 @@ from urllib.parse import quote
 
 import requests
 
+from ._http import http_call, raise_for_http_error
 from ..base import (
     CheckpointSaver,
     ConnectionResult,
@@ -183,16 +184,20 @@ class HuggingFaceProvider(StorageProvider):
     def test_connection(self) -> ConnectionResult:
         with requests.Session() as session:
             session.headers.update(self._headers())
-            try:
-                who = session.get(f"{self._endpoint()}/api/whoami-v2", timeout=20)
-            except requests.RequestException as exc:
-                raise StorageError(
-                    "HF_NETWORK_ERROR", f"连接 Hugging Face Hub 失败：{exc}", retryable=True
-                ) from exc
-            if who.status_code in (401, 403):
-                raise StorageError("HF_AUTH_FAILED", "Hugging Face Token 无效或缺少权限")
-            if who.status_code >= 400:
-                raise StorageError(f"HF_HTTP_{who.status_code}", f"校验失败（HTTP {who.status_code}）")
+            who = http_call(
+                session.get,
+                f"{self._endpoint()}/api/whoami-v2",
+                timeout=20,
+                error_code="HF_NETWORK_ERROR",
+                error_label="连接 Hugging Face Hub 失败",
+            )
+            raise_for_http_error(
+                who,
+                prefix="HF",
+                label="校验失败",
+                auth_code="HF_AUTH_FAILED",
+                auth_message="Hugging Face Token 无效或缺少权限",
+            )
             info = who.json()
             user = info.get("name") or info.get("fullname") or "HF User"
             repo_id = self._repo_id()
@@ -216,14 +221,16 @@ class HuggingFaceProvider(StorageProvider):
         url = f"{self._endpoint()}/api/datasets/{repo_id}/tree/{quote(revision, safe='')}{suffix}"
         with requests.Session() as session:
             session.headers.update(self._headers())
-            try:
-                resp = session.get(url, timeout=25)
-            except requests.RequestException as exc:
-                raise StorageError("HF_NETWORK_ERROR", f"列目录失败：{exc}", retryable=True) from exc
+            resp = http_call(
+                session.get,
+                url,
+                timeout=25,
+                error_code="HF_NETWORK_ERROR",
+                error_label="列目录失败",
+            )
             if resp.status_code == 404:
                 return []
-            if resp.status_code >= 400:
-                raise StorageError(f"HF_HTTP_{resp.status_code}", f"列目录失败（HTTP {resp.status_code}）")
+            raise_for_http_error(resp, prefix="HF", label="列目录失败")
             items = resp.json()
         entries: list[RemoteEntry] = []
         for item in items if isinstance(items, list) else []:

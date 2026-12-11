@@ -16,6 +16,7 @@ import xml.etree.ElementTree as ET
 
 import requests
 
+from ._http import http_call
 from ..base import (
     CheckpointSaver,
     ConnectionResult,
@@ -383,18 +384,16 @@ class S3Provider(StorageProvider):
             headers=headers,
             payload_sha256=payload_hash,
         )
-        try:
-            response = session.request(
-                method=method,
-                url=url,
-                headers=signed,
-                data=data if data else None,
-                timeout=timeout,
-            )
-        except requests.RequestException as exc:
-            raise StorageError(
-                "S3_NETWORK_ERROR", f"连接对象存储失败：{exc}", retryable=True
-            ) from exc
+        response = http_call(
+            session.request,
+            method=method,
+            url=url,
+            headers=signed,
+            data=data if data else None,
+            timeout=timeout,
+            error_code="S3_NETWORK_ERROR",
+            error_label="连接对象存储失败",
+        )
         if response.status_code >= 400:
             retryable = response.status_code in (408, 429) or response.status_code >= 500
             raise StorageError(

@@ -725,13 +725,15 @@ def test_interrupted_uploading_job_recovers_as_paused_with_checkpoint(tmp_path):
     )
     mgr.update_settings({"enabled": True})
     job_id = mgr.enqueue(["lerobot:x1l_pick"], target_id=target["id"])["jobs"][0]["id"]
-    # Simulate an abrupt server stop mid-upload with a saved checkpoint
-    jobs_file = storage_dir / "jobs.json"
-    saved = json.loads(jobs_file.read_text(encoding="utf-8"))
-    saved["jobs"][job_id]["state"] = "uploading"
-    saved["jobs"][job_id]["files"][0]["done"] = True
-    saved["jobs"][job_id]["files"][1]["checkpoint"] = {"upload_id": "uid-1", "parts": {"1": "etag-1"}}
-    jobs_file.write_text(json.dumps(saved), encoding="utf-8")
+    # Simulate an abrupt server stop mid-upload with a saved checkpoint in SQLite WAL jobs.db
+    assert (storage_dir / "jobs.db").is_file()
+    with mgr._lock:
+        job_rec = mgr._jobs[job_id]
+        job_rec["state"] = "uploading"
+        job_rec["files"][0]["done"] = True
+        job_rec["files"][1]["checkpoint"] = {"upload_id": "uid-1", "parts": {"1": "etag-1"}}
+        mgr._save_job_locked(job_rec)
+    mgr.stop()
 
     # Reload manager -> job must recover as paused and preserve checkpoints
     mgr2 = GenericUploadManager(storage_dir, data_dir)

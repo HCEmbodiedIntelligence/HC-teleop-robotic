@@ -11,6 +11,7 @@ from urllib.parse import urlencode
 
 import requests
 
+from ._http import request_json
 from ..base import (
     CheckpointSaver,
     ConnectionResult,
@@ -297,18 +298,17 @@ class BaiduPanProvider(StorageProvider):
         }
         if need_bdstoken:
             query["bdstoken"] = self._web_bdstoken()
-        try:
-            resp = requests.request(
-                method,
-                f"{BAIDU_PAN_API}{path}",
-                params=query,
-                data=data,
-                headers=self._web_headers(cookie_hdr),
-                timeout=timeout,
-            )
-            payload = resp.json()
-        except Exception as exc:
-            raise StorageError("BAIDU_NETWORK_ERROR", f"请求百度网盘网页接口失败：{exc}", retryable=True) from exc
+        resp, payload = request_json(
+            requests.request,
+            method,
+            f"{BAIDU_PAN_API}{path}",
+            params=query,
+            data=data,
+            headers=self._web_headers(cookie_hdr),
+            timeout=timeout,
+            error_code="BAIDU_NETWORK_ERROR",
+            error_label="请求百度网盘网页接口失败",
+        )
         errno = payload.get("errno", 0)
         if errno == 8888 and allow_refresh:
             time.sleep(1.0)

@@ -10,6 +10,7 @@ import xml.etree.ElementTree as ET
 import requests
 from requests.auth import HTTPBasicAuth, HTTPDigestAuth
 
+from ._http import http_call, raise_for_http_error
 from ..base import (
     CheckpointSaver,
     ConnectionResult,
@@ -284,31 +285,28 @@ class WebDavProvider(StorageProvider):
     def test_connection(self) -> ConnectionResult:
         url = self._url_for("/", trailing_slash=True)
         with self._session() as session:
-            try:
-                resp = session.request(
-                    "PROPFIND",
-                    url,
-                    headers={"Depth": "0", "Content-Type": "application/xml; charset=utf-8"},
-                    data=(
-                        '<?xml version="1.0" encoding="utf-8"?>'
-                        '<d:propfind xmlns:d="DAV:"><d:prop>'
-                        "<d:resourcetype/><d:quota-used-bytes/><d:quota-available-bytes/>"
-                        "</d:prop></d:propfind>"
-                    ).encode("utf-8"),
-                    timeout=20,
-                )
-            except requests.RequestException as exc:
-                raise StorageError(
-                    "WEBDAV_NETWORK_ERROR", f"连接 WebDAV 服务失败：{exc}", retryable=True
-                ) from exc
-            if resp.status_code in (401, 403):
-                raise StorageError("WEBDAV_AUTH_FAILED", f"WebDAV 认证失败（HTTP {resp.status_code}）")
-            if resp.status_code >= 400:
-                raise StorageError(
-                    f"WEBDAV_HTTP_{resp.status_code}",
-                    f"WebDAV 连接失败（HTTP {resp.status_code}）",
-                    retryable=resp.status_code >= 500,
-                )
+            resp = http_call(
+                session.request,
+                "PROPFIND",
+                url,
+                headers={"Depth": "0", "Content-Type": "application/xml; charset=utf-8"},
+                data=(
+                    '<?xml version="1.0" encoding="utf-8"?>'
+                    '<d:propfind xmlns:d="DAV:"><d:prop>'
+                    "<d:resourcetype/><d:quota-used-bytes/><d:quota-available-bytes/>"
+                    "</d:prop></d:propfind>"
+                ).encode("utf-8"),
+                timeout=20,
+                error_code="WEBDAV_NETWORK_ERROR",
+                error_label="连接 WebDAV 服务失败",
+            )
+            raise_for_http_error(
+                resp,
+                prefix="WEBDAV",
+                label="WebDAV 连接失败",
+                auth_code="WEBDAV_AUTH_FAILED",
+                auth_message=f"WebDAV 认证失败（HTTP {resp.status_code}）",
+            )
             _, quota_used, quota_total = self._parse_propfind(resp.content, "/")
         user = str(self.config.get("username") or "匿名")
         return ConnectionResult(
@@ -323,31 +321,24 @@ class WebDavProvider(StorageProvider):
         clean = normalize_remote_path(remote_path, leading_slash=True)
         url = self._url_for(clean, trailing_slash=True)
         with self._session() as session:
-            try:
-                resp = session.request(
-                    "PROPFIND",
-                    url,
-                    headers={"Depth": "1", "Content-Type": "application/xml; charset=utf-8"},
-                    data=(
-                        '<?xml version="1.0" encoding="utf-8"?>'
-                        '<d:propfind xmlns:d="DAV:"><d:prop>'
-                        "<d:resourcetype/><d:getcontentlength/><d:getlastmodified/>"
-                        "</d:prop></d:propfind>"
-                    ).encode("utf-8"),
-                    timeout=30,
-                )
-            except requests.RequestException as exc:
-                raise StorageError(
-                    "WEBDAV_NETWORK_ERROR", f"读取 WebDAV 目录失败：{exc}", retryable=True
-                ) from exc
+            resp = http_call(
+                session.request,
+                "PROPFIND",
+                url,
+                headers={"Depth": "1", "Content-Type": "application/xml; charset=utf-8"},
+                data=(
+                    '<?xml version="1.0" encoding="utf-8"?>'
+                    '<d:propfind xmlns:d="DAV:"><d:prop>'
+                    "<d:resourcetype/><d:getcontentlength/><d:getlastmodified/>"
+                    "</d:prop></d:propfind>"
+                ).encode("utf-8"),
+                timeout=30,
+                error_code="WEBDAV_NETWORK_ERROR",
+                error_label="读取 WebDAV 目录失败",
+            )
             if resp.status_code == 404:
                 return []
-            if resp.status_code >= 400:
-                raise StorageError(
-                    f"WEBDAV_HTTP_{resp.status_code}",
-                    f"读取 WebDAV 目录失败（HTTP {resp.status_code}）",
-                    retryable=resp.status_code >= 500,
-                )
+            raise_for_http_error(resp, prefix="WEBDAV", label="读取 WebDAV 目录失败")
             entries, _, _ = self._parse_propfind(resp.content, clean)
             return entries
 

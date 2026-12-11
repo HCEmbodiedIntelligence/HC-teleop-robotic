@@ -1,10 +1,20 @@
-"""Extensible registry mapping provider IDs to StorageProvider classes."""
+"""Extensible registry mapping provider IDs to StorageProvider classes (lazy built-ins)."""
 from __future__ import annotations
 
+from importlib import import_module
 from typing import Any
 
 from .base import ProviderSpec, StorageError, StorageProvider, TokenSaver
-from .providers import BUILTIN_PROVIDERS
+
+_BUILTIN_SPECS: dict[str, tuple[str, str]] = {
+    "s3": (".providers.s3", "S3Provider"),
+    "baidu_pan": (".providers.baidu_pan", "BaiduPanProvider"),
+    "aliyun_drive": (".providers.aliyun_drive", "AliyunDriveProvider"),
+    "onedrive": (".providers.onedrive", "OneDriveProvider"),
+    "webdav": (".providers.webdav", "WebDavProvider"),
+    "sftp": (".providers.sftp", "SftpProvider"),
+    "huggingface": (".providers.huggingface", "HuggingFaceProvider"),
+}
 
 _PROVIDERS: dict[str, type[StorageProvider]] = {}
 
@@ -18,19 +28,31 @@ def register_provider(provider_cls: type[StorageProvider]) -> type[StorageProvid
     return provider_cls
 
 
-for _cls in BUILTIN_PROVIDERS:
-    register_provider(_cls)
-
-
 def get_provider_class(provider_id: str) -> type[StorageProvider]:
-    cls = _PROVIDERS.get(str(provider_id or "").strip())
-    if cls is None:
-        raise StorageError("PROVIDER_UNKNOWN", f"不支持的存储类型：{provider_id}")
-    return cls
+    pid = str(provider_id or "").strip()
+    cls = _PROVIDERS.get(pid)
+    if cls is not None:
+        return cls
+    target = _BUILTIN_SPECS.get(pid)
+    if target is not None:
+        mod_name, cls_name = target
+        mod = import_module(mod_name, __package__)
+        cls = getattr(mod, cls_name)
+        _PROVIDERS[pid] = cls
+        return cls
+    raise StorageError("PROVIDER_UNKNOWN", f"不支持的存储类型：{provider_id}")
 
 
 def list_provider_specs() -> list[dict[str, Any]]:
-    return [cls.spec.to_dict() for cls in _PROVIDERS.values()]
+    ordered: list[type[StorageProvider]] = []
+    seen: set[str] = set()
+    for pid in _BUILTIN_SPECS:
+        ordered.append(get_provider_class(pid))
+        seen.add(pid)
+    for pid, cls in _PROVIDERS.items():
+        if pid not in seen:
+            ordered.append(cls)
+    return [cls.spec.to_dict() for cls in ordered]
 
 
 def create_provider(
