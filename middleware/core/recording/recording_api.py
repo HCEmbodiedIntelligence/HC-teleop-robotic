@@ -4,17 +4,93 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime
 import json
+import os
 from pathlib import Path
+import tempfile
 import time
 from typing import Any
 from urllib.parse import quote
+from uuid import uuid4
 
 from aiohttp import web
 
 from ..config import ConfigStore
 from ..uploads.upload_integration import upload_failure, upload_failure_status
-from .recording_controller import RecordingController, check_recording_topics
+from .recording_controller import (
+    RecordingController,
+    check_recording_topics,
+    wait_for_recording_topics_ready,
+)
 from .recording_downloads import register_download_routes
+
+MCAP_MAGIC = b"\x89MCAP0\r\n"
+DEFAULT_MAX_MCAP_IMPORT_BYTES = 8 * 1024 * 1024 * 1024
+
+
+def _resolve_max_mcap_import_bytes(store: ConfigStore) -> int:
+    raw = os.environ.get("HC_MAX_MCAP_IMPORT_BYTES", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    cfg_val = store.value.get("recording", {}).get("max_import_bytes")
+    if cfg_val is not None:
+        try:
+            val = int(cfg_val)
+            if val > 0:
+                return val
+        except (TypeError, ValueError):
+            pass
+    return DEFAULT_MAX_MCAP_IMPORT_BYTES
+
+
+def _issues_summary_reason(issues: list[dict[str, Any]], *, fallback: str) -> str:
+    has_clock = any(item.get("state") == "clock_skew" for item in issues)
+    has_depth_missing = any(item.get("kind") == "depth_missing" for item in issues)
+    if has_clock and has_depth_missing:
+        return "待录制话题存在时钟域异常与深度流缺失，已阻断录制"
+    if has_clock:
+        return "待录制话题存在时钟域异常 (header.stamp 与墙钟不一致)，已阻断录制"
+    if has_depth_missing:
+        return "必选深度图像流缺失或未上线，已阻断录制"
+    return fallback
+
+
+def _validate_mcap_file(path: Path) -> None:
+    from mcap.exceptions import McapError
+    from mcap.reader import make_reader
+    from mcap.stream_reader import StreamReader
+
+    size = path.stat().st_size
+    if size < len(MCAP_MAGIC) * 2:
+        raise ValueError("MCAP file is too small or truncated")
+    with path.open("rb") as handle:
+        head = handle.read(len(MCAP_MAGIC))
+        if head != MCAP_MAGIC:
+            raise ValueError("invalid MCAP header magic")
+        handle.seek(size - len(MCAP_MAGIC))
+        tail = handle.read(len(MCAP_MAGIC))
+        if tail != MCAP_MAGIC:
+            raise ValueError("invalid or truncated MCAP footer magic")
+        handle.seek(0)
+        try:
+            summary = make_reader(handle).get_summary()
+            if summary is None:
+                handle.seek(0)
+                next(iter(StreamReader(handle, validate_crcs=True).records), None)
+        except (McapError, EOFError, StopIteration, OSError, ValueError) as exc:
+            raise ValueError(f"corrupted MCAP structure: {exc}") from exc
+
+
+def _finalize_temp_mcap(handle: Any, tmp_path: Path, target_path: Path) -> None:
+    handle.flush()
+    os.fsync(handle.fileno())
+    handle.close()
+    _validate_mcap_file(tmp_path)
+    os.replace(tmp_path, target_path)
 
 
 def _require_recorder(runtime: Any, text: str = "recorder not available") -> Any:
@@ -94,7 +170,9 @@ def register_recording_routes(
                     else (
                         "未勾选任何录制话题"
                         if not recording_topics
-                        else f"{len(issues)} 个待录制话题未达标"
+                        else _issues_summary_reason(
+                            issues, fallback=f"{len(issues)} 个待录制话题未达标"
+                        )
                     )
                 ),
             }
@@ -108,9 +186,11 @@ def register_recording_routes(
                 data = await request.json()
             except Exception:
                 pass
+        readiness: dict[str, Any] | None = None
         if runtime.recording_ros is not None:
             try:
                 await asyncio.to_thread(runtime.recording_ros.prepare_recording)
+                readiness = await asyncio.to_thread(wait_for_recording_topics_ready, runtime)
             except (RuntimeError, TimeoutError) as exc:
                 return web.json_response({"ok": False, "reason": str(exc)}, status=503)
         if runtime.platform is None and runtime.upload_error:
@@ -146,7 +226,9 @@ def register_recording_routes(
                     {
                         "ok": False,
                         "can_force": True,
-                        "reason": "待录制话题未检测到消息或频率未达标",
+                        "reason": _issues_summary_reason(
+                            issues, fallback="待录制话题未检测到消息或频率未达标"
+                        ),
                         "issues": issues,
                     },
                     status=400,
@@ -174,7 +256,10 @@ def register_recording_routes(
                 {"ok": True, "recording": False, "path": path, "replayed": True}
             )
         _recording_controller(runtime).notify_started(filename, path)
-        return web.json_response({"ok": True, "recording": True, "path": path})
+        payload: dict[str, Any] = {"ok": True, "recording": True, "path": path}
+        if readiness is not None and not readiness.get("ready", True):
+            payload["startup_readiness"] = readiness
+        return web.json_response(payload)
 
     async def stop_recording(_request: web.Request) -> web.Response:
         recorder = _require_recorder(runtime, "recorder is not initialized")
@@ -244,23 +329,75 @@ def register_recording_routes(
             else store.path.parent / "runtime/topic_recordings"
         )
         rec_dir.mkdir(parents=True, exist_ok=True)
+        max_bytes = _resolve_max_mcap_import_bytes(store)
         uploaded_name = ""
         while True:
             field = await reader.next()
             if field is None:
                 break
             if field.name in {"file", "archive"}:
-                filename = field.filename or "imported.mcap"
-                if not filename.endswith(".mcap"):
-                    filename += ".mcap"
-                filename = Path(filename).name
-                target_path = rec_dir / filename
-                if target_path.exists():
-                    target_path = rec_dir / f"{target_path.stem}_{int(time.time())}.mcap"
-                with target_path.open("wb") as handle:
-                    while chunk := await field.read_chunk():
-                        handle.write(chunk)
-                uploaded_name = target_path.name
+                raw_name = Path(field.filename or "imported.mcap").name.lstrip(".")
+                if not raw_name or raw_name in {".", ".."}:
+                    raw_name = "imported.mcap"
+                if not raw_name.endswith(".mcap"):
+                    raw_name += ".mcap"
+
+                tmp_path: Path | None = None
+                handle: Any = None
+                try:
+                    tmp_file = tempfile.NamedTemporaryFile(
+                        mode="wb",
+                        prefix=".import-",
+                        suffix=".mcap.part",
+                        dir=rec_dir,
+                        delete=False,
+                    )
+                    tmp_path = Path(tmp_file.name)
+                    handle = tmp_file
+
+                    head_buf = bytearray()
+                    total_bytes = 0
+                    while chunk := await field.read_chunk(256 * 1024):
+                        if total_bytes + len(chunk) > max_bytes:
+                            raise web.HTTPRequestEntityTooLarge(
+                                max_size=max_bytes,
+                                actual_size=total_bytes + len(chunk),
+                                text=f"MCAP file exceeds maximum size limit ({max_bytes} bytes)",
+                            )
+                        if len(head_buf) < len(MCAP_MAGIC):
+                            need = len(MCAP_MAGIC) - len(head_buf)
+                            head_buf.extend(chunk[:need])
+                            if len(head_buf) >= len(MCAP_MAGIC) and bytes(head_buf) != MCAP_MAGIC:
+                                raise web.HTTPBadRequest(text="invalid MCAP magic header")
+                        await asyncio.to_thread(handle.write, chunk)
+                        total_bytes += len(chunk)
+
+                    if total_bytes < len(MCAP_MAGIC) * 2 or bytes(head_buf) != MCAP_MAGIC:
+                        raise web.HTTPBadRequest(text="invalid or truncated MCAP file")
+
+                    target_path = rec_dir / raw_name
+                    if target_path.exists():
+                        target_path = rec_dir / f"{target_path.stem}_{int(time.time())}.mcap"
+                        if target_path.exists():
+                            target_path = rec_dir / f"{Path(raw_name).stem}_{uuid4().hex[:8]}.mcap"
+                    try:
+                        await asyncio.to_thread(_finalize_temp_mcap, handle, tmp_path, target_path)
+                    except (ValueError, OSError) as exc:
+                        raise web.HTTPBadRequest(text=f"invalid MCAP file: {exc}") from exc
+                    handle = None
+                    tmp_path = None
+                    uploaded_name = target_path.name
+                finally:
+                    if handle is not None:
+                        try:
+                            handle.close()
+                        except OSError:
+                            pass
+                    if tmp_path is not None:
+                        try:
+                            await asyncio.to_thread(tmp_path.unlink, missing_ok=True)
+                        except OSError:
+                            pass
 
         if not uploaded_name:
             raise web.HTTPBadRequest(text="no file uploaded")

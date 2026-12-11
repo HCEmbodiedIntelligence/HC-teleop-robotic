@@ -17,6 +17,30 @@ DEPTH_MKV_PIX_FMT = 'gray16le'
 _PNG_SIGNATURE = b'\x89PNG\r\n\x1a\n'
 
 
+def resolve_encode_thread_count(
+    kind: str = 'rgb',
+    job: dict | None = None,
+    *,
+    cpu_count: int | None = None,
+) -> int:
+    """Return bounded encoder thread count for RGB H.264 or depth FFV1 streams."""
+    cores = max(1, int(cpu_count if cpu_count is not None else (os.cpu_count() or 2)))
+    if kind == 'depth':
+        default = min(2, max(1, cores // 4))
+        raw = (job or {}).get('depth_encode_threads') or os.environ.get('HC_DEPTH_ENCODE_THREADS')
+    else:
+        default = min(4, max(1, cores // 2))
+        raw = (job or {}).get('video_encode_threads') or os.environ.get('HC_VIDEO_ENCODE_THREADS')
+    if raw is not None and str(raw).strip() != '':
+        try:
+            parsed = int(raw)
+            if parsed > 0:
+                return min(cores, parsed)
+        except (TypeError, ValueError):
+            pass
+    return max(1, min(cores, default))
+
+
 def ensure_available():
     import av
     av.codec.Codec('libx264', 'w')
@@ -168,7 +192,7 @@ def prepare(source, target, job, *, read_bytes_per_second=16*1024**2):
                         video = container.add_stream('libx264', rate=fps)
                         video.width, video.height = pixels.shape[1], pixels.shape[0]
                         video.pix_fmt = 'yuv420p'
-                        video.codec_context.thread_count = 1
+                        video.codec_context.thread_count = resolve_encode_thread_count('rgb', job)
                         video.codec_context.gop_size = max(1, int(round(float(fps))))
                         video.time_base = video.codec_context.time_base = Fraction(1, 1_000_000)
                         video.options = {'preset': 'veryfast', 'crf': '18', 'bf': '0'}
@@ -203,7 +227,7 @@ def prepare(source, target, job, *, read_bytes_per_second=16*1024**2):
                         video = container.add_stream(DEPTH_MKV_CODEC, rate=Fraction(str(job.get('video_fps', 30))))
                         video.width, video.height = depth_pixels.shape[1], depth_pixels.shape[0]
                         video.pix_fmt = DEPTH_MKV_PIX_FMT
-                        video.codec_context.thread_count = 1
+                        video.codec_context.thread_count = resolve_encode_thread_count('depth', job)
                         video.time_base = video.codec_context.time_base = Fraction(1, 1_000_000)
                         video.options = {'level': '3', 'coder': '0', 'g': '1'}
                         videos[channel.id] = (container, video, relative, channel.topic, 'depth', DEPTH_MKV_CODEC, DEPTH_MKV_PIX_FMT)

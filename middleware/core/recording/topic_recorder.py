@@ -42,11 +42,125 @@ def _ordinary_capture(metadata):
     return not any(metadata.get(key) for key in ('capture_mode', 'capture_snapshot', 'capture_snapshots'))
 
 
-def _lower_recording_priority() -> None:
-    """Best-effort process priority reduction for recording workers."""
+def _parse_cpu_list(text: str) -> set[int]:
+    cpus: set[int] = set()
+    for part in str(text).split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            start_s, end_s = part.split("-", 1)
+            start, end = int(start_s), int(end_s)
+            if end < start:
+                raise ValueError(f"invalid cpu range: {part}")
+            cpus.update(range(start, end + 1))
+        else:
+            cpus.add(int(part))
+    return cpus
+
+
+def _resolve_recording_cpu_affinity(
+    allowed: set[int] | None = None,
+    *,
+    cpu_count: int | None = None,
+    isolated_text: str | None = None,
+    control_cpu_env: str | None = None,
+    recording_cpus_env: str | None = None,
+) -> set[int] | None:
+    """Pick non-control CPUs for recording workers when >= 4 cores are available."""
+    if allowed is None:
+        if not hasattr(os, "sched_getaffinity"):
+            return None
+        try:
+            allowed = set(os.sched_getaffinity(0))
+        except OSError:
+            return None
+    else:
+        allowed = set(allowed)
+    if not allowed:
+        return None
+
+    rec_choice = (
+        os.environ.get("HC_RECORDING_CPUS", "auto")
+        if recording_cpus_env is None
+        else recording_cpus_env
+    ).strip().lower()
+    if rec_choice in {"off", "none", "false", ""}:
+        return None
+    if rec_choice != "auto":
+        try:
+            requested = _parse_cpu_list(rec_choice)
+        except ValueError:
+            return None
+        candidate = allowed & requested
+        return candidate if candidate and candidate != allowed else None
+
+    total_cpus = cpu_count if cpu_count is not None else (os.cpu_count() or len(allowed))
+    if total_cpus < 4 or len(allowed) < 4:
+        return None
+
+    if isolated_text is None:
+        try:
+            isolated_text = Path("/sys/devices/system/cpu/isolated").read_text(encoding="utf-8")
+        except OSError:
+            isolated_text = ""
+    try:
+        control_cpus = _parse_cpu_list(isolated_text)
+    except ValueError:
+        control_cpus = set()
+
+    ctrl_choice = (
+        os.environ.get("HC_CONTROL_CPU", "auto")
+        if control_cpu_env is None
+        else control_cpu_env
+    ).strip().lower()
+    if ctrl_choice == "auto":
+        control_cpus.add(3)
+    elif ctrl_choice not in {"off", "none", "false", ""}:
+        try:
+            control_cpus.add(int(ctrl_choice))
+        except ValueError:
+            pass
+
+    candidate = allowed - (control_cpus | {0})
+    if not candidate:
+        candidate = allowed - control_cpus
+    if not candidate or candidate == allowed:
+        return None
+    return candidate
+
+
+def _apply_recording_cpu_affinity() -> set[int] | None:
+    """Best-effort CPU pinning away from CPU 0 and control/isolated cores."""
+    if not hasattr(os, "sched_setaffinity"):
+        return None
+    target = _resolve_recording_cpu_affinity()
+    if not target:
+        return None
+    try:
+        os.sched_setaffinity(0, target)
+        return target
+    except OSError:
+        return None
+
+
+def _resolve_recording_nice(nice_delta: int | None = None) -> int:
+    raw = os.environ.get("HC_RECORDING_NICE", "").strip()
+    if raw:
+        try:
+            return max(0, min(19, int(raw)))
+        except ValueError:
+            pass
+    if nice_delta is not None:
+        return max(0, min(19, int(nice_delta)))
+    return 5
+
+
+def _lower_recording_priority(nice_delta: int | None = None) -> None:
+    """Best-effort process priority reduction and CPU isolation for recording workers."""
     try:
         if os.name == "posix":
-            os.nice(10)
+            os.nice(_resolve_recording_nice(nice_delta))
         elif os.name == "nt":
             import ctypes
 
@@ -55,6 +169,10 @@ def _lower_recording_priority() -> None:
                 ctypes.windll.kernel32.GetCurrentProcess(),
                 below_normal_priority_class,
             )
+    except Exception:
+        pass
+    try:
+        _apply_recording_cpu_affinity()
     except Exception:
         pass
 
@@ -200,6 +318,97 @@ def _matches_recording_topics(event, topics):
     )
 
 
+class _StartupTopicAligner:
+    """Buffer startup messages up to max_wait_sec and trim leading transition gaps."""
+
+    def __init__(
+        self,
+        required_topics: set[str],
+        max_wait_sec: float,
+        *,
+        max_buffer_bytes: int = 32 * 1024 * 1024,
+        lead_tolerance_ns: int = 0,
+    ) -> None:
+        self.required_topics = set(required_topics)
+        self.max_wait_sec = max(0.0, float(max_wait_sec))
+        self.max_buffer_bytes = int(max_buffer_bytes)
+        self.lead_tolerance_ns = max(0, int(lead_tolerance_ns))
+        self.first_seen_ns: dict[str, int] = {}
+        self.buffer: list[dict[str, Any]] = []
+        self.buffer_bytes = 0
+        self.released = False
+        self.started_mono = time.monotonic()
+        self.summary: dict[str, Any] = {
+            "state": "pending",
+            "aligned_start_ns": None,
+            "trimmed_events": 0,
+            "missing_topics": sorted(self.required_topics),
+            "reason": "",
+        }
+
+    def offer(self, event: dict[str, Any], now_mono: float | None = None) -> list[dict[str, Any]]:
+        if self.released:
+            return [event]
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        self.buffer.append(event)
+        self.buffer_bytes += int(event.get("_queue_bytes") or len(event.get("_raw") or b""))
+        topic = str(event.get("topic") or "")
+        if topic in self.required_topics and topic not in self.first_seen_ns:
+            self.first_seen_ns[topic] = int(event.get("stamp_ns") or time.time_ns())
+        if len(self.first_seen_ns) >= len(self.required_topics):
+            aligned_start_ns = max(self.first_seen_ns.values())
+            cutoff_ns = aligned_start_ns - self.lead_tolerance_ns
+            kept = [
+                item
+                for item in self.buffer
+                if int(item.get("stamp_ns") or 0) >= cutoff_ns
+            ]
+            trimmed = len(self.buffer) - len(kept)
+            self.summary = {
+                "state": "aligned",
+                "aligned_start_ns": aligned_start_ns,
+                "trimmed_events": trimmed,
+                "missing_topics": [],
+                "reason": "",
+            }
+            self.buffer.clear()
+            self.buffer_bytes = 0
+            self.released = True
+            return kept
+        if (now - self.started_mono) >= self.max_wait_sec or self.buffer_bytes >= self.max_buffer_bytes:
+            return self.flush_timeout()
+        return []
+
+    def poll_timeout(self, now_mono: float | None = None) -> list[dict[str, Any]]:
+        if self.released:
+            return []
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        if (now - self.started_mono) >= self.max_wait_sec:
+            return self.flush_timeout()
+        return []
+
+    def flush_timeout(self) -> list[dict[str, Any]]:
+        if self.released:
+            return []
+        missing = sorted(self.required_topics - set(self.first_seen_ns))
+        self.summary = {
+            "state": "timeout",
+            "aligned_start_ns": None,
+            "trimmed_events": 0,
+            "missing_topics": missing,
+            "reason": (
+                f"启动话题对齐等待超时 ({self.max_wait_sec:.2f}s)，缺失必选话题: {', '.join(missing)}"
+                if missing
+                else ""
+            ),
+        }
+        flushed = list(self.buffer)
+        self.buffer.clear()
+        self.buffer_bytes = 0
+        self.released = True
+        return flushed
+
+
 def _mcap_writer_process(
     path: str,
     event_queue: Any,
@@ -215,6 +424,7 @@ def _mcap_writer_process(
     capture_window: Any = None,
     action_label_policy: dict | None = None,
     bulk_queue: Any = None,
+    startup_align_timeout_sec: float = 0.0,
 ) -> None:
     """Write MCAP in a process isolated from WebRTC and the dashboard."""
     os.environ.update(background_environment())
@@ -330,6 +540,21 @@ def _mcap_writer_process(
             # Do not report a recording as active until the destination file
             # has actually been opened and the MCAP header has been written.
             ready_event.set()
+            required_align_topics = {topic for topic, _ in (recording_topics or ())}
+            aligner = (
+                _StartupTopicAligner(required_align_topics, startup_align_timeout_sec)
+                if startup_align_timeout_sec > 0.0 and len(required_align_topics) >= 2
+                else None
+            )
+
+            def emit_event(ev):
+                if not _matches_recording_topics(ev, recording_topics):
+                    return
+                if label_buffer is not None and ev.get('topic') in label_buffer.TOPICS:
+                    label_buffer.offer(ev)
+                else:
+                    write_event(ev)
+
             poller = None
             poll_fds = set()
             if bulk_queue is not None and hasattr(select, 'poll'):
@@ -360,6 +585,9 @@ def _mcap_writer_process(
                             except queue.Empty:
                                 break
                     if not batch:
+                        if aligner is not None and not aligner.released:
+                            for aligned in aligner.poll_timeout():
+                                emit_event(aligned)
                         if label_buffer is not None:
                             for output in label_buffer.ready(time.time_ns()):
                                 write_event(output)
@@ -387,11 +615,12 @@ def _mcap_writer_process(
                             continue
                     batch_bytes = 0
                     for event in batch:
-                        if _matches_recording_topics(event, recording_topics):
-                            if label_buffer is not None and event.get('topic') in label_buffer.TOPICS:
-                                label_buffer.offer(event)
-                            else:
-                                write_event(event)
+                        if aligner is not None and not aligner.released:
+                            if _matches_recording_topics(event, recording_topics):
+                                for aligned in aligner.offer(event):
+                                    emit_event(aligned)
+                        else:
+                            emit_event(event)
                         batch_bytes += int(event.get('_queue_bytes', 0))
                     if label_buffer is not None:
                         for output in label_buffer.ready(time.time_ns()):
@@ -400,6 +629,12 @@ def _mcap_writer_process(
                         _counter_add(messages, len(batch))
                         _counter_add(queued_bytes, -batch_bytes)
             finally:
+                if aligner is not None:
+                    if not aligner.released:
+                        for aligned in aligner.flush_timeout():
+                            emit_event(aligned)
+                    writer.add_metadata('hc_teleop.startup_alignment', {
+                        'json': json.dumps(aligner.summary, ensure_ascii=False, separators=(',', ':'))})
                 if label_buffer is not None:
                     for output in label_buffer.ready(time.time_ns(), final=True):
                         write_event(output)
@@ -648,6 +883,18 @@ class TopicRecorder(CorrectionSupport):
         self.upload_service = None
         self._capture_identity = None
         self.task_managed = False
+        try:
+            self._startup_align_timeout_sec = max(
+                0.0,
+                float(
+                    config.get(
+                        "startup_align_timeout_sec",
+                        os.environ.get("HC_RECORDING_STARTUP_ALIGN_SEC", "0.0"),
+                    )
+                ),
+            )
+        except (TypeError, ValueError):
+            self._startup_align_timeout_sec = 0.0
         self._inspection_cache: dict[str, tuple[tuple[int, int], dict[str, Any]]] = {}
         self._inspection_process: Any = None
 
@@ -846,6 +1093,7 @@ class TopicRecorder(CorrectionSupport):
                     self._capture_window,
                     (self.action_label_policy if self._capture_window.enabled() else None),
                     self._bulk_queue,
+                    self._startup_align_timeout_sec,
                 ),
                 name="mcap-writer",
                 daemon=True,
