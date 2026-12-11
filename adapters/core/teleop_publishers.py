@@ -247,11 +247,10 @@ def publish_status(node: Any, now: float, feedback_fresh: bool) -> None:
         "source_feedback_pending": node.source_feedback_pending,
         "backend": node.backend,
         "generic_controller": {
-            "solver_fresh": not node.external_ik
-            or now - node.solver_stamp <= float(node.control["joint_state_timeout"]),
+            "solver_fresh": now - node.solver_stamp
+            <= float(node.control["joint_state_timeout"]),
             "solver_messages": node.solver_message_count,
-            "command_fresh": not node.external_ik
-            or now - node.generic_command_stamp
+            "command_fresh": now - node.generic_command_stamp
             <= float(node.control["joint_state_timeout"]),
             "command_messages": node.generic_command_count,
             # Bounded counters/timings; formatting stays in this existing
@@ -343,9 +342,7 @@ def publish_status(node: Any, now: float, feedback_fresh: bool) -> None:
                 <= float(node.control["pose_timeout"]),
                 "position_error": round(arm.position_error, 5),
                 "orientation_error": round(arm.orientation_error, 5),
-                "ik_converged": arm.ik_converged
-                if node.backend == "legacy"
-                else None,
+                "ik_converged": None,
                 "ik_within_tolerance": arm.ik_within_tolerance,
                 "ik_rejections": arm.ik_rejections,
                 "ik_rejection_total": arm.ik_rejection_total,

@@ -29,6 +29,14 @@ from .teleop_state import ArmRuntime, MEASURED_ARM_HOLD_MAX_AGE_NS
 _DEFAULT_HAND_PUBLISH_MAX_HZ = 30.0
 _ACTION_PUBLISH_GAP_WARN_NS = 50_000_000
 _ACTION_GAP_LOG_INTERVAL_NS = 2_000_000_000
+_NOOP_LOCK = nullcontext()
+_UNSET = object()
+
+
+def _lock_for(node: Any, attr: str) -> Any:
+    """Fetch an existing lock on node or reuse the shared no-op context."""
+    lock = getattr(node, attr, None)
+    return _NOOP_LOCK if lock is None else lock
 
 
 def should_enforce_full_joint_schema(node: Any) -> bool:
@@ -331,61 +339,6 @@ def engage_arm(node: Any, arm: ArmRuntime) -> None:
     arm.reseed_target_orientation = None
 
 
-def update_arm(node: Any, arm: ArmRuntime, command: dict[str, float]) -> None:
-    if not arm.active:
-        return
-    assert arm.pose is not None
-    arm.target_local = _compute_arm_target_local(node, arm, arm.pose)
-    arm.target_world = node._world_pose(
-        node._link_pose(arm.base_index), arm.target_local
-    )
-    previous = np.asarray(
-        [node.last_command.get(name, node.joint_state[name]) for name in arm.joint_names]
-    )
-    result = node._solve_arm_ik(arm, *arm.target_world, previous)
-    was_converged = arm.ik_converged
-    arm.position_error = result.position_error
-    arm.orientation_error = result.orientation_error
-    arm.ik_converged = result.accepted
-    arm.ik_within_tolerance = result.converged
-    arm.ik_seed = result.seed_name
-    arm.ik_damping = result.damping
-    if not result.accepted:
-        arm.ik_rejections += 1
-        arm.ik_rejection_total += 1
-        node._set_group(arm.joint_indices, previous)
-        for name, value in zip(arm.joint_names, previous):
-            command[name] = float(value)
-        now = node._monotonic()
-        if now - arm.last_ik_log >= 1.0:
-            arm.last_ik_log = now
-            node.get_logger().warning(
-                f"{arm.name} IK rejected; holding last valid command "
-                f"(position_error={result.position_error:.4f} m, "
-                f"orientation_error={result.orientation_error:.3f} rad, "
-                f"damping={result.damping:.3f})"
-            )
-        return
-
-    if not was_converged:
-        node.get_logger().info(
-            f"{arm.name} IK recovered using {result.seed_name} seed"
-        )
-    arm.ik_rejections = 0
-    # _solve_arm_ik has already evaluated and returned the velocity-limited
-    # command. Clamping it again is harmless but would hide solver mistakes,
-    # so publish that exact validated step.
-    solution = result.joints
-    joint_deadband = float(node.control.get("command_joint_deadband", 0.0))
-    solution = np.where(
-        np.abs(solution - previous) <= joint_deadband, previous, solution
-    )
-    arm.last_solution = solution
-    node._set_group(arm.joint_indices, solution)
-    for name, value in zip(arm.joint_names, solution):
-        command[name] = float(value)
-
-
 def update_arm_target(node: Any, arm: ArmRuntime) -> None:
     """Convert VR motion into the chest-relative task consumed by sol_q."""
     assert arm.pose is not None
@@ -426,27 +379,47 @@ def gripper_position(node: Any, side: str, trigger: float) -> float:
 
 
 def update_grippers(node: Any, command: dict[str, float], now: float) -> None:
+    grippers_cfg = node.config["grippers"]
+    axis = int(grippers_cfg["trigger_axis"])
+    control_cfg = getattr(node, "control", None) or {}
+    hand_timeout = float(control_cfg.get("pose_timeout", 0.5))
+    rate_hz = max(1.0, float(control_cfg.get("rate_hz", 100.0)))
+    tag_right_grip = bool(getattr(node, "tag_right_grip", False))
+    hand_targets_map = getattr(node, "_vr_hand_targets", None)
+    smoothed_map = getattr(node, "_smoothed_hand_fingers", None)
+    hand_lock = _lock_for(node, "_vr_hand_targets_lock")
+    hand_limits_map = getattr(node, "_hand_finger_limits", None)
+    cached_open_closed = getattr(node, "_gripper_open_closed", None)
+    hand_command_mode = grippers_cfg.get("hand_command_mode")
+    include_sim_joints = grippers_cfg.get("include_sim_joints", True)
+    logical_grip_targets = grippers_cfg.get("logical_grip_targets")
+    binary_threshold = float(grippers_cfg.get("binary_trigger_threshold", 0.5))
+    retarget_alpha = float(grippers_cfg.get("finger_retarget_alpha", 0.35))
+    retarget_max_vel = float(
+        grippers_cfg.get(
+            "finger_retarget_max_velocity",
+            max(float(grippers_cfg.get("max_velocity", 3.5)), 8.0),
+        )
+    )
+    max_step = retarget_max_vel / rate_hz
+
     for side, controller in node.grip_controllers.items():
-        cfg = node.config["grippers"][side]
+        cfg = grippers_cfg[side]
         arm = node.arms[controller]
-        axis = int(node.config["grippers"]["trigger_axis"])
         trigger = None
         joy = getattr(arm, "joy", None)
         if (node._input_fresh(arm, now) and arm.trigger_present and joy is not None
                 and 0 <= axis < len(joy.axes) and 0 <= joy.axes[axis] <= 1):
             trigger = float(joy.axes[axis])
         proof = ""
-        if (getattr(node, "tag_right_grip", False) and side == "right" and trigger is not None
-                and grip_target(trigger, None, node.config["grippers"]) is not None):
+        if (tag_right_grip and side == "right" and trigger is not None
+                and grip_target(trigger, None, grippers_cfg) is not None):
             # Only a decisive current sample can authorize the hardware-domain transfer.
             # Cached/deadband targets remain valid only inside the control domain.
             proof = joy.header.frame_id
         raw_trigger = trigger
         motion_grip = node.motion_grips.get(side) if node.backend == "motion" else None
 
-        hand_targets_map = getattr(node, "_vr_hand_targets", None)
-        smoothed_map = getattr(node, "_smoothed_hand_fingers", None)
-        hand_lock = getattr(node, "_vr_hand_targets_lock", None) or nullcontext()
         with hand_lock:
             hand_entry = (
                 hand_targets_map.get(side) if isinstance(hand_targets_map, dict) else None
@@ -454,38 +427,27 @@ def update_grippers(node: Any, command: dict[str, float], now: float) -> None:
             prev_smoothed = (
                 smoothed_map.get(side) if isinstance(smoothed_map, dict) else None
             )
-        control_cfg = getattr(node, "control", None) or {}
-        hand_timeout = float(control_cfg.get("pose_timeout", 0.5))
-        bypass_hand_rate = bool(motion_grip or getattr(node, "tag_right_grip", False))
+        bypass_hand_rate = bool(motion_grip or tag_right_grip)
         if (
             hand_entry is not None
             and (now - float(hand_entry[2])) <= hand_timeout
             and not motion_grip
-            and node.config["grippers"].get("hand_command_mode") != "gripper"
+            and hand_command_mode != "gripper"
             and len(cfg.get("finger_joint_names", ())) == len(hand_entry[0])
         ):
             hand_targets, closure, _ = hand_entry
-            limits = (getattr(node, "_hand_finger_limits", None) or {}).get(side)
+            limits = hand_limits_map.get(side) if hand_limits_map else None
             if limits is None:
-                cached = getattr(node, "_gripper_open_closed", None)
-                if cached is not None and side in cached:
-                    opened, closed = cached[side]
+                if cached_open_closed is not None and side in cached_open_closed:
+                    opened, closed = cached_open_closed[side]
                 else:
                     opened = np.asarray(cfg["finger_open"], dtype=float)
                     closed = np.asarray(cfg["finger_closed"], dtype=float)
                 limits = list(zip(opened.tolist(), closed.tolist()))
-            alpha = float(node.config["grippers"].get("finger_retarget_alpha", 0.35))
-            max_vel = float(
-                node.config["grippers"].get(
-                    "finger_retarget_max_velocity",
-                    max(float(node.config["grippers"].get("max_velocity", 3.5)), 8.0),
-                )
-            )
-            max_step = max_vel / max(1.0, float(control_cfg.get("rate_hz", 100.0)))
             smoothed = smooth_finger_targets(
                 prev_smoothed,
                 hand_targets,
-                alpha=alpha,
+                alpha=retarget_alpha,
                 max_step=max_step,
                 limits=limits,
             )
@@ -493,22 +455,17 @@ def update_grippers(node: Any, command: dict[str, float], now: float) -> None:
                 with hand_lock:
                     if not isinstance(hand_targets_map, dict) or hand_targets_map.get(side) is hand_entry:
                         smoothed_map[side] = smoothed
-            if node.backend == "v23" and node.config["grippers"].get("logical_grip_targets"):
-                arm.grip_target = grip_target(closure, arm.grip_target, node.config["grippers"])
+            if node.backend == "v23" and logical_grip_targets:
+                arm.grip_target = grip_target(closure, arm.grip_target, grippers_cfg)
                 bin_trigger = arm.grip_target if arm.grip_target is not None else closure
             else:
                 arm.grip_target = closure
                 bin_trigger = closure
-            if node.config["grippers"].get("include_sim_joints", True) and cfg.get("sim_joint"):
+            if include_sim_joints and cfg.get("sim_joint"):
                 command[cfg["sim_joint"]] = node._gripper_position(side, float(bin_trigger))
             binary_state_joint = cfg.get("binary_state_joint")
             binary_val = (
-                binary_trigger_state(
-                    float(bin_trigger),
-                    float(
-                        node.config["grippers"].get("binary_trigger_threshold", 0.5)
-                    ),
-                )
+                binary_trigger_state(float(bin_trigger), binary_threshold)
                 if binary_state_joint
                 else None
             )
@@ -666,7 +623,7 @@ def generic_command_callback(
         source_ns > 0 and abs(received_wall_ns - source_ns) <= 86_400_000_000_000
     )
     source_age = (received_wall_ns - source_ns) / 1e6 if comparable else None
-    state_lock = getattr(node, "_command_state_lock", None) or nullcontext()
+    state_lock = _lock_for(node, "_command_state_lock")
     with state_lock:
         metrics["received_total"] += 1
         metrics["last_received_monotonic_ns"] = started[0]
@@ -708,7 +665,7 @@ def forward_generic_command(
     *,
     measure_clocks: Callable[[], tuple[int, int]] = _measure_clocks,
 ) -> str | None:
-    state_lock = getattr(node, "_command_state_lock", None) or nullcontext()
+    state_lock = _lock_for(node, "_command_state_lock")
     with state_lock:
         if getattr(node, "intervention", None) and node.intervention.active:
             return 'intervention_active'
@@ -786,7 +743,7 @@ def forward_generic_command(
     if arms_active or body_active:
         if not node._collision_command_allowed(merged, now):
             return 'collision'
-    publish_lock = getattr(node, "_command_publish_lock", None) or nullcontext()
+    publish_lock = _lock_for(node, "_command_publish_lock")
     enforce_schema = should_enforce_full_joint_schema(node)
     with publish_lock:
         with (state_lock if (measured_hold or enforce_schema) else nullcontext()):
@@ -918,31 +875,33 @@ def generic_control_tick(
         body_requested,
     ) = evaluate_clutch_and_base_gates(node, now, use_solver_clutch=True)
 
+    model_lock = _lock_for(node, "_model_lock")
+    state_lock = _lock_for(node, "_command_state_lock")
     body_command: dict[str, float] = {}
     if body_requested:
-        with (getattr(node, "_model_lock", None) or nullcontext()):
+        with model_lock:
             if not node.body.active:
                 node._engage_body()
             node._update_body(body_command)
-        with (getattr(node, "_command_state_lock", None) or nullcontext()):
+        with state_lock:
             node.generic_aux_command.update(body_command)
             node.last_command.update(body_command)
     elif node.body.active:
-        with (getattr(node, "_command_state_lock", None) or nullcontext()):
+        with state_lock:
             node.body.active = False
             for name in node.body.joint_names:
                 node.generic_aux_command.pop(name, None)
         clear_body_reference(node, clear_smoothed=True)
         node.get_logger().info("head/left clutch released: waist + yaw hold")
     else:
-        with (getattr(node, "_command_state_lock", None) or nullcontext()):
+        with state_lock:
             for name in node.body.joint_names:
                 node.generic_aux_command.pop(name, None)
 
     neck_command: dict[str, float] = {}
     node._update_neck_joints(neck_command, now)
     if neck_command:
-        with (getattr(node, "_command_state_lock", None) or nullcontext()):
+        with state_lock:
             node.generic_aux_command.update(neck_command)
             node.last_command.update(neck_command)
 
@@ -954,7 +913,7 @@ def generic_control_tick(
     )
 
     arm_was_active = any(arm.active for arm in node.arms.values())
-    with (getattr(node, "_model_lock", None) or nullcontext()):
+    with model_lock:
         for side in ("right", "left"):
             arm = node.arms[side]
             pose_fresh = now - arm.pose_stamp <= float(node.control["pose_timeout"])
@@ -1037,9 +996,12 @@ def _publisher_has_subscribers(publisher: Any) -> bool:
     return int(count_fn()) > 0
 
 
-def _should_sync_and_publish_actual(node: Any) -> bool:
+def _should_sync_and_publish_actual(
+    node: Any, intervention: Any = _UNSET
+) -> bool:
     """Skip idle 100 Hz PyBullet sync/FK during non-VR intervention if unobserved."""
-    intervention = getattr(node, "intervention", None)
+    if intervention is _UNSET:
+        intervention = getattr(node, "intervention", None)
     if not (intervention and getattr(intervention, "active", False)):
         return True
     if getattr(intervention, "granted", False):
@@ -1059,8 +1021,9 @@ def control_tick_body(
     feedback_fresh = now - node.joint_state_stamp <= float(
         node.control["joint_state_timeout"]
     )
+    intervention = getattr(node, "intervention", None)
     command = node._command_seed() if feedback_fresh else None
-    if command is not None and _should_sync_and_publish_actual(node):
+    if command is not None and _should_sync_and_publish_actual(node, intervention=intervention):
         sample = getattr(node, "_control_tick_sample", None)
         if sample is None:
             node._sync_model()
@@ -1083,8 +1046,8 @@ def control_tick_body(
             node.get_logger().info(
                 "right Grip pressed after post-home reset; IK control rearmed"
             )
-    if getattr(node, "intervention", None) and node.intervention.active:
-        node.intervention.tick(now, feedback_fresh and node.hardware_ready)
+    if intervention and intervention.active:
+        intervention.tick(now, feedback_fresh and node.hardware_ready)
         return
     if node.control_source != "vr" or node.source_feedback_pending:
         node._publish_status(now, feedback_fresh)
@@ -1099,135 +1062,9 @@ def control_tick_body(
             node.base_zero_pending = False
         node._publish_status(now, feedback_fresh)
         return
-    if node.external_ik:
-        if node.backend == "v23" and node.idle_holds.pending is not None:
-            node._flush_measured_arm_hold()
-        if node.backend != "motion" and node.enabled and not node.homing and not node._ensure_vr_feedback():
-            return
-        node._generic_control_tick(now, feedback_fresh, command)
+    if node.backend == "v23" and node.idle_holds.pending is not None:
+        node._flush_measured_arm_hold()
+    if node.backend != "motion" and node.enabled and not node.homing and not node._ensure_vr_feedback():
         return
-    if not node.enabled or command is None:
-        node.homing = False
-        node._release_all(send_base_zero=node.base_zero_pending)
-        node.base_zero_pending = False
-        node._publish_status(now, feedback_fresh)
-        return
-    if node._home_gesture_triggered(now):
-        node._start_homing()
-    if node.homing:
-        node._update_homing(command)
-        if not node._collision_command_allowed(command, now):
-            node._publish_status(now, feedback_fresh)
-            return
-        publish_homing_command(node, command, fallback_to_last=False)
-        node._publish_status(now, feedback_fresh)
-        return
-    if node.home_gesture_latched:
-        node._publish_status(now, feedback_fresh)
-        return
-
-    (
-        left_base_requested,
-        arms_requested,
-        base_allowed,
-        body_requested,
-    ) = evaluate_clutch_and_base_gates(node, now, use_solver_clutch=False)
-    any_active = False
-
-    if body_requested:
-        if not node.body.active:
-            node._engage_body()
-        node._update_body(command)
-        any_active = True
-    elif node.body.active:
-        clear_body_reference(node)
-        node.get_logger().info("head/left clutch released: waist + yaw hold")
-
-    neck_command: dict[str, float] = {}
-    node._update_neck_joints(neck_command, now)
-    if neck_command:
-        command.update(neck_command)
-        any_active = True
-
-    _publish_or_block_base(
-        node,
-        now,
-        base_allowed=base_allowed,
-        left_base_requested=left_base_requested,
-    )
-
-    arm_was_active = any(arm.active for arm in node.arms.values())
-    for side in ("right", "left"):
-        arm = node.arms[side]
-        pose_fresh = now - arm.pose_stamp <= float(node.control["pose_timeout"])
-        if arms_requested and pose_fresh:
-            if not arm.active:
-                node._engage_arm(arm)
-            node._update_arm(arm, command)
-            any_active = True
-        elif arm.active:
-            node._release_arm(arm)
-    if (
-        arms_requested
-        and not arm_was_active
-        and any(arm.active for arm in node.arms.values())
-    ):
-        node.get_logger().info("right clutch engaged: both arms + grippers")
-    if not arms_requested and arm_was_active:
-        right_joy = node.arms["right"].joy
-        grip_index = int(node.control["clutch_axis"])
-        grip_value = (
-            right_joy.axes[grip_index]
-            if right_joy is not None and len(right_joy.axes) > grip_index
-            else float("nan")
-        )
-        node.get_logger().info(
-            "right clutch released: both arms + grippers hold "
-            f"(grip={grip_value:.3f}, input_age={now - node.arms['right'].joy_stamp:.3f}s)"
-        )
-    if arms_requested:
-        node._update_grippers(command, now)
-
-    if any_active:
-        if not node._collision_command_allowed(command, now):
-            node._publish_status(now, feedback_fresh)
-            return
-        stamp = node.get_clock().now().to_msg()
-        publish_lock = getattr(node, "_command_publish_lock", None) or nullcontext()
-        if should_enforce_full_joint_schema(node):
-            waist_names = set(node.body.joint_names)
-            values = (
-                dict(command)
-                if node.body.active
-                else {
-                    name: val
-                    for name, val in command.items()
-                    if name not in waist_names
-                }
-            )
-            message, resolved = build_full_schema_joint_state(node, values, stamp)
-            if message is None or resolved is None:
-                node._publish_status(now, feedback_fresh)
-                return
-            published_values = resolved
-        else:
-            message = JointState()
-            message.header.stamp = stamp
-            if node.body.active:
-                message.name = list(node.controlled_names)
-            else:
-                waist_names = set(node.body.joint_names)
-                message.name = [
-                    name for name in node.controlled_names if name not in waist_names
-                ]
-            message.position = [float(command[name]) for name in message.name]
-            published_values = {name: command[name] for name in message.name}
-        with publish_lock:
-            publish_started_ns = time.monotonic_ns()
-            node.command_pub.publish(message)
-            record_action_publish_gap(node, publish_started_ns)
-        node.last_command.update(published_values)
-        if arms_requested:
-            node._publish_target_poses()
-    node._publish_status(now, feedback_fresh)
+    node._generic_control_tick(now, feedback_fresh, command)
 
