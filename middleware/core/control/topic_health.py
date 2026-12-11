@@ -2,8 +2,71 @@
 from __future__ import annotations
 
 from collections import deque
+import math
+import os
 import threading
+import time
 from typing import Any
+
+DEFAULT_CLOCK_SKEW_MAX_SEC = 1.0
+
+
+def resolve_max_clock_skew_sec(override: float | None = None) -> float:
+    """Return maximum allowed |header.stamp - wall_time| skew in seconds."""
+    if override is not None:
+        val = float(override)
+        if math.isfinite(val) and val > 0.0:
+            return val
+    raw = os.environ.get("HC_RECORDING_MAX_CLOCK_SKEW_SEC", "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if math.isfinite(val) and val > 0.0:
+                return val
+        except ValueError:
+            pass
+    return DEFAULT_CLOCK_SKEW_MAX_SEC
+
+
+def extract_header_stamp_sec(message: Any) -> float | None:
+    """Safely extract ROS header.stamp in seconds; returns None when absent or zero."""
+    stamp = getattr(getattr(message, "header", None), "stamp", None)
+    if stamp is None:
+        return None
+    try:
+        sec = int(stamp.sec)
+        nanosec = int(stamp.nanosec)
+    except (AttributeError, TypeError, ValueError):
+        return None
+    if sec < 0 or nanosec < 0 or nanosec >= 1_000_000_000 or (sec == 0 and nanosec == 0):
+        return None
+    return sec + nanosec * 1e-9
+
+
+def evaluate_clock_offset(
+    header_stamp_sec: float | None,
+    wall_time_sec: float | None,
+    *,
+    max_skew_sec: float | None = None,
+) -> dict[str, Any]:
+    """Check whether header.stamp is consistent with wall clock within max_skew_sec."""
+    max_skew = resolve_max_clock_skew_sec(max_skew_sec)
+    if header_stamp_sec is None or wall_time_sec is None:
+        return {
+            "clock_ok": True,
+            "header_stamp_sec": header_stamp_sec,
+            "clock_offset_sec": None,
+            "max_clock_skew_sec": max_skew,
+        }
+    hdr = float(header_stamp_sec)
+    wall = float(wall_time_sec)
+    offset = hdr - wall
+    return {
+        "clock_ok": abs(offset) < max_skew,
+        "header_stamp_sec": round(hdr, 6),
+        "clock_offset_sec": round(offset, 4),
+        "max_clock_skew_sec": max_skew,
+    }
 
 DEFAULT_TOPIC_STANDARDS: dict[str, dict[str, float]] = {
     "/status/base": {"target_hz": 10.0, "min_hz": 1.0},
@@ -73,6 +136,7 @@ class TopicHealthTracker:
         target_hz: float = 0.0,
         min_hz: float = 0.0,
         record_enabled: bool = False,
+        max_clock_skew_sec: float | None = None,
     ):
         self.topic = topic
         self.msg_type = msg_type
@@ -82,16 +146,30 @@ class TopicHealthTracker:
         self.target_hz = float(target_hz or default_std["target_hz"])
         self.min_hz = float(min_hz or default_std["min_hz"])
         self.record_enabled = record_enabled
+        self._max_clock_skew_sec = max_clock_skew_sec
         self.messages = 0
         self.last_stamp = 0.0
+        self._last_header_stamp_sec: float | None = None
+        self._last_wall_stamp_sec: float | None = None
         self._timestamps: deque[float] = deque(maxlen=40)
         self._lock = threading.Lock()
 
-    def record_message(self, now: float) -> None:
+    def record_message(
+        self,
+        now: float,
+        *,
+        header_stamp_sec: float | None = None,
+        wall_time_sec: float | None = None,
+    ) -> None:
         with self._lock:
             self.messages += 1
             self.last_stamp = now
             self._timestamps.append(now)
+            if header_stamp_sec is not None:
+                self._last_header_stamp_sec = float(header_stamp_sec)
+                self._last_wall_stamp_sec = float(
+                    wall_time_sec if wall_time_sec is not None else time.time()
+                )
 
     def compute_hz(self, now: float) -> float:
         with self._lock:
@@ -111,6 +189,8 @@ class TopicHealthTracker:
             timestamps = list(self._timestamps)
             timestamps_len = len(timestamps)
             dt = (timestamps[-1] - timestamps[0]) if timestamps_len >= 2 else 0.0
+            last_hdr = self._last_header_stamp_sec
+            last_wall = self._last_wall_stamp_sec
 
         if not timestamps_len or (now - last_stamp > 1.8):
             hz = 0.0
@@ -120,9 +200,19 @@ class TopicHealthTracker:
             hz = round((timestamps_len - 1) / dt, 1)
 
         has_data = messages > 0 and (now - last_stamp <= 1.8)
+        clock_eval = evaluate_clock_offset(
+            last_hdr, last_wall, max_skew_sec=self._max_clock_skew_sec
+        )
+        clock_ok = True if not has_data else bool(clock_eval["clock_ok"])
         if not has_data:
             state = "no_data"
             message = "未检测到消息发布 (0 Hz)"
+        elif not clock_ok:
+            state = "clock_skew"
+            message = (
+                f"时钟域异常 (header.stamp={clock_eval['header_stamp_sec']:.3f}s, "
+                f"墙钟偏差 {clock_eval['clock_offset_sec']:+.3f}s, 阈值 ±{clock_eval['max_clock_skew_sec']:.1f}s)"
+            )
         elif self.min_hz > 0 and hz < self.min_hz:
             state = "low_rate"
             message = f"频率偏低 ({hz:.1f} Hz < 标准 {self.min_hz:.1f} Hz)"
@@ -154,5 +244,8 @@ class TopicHealthTracker:
             "last_received_age": round(now - last_stamp, 2) if last_stamp > 0 else None,
             "max_gap_ms": max_gap_ms,
             "p95_gap_ms": p95_gap_ms,
+            "header_stamp_sec": clock_eval["header_stamp_sec"],
+            "clock_offset_sec": clock_eval["clock_offset_sec"],
+            "clock_ok": clock_ok,
         }
 

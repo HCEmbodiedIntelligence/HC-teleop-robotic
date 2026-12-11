@@ -1152,7 +1152,73 @@ def prepare_mcap(source: Path, staging: Path, fps: int, task: str, robot_type: s
     return path
 
 
-def encode_episode_mp4(image_dir: Path, destination: Path, fps: int, on_frame=None) -> None:
+def _normalize_json_value(value: Any) -> Any:
+    """Recursively normalize nested tuples/dicts/lists without a JSON roundtrip."""
+    if isinstance(value, dict):
+        return {key: _normalize_json_value(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_normalize_json_value(item) for item in value]
+    return value
+
+
+def resolve_export_video_threads(cpu_count: int | None = None) -> int:
+    """Return bounded libx264 thread count for offline LeRobot MP4 export."""
+    cores = max(1, int(cpu_count if cpu_count is not None else (os.cpu_count() or 2)))
+    raw = os.environ.get("HC_LEROBOT_ENCODE_THREADS") or os.environ.get("HC_VIDEO_ENCODE_THREADS")
+    if raw is not None and str(raw).strip() != "":
+        try:
+            parsed = int(raw)
+            if parsed > 0:
+                return min(cores, parsed)
+        except (TypeError, ValueError):
+            pass
+    return min(4, max(1, cores // 2))
+
+
+def _iter_staging_rgb_frames(paths: list[str]):
+    """Stream RGB uint8 frames from staging PNG paths with a 1-entry cache."""
+    import numpy as np
+    from PIL import Image
+
+    cached_path: str | None = None
+    cached_array: Any = None
+    for path in paths:
+        if path != cached_path:
+            with Image.open(path) as image:
+                cached_array = np.ascontiguousarray(image.convert("RGB"))
+            cached_path = path
+        yield cached_array
+
+
+def _coerce_rgb_ndarray(item: Any):
+    import numpy as np
+    from PIL import Image
+
+    if isinstance(item, np.ndarray):
+        arr = item
+    elif isinstance(item, (Path, str)):
+        with Image.open(item) as image:
+            arr = np.asarray(image.convert("RGB"))
+    elif isinstance(item, Image.Image):
+        arr = np.asarray(item.convert("RGB"))
+    else:
+        arr = np.asarray(item)
+    if arr.ndim != 3 or arr.shape[2] != 3:
+        raise ValueError(f"Expected RGB (H, W, 3) frame, got shape {arr.shape}")
+    if arr.dtype != np.uint8:
+        arr = arr.astype(np.uint8, copy=False)
+    return np.ascontiguousarray(arr)
+
+
+def encode_episode_mp4(
+    image_source: Any,
+    destination: Path,
+    fps: int,
+    on_frame=None,
+    *,
+    total_frames: int | None = None,
+    thread_count: int | None = None,
+) -> None:
     """Encode exact frame-grid timestamps, without B-frame DTS reordering.
 
     LeRobot 0.4.3 concatenates episode MP4s using stream copy. Its default
@@ -1164,36 +1230,73 @@ def encode_episode_mp4(image_dir: Path, destination: Path, fps: int, on_frame=No
     from fractions import Fraction
     from PIL import Image
 
-    files = sorted(image_dir.glob("frame-*.png"))
-    if not files:
-        raise ValueError(f"No episode images in {image_dir}")
-    with Image.open(files[0]) as image:
-        width, height = image.size
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    with av.open(str(destination), "w", options={"movflags": "faststart"}) as output:
-        stream = output.add_stream("libx264", rate=fps,
-                                   options={"bf": "0", "preset": "fast", "crf": "23",
-                                            "tune": "zerolatency"})
-        stream.width, stream.height = width, height
-        stream.pix_fmt = "yuv420p" if width % 2 == 0 and height % 2 == 0 else "yuv444p"
-        stream.codec_context.max_b_frames = 0
-        stream.codec_context.thread_count = 1
-        stream.codec_context.gop_size = fps
-        stream.codec_context.time_base = Fraction(1, fps)
-        for index, filename in enumerate(files):
-            with Image.open(filename) as image:
-                if image.size != (width, height):
-                    raise ValueError("Camera dimensions changed within an episode")
-                frame = av.VideoFrame.from_image(image.convert("RGB"))
+    if isinstance(image_source, (Path, str)):
+        image_dir = Path(image_source)
+        files = sorted(image_dir.glob("frame-*.png"))
+        if not files:
+            raise ValueError(f"No episode images in {image_dir}")
+        frame_total = len(files)
+
+        def _iter_dir():
+            for filename in files:
+                with Image.open(filename) as image:
+                    yield image.convert("RGB")
+
+        frames_iter = _iter_dir()
+    else:
+        frames_iter = iter(image_source)
+        frame_total = total_frames
+
+    resolved_threads = (
+        max(1, int(thread_count))
+        if thread_count is not None
+        else resolve_export_video_threads()
+    )
+
+    output = None
+    stream = None
+    width = height = 0
+    count = 0
+    try:
+        for index, raw_frame in enumerate(frames_iter):
+            arr = _coerce_rgb_ndarray(raw_frame)
+            frame_h, frame_w = int(arr.shape[0]), int(arr.shape[1])
+            if output is None:
+                width, height = frame_w, frame_h
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                output = av.open(str(destination), "w", options={"movflags": "faststart"})
+                stream = output.add_stream(
+                    "libx264",
+                    rate=fps,
+                    options={"bf": "0", "preset": "fast", "crf": "23", "tune": "zerolatency"},
+                )
+                stream.width, stream.height = width, height
+                stream.pix_fmt = "yuv420p" if width % 2 == 0 and height % 2 == 0 else "yuv444p"
+                stream.codec_context.max_b_frames = 0
+                stream.codec_context.thread_count = resolved_threads
+                stream.codec_context.gop_size = fps
+                stream.codec_context.time_base = Fraction(1, fps)
+            elif (frame_w, frame_h) != (width, height):
+                raise ValueError("Camera dimensions changed within an episode")
+
+            frame = av.VideoFrame.from_ndarray(arr, format="rgb24")
             frame.pts, frame.time_base = index, Fraction(1, fps)
             for packet in stream.encode(frame):
                 packet.duration = 1
                 output.mux(packet)
+            count = index + 1
             if on_frame is not None:
-                on_frame(index + 1, len(files))
+                on_frame(count, frame_total if frame_total is not None else count)
+
+        if output is None or stream is None or count == 0:
+            raise ValueError("No episode frames provided for MP4 encoding")
+
         for packet in stream.encode():
             packet.duration = 1
             output.mux(packet)
+    finally:
+        if output is not None:
+            output.close()
 
 
 def write_dataset(manifest_path: Path, destination: Path) -> dict:
@@ -1273,21 +1376,82 @@ def write_dataset(manifest_path: Path, destination: Path) -> dict:
                 if declaration.get('units'):
                     features[source]['units'] = declaration['units']
         validate_lerobot_info(manifest['capture_snapshot'], {'fps': manifest['fps'], 'codebase_version': 'v3.0',
-            'features': {**LEROBOT_GENERATED_FEATURES, **json.loads(json.dumps(features))}})
+            'features': {**LEROBOT_GENERATED_FEATURES, **_normalize_json_value(features)}})
     repo_id = 'local/' + re.sub('[^a-zA-Z0-9_-]', '_', destination.name)
     class TeleopLeRobotDataset(LeRobotDataset):
+        def add_frame(self, frame: dict, *, video_paths: dict[str, str] | None = None) -> None:
+            if video_paths is None:
+                return super().add_frame(frame)
+            from lerobot.datasets.utils import DEFAULT_FEATURES, validate_frame
+
+            for name in frame:
+                if hasattr(frame[name], 'numpy') and not isinstance(frame[name], np.ndarray):
+                    frame[name] = frame[name].numpy()
+            non_video_features = {
+                k: v for k, v in self.features.items()
+                if k not in video_paths and k not in DEFAULT_FEATURES
+            }
+            validate_frame(frame, non_video_features)
+            validated = getattr(self, '_validated_video_paths', None)
+            if validated is None:
+                validated = {}
+                self._validated_video_paths = validated
+            for key, path in video_paths.items():
+                if key not in self.features or self.features[key]['dtype'] not in ('image', 'video'):
+                    raise ValueError(f"Unexpected video feature: {key}")
+                cache_key = (key, str(path))
+                if cache_key not in validated:
+                    expected_shape = tuple(self.features[key]['shape'])
+                    with Image.open(path) as img:
+                        img_w, img_h = img.size
+                    actual_shape = (img_h, img_w, 3)
+                    if actual_shape != expected_shape:
+                        raise ValueError(
+                            f"Feature '{key}' shape mismatch: expected {expected_shape}, got {actual_shape}"
+                        )
+                    validated[cache_key] = actual_shape
+            if self.episode_buffer is None:
+                self.episode_buffer = self.create_episode_buffer()
+            episode_index = self.episode_buffer['episode_index']
+            frame_index = self.episode_buffer['size']
+            timestamp = frame.pop('timestamp') if 'timestamp' in frame else frame_index / self.fps
+            self.episode_buffer['frame_index'].append(frame_index)
+            self.episode_buffer['timestamp'].append(timestamp)
+            self.episode_buffer['task'].append(frame.pop('task'))
+            for key in frame:
+                self.episode_buffer[key].append(frame[key])
+            ep_videos = getattr(self, '_episode_video_paths', None)
+            if ep_videos is None:
+                ep_videos = {}
+                self._episode_video_paths = ep_videos
+            for key, path in video_paths.items():
+                path_str = str(path)
+                self.episode_buffer[key].append(path_str)
+                ep_videos.setdefault((episode_index, key), []).append(path_str)
+            self.episode_buffer['size'] += 1
+
         def _encode_temporary_episode_video(self, video_key, episode_index):
             nonlocal encoded_videos
             progress.update('编码视频', work_percent(), encoded_videos, total_videos, '路视频', force=True)
-            import shutil
-            image_dir = self._get_image_file_dir(episode_index, video_key)
             temp_path = Path(tempfile.mkdtemp(dir=self.root)) / f"{video_key}_{episode_index:03d}.mp4"
             def encoded_frame(current, total):
                 progress.update(f'编码视频 {encoded_videos + 1}/{total_videos}',
                                 work_percent() + 30 * current / max(1, total) / max(1, total_videos),
                                 current, total, '帧')
-            encode_episode_mp4(image_dir, temp_path, self.fps, encoded_frame)
-            shutil.rmtree(image_dir)
+            ep_videos = getattr(self, '_episode_video_paths', None)
+            paths = ep_videos.pop((episode_index, video_key), None) if ep_videos is not None else None
+            if paths is not None:
+                encode_episode_mp4(
+                    _iter_staging_rgb_frames(paths),
+                    temp_path,
+                    self.fps,
+                    encoded_frame,
+                    total_frames=len(paths),
+                )
+            else:
+                image_dir = self._get_image_file_dir(episode_index, video_key)
+                encode_episode_mp4(image_dir, temp_path, self.fps, encoded_frame)
+                shutil.rmtree(image_dir)
             encoded_videos += 1
             progress.update('合并视频', work_percent(), encoded_videos, total_videos, '路视频', force=True)
             return temp_path
@@ -1338,18 +1502,13 @@ def write_dataset(manifest_path: Path, destination: Path) -> dict:
             return save_metadata(episode_index, episode_length, episode_tasks, episode_stats, episode_metadata)
 
         dataset.meta.save_episode = save_shared_metadata
-    image_cache = {}
     for episode in manifest['episodes']:
         for row in episode:
             frame = {'task': manifest['task']}
+            video_paths = {}
             for key, value in row['values'].items():
                 if key in manifest['dimensions']:
-                    cached = image_cache.get(key)
-                    if cached is None or cached[0] != value:
-                        with Image.open(value) as image:
-                            cached = (value, np.asarray(image.convert('RGB')))
-                        image_cache[key] = cached
-                    frame[key] = cached[1]
+                    video_paths[key] = value
                 else:
                     frame[key] = np.asarray(value, dtype=features[key]['dtype'])
             if not shared_training:
@@ -1366,7 +1525,7 @@ def write_dataset(manifest_path: Path, destination: Path) -> dict:
                     frame['observation.' + field] = np.asarray(row[field], dtype=np.float32)
             for field in live_fields:
                 frame[field] = np.asarray(row[field], dtype=features[field]['dtype'])
-            dataset.add_frame(frame)
+            dataset.add_frame(frame, video_paths=video_paths)
             written_frames += 1
             progress.update('写入样本', work_percent(), written_frames, total_frames, '帧')
         # The official parallel worker bypasses our per-episode encoder override.

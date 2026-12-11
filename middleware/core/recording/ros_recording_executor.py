@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import multiprocessing as mp
+import os
 import queue
+import struct
 import threading
 import time
 import traceback
@@ -10,10 +12,11 @@ from pathlib import Path
 from typing import Any
 
 from .public_servo import RECORDING_VERSION
-from .topic_recorder import TopicRecorder, _lower_recording_priority
+from .topic_recorder import TopicRecorder, _apply_recording_cpu_affinity, _lower_recording_priority
 from .x1_recording import is_x1
 from .capture_window import SensorPreroll, buffered_sensor
 from ..config import isolated_control_process_enabled
+from ..control.topic_health import evaluate_clock_offset
 
 
 def recording_subscriptions(config: dict[str, Any], *, include_public=True) -> list[dict[str, Any]]:
@@ -204,12 +207,58 @@ class RateGate:
 from ..control.control_worker import _offer_latest as _put_latest
 
 
+_CDR_HEADER_TYPES = {
+    "sensor_msgs/msg/JointState",
+    "sensor_msgs/msg/Image",
+    "sensor_msgs/msg/CompressedImage",
+    "sensor_msgs/msg/CameraInfo",
+    "geometry_msgs/msg/PoseStamped",
+    "geometry_msgs/msg/PoseArray",
+    "geometry_msgs/msg/TwistStamped",
+    "geometry_msgs/msg/WrenchStamped",
+    "geometry_msgs/msg/TransformStamped",
+    "nav_msgs/msg/Odometry",
+    "std_msgs/msg/Header",
+}
+
+
+def _cdr_header_stamp_sec(raw_data: bytes, msg_type: str) -> float | None:
+    """Extract leading ROS 2 CDR1 std_msgs/Header stamp in seconds, or None."""
+    if msg_type not in _CDR_HEADER_TYPES or not isinstance(raw_data, bytes) or len(raw_data) < 12:
+        return None
+    representation = int.from_bytes(raw_data[:2], "big")
+    if representation not in (0, 1):
+        return None
+    sec, nano = struct.unpack_from("<iI" if representation == 1 else ">iI", raw_data, 4)
+    if sec < 0 or nano >= 1_000_000_000 or (sec == 0 and nano == 0):
+        return None
+    return sec + nano * 1e-9
+
+
+def evaluate_required_topics_readiness(
+    required_topics: list[str] | tuple[str, ...] | set[str],
+    topic_health: dict[str, Any],
+) -> tuple[list[str], list[str]]:
+    """Split required topics into (ready_topics, missing_topics) based on first-frame receipt."""
+    ready: list[str] = []
+    missing: list[str] = []
+    for topic in required_topics:
+        info = topic_health.get(topic)
+        if isinstance(info, dict) and (info.get("messages", 0) > 0 or info.get("has_data", False)):
+            ready.append(topic)
+        else:
+            missing.append(topic)
+    return ready, missing
+
+
 def _health_snapshot(
     subscriptions: list[dict[str, Any]],
     timestamps: dict[str, deque[float]],
     message_counts: dict[str, int],
     now: float,
     active_topics: set[str] | None = None,
+    clock_info: dict[str, tuple[float, float]] | None = None,
+    max_clock_skew_sec: float | None = None,
 ) -> dict[str, dict[str, Any]]:
     from ..control.ros_bridge import DEFAULT_TOPIC_STANDARDS
 
@@ -245,9 +294,22 @@ def _health_snapshot(
         else:
             p95_gap_ms = None
         has_data = bool(samples) and now - last_stamp <= 1.8
+        hdr_wall = clock_info.get(topic) if clock_info else None
+        clock_eval = (
+            evaluate_clock_offset(hdr_wall[0], hdr_wall[1], max_skew_sec=max_clock_skew_sec)
+            if hdr_wall is not None
+            else {"clock_ok": True, "header_stamp_sec": None, "clock_offset_sec": None, "max_clock_skew_sec": 1.0}
+        )
+        clock_ok = True if not has_data else bool(clock_eval["clock_ok"])
         if not has_data:
             state = "no_data"
             message = "未检测到消息发布 (0 Hz)"
+        elif not clock_ok:
+            state = "clock_skew"
+            message = (
+                f"时钟域异常 (header.stamp={clock_eval['header_stamp_sec']:.3f}s, "
+                f"墙钟偏差 {clock_eval['clock_offset_sec']:+.3f}s, 阈值 ±{clock_eval['max_clock_skew_sec']:.1f}s)"
+            )
         elif min_hz > 0 and hz < min_hz:
             state = "low_rate"
             message = f"频率偏低 ({hz:.1f} Hz < 标准 {min_hz:.1f} Hz)"
@@ -268,6 +330,9 @@ def _health_snapshot(
             "last_received_age": round(now - last_stamp, 2) if last_stamp else None,
             "max_gap_ms": max_gap_ms,
             "p95_gap_ms": p95_gap_ms,
+            "header_stamp_sec": clock_eval["header_stamp_sec"],
+            "clock_offset_sec": clock_eval["clock_offset_sec"],
+            "clock_ok": clock_ok,
         }
     return result
 
@@ -305,6 +370,8 @@ def _raw_recording_process(
     normal_priority = bool(config.get('_normal_recording_priority', False))
     if not normal_priority:
         _lower_recording_priority()
+    else:
+        _apply_recording_cpu_affinity()
     # A custom capture may explicitly select a raw program input. Only inferred
     # ordinary Servo items use accepted-command mirrors.
     config = {**config, 'public_servo_recording_topics': {
@@ -326,6 +393,8 @@ def _raw_recording_process(
     }
     timestamps = {str(item["topic"]): deque(maxlen=120) for item in subscriptions}
     message_counts = {str(item["topic"]): 0 for item in subscriptions}
+    latest_clock_info: dict[str, tuple[float, float]] = {}
+    seen_in_prepared: set[str] = set()
     gate = RateGate()
     sensor_window = capture_window is not None
     # A publication-owned action already has its own pre-roll. Its DDS copy is
@@ -420,6 +489,7 @@ def _raw_recording_process(
                     message_counts,
                     now,
                     {source.removeprefix('/internal/recording') for source in ros_subscriptions},
+                    clock_info=latest_clock_info,
                 ),
                 "pid": __import__("os").getpid(),
                 "priority": "normal" if normal_priority else "low",
@@ -490,6 +560,14 @@ def _raw_recording_process(
                 counters["received"] += 1
                 message_counts[topic] += 1
                 timestamps[topic].append(now)
+                if isinstance(raw_data, bytes):
+                    hdr_sec = _cdr_header_stamp_sec(raw_data, msg_type)
+                    if hdr_sec is not None:
+                        latest_clock_info[topic] = (hdr_sec, entry_wall_ns / 1e9)
+                if has_capture_subscriptions and not accepting_event.is_set() and topic not in seen_in_prepared:
+                    seen_in_prepared.add(topic)
+                    if len(seen_in_prepared) >= len(subscriptions):
+                        publish_status("ready")
                 if (topic == '/action/joint_states'
                         and config.get('record_action_at_publication', False)):
                     return  # Publication capture owns data; retain DDS health.
@@ -537,6 +615,8 @@ def _raw_recording_process(
             capture_seen = accepting_event.is_set()
             gate.reset()
             capture_active = False
+            latest_clock_info.clear()
+            seen_in_prepared.clear()
             for topic in timestamps:
                 timestamps[topic].clear()
                 message_counts[topic] = 0
@@ -608,7 +688,12 @@ def _raw_recording_process(
             else:
                 stop_event.wait(0.05)
             now = time.monotonic()
-            if now - last_status >= 0.5:
+            status_interval = (
+                0.05
+                if (has_capture_subscriptions and not accepting and len(seen_in_prepared) < len(subscriptions))
+                else 0.5
+            )
+            if now - last_status >= status_interval:
                 publish_status(
                     "recording"
                     if accepting
@@ -830,6 +915,71 @@ class RosRecordingExecutor:
                 error = self._status.get('error')
                 raise TimeoutError(f"ROS {worker['name']} recording subscriptions did not become ready within 5 seconds"
                     + (f": {error}" if error else ''))
+
+    def _resolve_ready_timeout_sec(self, override: float | None = None) -> float:
+        if override is not None:
+            return max(0.0, float(override))
+        raw = self.config.get("startup_ready_timeout_sec")
+        if raw is None:
+            raw = os.environ.get("HC_RECORDING_READY_TIMEOUT_SEC", "0.5")
+        try:
+            return max(0.0, float(raw))
+        except (TypeError, ValueError):
+            return 0.5
+
+    def wait_for_required_topics(
+        self,
+        required_topics: list[str] | set[str] | tuple[str, ...] | None = None,
+        *,
+        timeout: float | None = None,
+        poll_interval: float = 0.02,
+    ) -> dict[str, Any]:
+        """Wait boundedly for all required recording topics to receive at least one frame."""
+        if required_topics is None:
+            required = [
+                str(item["topic"])
+                for item in self.subscriptions
+                if not item.get("optional", False) and not item.get("ordinary_public", False)
+            ]
+        else:
+            required = list(dict.fromkeys(str(t) for t in required_topics))
+
+        timeout_sec = self._resolve_ready_timeout_sec(timeout)
+        if not required:
+            return {
+                "ready": True,
+                "waited_sec": 0.0,
+                "timeout_sec": timeout_sec,
+                "required_count": 0,
+                "ready_topics": [],
+                "missing_topics": [],
+                "reason": "",
+            }
+
+        start = time.monotonic()
+        deadline = start + timeout_sec
+        step = max(0.005, float(poll_interval))
+        while True:
+            health = self.get_topic_health()
+            ready, missing = evaluate_required_topics_readiness(required, health)
+            now = time.monotonic()
+            if not missing or now >= deadline:
+                waited = round(max(0.0, now - start), 3)
+                reason = (
+                    ""
+                    if not missing
+                    else f"录制启动就绪等待超时 ({timeout_sec:.2f}s)，以下必选话题未收到首帧: {', '.join(missing)}"
+                )
+                return {
+                    "ready": not missing,
+                    "waited_sec": waited,
+                    "timeout_sec": timeout_sec,
+                    "required_count": len(required),
+                    "ready_topics": ready,
+                    "missing_topics": missing,
+                    "reason": reason,
+                }
+            time.sleep(min(step, max(0.0, deadline - now)))
 
     def _handle_message(
         self,
