@@ -64,8 +64,7 @@ from .robot.robot_profiles import RobotProfileManager
 from .robot.simulation import SimulationService, register_simulation_routes
 from .runtime_mode import configure_environment
 from .uploads.platform_api import register_platform_routes
-from .uploads.storage import GenericUploadManager, register_storage_routes
-from .uploads.storage.api import AUTH_TOKEN_PROVIDER_KEY, SECURITY_CONFIG_KEY
+from .uploads.storage.keys import AUTH_TOKEN_PROVIDER_KEY, SECURITY_CONFIG_KEY
 from .uploads.upload_integration import (
     register_runtime_upload_routes,
     start_runtime_uploads,
@@ -186,7 +185,12 @@ class MiddlewareRuntime:
         return base_recorder
 
     def _init_storage_uploads(self, base_recorder: TopicRecorder) -> None:
+        if not resolve_server_security(self.config)["enable_generic_storage"]:
+            self.storage_uploads = None
+            return
         try:
+            from .uploads.storage.manager import GenericUploadManager
+
             upload_cfg = self.config.get("uploads") or {}
             queue_raw = Path(
                 upload_cfg.get("queue_directory", "../runtime/upload_queue")
@@ -1031,7 +1035,7 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
                     p_server["auth"]["token"] = cur_auth["token"]
             old_server = dict(store.value["server"])
             old_profile_root = store.value["robot_profiles"]["root"]
-            saved = store.save(proposed)
+            saved = await asyncio.to_thread(store.save, proposed)
             await runtime.restart(saved)
             control_status = runtime.control_runtime.status()
             if control_status["state"] == "failed":
@@ -1294,7 +1298,10 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
     register_profile_routes(app, store, runtime, profiles)
     register_teleop_routes(app, store, runtime)
     register_runtime_upload_routes(app, store, runtime)
-    register_storage_routes(app, runtime)
+    if get_security_config()["enable_generic_storage"]:
+        from .uploads.storage.api import register_storage_routes
+
+        register_storage_routes(app, runtime)
     register_platform_routes(app, runtime)
     register_recording_routes(app, store, runtime)
     register_replay_routes(app, runtime)

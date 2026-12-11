@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import copy
 from datetime import datetime, timezone
+import json
 import logging
 import os
 from pathlib import Path
+import sqlite3
 import threading
 import time
 from typing import Any, Callable
@@ -34,6 +36,10 @@ logger = logging.getLogger(__name__)
 
 MAX_CONCURRENCY = 4
 OAUTH_SESSION_TTL_SEC = 600
+TERMINAL_JOB_STATES = frozenset({"completed", "cancelled", "failed"})
+JOBS_DB_SCHEMA_VERSION = 1
+DEFAULT_TERMINAL_JOB_TTL_SEC = 24 * 3600
+DEFAULT_MAX_TERMINAL_JOBS = 200
 
 SERVER_OAUTH_ENV: dict[str, tuple[str, str]] = {
     "baidu_pan": ("HC_BAIDU_CLIENT_ID", "HC_BAIDU_CLIENT_SECRET"),
@@ -114,6 +120,19 @@ def _iso_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _parse_iso_ts(raw: Any) -> float:
+    text = str(raw or "").strip()
+    if not text:
+        return 0.0
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return 0.0
+
+
 def _detect_dataset_meta(identifier: str, target_path: Path) -> tuple[str, str]:
     if identifier.startswith("lerobot:"):
         return target_path.name, "LeRobot"
@@ -131,19 +150,37 @@ class GenericUploadManager:
         data_directory: Path,
         *,
         on_event: Callable[[dict[str, Any]], None] | None = None,
+        terminal_ttl_sec: float | None = None,
+        max_terminal_jobs: int | None = None,
     ) -> None:
         self.directory = Path(state_directory).resolve()
         self.data_directory = Path(data_directory).resolve()
         self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         self._on_event = on_event
 
+        self._terminal_ttl_sec = (
+            float(terminal_ttl_sec)
+            if terminal_ttl_sec is not None
+            else float(os.environ.get("HC_STORAGE_JOB_TTL_SEC", DEFAULT_TERMINAL_JOB_TTL_SEC))
+        )
+        self._max_terminal_jobs = (
+            int(max_terminal_jobs)
+            if max_terminal_jobs is not None
+            else int(os.environ.get("HC_STORAGE_MAX_TERMINAL_JOBS", DEFAULT_MAX_TERMINAL_JOBS))
+        )
+
         self._lock = threading.RLock()
+        self._db_lock = threading.RLock()
         self._box = SecretBox(self.directory / ".master.key")
         self._state_path = self.directory / "targets.json"
         self._jobs_path = self.directory / "jobs.json"
+        self._jobs_db_path = self.directory / "jobs.db"
+        self._jobs_db: sqlite3.Connection | None = None
 
         self._state = self._load_state()
         self._jobs: dict[str, dict[str, Any]] = self._load_jobs()
+        with self._lock:
+            self._prune_terminal_jobs_locked()
         self._oauth_sessions: dict[str, dict[str, Any]] = {}
 
         # Active transfer controls: job_id -> {"cancel": Event, "pause": Event, "thread": Thread}
@@ -151,6 +188,94 @@ class GenericUploadManager:
         self._wake = threading.Event()
         self._stop = threading.Event()
         self._dispatcher: threading.Thread | None = None
+
+    def _ensure_jobs_db_locked(self) -> sqlite3.Connection:
+        if self._jobs_db is None:
+            conn = sqlite3.connect(
+                self._jobs_db_path, timeout=5.0, check_same_thread=False
+            )
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA busy_timeout=5000")
+            ver = int(conn.execute("PRAGMA user_version").fetchone()[0])
+            has_table = (
+                conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='storage_jobs'"
+                ).fetchone()
+                is not None
+            )
+            if ver < JOBS_DB_SCHEMA_VERSION or not has_table:
+                with conn:
+                    conn.execute(
+                        "CREATE TABLE IF NOT EXISTS storage_jobs ("
+                        "id TEXT PRIMARY KEY, "
+                        "state TEXT NOT NULL, "
+                        "is_terminal INTEGER NOT NULL DEFAULT 0, "
+                        "created_at TEXT NOT NULL, "
+                        "updated_at TEXT NOT NULL, "
+                        "completed_at TEXT NOT NULL DEFAULT '', "
+                        "payload TEXT NOT NULL)"
+                    )
+                    conn.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_storage_jobs_terminal_updated "
+                        "ON storage_jobs(is_terminal, updated_at)"
+                    )
+                    conn.execute(f"PRAGMA user_version = {JOBS_DB_SCHEMA_VERSION}")
+            try:
+                os.chmod(self._jobs_db_path, 0o600)
+            except OSError:
+                pass
+            self._jobs_db = conn
+        return self._jobs_db
+
+    def _close_jobs_db(self) -> None:
+        with self._db_lock:
+            if self._jobs_db is not None:
+                self._jobs_db.close()
+                self._jobs_db = None
+
+    def __del__(self) -> None:
+        try:
+            self._close_jobs_db()
+        except Exception:
+            pass
+
+    @staticmethod
+    def _job_row_tuple(job: dict[str, Any]) -> tuple[str, str, int, str, str, str, str]:
+        state = str(job.get("state") or "")
+        return (
+            str(job["id"]),
+            state,
+            1 if state in TERMINAL_JOB_STATES else 0,
+            str(job.get("created_at") or ""),
+            str(job.get("updated_at") or ""),
+            str(job.get("completed_at") or ""),
+            json.dumps(job, ensure_ascii=False, separators=(",", ":")),
+        )
+
+    def _upsert_job_row(self, job_snapshot: dict[str, Any]) -> None:
+        row = self._job_row_tuple(job_snapshot)
+        with self._db_lock:
+            conn = self._ensure_jobs_db_locked()
+            with conn:
+                conn.execute(
+                    "INSERT OR REPLACE INTO storage_jobs "
+                    "(id, state, is_terminal, created_at, updated_at, completed_at, payload) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    row,
+                )
+
+    def _delete_job_rows(self, job_ids: list[str]) -> None:
+        if not job_ids:
+            return
+        with self._db_lock:
+            conn = self._ensure_jobs_db_locked()
+            with conn:
+                conn.executemany(
+                    "DELETE FROM storage_jobs WHERE id = ?",
+                    [(jid,) for jid in job_ids],
+                )
 
     def _load_state(self) -> dict[str, Any]:
         default = {
@@ -177,24 +302,98 @@ class GenericUploadManager:
         atomic_write_json(self._state_path, self._state, mode=0o600)
 
     def _load_jobs(self) -> dict[str, dict[str, Any]]:
-        loaded = read_json_file(self._jobs_path, {"version": 1, "jobs": {}})
-        raw_jobs = loaded.get("jobs") if isinstance(loaded, dict) else {}
-        if not isinstance(raw_jobs, dict):
-            return {}
-        changed = False
+        raw_jobs: dict[str, dict[str, Any]] = {}
+        with self._db_lock:
+            conn = self._ensure_jobs_db_locked()
+            rows = conn.execute("SELECT id, payload FROM storage_jobs").fetchall()
+            if rows:
+                for row in rows:
+                    try:
+                        parsed = json.loads(row["payload"])
+                    except ValueError as exc:
+                        logger.warning("跳过损坏的 storage_jobs 记录 %s: %s", row["id"], exc)
+                        continue
+                    if isinstance(parsed, dict) and parsed.get("id"):
+                        raw_jobs[str(parsed["id"])] = parsed
+            elif self._jobs_path.is_file():
+                loaded = read_json_file(self._jobs_path, {"version": 1, "jobs": {}})
+                legacy = loaded.get("jobs") if isinstance(loaded, dict) else {}
+                if isinstance(legacy, dict):
+                    with conn:
+                        for jid, item in legacy.items():
+                            if isinstance(item, dict):
+                                item.setdefault("id", str(jid))
+                                raw_jobs[str(item["id"])] = item
+                                conn.execute(
+                                    "INSERT OR REPLACE INTO storage_jobs "
+                                    "(id, state, is_terminal, created_at, updated_at, completed_at, payload) "
+                                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                                    self._job_row_tuple(item),
+                                )
+                    migrated_path = self._jobs_path.with_suffix(".json.migrated")
+                    try:
+                        os.replace(self._jobs_path, migrated_path)
+                    except OSError as exc:
+                        logger.warning("重命名旧版 jobs.json 失败: %s", exc)
+
+        recovered: list[dict[str, Any]] = []
         for job in raw_jobs.values():
             if job.get("state") == "uploading":
                 job["state"] = "paused"
                 job["speed_bps"] = 0
                 job["error"] = "服务重启导致传输中断，可点击「继续」从断点恢复"
                 job["updated_at"] = _iso_now()
-                changed = True
-        if changed:
-            atomic_write_json(self._jobs_path, {"version": 1, "jobs": raw_jobs}, mode=0o600)
+                recovered.append(copy.deepcopy(job))
+        for item in recovered:
+            self._upsert_job_row(item)
         return raw_jobs
 
+    def _save_job_locked(self, job: dict[str, Any]) -> None:
+        self._upsert_job_row(copy.deepcopy(job))
+
     def _save_jobs_locked(self) -> None:
-        atomic_write_json(self._jobs_path, {"version": 1, "jobs": self._jobs}, mode=0o600)
+        snapshots = [copy.deepcopy(job) for job in self._jobs.values()]
+        keep_ids = set(self._jobs.keys())
+        with self._db_lock:
+            conn = self._ensure_jobs_db_locked()
+            existing_ids = {
+                row[0] for row in conn.execute("SELECT id FROM storage_jobs").fetchall()
+            }
+            removed = [(jid,) for jid in existing_ids - keep_ids]
+            with conn:
+                if removed:
+                    conn.executemany("DELETE FROM storage_jobs WHERE id = ?", removed)
+                if snapshots:
+                    conn.executemany(
+                        "INSERT OR REPLACE INTO storage_jobs "
+                        "(id, state, is_terminal, created_at, updated_at, completed_at, payload) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        [self._job_row_tuple(item) for item in snapshots],
+                    )
+
+    def _prune_terminal_jobs_locked(self, now_ts: float | None = None) -> int:
+        now = time.time() if now_ts is None else float(now_ts)
+        evict_ids: list[str] = []
+        remaining_terminal: list[tuple[float, str, str]] = []
+        for jid, job in self._jobs.items():
+            if job.get("state") not in TERMINAL_JOB_STATES:
+                continue
+            ts = _parse_iso_ts(job.get("completed_at") or job.get("updated_at") or job.get("created_at"))
+            if self._terminal_ttl_sec >= 0 and ts > 0 and (now - ts) > self._terminal_ttl_sec:
+                evict_ids.append(jid)
+            else:
+                remaining_terminal.append((ts, str(job.get("created_at") or ""), jid))
+        cap = max(0, int(self._max_terminal_jobs))
+        if len(remaining_terminal) > cap:
+            remaining_terminal.sort(key=lambda item: (item[0], item[1], item[2]))
+            excess = len(remaining_terminal) - cap
+            evict_ids.extend(item[2] for item in remaining_terminal[:excess])
+        if not evict_ids:
+            return 0
+        for jid in evict_ids:
+            self._jobs.pop(jid, None)
+        self._delete_job_rows(evict_ids)
+        return len(evict_ids)
 
     def _emit(self, kind: str, payload: dict[str, Any]) -> None:
         if self._on_event is not None:
@@ -229,6 +428,7 @@ class GenericUploadManager:
         for thread in threads:
             if thread.is_alive():
                 thread.join(timeout=4)
+        self._close_jobs_db()
 
     # ── Provider & Target Management ─────────────────────────────────────────
 
@@ -1613,7 +1813,8 @@ class GenericUploadManager:
             }
             with self._lock:
                 self._jobs[job_id] = job
-                self._save_jobs_locked()
+                self._prune_terminal_jobs_locked()
+                self._save_job_locked(job)
                 created.append(self._public_job(job))
 
         if created:
@@ -1655,7 +1856,7 @@ class GenericUploadManager:
             if job["state"] == "queued":
                 job["state"] = "paused"
                 job["updated_at"] = _iso_now()
-                self._save_jobs_locked()
+                self._save_job_locked(job)
             elif job["state"] == "uploading":
                 ctrl = self._active.get(job_id)
                 if ctrl:
@@ -1672,7 +1873,7 @@ class GenericUploadManager:
                 job["error"] = ""
                 job["error_code"] = ""
                 job["updated_at"] = _iso_now()
-                self._save_jobs_locked()
+                self._save_job_locked(job)
                 self._wake.set()
             return self._public_job(job)
 
@@ -1688,7 +1889,8 @@ class GenericUploadManager:
                 job["state"] = "cancelled"
                 job["speed_bps"] = 0
                 job["updated_at"] = _iso_now()
-                self._save_jobs_locked()
+                self._save_job_locked(job)
+                self._prune_terminal_jobs_locked()
             elif job["state"] == "uploading":
                 ctrl = self._active.get(job_id)
                 if ctrl:
@@ -1703,7 +1905,7 @@ class GenericUploadManager:
             if job["state"] in ("queued", "uploading"):
                 raise StorageError("JOB_ACTIVE", "请先取消或暂停进行中的任务再删除", status=409)
             del self._jobs[job_id]
-            self._save_jobs_locked()
+            self._delete_job_rows([job_id])
             return {"ok": True, "deleted": job_id}
 
     def clear_finished_jobs(self) -> dict[str, Any]:
@@ -1715,7 +1917,7 @@ class GenericUploadManager:
             ]
             for jid in removable:
                 del self._jobs[jid]
-            self._save_jobs_locked()
+            self._delete_job_rows(removable)
             return {"ok": True, "removed": len(removable)}
 
     # ── Background Dispatcher & Worker ───────────────────────────────────────
@@ -1764,7 +1966,7 @@ class GenericUploadManager:
                         "pause": pause_ev,
                         "thread": thread,
                     }
-                    self._save_jobs_locked()
+                    self._save_job_locked(job)
                     thread.start()
 
     def _run_job(
@@ -1774,6 +1976,7 @@ class GenericUploadManager:
         pause_event: threading.Event,
     ) -> None:
         temp_archive: Path | None = None
+        provider: StorageProvider | None = None
         try:
             with self._lock:
                 job = self._jobs.get(job_id)
@@ -1795,7 +1998,7 @@ class GenericUploadManager:
                         job["files"][0]["local_path"] = str(temp_archive)
                         job["files"][0]["size"] = temp_archive.stat().st_size
                         job["total_bytes"] = temp_archive.stat().st_size
-                        self._save_jobs_locked()
+                        self._save_job_locked(job)
 
             # Ensure base remote directory exists if supported
             if provider.spec.capabilities.mkdir and remote_dir and remote_dir != "/":
@@ -1840,12 +2043,15 @@ class GenericUploadManager:
                     )
 
                 def save_ckpt(ckpt: dict[str, Any], idx: int = index) -> None:
+                    snapshot = None
                     with self._lock:
                         current_job = self._jobs.get(job_id)
                         if current_job is not None:
                             current_job["files"][idx]["checkpoint"] = copy.deepcopy(ckpt)
                             current_job["updated_at"] = _iso_now()
-                            self._save_jobs_locked()
+                            snapshot = copy.deepcopy(current_job)
+                    if snapshot is not None:
+                        self._upsert_job_row(snapshot)
 
                 def on_progress(file_sent: int, _file_total: int) -> None:
                     nonlocal last_speed_t, last_speed_bytes
@@ -1885,7 +2091,7 @@ class GenericUploadManager:
                         int(f["size"]) for f in job["files"] if f.get("done")
                     )
                     job["updated_at"] = _iso_now()
-                    self._save_jobs_locked()
+                    self._save_job_locked(job)
 
             with self._lock:
                 job = self._jobs[job_id]
@@ -1896,7 +2102,8 @@ class GenericUploadManager:
                 job["speed_bps"] = 0
                 job["completed_at"] = _iso_now()
                 job["updated_at"] = job["completed_at"]
-                self._save_jobs_locked()
+                self._save_job_locked(job)
+                self._prune_terminal_jobs_locked()
             self._emit("storage_job_completed", {"job_id": job_id})
 
         except UploadCancelled as exc:
@@ -1907,7 +2114,8 @@ class GenericUploadManager:
                     job["speed_bps"] = 0
                     job["error"] = exc.message if exc.paused else ""
                     job["updated_at"] = _iso_now()
-                    self._save_jobs_locked()
+                    self._save_job_locked(job)
+                    self._prune_terminal_jobs_locked()
         except StorageError as exc:
             logger.warning("Storage upload job %s failed (%s): %s", job_id, exc.code, exc.message)
             with self._lock:
@@ -1919,7 +2127,8 @@ class GenericUploadManager:
                     job["error_code"] = exc.code
                     job["retryable"] = exc.retryable
                     job["updated_at"] = _iso_now()
-                    self._save_jobs_locked()
+                    self._save_job_locked(job)
+                    self._prune_terminal_jobs_locked()
         except Exception as exc:
             logger.exception("Unexpected error in storage upload job %s", job_id)
             with self._lock:
@@ -1931,8 +2140,14 @@ class GenericUploadManager:
                     job["error_code"] = "UPLOAD_INTERNAL_ERROR"
                     job["retryable"] = True
                     job["updated_at"] = _iso_now()
-                    self._save_jobs_locked()
+                    self._save_job_locked(job)
+                    self._prune_terminal_jobs_locked()
         finally:
+            if provider is not None and hasattr(provider, "close"):
+                try:
+                    provider.close()
+                except Exception:
+                    pass
             if temp_archive is not None:
                 try:
                     temp_archive.unlink(missing_ok=True)

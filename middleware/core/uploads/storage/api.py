@@ -17,12 +17,7 @@ from ...config import (
 )
 from .base import StorageError
 
-SECURITY_CONFIG_KEY: web.AppKey[Callable[[], dict[str, Any]]] = web.AppKey(
-    "hc_security_config", Callable
-)
-AUTH_TOKEN_PROVIDER_KEY: web.AppKey[Callable[[], str]] = web.AppKey(
-    "hc_auth_token_provider", Callable
-)
+from .keys import AUTH_TOKEN_PROVIDER_KEY, SECURITY_CONFIG_KEY
 
 
 def _request_security(request: web.Request) -> dict[str, Any]:

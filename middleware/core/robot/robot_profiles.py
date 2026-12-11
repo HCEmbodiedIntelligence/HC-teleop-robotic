@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 from datetime import datetime, timezone
 import io
+import logging
 import os
 from pathlib import Path
 import re
@@ -11,8 +12,11 @@ import shutil
 import tempfile
 from typing import Any
 import zipfile
+import xml.etree.ElementTree as ET
 
 import yaml
+
+logger = logging.getLogger(__name__)
 
 from ..config import ConfigError, ROBOT_MIDDLEWARE_DEFAULTS, validate_robot_middleware
 from .profile_normalizers import (
@@ -180,8 +184,8 @@ def _locate_archive_urdf(temp_path: Path, profile_id: str) -> Path:
                 text = xml_file.read_text(encoding="utf-8-sig", errors="ignore")
                 if "<robot" in text:
                     urdf_files.append(xml_file)
-            except Exception:
-                pass
+            except (OSError, UnicodeError) as exc:
+                logger.warning("跳过无法读取的 XML 文件 %s: %s", xml_file, exc)
     if not urdf_files:
         raise RobotProfileError("no .urdf file found in the archive")
 
@@ -201,7 +205,8 @@ def _select_archive_source_yaml(
     ):
         try:
             loaded = _load_yaml(candidate.read_bytes())
-        except Exception:
+        except (OSError, yaml.YAMLError, ValueError, RobotProfileError) as exc:
+            logger.warning("跳过无法解析的配置文件 %s: %s", candidate, exc)
             continue
         kind = _detect_schema_kind(loaded) if isinstance(loaded, dict) else None
         if kind is not None:
@@ -236,7 +241,8 @@ class RobotProfileManager:
 
         try:
             model = UrdfModel(urdf_file.read_bytes())
-        except Exception:
+        except (OSError, RobotProfileError, ET.ParseError, ValueError) as exc:
+            logger.warning("跳过无法解析的 URDF %s (%s): %s", profile_id, urdf_file, exc)
             return
 
         if teleop_path.is_file():
@@ -269,8 +275,8 @@ class RobotProfileManager:
                         )
                         _dump_yaml(metadata_path, metadata)
                     return
-            except Exception:
-                pass
+            except (OSError, yaml.YAMLError, RobotProfileError, ValueError, KeyError, TypeError) as exc:
+                logger.warning("生成 %s 的 teleop 元数据失败: %s", profile_id, exc)
 
         if vr_path.is_file() and not metadata_path.is_file():
             try:
@@ -296,8 +302,8 @@ class RobotProfileManager:
                         teleop_compatible=teleop_path.is_file(),
                     )
                     _dump_yaml(metadata_path, metadata)
-            except Exception:
-                pass
+            except (OSError, yaml.YAMLError, RobotProfileError, ValueError, KeyError, TypeError) as exc:
+                logger.warning("生成 %s 的 vr_configs 元数据失败: %s", profile_id, exc)
 
     def get(self, profile_id: str) -> dict[str, Any]:
         path = self._path(profile_id)
@@ -346,8 +352,8 @@ class RobotProfileManager:
                     metadata.setdefault("movable_joint_count", len(m.movable_joint_names))
                     metadata.setdefault("robot_name", m.robot_name)
                     metadata.setdefault("urdf", urdf_files[0].relative_to(path).as_posix())
-                except Exception:
-                    pass
+                except (OSError, RobotProfileError, ET.ParseError, ValueError) as exc:
+                    logger.warning("补充 %s 的 URDF 统计信息失败: %s", profile_id, exc)
         metadata = copy.deepcopy(metadata)
         if (path / "middleware.yaml").is_file():
             config_files = list(metadata.get("config_files", []))
@@ -542,7 +548,8 @@ class RobotProfileManager:
             if sim_file is not None:
                 try:
                     files["vr_configs.yml"] = _load_yaml(sim_file.read_bytes())
-                except Exception:
+                except (OSError, yaml.YAMLError, RobotProfileError, ValueError) as exc:
+                    logger.warning("读取 %s 失败，回退至默认 IO 配置: %s", sim_file, exc)
                     files["vr_configs.yml"] = io_config
             else:
                 files["vr_configs.yml"] = io_config
@@ -580,8 +587,8 @@ class RobotProfileManager:
                 teleop_data = _load_yaml(teleop_file.read_bytes())
                 if isinstance(teleop_data, dict) and "control" in teleop_data:
                     files["arm_teleop.yaml"] = teleop_data
-            except Exception:
-                pass
+            except (OSError, yaml.YAMLError, RobotProfileError, ValueError) as exc:
+                logger.warning("跳过无效的 %s: %s", teleop_file, exc)
         return files, primary_config, summary
 
     def import_archive(
