@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from typing import Any, Sequence
 
 import numpy as np
@@ -45,6 +46,43 @@ _PINCH_FK_TARGETS: dict[str, tuple[float, float, float, float, float]] = {
     "ring": (0.56, 0.97, 0.81, 0.46, 0.00),
     "pinky": (0.90, 1.00, 0.83, 0.52, 0.00),
 }
+
+_DEFAULT_RETARGET_THRESHOLDS: dict[str, float] = {
+    "pinch_distance_upper": 0.50,
+    "pinch_distance_span": 0.28,
+    "index_pinch_margin": 0.12,
+    "index_pinch_floor_weight": 0.90,
+    "dominance_margin": 0.10,
+    "dominance_span": 0.14,
+    "fist_suppress_start": 0.78,
+    "fist_suppress_span": 0.14,
+}
+
+
+def _resolve_retarget_config(
+    retarget_config: Mapping[str, Any] | None,
+) -> tuple[dict[str, tuple[float, float, float, float, float]], dict[str, float]]:
+    """Merge YAML retargeting parameters over OmniHand O10 calibrated defaults."""
+    pinch_targets = dict(_PINCH_FK_TARGETS)
+    thresholds = dict(_DEFAULT_RETARGET_THRESHOLDS)
+    if not isinstance(retarget_config, Mapping):
+        return pinch_targets, thresholds
+
+    raw_pinch = retarget_config.get("pinch_fk_targets")
+    if isinstance(raw_pinch, Mapping):
+        for finger in ("index", "middle", "ring", "pinky"):
+            vals = raw_pinch.get(finger)
+            if isinstance(vals, Sequence) and not isinstance(vals, (str, bytes)) and len(vals) == 5:
+                pinch_targets[finger] = tuple(float(v) for v in vals)  # type: ignore[assignment]
+
+    raw_thresholds = retarget_config.get("thresholds")
+    threshold_source: Mapping[str, Any] = (
+        raw_thresholds if isinstance(raw_thresholds, Mapping) else retarget_config
+    )
+    for key in _DEFAULT_RETARGET_THRESHOLDS:
+        if key in threshold_source and threshold_source[key] is not None:
+            thresholds[key] = float(threshold_source[key])
+    return pinch_targets, thresholds
 
 Vec3 = tuple[float, float, float]
 Vec2 = tuple[float, float]
@@ -261,7 +299,9 @@ def _signed_angle_2d(ref: Vec2, target: Vec2) -> float:
 
 
 def extract_hand_signals(
-    side: str, hand_data: dict[str, Any]
+    side: str,
+    hand_data: dict[str, Any],
+    retarget_config: Mapping[str, Any] | None = None,
 ) -> dict[str, float] | None:
     """Extract normalized [0, 1] per-finger control signals from one /vrhand entry."""
     extracted = _extract_positions(hand_data)
@@ -417,6 +457,16 @@ def extract_hand_signals(
         raw_pinky_abad = _clip01((splay_pinky - 0.06) / 0.28)
         pinky_abad = raw_pinky_abad * _clip01(1.0 - pinky_flex / 0.70)
 
+    pinch_targets, thresholds = _resolve_retarget_config(retarget_config)
+    pinch_upper = thresholds["pinch_distance_upper"]
+    pinch_span = max(thresholds["pinch_distance_span"], 1e-6)
+    idx_pinch_margin = thresholds["index_pinch_margin"]
+    idx_pinch_floor_weight = thresholds["index_pinch_floor_weight"]
+    dom_margin = thresholds["dominance_margin"]
+    dom_span = max(thresholds["dominance_span"], 1e-6)
+    fist_start = thresholds["fist_suppress_start"]
+    fist_span = max(thresholds["fist_suppress_span"], 1e-6)
+
     # Continuous URDF-FK-calibrated fingertip-to-thumbtip opposition coupling (指尖对指/捏合).
     d_idx = d_mid = d_ring = d_pinky = 10.0
     rw_idx = rw_mid = rw_ring = rw_pinky = 0.0
@@ -424,33 +474,33 @@ def extract_hand_signals(
         thumb_tip_pos = positions[tm_tip]
         if _pos_valid(statuses, INDEX_INDICES[4]):
             d_idx = _dist3(thumb_tip_pos, positions[INDEX_INDICES[4]]) / ref_len
-            rw_idx = _clip01((0.50 - d_idx) / 0.28)
+            rw_idx = _clip01((pinch_upper - d_idx) / pinch_span)
         if _pos_valid(statuses, MIDDLE_INDICES[4]):
             d_mid = _dist3(thumb_tip_pos, positions[MIDDLE_INDICES[4]]) / ref_len
-            rw_mid = _clip01((0.50 - d_mid) / 0.28)
+            rw_mid = _clip01((pinch_upper - d_mid) / pinch_span)
         if _pos_valid(statuses, RING_INDICES[4]):
             d_ring = _dist3(thumb_tip_pos, positions[RING_INDICES[4]]) / ref_len
-            rw_ring = _clip01((0.50 - d_ring) / 0.28)
+            rw_ring = _clip01((pinch_upper - d_ring) / pinch_span)
         if _pos_valid(statuses, PINKY_INDICES[4]):
             d_pinky = _dist3(thumb_tip_pos, positions[PINKY_INDICES[4]]) / ref_len
-            rw_pinky = _clip01((0.50 - d_pinky) / 0.28)
+            rw_pinky = _clip01((pinch_upper - d_pinky) / pinch_span)
 
     other_min = min(d_mid, d_ring, d_pinky)
     index_pinching_flag = bool(hand_data.get("index_pinching"))
-    index_pinch_floor = index_pinching_flag and (d_idx <= other_min + 0.12)
+    index_pinch_floor = index_pinching_flag and (d_idx <= other_min + idx_pinch_margin)
     if index_pinch_floor:
-        rw_idx = max(rw_idx, 0.90)
+        rw_idx = max(rw_idx, idx_pinch_floor_weight)
 
     d_min = min(d_idx, d_mid, d_ring, d_pinky)
-    w_idx = rw_idx * _clip01(1.0 - (d_idx - d_min - 0.10) / 0.14)
-    w_mid = rw_mid * _clip01(1.0 - (d_mid - d_min - 0.10) / 0.14)
-    w_ring = rw_ring * _clip01(1.0 - (d_ring - d_min - 0.10) / 0.14)
-    w_pinky = rw_pinky * _clip01(1.0 - (d_pinky - d_min - 0.10) / 0.14)
+    w_idx = rw_idx * _clip01(1.0 - (d_idx - d_min - dom_margin) / dom_span)
+    w_mid = rw_mid * _clip01(1.0 - (d_mid - d_min - dom_margin) / dom_span)
+    w_ring = rw_ring * _clip01(1.0 - (d_ring - d_min - dom_margin) / dom_span)
+    w_pinky = rw_pinky * _clip01(1.0 - (d_pinky - d_min - dom_margin) / dom_span)
     if index_pinch_floor:
-        w_idx = max(w_idx, 0.90)
+        w_idx = max(w_idx, idx_pinch_floor_weight)
 
     min_finger_flex = min(index_flex, middle_flex, ring_flex, pinky_flex)
-    fist_suppress = 1.0 - _clip01((min_finger_flex - 0.78) / 0.14)
+    fist_suppress = 1.0 - _clip01((min_finger_flex - fist_start) / fist_span)
     ew_idx = w_idx * fist_suppress
     ew_mid = w_mid * fist_suppress
     ew_ring = w_ring * fist_suppress
@@ -459,10 +509,10 @@ def extract_hand_signals(
     total_w = ew_idx + ew_mid + ew_ring + ew_pinky
     if total_w > 1e-6:
         blend = max(ew_idx, ew_mid, ew_ring, ew_pinky)
-        t_idx = _PINCH_FK_TARGETS["index"]
-        t_mid = _PINCH_FK_TARGETS["middle"]
-        t_ring = _PINCH_FK_TARGETS["ring"]
-        t_pinky = _PINCH_FK_TARGETS["pinky"]
+        t_idx = pinch_targets["index"]
+        t_mid = pinch_targets["middle"]
+        t_ring = pinch_targets["ring"]
+        t_pinky = pinch_targets["pinky"]
         inv_w = 1.0 / total_w
         target_roll = (
             ew_idx * t_idx[0] + ew_mid * t_mid[0] + ew_ring * t_ring[0] + ew_pinky * t_pinky[0]
@@ -535,9 +585,10 @@ def retarget_hand_to_joint_targets(
     open_positions: Sequence[float],
     closed_positions: Sequence[float],
     joint_limits: Sequence[Sequence[float]] | None = None,
+    retarget_config: Mapping[str, Any] | None = None,
 ) -> tuple[np.ndarray, float] | None:
     """Map one /vrhand snapshot into radian targets matching joint_names."""
-    signals = extract_hand_signals(side, hand_data)
+    signals = extract_hand_signals(side, hand_data, retarget_config=retarget_config)
     if signals is None:
         return None
 

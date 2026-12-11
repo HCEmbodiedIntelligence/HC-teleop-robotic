@@ -26,7 +26,6 @@ from std_srvs.srv import Trigger
 import yaml
 
 from .arm_teleop_config import (
-    LEGACY_IK_DEFAULTS,
     _generic_pipeline_metrics,
     _generic_pipeline_snapshot,
     _measure_clocks,
@@ -84,7 +83,6 @@ from .homing_controller import (
 )
 from .pybullet_kinematics import (
     all_dof_positions,
-    evaluate_arm_candidate,
     jacobian,
     link_pose,
     relative_pose,
@@ -92,8 +90,6 @@ from .pybullet_kinematics import (
     reset_named_joints,
     root_pose,
     set_group,
-    solve_arm_ik,
-    solve_arm_seed,
     solve_waist,
     world_pose,
 )
@@ -108,7 +104,7 @@ from .teleop_publishers import (
     publish_target_poses,
 )
 from .teleop_state import (
-    ArmRuntime, BodyRuntime, IkCandidate, MeasuredHoldCadence, measured_arm_feedback_fresh,
+    ArmRuntime, BodyRuntime, MeasuredHoldCadence, measured_arm_feedback_fresh,
 )
 from middleware.core.robot.binary_grip import configured_grippers
 from .teleop_tick_pipeline import (
@@ -127,7 +123,6 @@ from .teleop_tick_pipeline import (
     record_action_publish_gap,
     should_enforce_full_joint_schema,
     trigger_value,
-    update_arm,
     update_arm_target,
     update_grippers,
 )
@@ -157,9 +152,9 @@ class RobotArmTeleopNode(Node):
         self.control = self.config.get("control", {})
         self.body_config = self.config.get("body", {})
         self.backend = str(backend or self.control.get("backend", "v23")).lower()
-        if self.backend not in {"v23", "generic", "motion", "legacy"}:
-            raise ValueError("control.backend must be v23, generic, motion or legacy")
-        self.external_ik = self.backend in {"v23", "generic", "motion"}
+        if self.backend not in {"v23", "generic", "motion"}:
+            raise ValueError("control.backend must be v23, generic, or motion")
+        self.external_ik = True
         self.robot_api = None
         if self.backend == "motion":
             from middleware.core.robot.robot_api import INTERNAL_STATE, RobotApiProfile
@@ -176,9 +171,6 @@ class RobotArmTeleopNode(Node):
                 if api_file.is_file():
                     api_config = yaml.safe_load(api_file.read_text()) or {}
                     grippers['logical_grip_targets'] = bool(api_config.get('hand_servo_j'))
-        if not self.external_ik:
-            for key, value in LEGACY_IK_DEFAULTS.items():
-                self.control.setdefault(key, value)
         self._validate_config()
         self.tag_right_grip = os.getenv("HC_PLATFORM_RIGHT_GRIPPER_ONLY") == "1"
         if self.tag_right_grip and (self.config_path.parent.name != "HC_REALMAN" or self.backend != "v23"
@@ -561,6 +553,10 @@ class RobotArmTeleopNode(Node):
         }
         self._hand_finger_limits = {}
         self._hand_retarget_sides = set()
+        raw_retarget_cfg = self.config["grippers"].get("hand_retargeting")
+        self._hand_retarget_config = (
+            dict(raw_retarget_cfg) if isinstance(raw_retarget_cfg, dict) else None
+        )
         for side in self.grip_controllers:
             g_cfg = self.config["grippers"][side]
             joint_names = list(g_cfg.get("finger_joint_names", ()))
@@ -888,6 +884,7 @@ class RobotArmTeleopNode(Node):
                 opened,
                 closed,
                 joint_limits=self._hand_finger_limits.get(side),
+                retarget_config=getattr(self, "_hand_retarget_config", None),
             )
             if result is not None:
                 targets, closure = result
@@ -1614,49 +1611,6 @@ class RobotArmTeleopNode(Node):
     def _jacobian(self, link_index: int) -> tuple[np.ndarray, np.ndarray]:
         return jacobian(self, link_index)
 
-    def _evaluate_arm_candidate(
-        self,
-        arm: ArmRuntime,
-        target_position: np.ndarray,
-        target_orientation: np.ndarray,
-        joints: np.ndarray,
-        reference: np.ndarray,
-        seed_name: str,
-        damping: float,
-    ) -> IkCandidate:
-        return evaluate_arm_candidate(
-            self,
-            arm,
-            target_position,
-            target_orientation,
-            joints,
-            reference,
-            seed_name,
-            damping,
-        )
-
-    def _solve_arm_seed(
-        self,
-        arm: ArmRuntime,
-        target_position: np.ndarray,
-        target_orientation: np.ndarray,
-        seed: np.ndarray,
-        reference: np.ndarray,
-        seed_name: str,
-    ) -> IkCandidate:
-        return solve_arm_seed(
-            self, arm, target_position, target_orientation, seed, reference, seed_name
-        )
-
-    def _solve_arm_ik(
-        self,
-        arm: ArmRuntime,
-        target_position: np.ndarray,
-        target_orientation: np.ndarray,
-        previous: np.ndarray,
-    ) -> IkCandidate:
-        return solve_arm_ik(self, arm, target_position, target_orientation, previous)
-
     def _solve_waist(
         self,
         target_position: np.ndarray,
@@ -1795,9 +1749,6 @@ class RobotArmTeleopNode(Node):
 
     def _engage_arm(self, arm: ArmRuntime) -> None:
         engage_arm(self, arm)
-
-    def _update_arm(self, arm: ArmRuntime, command: dict[str, float]) -> None:
-        update_arm(self, arm, command)
 
     def _update_arm_target(self, arm: ArmRuntime) -> None:
         update_arm_target(self, arm)

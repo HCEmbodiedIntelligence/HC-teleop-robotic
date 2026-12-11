@@ -9,14 +9,39 @@ from xml.etree import ElementTree
 try:
     from . import _collision_guard_cpp as _native_collision
 except ImportError:
-    try:
-        from humanoid_motion_server import _collision_guard_cpp as _native_collision
-    except ImportError:
-        _native_collision = None
+    _native_collision = None
 
-USING_NATIVE_EXT = (
-    _native_collision is not None and os.environ.get("HC_NATIVE_EXT", "1") != "0"
-)
+
+def native_collision_enabled() -> bool:
+    """Return whether the local C++ collision guard extension is active."""
+    return _native_collision is not None and os.environ.get("HC_NATIVE_EXT", "1") != "0"
+
+
+USING_NATIVE_EXT = native_collision_enabled()
+
+
+def create_native_collision_guard(
+    urdf_path: str | os.PathLike[str] | None,
+    initial_joints: dict[str, float],
+    pair_names: list[tuple[str, str]],
+    minimum_distance: float,
+    home_tolerance: float,
+    escape_epsilon: float,
+) -> Any | None:
+    """Build CppCollisionGuard when native extension is enabled, else None."""
+    if urdf_path is None or not native_collision_enabled():
+        return None
+    try:
+        return _native_collision.CppCollisionGuard(
+            str(urdf_path),
+            dict(initial_joints),
+            pair_names,
+            float(minimum_distance),
+            float(home_tolerance),
+            float(escape_epsilon),
+        )
+    except Exception:
+        return None
 
 
 Aabb = tuple[Sequence[float], Sequence[float]]
@@ -180,6 +205,92 @@ def _parse_urdf_kinematics(
     return joints, names, links, parents, shapes
 
 
+def calibrate_pybullet_clearances(
+    bullet_mod: Any,
+    robot_id: int,
+    client_id: int,
+    pairs: list[tuple[int, int]],
+    minimum_distance: float,
+    home_tolerance: float,
+    collision_links: set[int] | None = None,
+) -> tuple[dict[tuple[int, int], float], int]:
+    """Calibrate per-pair collision clearances against the current PyBullet pose."""
+    links = (
+        collision_links
+        if collision_links is not None
+        else {index for pair in pairs for index in pair}
+    )
+    aabbs = {
+        index: bullet_mod.getAABB(robot_id, index, physicsClientId=client_id)
+        for index in links
+    }
+    clearances: dict[tuple[int, int], float] = {}
+    adjusted = 0
+    for pair in pairs:
+        home_distance = None
+        if aabb_distance(aabbs[pair[0]], aabbs[pair[1]]) <= minimum_distance:
+            points = bullet_mod.getClosestPoints(
+                robot_id,
+                robot_id,
+                minimum_distance,
+                linkIndexA=pair[0],
+                linkIndexB=pair[1],
+                physicsClientId=client_id,
+            )
+            if points:
+                home_distance = min(float(point[8]) for point in points)
+        clearance = calibrated_clearance(
+            minimum_distance, home_distance, home_tolerance
+        )
+        clearances[pair] = clearance
+        if clearance < minimum_distance:
+            adjusted += 1
+    return clearances, adjusted
+
+
+def evaluate_pybullet_collision(
+    bullet_mod: Any,
+    robot_id: int,
+    client_id: int,
+    clearances: dict[tuple[int, int], float],
+    link_names: dict[int, str],
+    collision_links: set[int] | None = None,
+) -> tuple[str, str, float, float] | None:
+    """Evaluate closest-point collision across calibrated PyBullet link pairs."""
+    if not clearances:
+        return None
+    links = (
+        collision_links
+        if collision_links is not None
+        else {index for pair in clearances for index in pair}
+    )
+    aabbs = {
+        index: bullet_mod.getAABB(robot_id, index, physicsClientId=client_id)
+        for index in links
+    }
+    worst: tuple[str, str, float, float] | None = None
+    for pair, clearance in clearances.items():
+        if aabb_distance(aabbs[pair[0]], aabbs[pair[1]]) > clearance:
+            continue
+        points = bullet_mod.getClosestPoints(
+            robot_id,
+            robot_id,
+            clearance,
+            linkIndexA=pair[0],
+            linkIndexB=pair[1],
+            physicsClientId=client_id,
+        )
+        if not points:
+            continue
+        distance = min(float(point[8]) for point in points)
+        if distance >= clearance:
+            continue
+        candidate = (link_names[pair[0]], link_names[pair[1]], distance, clearance)
+        if worst is None or collision_deficit(candidate) > collision_deficit(worst):
+            worst = candidate
+    return worst
+
+
 class ModelCollisionGuard:
     """Profile-calibrated collision check shared by every selected source.
 
@@ -199,11 +310,7 @@ class ModelCollisionGuard:
         self.client = -1
         self.robot = -1
 
-        use_native = (
-            _native_collision is not None
-            and os.environ.get("HC_NATIVE_EXT", "1") != "0"
-        )
-        if use_native:
+        if native_collision_enabled():
             try:
                 self._init_native(api, home_tolerance)
                 return
@@ -234,14 +341,16 @@ class ModelCollisionGuard:
             check_arm_body=bool(self.control.get("collision_check_arm_body", True)),
         )
         pair_names = [(self.names[a], self.names[b]) for a, b in raw_pairs]
-        self._cpp = _native_collision.CppCollisionGuard(
-            str(api.urdf_path),
+        self._cpp = create_native_collision_guard(
+            api.urdf_path,
             self.home,
             pair_names,
             self.minimum,
             home_tolerance,
             self.epsilon,
         )
+        if self._cpp is None:
+            raise RuntimeError("native collision guard unavailable")
         self.clearances = {
             (self.links[a], self.links[b]): float(clearance)
             for a, b, clearance in self._cpp.pair_clearances()
@@ -276,10 +385,16 @@ class ModelCollisionGuard:
             check_intra_arm=bool(self.control.get("collision_check_intra_arm", False)),
             check_inter_arm=bool(self.control.get("collision_check_inter_arm", True)),
             check_arm_body=bool(self.control.get("collision_check_arm_body", True)))
-        self.clearances = {}
-        for pair in self.pairs:
-            distance = self._distance(pair, self.minimum)
-            self.clearances[pair] = calibrated_clearance(self.minimum, distance, home_tolerance)
+        self._collision_links = {index for pair in self.pairs for index in pair}
+        self.clearances, _ = calibrate_pybullet_clearances(
+            bullet,
+            self.robot,
+            self.client,
+            self.pairs,
+            self.minimum,
+            home_tolerance,
+            collision_links=self._collision_links,
+        )
 
     def _apply(self, values):
         for name, value in values.items():
@@ -298,14 +413,14 @@ class ModelCollisionGuard:
         if self._cpp is not None:
             return self._cpp.evaluate(values)
         self._apply(values)
-        worst = None
-        for pair, clearance in self.clearances.items():
-            distance = self._distance(pair, clearance)
-            if distance is not None and distance < clearance:
-                item = (self.names[pair[0]], self.names[pair[1]], distance, clearance)
-                if worst is None or collision_deficit(item) > collision_deficit(worst):
-                    worst = item
-        return worst
+        return evaluate_pybullet_collision(
+            self.bullet,
+            self.robot,
+            self.client,
+            self.clearances,
+            self.names,
+            collision_links=getattr(self, "_collision_links", None),
+        )
 
     def check(self, measured, command):
         if not self.required <= measured.keys():

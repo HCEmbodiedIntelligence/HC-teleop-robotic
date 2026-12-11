@@ -30,7 +30,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--backend",
-        choices=("v23", "generic", "motion", "legacy"),
+        choices=("v23", "generic", "motion"),
         help="override control.backend from YAML",
     )
     args, ros_args = parser.parse_known_args()
