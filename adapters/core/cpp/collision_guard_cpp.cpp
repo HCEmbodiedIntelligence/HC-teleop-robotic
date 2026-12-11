@@ -20,11 +20,14 @@
 
 #include <algorithm>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -214,25 +217,53 @@ std::filesystem::path resolve_mesh_path(
   return {};
 }
 
-// Process-wide cache of optimized convex hull vertices keyed by (mesh_path, scale).
-std::shared_ptr<const std::vector<btVector3>> load_cached_convex_hull_vertices(
+constexpr std::size_t kMaxConvexHullCacheEntries = 256;
+
+struct ConvexHullCacheState {
+  struct CacheEntry {
+    std::shared_ptr<const std::vector<btVector3>> vertices;
+    std::list<std::string>::iterator lru_it;
+  };
+  struct InFlightBuild {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+    std::shared_ptr<const std::vector<btVector3>> result;
+    std::exception_ptr error;
+  };
+
+  std::mutex mu;
+  std::list<std::string> lru_order;  // front = most recently used
+  std::unordered_map<std::string, CacheEntry> cache;
+  std::unordered_map<std::string, std::shared_ptr<InFlightBuild>> in_flight;
+};
+
+ConvexHullCacheState& hull_cache_state() {
+  static auto* state = new ConvexHullCacheState();
+  return *state;
+}
+
+std::string make_hull_cache_key(const std::filesystem::path& resolved_path,
+                                double sx, double sy, double sz) {
+  std::string canonical_str;
+  try {
+    canonical_str = std::filesystem::weakly_canonical(resolved_path).generic_string();
+  } catch (const std::filesystem::filesystem_error&) {
+    canonical_str = resolved_path.lexically_normal().generic_string();
+  }
+  auto quantize = [](double s) -> int64_t {
+    if (!std::isfinite(s)) return 0;
+    return static_cast<int64_t>(std::llround(s * 1e9));
+  };
+  return canonical_str + "|" +
+         std::to_string(quantize(sx)) + "|" +
+         std::to_string(quantize(sy)) + "|" +
+         std::to_string(quantize(sz));
+}
+
+std::shared_ptr<const std::vector<btVector3>> build_convex_hull_vertices_uncached(
     const std::filesystem::path& resolved_path,
     double sx, double sy, double sz) {
-  static std::mutex cache_mu;
-  static std::unordered_map<std::string, std::shared_ptr<const std::vector<btVector3>>> cache;
-
-  const std::string key = resolved_path.string() + "|" +
-                          std::to_string(sx) + "|" +
-                          std::to_string(sy) + "|" +
-                          std::to_string(sz);
-  {
-    std::lock_guard<std::mutex> lk(cache_mu);
-    auto it = cache.find(key);
-    if (it != cache.end()) {
-      return it->second;
-    }
-  }
-
   std::vector<btVector3> pts;
   const std::string ext = resolved_path.extension().string();
   const bool is_stl = (ext == ".stl" || ext == ".STL");
@@ -274,10 +305,84 @@ std::shared_ptr<const std::vector<btVector3>> load_cached_convex_hull_vertices(
   for (int i = 0; i < n; ++i) {
     reduced->push_back(hull_pts[i]);
   }
+  return reduced;
+}
+
+// Process-wide bounded (256-entry LRU) single-flight cache keyed by (canonical_path, quantized_scale).
+std::shared_ptr<const std::vector<btVector3>> load_cached_convex_hull_vertices(
+    const std::filesystem::path& resolved_path,
+    double sx, double sy, double sz) {
+  auto& state = hull_cache_state();
+  const std::string key = make_hull_cache_key(resolved_path, sx, sy, sz);
+
+  std::shared_ptr<ConvexHullCacheState::InFlightBuild> flight;
+  bool is_builder = false;
+  {
+    std::lock_guard<std::mutex> lk(state.mu);
+    auto it = state.cache.find(key);
+    if (it != state.cache.end()) {
+      state.lru_order.splice(state.lru_order.begin(), state.lru_order, it->second.lru_it);
+      return it->second.vertices;
+    }
+    auto fit = state.in_flight.find(key);
+    if (fit != state.in_flight.end()) {
+      flight = fit->second;
+    } else {
+      flight = std::make_shared<ConvexHullCacheState::InFlightBuild>();
+      state.in_flight.emplace(key, flight);
+      is_builder = true;
+    }
+  }
+
+  if (!is_builder) {
+    std::unique_lock<std::mutex> flk(flight->mu);
+    flight->cv.wait(flk, [&flight] { return flight->done; });
+    if (flight->error) {
+      std::rethrow_exception(flight->error);
+    }
+    return flight->result;
+  }
+
+  std::shared_ptr<const std::vector<btVector3>> reduced;
+  std::exception_ptr err;
+  try {
+    reduced = build_convex_hull_vertices_uncached(resolved_path, sx, sy, sz);
+  } catch (...) {
+    err = std::current_exception();
+  }
 
   {
-    std::lock_guard<std::mutex> lk(cache_mu);
-    cache[key] = reduced;
+    std::lock_guard<std::mutex> lk(state.mu);
+    if (!err && reduced) {
+      auto it = state.cache.find(key);
+      if (it != state.cache.end()) {
+        it->second.vertices = reduced;
+        state.lru_order.splice(state.lru_order.begin(), state.lru_order, it->second.lru_it);
+      } else {
+        state.lru_order.push_front(key);
+        state.cache.emplace(
+            key, ConvexHullCacheState::CacheEntry{reduced, state.lru_order.begin()});
+        while (state.cache.size() > kMaxConvexHullCacheEntries &&
+               !state.lru_order.empty()) {
+          const std::string& victim = state.lru_order.back();
+          state.cache.erase(victim);
+          state.lru_order.pop_back();
+        }
+      }
+    }
+    state.in_flight.erase(key);
+  }
+
+  {
+    std::lock_guard<std::mutex> flk(flight->mu);
+    flight->result = reduced;
+    flight->error = err;
+    flight->done = true;
+  }
+  flight->cv.notify_all();
+
+  if (err) {
+    std::rethrow_exception(err);
   }
   return reduced;
 }
@@ -770,4 +875,26 @@ PYBIND11_MODULE(_collision_guard_cpp, m) {
       .def("joint_names", &CppCollisionGuard::joint_names)
       .def("collision_link_names", &CppCollisionGuard::collision_link_names)
       .def_property_readonly("num_pairs", &CppCollisionGuard::num_pairs);
+
+  m.def("convex_hull_cache_stats", []() {
+    auto& state = hull_cache_state();
+    std::lock_guard<std::mutex> lk(state.mu);
+    return py::make_tuple(state.cache.size(), kMaxConvexHullCacheEntries);
+  });
+  m.def("clear_convex_hull_cache", []() {
+    auto& state = hull_cache_state();
+    std::lock_guard<std::mutex> lk(state.mu);
+    state.cache.clear();
+    state.lru_order.clear();
+  });
+  m.def(
+      "warm_convex_hull_cache",
+      [](const std::string& mesh_path, double sx, double sy, double sz) {
+        py::gil_scoped_release release;
+        const auto hull = load_cached_convex_hull_vertices(
+            std::filesystem::path(mesh_path), sx, sy, sz);
+        return hull != nullptr && !hull->empty();
+      },
+      py::arg("mesh_path"), py::arg("sx") = 1.0, py::arg("sy") = 1.0,
+      py::arg("sz") = 1.0);
 }

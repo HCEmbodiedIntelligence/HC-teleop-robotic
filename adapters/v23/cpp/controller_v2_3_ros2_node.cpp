@@ -150,7 +150,23 @@ struct ControlToken {
       tok.source = fields[4];
       tok.intervention_id = fields[5];
       return tok;
+    } catch (const std::exception& exc) {
+      const double now = monotonic_seconds();
+      static double last_token_err_log = -std::numeric_limits<double>::infinity();
+      if (now - last_token_err_log >= 2.0) {
+        last_token_err_log = now;
+        std::cerr << "[controller_v2_3_ros2_cpp] ignoring invalid control token '"
+                  << value << "': " << exc.what() << "\n";
+      }
+      return std::nullopt;
     } catch (...) {
+      const double now = monotonic_seconds();
+      static double last_token_unknown_log = -std::numeric_limits<double>::infinity();
+      if (now - last_token_unknown_log >= 2.0) {
+        last_token_unknown_log = now;
+        std::cerr << "[controller_v2_3_ros2_cpp] ignoring invalid control token '"
+                  << value << "': unknown exception\n";
+      }
       return std::nullopt;
     }
   }
@@ -204,45 +220,62 @@ class ControllerV23Node : public rclcpp::Node {
       }
     }
 
+    // Isolate realtime control callbacks from status/aux/heartbeat callbacks;
+    // main() keeps SingleThreadedExecutor so shared node state stays race-free.
+    control_cb_group_ =
+        this->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+    status_cb_group_ =
+        this->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+    rclcpp::SubscriptionOptions control_sub_opts;
+    control_sub_opts.callback_group = control_cb_group_;
+    rclcpp::SubscriptionOptions status_sub_opts;
+    status_sub_opts.callback_group = status_cb_group_;
+
     joint_sub_ = this->create_subscription<sensor_msgs::msg::JointState>(
         ros_cfg.sub_joint_state, latest_reliable_qos,
         [this](const sensor_msgs::msg::JointState::SharedPtr msg) {
           on_joint_state(*msg);
-        });
+        },
+        control_sub_opts);
 
     if (!ros_cfg.sub_reset.empty()) {
       reset_sub_ = this->create_subscription<std_msgs::msg::Bool>(
           ros_cfg.sub_reset, feedback_reliable_qos,
           [this](const std_msgs::msg::Bool::SharedPtr msg) {
             on_reset(*msg);
-          });
+          },
+          status_sub_opts);
     }
     if (!ros_cfg.sub_tf_target.empty()) {
       tf_sub_ = this->create_subscription<tf2_msgs::msg::TFMessage>(
           ros_cfg.sub_tf_target, rclcpp::QoS(rclcpp::KeepLast(10)),
           [this](const tf2_msgs::msg::TFMessage::SharedPtr msg) {
             on_tf_target(*msg);
-          });
+          },
+          control_sub_opts);
     }
     if (!ros_cfg.sub_ee_target.empty()) {
       ee_sub_ = this->create_subscription<geometry_msgs::msg::PoseArray>(
           ros_cfg.sub_ee_target, latest_reliable_qos,
           [this](const geometry_msgs::msg::PoseArray::SharedPtr msg) {
             on_ee_target(*msg, false);
-          });
+          },
+          control_sub_opts);
     }
 
     control_source_sub_ = this->create_subscription<std_msgs::msg::String>(
         ros_cfg.sub_control_source, source_qos,
         [this](const std_msgs::msg::String::SharedPtr msg) {
           on_control_source(*msg);
-        });
+        },
+        status_sub_opts);
 
     clutch_sub_ = this->create_subscription<std_msgs::msg::Header>(
         "/control/solver/clutch", feedback_reliable_qos,
         [this](const std_msgs::msg::Header::SharedPtr msg) {
           on_clutch(*msg);
-        });
+        },
+        control_sub_opts);
 
     if (peer.legacy_intervention) {
       intervention_enabled_ = true;
@@ -264,29 +297,35 @@ class ControllerV23Node : public rclcpp::Node {
           "/control/motion/permit", rclcpp::QoS(rclcpp::KeepLast(1)),
           [this](const std_msgs::msg::Header::SharedPtr msg) {
             on_permit(*msg);
-          });
+          },
+          control_sub_opts);
       owned_pose_sub_ = this->create_subscription<geometry_msgs::msg::PoseArray>(
           "/internal/vr/owned_poses", rclcpp::QoS(rclcpp::KeepLast(1)),
           [this](const geometry_msgs::msg::PoseArray::SharedPtr msg) {
             on_owned_pose(*msg);
-          });
+          },
+          control_sub_opts);
       owned_home_sub_ = this->create_subscription<sensor_msgs::msg::JointState>(
           "/internal/vr/owned_home", rclcpp::QoS(rclcpp::KeepLast(1)),
           [this](const sensor_msgs::msg::JointState::SharedPtr msg) {
             on_owned_home(*msg);
-          });
+          },
+          status_sub_opts);
       owned_aux_sub_ = this->create_subscription<sensor_msgs::msg::JointState>(
           "/internal/vr/aux_joint_targets", rclcpp::QoS(rclcpp::KeepLast(1)),
           [this](const sensor_msgs::msg::JointState::SharedPtr msg) {
             on_owned_aux(*msg);
-          });
+          },
+          status_sub_opts);
       heartbeat_timer_ = this->create_wall_timer(
-          std::chrono::milliseconds(100), [this]() { publish_heartbeat(); });
+          std::chrono::milliseconds(100), [this]() { publish_heartbeat(); },
+          status_cb_group_);
     }
 
     const auto period = std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::duration<double>(1.0 / ros_cfg.rate));
-    tick_timer_ = this->create_wall_timer(period, [this]() { on_tick(); });
+    tick_timer_ = this->create_wall_timer(
+        period, [this]() { on_tick(); }, control_cb_group_);
 
     RCLCPP_INFO(this->get_logger(),
                 "reconstructed controller_v2_3 started: %zu free "
@@ -346,21 +385,30 @@ class ControllerV23Node : public rclcpp::Node {
   }
 
   void on_control_source(const std_msgs::msg::String& msg) {
-    const std::string source = trim_lower(msg.data);
-    if ((source != "vr" && source != "motion" && source != "exoskeleton") ||
-        source == control_source_) {
-      return;
+    try {
+      const std::string source = trim_lower(msg.data);
+      if ((source != "vr" && source != "motion" && source != "exoskeleton") ||
+          source == control_source_) {
+        return;
+      }
+      control_source_ = source;
+      clutch_held_ = false;
+      clutch_reset_pending_ = false;
+      if (intervention_active()) {
+        return;
+      }
+      reset_references();
+    } catch (const std::exception& exc) {
+      RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
+                            "on_control_source failed: %s", exc.what());
+    } catch (...) {
+      RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
+                            "on_control_source failed: unknown exception");
     }
-    control_source_ = source;
-    clutch_held_ = false;
-    clutch_reset_pending_ = false;
-    if (intervention_active()) {
-      return;
-    }
-    reset_references();
   }
 
   void on_clutch(const std_msgs::msg::Header& msg) {
+    try {
     if (control_source_ != "vr" || intervention_active()) {
       return;
     }
@@ -395,6 +443,14 @@ class ControllerV23Node : public rclcpp::Node {
     RCLCPP_INFO(this->get_logger(), "arm clutch %s: event_ns=%ld, held=%s",
                 msg.frame_id.c_str(), static_cast<long>(stamp_ns),
                 clutch_held_ ? "true" : "false");
+  
+    } catch (const std::exception& exc) {
+      RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
+                            "on_clutch failed: %s", exc.what());
+    } catch (...) {
+      RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
+                            "on_clutch failed: unknown exception");
+    }
   }
 
   void on_joint_state(const sensor_msgs::msg::JointState& msg) {
@@ -497,17 +553,28 @@ class ControllerV23Node : public rclcpp::Node {
         on_intervention_feedback(msg);
       }
     } catch (const std::exception& exc) {
-      RCLCPP_WARN(this->get_logger(), "ignoring invalid joint feedback: %s",
-                  exc.what());
+      RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
+                            "ignoring invalid joint feedback: %s", exc.what());
+    } catch (...) {
+      RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
+                            "ignoring invalid joint feedback: unknown exception");
     }
   }
 
   void on_reset(const std_msgs::msg::Bool& msg) {
-    if (intervention_active()) {
-      return;
-    }
-    if (msg.data) {
-      reset_references();
+    try {
+      if (intervention_active()) {
+        return;
+      }
+      if (msg.data) {
+        reset_references();
+      }
+    } catch (const std::exception& exc) {
+      RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
+                            "on_reset failed: %s", exc.what());
+    } catch (...) {
+      RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
+                            "on_reset failed: unknown exception");
     }
   }
 
@@ -535,8 +602,12 @@ class ControllerV23Node : public rclcpp::Node {
         targets[{parent, child}] = tt;
       }
     } catch (const std::exception& exc) {
-      RCLCPP_WARN(this->get_logger(), "ignoring invalid TF target: %s",
-                  exc.what());
+      RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
+                            "ignoring invalid TF target: %s", exc.what());
+      return;
+    } catch (...) {
+      RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
+                            "ignoring invalid TF target: unknown exception");
       return;
     }
     controller_->update_tf_targets(targets);
@@ -579,8 +650,12 @@ class ControllerV23Node : public rclcpp::Node {
         targets[ee_pose_order_[i]] = tt;
       }
     } catch (const std::exception& exc) {
-      RCLCPP_WARN(this->get_logger(), "ignoring invalid EE target: %s",
-                  exc.what());
+      RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
+                            "ignoring invalid EE target: %s", exc.what());
+      return false;
+    } catch (...) {
+      RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
+                            "ignoring invalid EE target: unknown exception");
       return false;
     }
     controller_->update_tf_targets(targets);
@@ -590,6 +665,7 @@ class ControllerV23Node : public rclcpp::Node {
 
   // ---- V23Intervention methods ----
   void on_permit(const std_msgs::msg::Header& msg) {
+    try {
     if (msg.frame_id.rfind("hc1:", 0) != 0) return;
     std::vector<std::string> parts;
     std::size_t start = 0;
@@ -649,6 +725,14 @@ class ControllerV23Node : public rclcpp::Node {
       reset_pending_ = true;
     }
     publish_heartbeat();
+  
+    } catch (const std::exception& exc) {
+      RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
+                            "on_permit failed: %s", exc.what());
+    } catch (...) {
+      RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
+                            "on_permit failed: unknown exception");
+    }
   }
 
   void on_intervention_feedback(const sensor_msgs::msg::JointState& msg) {
@@ -664,12 +748,21 @@ class ControllerV23Node : public rclcpp::Node {
         iv_ready_ = true;
       } catch (const std::exception& exc) {
         iv_error_ = exc.what();
+        RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
+                              "intervention reset_to_feedback failed: %s",
+                              exc.what());
+      } catch (...) {
+        iv_error_ = "unknown exception during intervention reset";
+        RCLCPP_WARN_THROTTLE(
+            this->get_logger(), *this->get_clock(), 2000,
+            "intervention reset_to_feedback failed: unknown exception");
       }
       publish_heartbeat();
     }
   }
 
   void on_owned_home(const sensor_msgs::msg::JointState& msg) {
+    try {
     const std::size_t sep = msg.header.frame_id.find('#');
     if (sep == std::string::npos) return;
     const std::string key = msg.header.frame_id.substr(0, sep);
@@ -691,9 +784,18 @@ class ControllerV23Node : public rclcpp::Node {
     iv_auxiliary_.reset();
     iv_target_stamp_ = stamp;
     iv_target_time_ = monotonic_seconds();
+  
+    } catch (const std::exception& exc) {
+      RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
+                            "on_owned_home failed: %s", exc.what());
+    } catch (...) {
+      RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
+                            "on_owned_home failed: unknown exception");
+    }
   }
 
   void on_owned_aux(const sensor_msgs::msg::JointState& msg) {
+    try {
     const std::size_t sep = msg.header.frame_id.find('#');
     if (sep == std::string::npos) return;
     const std::string key = msg.header.frame_id.substr(0, sep);
@@ -719,9 +821,18 @@ class ControllerV23Node : public rclcpp::Node {
       if (!std::isfinite(v) || v < 0.0 || v > it->second) return;
     }
     iv_auxiliary_ = msg;
+  
+    } catch (const std::exception& exc) {
+      RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
+                            "on_owned_aux failed: %s", exc.what());
+    } catch (...) {
+      RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
+                            "on_owned_aux failed: unknown exception");
+    }
   }
 
   void on_owned_pose(const geometry_msgs::msg::PoseArray& msg) {
+    try {
     const std::size_t sep = msg.header.frame_id.find('#');
     if (sep == std::string::npos) return;
     const std::string key = msg.header.frame_id.substr(0, sep);
@@ -749,6 +860,14 @@ class ControllerV23Node : public rclcpp::Node {
         rec.poses = msg.poses;
         record_ee_pub_->publish(rec);
       }
+    }
+  
+    } catch (const std::exception& exc) {
+      RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
+                            "on_owned_pose failed: %s", exc.what());
+    } catch (...) {
+      RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
+                            "on_owned_pose failed: unknown exception");
     }
   }
 
@@ -854,13 +973,15 @@ class ControllerV23Node : public rclcpp::Node {
       }
     } catch (const std::exception& exc) {
       ++failure_count_;
-      const double now = monotonic_seconds();
-      if (now - last_failure_log_ >= 1.0) {
-        last_failure_log_ = now;
-        RCLCPP_ERROR(this->get_logger(),
-                     "controller step failed; holding feedback: %s",
-                     exc.what());
-      }
+      RCLCPP_ERROR_THROTTLE(this->get_logger(), *this->get_clock(), 1000,
+                             "controller step failed; holding feedback: %s",
+                             exc.what());
+      return;
+    } catch (...) {
+      ++failure_count_;
+      RCLCPP_ERROR_THROTTLE(
+          this->get_logger(), *this->get_clock(), 1000,
+          "controller step failed; holding feedback: unknown exception");
       return;
     }
 
@@ -898,6 +1019,9 @@ class ControllerV23Node : public rclcpp::Node {
   std::vector<TargetStore::Key> ee_pose_order_;
   std::vector<int> clutch_columns_;
   std::vector<int> clutch_q_indices_;
+
+  rclcpp::CallbackGroup::SharedPtr control_cb_group_;
+  rclcpp::CallbackGroup::SharedPtr status_cb_group_;
 
   rclcpp::Publisher<sensor_msgs::msg::JointState>::SharedPtr command_pub_;
   rclcpp::Publisher<sensor_msgs::msg::JointState>::SharedPtr solver_pub_;
@@ -993,6 +1117,10 @@ int main(int argc, char** argv) {
     executor.remove_node(node);
   } catch (const std::exception& exc) {
     std::cerr << "controller_v2_3_ros2_cpp fatal error: " << exc.what() << "\n";
+    if (rclcpp::ok()) rclcpp::shutdown();
+    return 1;
+  } catch (...) {
+    std::cerr << "controller_v2_3_ros2_cpp fatal error: unknown exception\n";
     if (rclcpp::ok()) rclcpp::shutdown();
     return 1;
   }

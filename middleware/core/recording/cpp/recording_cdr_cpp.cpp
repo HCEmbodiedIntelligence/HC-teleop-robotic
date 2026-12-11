@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -53,14 +54,53 @@ inline void write_f64(uint8_t* p, double d, bool little_endian) {
   std::memcpy(p, &bits, 8);
 }
 
-struct BytesView {
-  const uint8_t* data;
-  std::size_t size;
-};
+// Strict RFC 3629 UTF-8 validator so no-GIL CDR parsing mirrors PyUnicode_DecodeUTF8.
+bool is_valid_utf8(const uint8_t* s, std::size_t len) {
+  std::size_t i = 0;
+  while (i < len) {
+    const uint8_t b0 = s[i];
+    if (b0 <= 0x7F) {
+      ++i;
+      continue;
+    }
+    if (b0 >= 0xC2 && b0 <= 0xDF) {
+      if (i + 1 >= len) return false;
+      const uint8_t b1 = s[i + 1];
+      if ((b1 & 0xC0) != 0x80) return false;
+      i += 2;
+      continue;
+    }
+    if (b0 >= 0xE0 && b0 <= 0xEF) {
+      if (i + 2 >= len) return false;
+      const uint8_t b1 = s[i + 1];
+      const uint8_t b2 = s[i + 2];
+      if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80) return false;
+      if (b0 == 0xE0 && b1 < 0xA0) return false;  // overlong
+      if (b0 == 0xED && b1 > 0x9F) return false;  // UTF-16 surrogate
+      i += 3;
+      continue;
+    }
+    if (b0 >= 0xF0 && b0 <= 0xF4) {
+      if (i + 3 >= len) return false;
+      const uint8_t b1 = s[i + 1];
+      const uint8_t b2 = s[i + 2];
+      const uint8_t b3 = s[i + 3];
+      if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80) {
+        return false;
+      }
+      if (b0 == 0xF0 && b1 < 0x90) return false;  // overlong
+      if (b0 == 0xF4 && b1 > 0x8F) return false;  // > U+10FFFF
+      i += 4;
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
 
-BytesView require_cdr_bytes(const py::handle& obj) {
+std::vector<uint8_t> copy_cdr_bytes(const py::handle& obj) {
   if (!PyBytes_Check(obj.ptr())) {
-    throw py::value_error("unsupported CDR representation");
+    throw std::invalid_argument("unsupported CDR representation");
   }
   char* buf = nullptr;
   Py_ssize_t len = 0;
@@ -70,9 +110,9 @@ BytesView require_cdr_bytes(const py::handle& obj) {
   const auto* ubuf = reinterpret_cast<const uint8_t*>(buf);
   const auto ulen = static_cast<std::size_t>(len);
   if (ulen < 4 || ubuf[0] != 0 || (ubuf[1] != 0 && ubuf[1] != 1)) {
-    throw py::value_error("unsupported CDR representation");
+    throw std::invalid_argument("unsupported CDR representation");
   }
-  return {ubuf, ulen};
+  return std::vector<uint8_t>(ubuf, ubuf + ulen);
 }
 
 class CdrCursor {
@@ -82,7 +122,6 @@ class CdrCursor {
 
   std::size_t offset() const { return offset_; }
   void set_offset(std::size_t off) { offset_ = off; }
-  bool little_endian() const { return little_endian_; }
 
   void align(std::size_t alignment) {
     const std::size_t rem = (offset_ - 4) % alignment;
@@ -94,47 +133,41 @@ class CdrCursor {
   uint32_t read_uint() {
     align(4);
     if (offset_ + 4 > size_) {
-      throw py::value_error("truncated CDR length");
+      throw std::invalid_argument("truncated CDR length");
     }
     const uint32_t val = read_u32(data_ + offset_, little_endian_);
     offset_ += 4;
     return val;
   }
 
-  py::str read_py_string() {
+  std::string read_utf8_string() {
     const uint32_t count = read_uint();
     const std::size_t end = offset_ + static_cast<std::size_t>(count);
     if (count == 0 || end > size_ || data_[end - 1] != 0) {
-      throw py::value_error("invalid CDR string");
+      throw std::invalid_argument("invalid CDR string");
     }
-    PyObject* py_s = PyUnicode_DecodeUTF8(
-        reinterpret_cast<const char*>(data_ + offset_),
-        static_cast<Py_ssize_t>(count - 1), nullptr);
-    if (py_s == nullptr) {
-      throw py::error_already_set();
+    if (!is_valid_utf8(data_ + offset_, static_cast<std::size_t>(count - 1))) {
+      throw std::invalid_argument("invalid UTF-8 in CDR string");
     }
+    std::string out(reinterpret_cast<const char*>(data_ + offset_),
+                    static_cast<std::size_t>(count - 1));
     offset_ = end;
-    return py::reinterpret_steal<py::str>(py_s);
+    return out;
   }
 
   void skip_string() {
     const uint32_t count = read_uint();
     const std::size_t end = offset_ + static_cast<std::size_t>(count);
     if (count == 0 || end > size_ || data_[end - 1] != 0) {
-      throw py::value_error("invalid CDR string");
+      throw std::invalid_argument("invalid CDR string");
     }
-    // Validate UTF-8 on frame_id just like Python .decode('utf-8').
-    PyObject* py_s = PyUnicode_DecodeUTF8(
-        reinterpret_cast<const char*>(data_ + offset_),
-        static_cast<Py_ssize_t>(count - 1), nullptr);
-    if (py_s == nullptr) {
-      throw py::error_already_set();
+    if (!is_valid_utf8(data_ + offset_, static_cast<std::size_t>(count - 1))) {
+      throw std::invalid_argument("invalid UTF-8 in CDR string");
     }
-    Py_DECREF(py_s);
     offset_ = end;
   }
 
-  py::tuple read_doubles_tuple(uint32_t& out_count) {
+  std::vector<double> read_doubles(uint32_t& out_count) {
     const uint32_t count = read_uint();
     out_count = count;
     if (count > 0) {
@@ -142,12 +175,12 @@ class CdrCursor {
     }
     const std::size_t bytes_needed = static_cast<std::size_t>(count) * 8;
     if (bytes_needed > size_ - offset_) {
-      throw py::value_error("truncated CDR double sequence");
+      throw std::invalid_argument("truncated CDR double sequence");
     }
-    py::tuple out(count);
+    std::vector<double> out(count);
     for (uint32_t i = 0; i < count; ++i) {
-      out[i] = py::float_(read_f64(data_ + offset_ + static_cast<std::size_t>(i) * 8,
-                                   little_endian_));
+      out[i] = read_f64(data_ + offset_ + static_cast<std::size_t>(i) * 8,
+                        little_endian_);
     }
     offset_ += bytes_needed;
     return out;
@@ -160,7 +193,7 @@ class CdrCursor {
     }
     const std::size_t bytes_needed = static_cast<std::size_t>(count) * 8;
     if (bytes_needed > size_ - offset_) {
-      throw py::value_error("truncated CDR double sequence");
+      throw std::invalid_argument("truncated CDR double sequence");
     }
     offset_ += bytes_needed;
     return count;
@@ -173,10 +206,24 @@ class CdrCursor {
   bool little_endian_;
 };
 
+py::str make_py_str(const std::string& s) {
+  PyObject* py_s = PyUnicode_DecodeUTF8(
+      s.data(), static_cast<Py_ssize_t>(s.size()), nullptr);
+  if (py_s == nullptr) {
+    throw py::error_already_set();
+  }
+  return py::reinterpret_steal<py::str>(py_s);
+}
+
 py::str read_string_py(py::object raw) {
-  const auto view = require_cdr_bytes(raw);
-  CdrCursor cursor(view.data, view.size);
-  return cursor.read_py_string();
+  std::vector<uint8_t> raw_buf = copy_cdr_bytes(raw);
+  std::string out;
+  {
+    py::gil_scoped_release release;
+    CdrCursor cursor(raw_buf.data(), raw_buf.size());
+    out = cursor.read_utf8_string();
+  }
+  return make_py_str(out);
 }
 
 py::bytes write_string_py(py::str value) {
@@ -185,173 +232,120 @@ py::bytes write_string_py(py::str value) {
   if (utf8 == nullptr) {
     throw py::error_already_set();
   }
-  const uint32_t count = static_cast<uint32_t>(utf8_len + 1);
-  std::string out(8 + count, '\0');
-  auto* dst = reinterpret_cast<uint8_t*>(out.data());
-  dst[0] = 0x00;
-  dst[1] = 0x01;
-  dst[2] = 0x00;
-  dst[3] = 0x00;
-  write_u32(dst + 4, count, true);
-  if (utf8_len > 0) {
-    std::memcpy(dst + 8, utf8, static_cast<std::size_t>(utf8_len));
+  std::string utf8_copy(utf8, static_cast<std::size_t>(utf8_len));
+  std::string out;
+  {
+    py::gil_scoped_release release;
+    const uint32_t count = static_cast<uint32_t>(utf8_copy.size() + 1);
+    out.assign(8 + count, '\0');
+    auto* dst = reinterpret_cast<uint8_t*>(out.data());
+    dst[0] = 0x00;
+    dst[1] = 0x01;
+    dst[2] = 0x00;
+    dst[3] = 0x00;
+    write_u32(dst + 4, count, true);
+    if (!utf8_copy.empty()) {
+      std::memcpy(dst + 8, utf8_copy.data(), utf8_copy.size());
+    }
+    dst[8 + utf8_copy.size()] = 0;
   }
-  dst[8 + utf8_len] = 0;
   return py::bytes(out);
 }
 
 py::tuple parse_joint_state_py(py::object raw) {
-  const auto view = require_cdr_bytes(raw);
-  if (view.size < 12) {
-    throw py::value_error("truncated CDR Header");
+  std::vector<uint8_t> raw_buf = copy_cdr_bytes(raw);
+  if (raw_buf.size() < 12) {
+    throw std::invalid_argument("truncated CDR Header");
   }
-  CdrCursor cursor(view.data, view.size);
-  cursor.set_offset(12);
-  cursor.skip_string();
-  const std::size_t prefix_len = cursor.offset();
 
-  const uint32_t count = cursor.read_uint();
-  if (count > (view.size - cursor.offset()) / 5) {
-    throw py::value_error("impossible CDR joint count");
-  }
-  py::tuple names(count);
-  for (uint32_t i = 0; i < count; ++i) {
-    names[i] = cursor.read_py_string();
-  }
-  uint32_t pos_count = 0;
-  py::tuple positions = cursor.read_doubles_tuple(pos_count);
-  const uint32_t vel_count = cursor.skip_doubles();
-  const uint32_t eff_count = cursor.skip_doubles();
+  std::size_t prefix_len = 0;
+  std::vector<std::string> names_vec;
+  std::vector<double> pos_vec;
+  std::size_t end_offset = 0;
+  {
+    py::gil_scoped_release release;
+    CdrCursor cursor(raw_buf.data(), raw_buf.size());
+    cursor.set_offset(12);
+    cursor.skip_string();
+    prefix_len = cursor.offset();
 
-  const std::size_t padding_budget =
-      4 * (static_cast<std::size_t>(pos_count == 0) +
-           static_cast<std::size_t>(vel_count == 0) +
-           static_cast<std::size_t>(eff_count == 0));
-  if (cursor.offset() > view.size ||
-      view.size - cursor.offset() > padding_budget) {
-    throw py::value_error("unexpected trailing JointState data");
+    const uint32_t count = cursor.read_uint();
+    if (count > (raw_buf.size() - cursor.offset()) / 5) {
+      throw std::invalid_argument("impossible CDR joint count");
+    }
+    names_vec.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+      names_vec.push_back(cursor.read_utf8_string());
+    }
+    uint32_t pos_count = 0;
+    pos_vec = cursor.read_doubles(pos_count);
+    const uint32_t vel_count = cursor.skip_doubles();
+    const uint32_t eff_count = cursor.skip_doubles();
+
+    const std::size_t padding_budget =
+        4 * (static_cast<std::size_t>(pos_count == 0) +
+             static_cast<std::size_t>(vel_count == 0) +
+             static_cast<std::size_t>(eff_count == 0));
+    if (cursor.offset() > raw_buf.size() ||
+        raw_buf.size() - cursor.offset() > padding_budget) {
+      throw std::invalid_argument("unexpected trailing JointState data");
+    }
+    end_offset = cursor.offset();
   }
-  py::bytes prefix(reinterpret_cast<const char*>(view.data), prefix_len);
-  return py::make_tuple(names, positions, prefix, cursor.offset());
+
+  py::tuple names(names_vec.size());
+  for (std::size_t i = 0; i < names_vec.size(); ++i) {
+    names[i] = make_py_str(names_vec[i]);
+  }
+  py::tuple positions(pos_vec.size());
+  for (std::size_t i = 0; i < pos_vec.size(); ++i) {
+    positions[i] = py::float_(pos_vec[i]);
+  }
+  py::bytes prefix(reinterpret_cast<const char*>(raw_buf.data()), prefix_len);
+  return py::make_tuple(names, positions, prefix, end_offset);
 }
 
 py::bytes trim_joint_state_cdr_py(py::object raw) {
-  const auto view = require_cdr_bytes(raw);
-  if (view.size < 12) {
-    throw py::value_error("truncated CDR Header");
+  std::vector<uint8_t> raw_buf = copy_cdr_bytes(raw);
+  if (raw_buf.size() < 12) {
+    throw std::invalid_argument("truncated CDR Header");
   }
-  CdrCursor cursor(view.data, view.size);
-  cursor.set_offset(12);
-  cursor.skip_string();
 
-  const uint32_t count = cursor.read_uint();
-  if (count > (view.size - cursor.offset()) / 5) {
-    throw py::value_error("impossible CDR joint count");
-  }
-  for (uint32_t i = 0; i < count; ++i) {
+  std::size_t trimmed_end = 0;
+  {
+    py::gil_scoped_release release;
+    CdrCursor cursor(raw_buf.data(), raw_buf.size());
+    cursor.set_offset(12);
     cursor.skip_string();
-  }
-  const uint32_t pos_count = cursor.skip_doubles();
-  const uint32_t vel_count = cursor.skip_doubles();
-  const uint32_t eff_count = cursor.skip_doubles();
 
-  const std::size_t padding_budget =
-      4 * (static_cast<std::size_t>(pos_count == 0) +
-           static_cast<std::size_t>(vel_count == 0) +
-           static_cast<std::size_t>(eff_count == 0));
-  if (cursor.offset() > view.size ||
-      view.size - cursor.offset() > padding_budget) {
-    throw py::value_error("unexpected trailing JointState data");
+    const uint32_t count = cursor.read_uint();
+    if (count > (raw_buf.size() - cursor.offset()) / 5) {
+      throw std::invalid_argument("impossible CDR joint count");
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+      cursor.skip_string();
+    }
+    const uint32_t pos_count = cursor.skip_doubles();
+    const uint32_t vel_count = cursor.skip_doubles();
+    const uint32_t eff_count = cursor.skip_doubles();
+
+    const std::size_t padding_budget =
+        4 * (static_cast<std::size_t>(pos_count == 0) +
+             static_cast<std::size_t>(vel_count == 0) +
+             static_cast<std::size_t>(eff_count == 0));
+    if (cursor.offset() > raw_buf.size() ||
+        raw_buf.size() - cursor.offset() > padding_budget) {
+      throw std::invalid_argument("unexpected trailing JointState data");
+    }
+    trimmed_end = cursor.offset();
   }
-  if (cursor.offset() == view.size) {
+
+  if (trimmed_end == raw_buf.size()) {
     return py::reinterpret_borrow<py::bytes>(raw);
   }
-  return py::bytes(reinterpret_cast<const char*>(view.data), cursor.offset());
+  return py::bytes(reinterpret_cast<const char*>(raw_buf.data()), trimmed_end);
 }
 
-py::bytes position_label_py(py::object header_prefix,
-                            py::sequence names,
-                            py::sequence positions) {
-  const auto prefix = require_cdr_bytes(header_prefix);
-  const std::size_t n = static_cast<std::size_t>(py::len(names));
-  if (n != static_cast<std::size_t>(py::len(positions))) {
-    throw py::value_error("joint names/positions length mismatch");
-  }
-  const bool little_endian = (prefix.data[1] != 0);
-
-  std::vector<const char*> utf8_ptrs;
-  std::vector<std::size_t> utf8_lens;
-  std::vector<py::str> keep_alive;
-  utf8_ptrs.reserve(n);
-  utf8_lens.reserve(n);
-  keep_alive.reserve(n);
-
-  auto align_up = [](std::size_t len, std::size_t alignment) -> std::size_t {
-    const std::size_t rem = (len - 4) % alignment;
-    return rem == 0 ? len : len + (alignment - rem);
-  };
-
-  std::size_t total_size = align_up(prefix.size, 4) + 4;  // name count
-  for (std::size_t i = 0; i < n; ++i) {
-    py::str s = names[i].cast<py::str>();
-    Py_ssize_t slen = 0;
-    const char* ptr = PyUnicode_AsUTF8AndSize(s.ptr(), &slen);
-    if (ptr == nullptr) {
-      throw py::error_already_set();
-    }
-    keep_alive.push_back(std::move(s));
-    utf8_ptrs.push_back(ptr);
-    utf8_lens.push_back(static_cast<std::size_t>(slen));
-    total_size = align_up(total_size, 4) + 4 + static_cast<std::size_t>(slen) + 1;
-  }
-  total_size = align_up(total_size, 4) + 4;  // position count
-  if (n > 0) {
-    total_size = align_up(total_size, 8) + n * 8;
-  }
-  total_size = align_up(total_size, 4) + 4;  // velocity count = 0
-  total_size = align_up(total_size, 4) + 4;  // effort count = 0
-
-  std::string out(total_size, '\0');
-  auto* dst = reinterpret_cast<uint8_t*>(out.data());
-  std::memcpy(dst, prefix.data, prefix.size);
-  std::size_t pos = align_up(prefix.size, 4);
-
-  write_u32(dst + pos, static_cast<uint32_t>(n), little_endian);
-  pos += 4;
-  for (std::size_t i = 0; i < n; ++i) {
-    pos = align_up(pos, 4);
-    const uint32_t slen_with_nul = static_cast<uint32_t>(utf8_lens[i] + 1);
-    write_u32(dst + pos, slen_with_nul, little_endian);
-    pos += 4;
-    if (utf8_lens[i] > 0) {
-      std::memcpy(dst + pos, utf8_ptrs[i], utf8_lens[i]);
-      pos += utf8_lens[i];
-    }
-    dst[pos++] = 0;
-  }
-
-  pos = align_up(pos, 4);
-  write_u32(dst + pos, static_cast<uint32_t>(n), little_endian);
-  pos += 4;
-  if (n > 0) {
-    pos = align_up(pos, 8);
-    for (std::size_t i = 0; i < n; ++i) {
-      const double v = positions[i].cast<double>();
-      write_f64(dst + pos, v, little_endian);
-      pos += 8;
-    }
-  }
-  pos = align_up(pos, 4);
-  write_u32(dst + pos, 0U, little_endian);
-  pos += 4;
-  pos = align_up(pos, 4);
-  write_u32(dst + pos, 0U, little_endian);
-
-  return py::bytes(out);
-}
-
-// Fast double-sequence extraction supporting array.array('d'), memoryview,
-// list, tuple, or any Python sequence — zero NumPy/rclpy dependency.
 void extract_doubles(const py::handle& obj, std::vector<double>& out) {
   out.clear();
   PyObject* ptr = obj.ptr();
@@ -359,7 +353,8 @@ void extract_doubles(const py::handle& obj, std::vector<double>& out) {
     Py_buffer view;
     if (PyObject_GetBuffer(ptr, &view, PyBUF_FORMAT | PyBUF_CONTIG_RO) == 0) {
       if (view.ndim == 1 && view.format != nullptr && view.format[0] == 'd' &&
-          view.format[1] == '\0' && view.itemsize == sizeof(double)) {
+          view.format[1] == '\0' && view.itemsize == sizeof(double) &&
+          (view.strides == nullptr || view.strides[0] == sizeof(double))) {
         const std::size_t n = static_cast<std::size_t>(view.len) / sizeof(double);
         out.resize(n);
         if (n > 0) {
@@ -405,6 +400,92 @@ void extract_doubles(const py::handle& obj, std::vector<double>& out) {
   }
 }
 
+std::vector<std::string> extract_utf8_strings(py::sequence seq) {
+  const std::size_t n = static_cast<std::size_t>(py::len(seq));
+  std::vector<std::string> out;
+  out.reserve(n);
+  for (std::size_t i = 0; i < n; ++i) {
+    py::str s = seq[i].cast<py::str>();
+    Py_ssize_t slen = 0;
+    const char* ptr = PyUnicode_AsUTF8AndSize(s.ptr(), &slen);
+    if (ptr == nullptr) {
+      throw py::error_already_set();
+    }
+    out.emplace_back(ptr, static_cast<std::size_t>(slen));
+  }
+  return out;
+}
+
+inline std::size_t align_up(std::size_t len, std::size_t alignment) {
+  const std::size_t rem = (len - 4) % alignment;
+  return rem == 0 ? len : len + (alignment - rem);
+}
+
+py::bytes position_label_py(py::object header_prefix,
+                            py::sequence names,
+                            py::sequence positions) {
+  std::vector<uint8_t> prefix_buf = copy_cdr_bytes(header_prefix);
+  std::vector<std::string> name_strs = extract_utf8_strings(names);
+  std::vector<double> pos_vec;
+  extract_doubles(positions, pos_vec);
+  if (name_strs.size() != pos_vec.size()) {
+    throw std::invalid_argument("joint names/positions length mismatch");
+  }
+
+  std::string out;
+  {
+    py::gil_scoped_release release;
+    const std::size_t n = name_strs.size();
+    const bool little_endian = (prefix_buf[1] != 0);
+
+    std::size_t total_size = align_up(prefix_buf.size(), 4) + 4;
+    for (const auto& s : name_strs) {
+      total_size = align_up(total_size, 4) + 4 + s.size() + 1;
+    }
+    total_size = align_up(total_size, 4) + 4;
+    if (n > 0) {
+      total_size = align_up(total_size, 8) + n * 8;
+    }
+    total_size = align_up(total_size, 4) + 4;
+    total_size = align_up(total_size, 4) + 4;
+
+    out.assign(total_size, '\0');
+    auto* dst = reinterpret_cast<uint8_t*>(out.data());
+    std::memcpy(dst, prefix_buf.data(), prefix_buf.size());
+    std::size_t pos = align_up(prefix_buf.size(), 4);
+
+    write_u32(dst + pos, static_cast<uint32_t>(n), little_endian);
+    pos += 4;
+    for (const auto& s : name_strs) {
+      pos = align_up(pos, 4);
+      write_u32(dst + pos, static_cast<uint32_t>(s.size() + 1), little_endian);
+      pos += 4;
+      if (!s.empty()) {
+        std::memcpy(dst + pos, s.data(), s.size());
+        pos += s.size();
+      }
+      dst[pos++] = 0;
+    }
+
+    pos = align_up(pos, 4);
+    write_u32(dst + pos, static_cast<uint32_t>(n), little_endian);
+    pos += 4;
+    if (n > 0) {
+      pos = align_up(pos, 8);
+      for (double v : pos_vec) {
+        write_f64(dst + pos, v, little_endian);
+        pos += 8;
+      }
+    }
+    pos = align_up(pos, 4);
+    write_u32(dst + pos, 0U, little_endian);
+    pos += 4;
+    pos = align_up(pos, 4);
+    write_u32(dst + pos, 0U, little_endian);
+  }
+  return py::bytes(out);
+}
+
 py::bytes serialize_joint_state_py(int64_t sec,
                                    int64_t nanosec,
                                    py::str frame_id,
@@ -413,10 +494,10 @@ py::bytes serialize_joint_state_py(int64_t sec,
                                    py::object velocities,
                                    py::object efforts) {
   if (sec < INT32_MIN || sec > INT32_MAX) {
-    throw py::value_error("JointState header.stamp.sec out of int32 range");
+    throw std::invalid_argument("JointState header.stamp.sec out of int32 range");
   }
   if (nanosec < 0 || nanosec > UINT32_MAX) {
-    throw py::value_error("JointState header.stamp.nanosec out of uint32 range");
+    throw std::invalid_argument("JointState header.stamp.nanosec out of uint32 range");
   }
 
   Py_ssize_t fid_len = 0;
@@ -424,110 +505,87 @@ py::bytes serialize_joint_state_py(int64_t sec,
   if (fid_utf8 == nullptr) {
     throw py::error_already_set();
   }
-
-  const std::size_t n_names = static_cast<std::size_t>(py::len(names));
-  std::vector<const char*> name_ptrs;
-  std::vector<std::size_t> name_lens;
-  std::vector<py::str> keep_alive;
-  name_ptrs.reserve(n_names);
-  name_lens.reserve(n_names);
-  keep_alive.reserve(n_names);
-
-  for (std::size_t i = 0; i < n_names; ++i) {
-    py::str s = names[i].cast<py::str>();
-    Py_ssize_t slen = 0;
-    const char* ptr = PyUnicode_AsUTF8AndSize(s.ptr(), &slen);
-    if (ptr == nullptr) {
-      throw py::error_already_set();
-    }
-    keep_alive.push_back(std::move(s));
-    name_ptrs.push_back(ptr);
-    name_lens.push_back(static_cast<std::size_t>(slen));
-  }
-
+  std::string fid_str(fid_utf8, static_cast<std::size_t>(fid_len));
+  std::vector<std::string> name_strs = extract_utf8_strings(names);
   std::vector<double> pos_vec, vel_vec, eff_vec;
   extract_doubles(positions, pos_vec);
   extract_doubles(velocities, vel_vec);
   extract_doubles(efforts, eff_vec);
 
-  auto align_up = [](std::size_t len, std::size_t alignment) -> std::size_t {
-    const std::size_t rem = (len - 4) % alignment;
-    return rem == 0 ? len : len + (alignment - rem);
-  };
-
-  // Compute exact trimmed CDR1 size (no trailing slack for empty arrays).
-  std::size_t total = 12;  // 4-byte encapsulation + int32 sec + uint32 nanosec
-  total += 4 + static_cast<std::size_t>(fid_len) + 1;  // frame_id
-  total = align_up(total, 4) + 4;                      // name count
-  for (std::size_t i = 0; i < n_names; ++i) {
-    total = align_up(total, 4) + 4 + name_lens[i] + 1;
-  }
-  auto add_double_seq = [&](std::size_t count) {
+  std::string out;
+  {
+    py::gil_scoped_release release;
+    const std::size_t n_names = name_strs.size();
+    std::size_t total = 12;
+    total += 4 + fid_str.size() + 1;
     total = align_up(total, 4) + 4;
-    if (count > 0) {
-      total = align_up(total, 8) + count * 8;
+    for (const auto& s : name_strs) {
+      total = align_up(total, 4) + 4 + s.size() + 1;
     }
-  };
-  add_double_seq(pos_vec.size());
-  add_double_seq(vel_vec.size());
-  add_double_seq(eff_vec.size());
+    auto add_double_seq = [&](std::size_t count) {
+      total = align_up(total, 4) + 4;
+      if (count > 0) {
+        total = align_up(total, 8) + count * 8;
+      }
+    };
+    add_double_seq(pos_vec.size());
+    add_double_seq(vel_vec.size());
+    add_double_seq(eff_vec.size());
 
-  std::string out(total, '\0');
-  auto* dst = reinterpret_cast<uint8_t*>(out.data());
-  dst[0] = 0x00;
-  dst[1] = 0x01;  // CDR_LE
-  dst[2] = 0x00;
-  dst[3] = 0x00;
+    out.assign(total, '\0');
+    auto* dst = reinterpret_cast<uint8_t*>(out.data());
+    dst[0] = 0x00;
+    dst[1] = 0x01;
+    dst[2] = 0x00;
+    dst[3] = 0x00;
 
-  const uint32_t sec_bits = static_cast<uint32_t>(static_cast<int32_t>(sec));
-  const uint32_t nsec_bits = static_cast<uint32_t>(nanosec);
-  write_u32(dst + 4, sec_bits, true);
-  write_u32(dst + 8, nsec_bits, true);
+    write_u32(dst + 4, static_cast<uint32_t>(static_cast<int32_t>(sec)), true);
+    write_u32(dst + 8, static_cast<uint32_t>(nanosec), true);
 
-  std::size_t pos = 12;
-  write_u32(dst + pos, static_cast<uint32_t>(fid_len + 1), true);
-  pos += 4;
-  if (fid_len > 0) {
-    std::memcpy(dst + pos, fid_utf8, static_cast<std::size_t>(fid_len));
-    pos += static_cast<std::size_t>(fid_len);
-  }
-  dst[pos++] = 0;
-
-  pos = align_up(pos, 4);
-  write_u32(dst + pos, static_cast<uint32_t>(n_names), true);
-  pos += 4;
-  for (std::size_t i = 0; i < n_names; ++i) {
-    pos = align_up(pos, 4);
-    write_u32(dst + pos, static_cast<uint32_t>(name_lens[i] + 1), true);
+    std::size_t pos = 12;
+    write_u32(dst + pos, static_cast<uint32_t>(fid_str.size() + 1), true);
     pos += 4;
-    if (name_lens[i] > 0) {
-      std::memcpy(dst + pos, name_ptrs[i], name_lens[i]);
-      pos += name_lens[i];
+    if (!fid_str.empty()) {
+      std::memcpy(dst + pos, fid_str.data(), fid_str.size());
+      pos += fid_str.size();
     }
     dst[pos++] = 0;
-  }
 
-  auto write_double_seq = [&](const std::vector<double>& vec) {
     pos = align_up(pos, 4);
-    write_u32(dst + pos, static_cast<uint32_t>(vec.size()), true);
+    write_u32(dst + pos, static_cast<uint32_t>(n_names), true);
     pos += 4;
-    if (!vec.empty()) {
-      pos = align_up(pos, 8);
-#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-      std::memcpy(dst + pos, vec.data(), vec.size() * sizeof(double));
-      pos += vec.size() * sizeof(double);
-#else
-      for (double v : vec) {
-        write_f64(dst + pos, v, true);
-        pos += 8;
+    for (const auto& s : name_strs) {
+      pos = align_up(pos, 4);
+      write_u32(dst + pos, static_cast<uint32_t>(s.size() + 1), true);
+      pos += 4;
+      if (!s.empty()) {
+        std::memcpy(dst + pos, s.data(), s.size());
+        pos += s.size();
       }
-#endif
+      dst[pos++] = 0;
     }
-  };
-  write_double_seq(pos_vec);
-  write_double_seq(vel_vec);
-  write_double_seq(eff_vec);
 
+    auto write_double_seq = [&](const std::vector<double>& vec) {
+      pos = align_up(pos, 4);
+      write_u32(dst + pos, static_cast<uint32_t>(vec.size()), true);
+      pos += 4;
+      if (!vec.empty()) {
+        pos = align_up(pos, 8);
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+        std::memcpy(dst + pos, vec.data(), vec.size() * sizeof(double));
+        pos += vec.size() * sizeof(double);
+#else
+        for (double v : vec) {
+          write_f64(dst + pos, v, true);
+          pos += 8;
+        }
+#endif
+      }
+    };
+    write_double_seq(pos_vec);
+    write_double_seq(vel_vec);
+    write_double_seq(eff_vec);
+  }
   return py::bytes(out);
 }
 
@@ -548,4 +606,3 @@ PYBIND11_MODULE(_recording_cdr_cpp, m) {
         py::arg("velocities") = py::tuple(),
         py::arg("efforts") = py::tuple());
 }
-
