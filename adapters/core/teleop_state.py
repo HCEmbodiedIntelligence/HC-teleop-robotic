@@ -108,19 +108,6 @@ class ArmRuntime:
 
 
 @dataclass
-class IkCandidate:
-    joints: np.ndarray
-    position_error: float
-    orientation_error: float
-    converged: bool
-    accepted: bool
-    minimum_limit_margin: float
-    damping: float
-    seed_name: str
-    score: float
-
-
-@dataclass
 class BodyRuntime:
     joint_names: list[str]
     joint_indices: list[int]

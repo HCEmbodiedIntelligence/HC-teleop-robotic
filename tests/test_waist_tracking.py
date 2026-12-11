@@ -598,7 +598,7 @@ class WaistTrackingTests(unittest.TestCase):
 
     def test_waist_command_not_periodically_sent_when_grip_released(self):
         """Verify that when left Grip is released, old waist targets are NOT periodically published
-        in both internal IK (_control_tick) and external IK (_generic_command_callback) modes."""
+        in v23 (_control_tick and _generic_command_callback) mode."""
         path = Path(__file__).resolve().parents[1] / "adapters/robots/x1/arm_teleop.yaml"
         with patch.dict(os.environ, {"HC_TELEOP_MODE": "sim"}):
             node = self.make_enabled_waist_node(path)
@@ -670,36 +670,43 @@ class WaistTrackingTests(unittest.TestCase):
                     f"Waist joints {waist_in_msg} were periodically sent after left Grip was released!",
                 )
 
-            # --- Test 2: Internal IK mode (_control_tick) ---
-            node.external_ik = False
-            from adapters.core.arm_teleop_node import LEGACY_IK_DEFAULTS
-            for k, v in LEGACY_IK_DEFAULTS.items():
-                node.control.setdefault(k, v)
+            # --- Test 2: Active v23 mode (_control_tick) ---
+            node.external_ik = True
+            tick_now = node._monotonic() + 0.1
+            node._monotonic = Mock(return_value=tick_now)
+            node._manual_solver_seen = tick_now - 0.1
+            node.joint_state_source_ns = int(node.get_clock().now().nanoseconds) - 50_000_000
             # When left Grip is released and right Grip held:
             published_msgs.clear()
-            node._control_tick()
-            self.assertTrue(len(published_msgs) > 0)
-            published_names = set(published_msgs[-1].name)
-            waist_in_msg = waist_joint_set.intersection(published_names)
-            self.assertEqual(
-                waist_in_msg,
-                set(),
-                f"In internal IK, waist joints {waist_in_msg} were periodically sent while left Grip was released!",
-            )
+            for _ in range(3):
+                node.arms["left"].joy_stamp = tick_now
+                node.arms["right"].joy_stamp = tick_now
+                node.body.head_stamp = tick_now
+                node.joint_state_stamp = tick_now
+                node._control_tick()
+            self.assertFalse(node.body.active)
+            for msg in published_msgs:
+                waist_in_msg = waist_joint_set.intersection(set(msg.name))
+                self.assertEqual(
+                    waist_in_msg,
+                    set(),
+                    f"In v23 _control_tick, waist joints {waist_in_msg} were sent while left Grip was released!",
+                )
 
-            # Now press left Grip in internal IK mode (rising edge)
-            now += 0.02
+            # Now press left Grip in v23 mode (rising edge)
             node.arms["left"].joy.axes[1] = 1.0
-            node.arms["left"].joy_stamp = now
-            node.arms["right"].joy_stamp = now
-            node.body.head_stamp = now
+            node.arms["left"].joy_stamp = tick_now
+            node.arms["right"].joy_stamp = tick_now
+            node.body.head_stamp = tick_now
+            node.joint_state_stamp = tick_now
             published_msgs.clear()
             node._control_tick()
+            self.assertTrue(node.body.active)
             self.assertTrue(len(published_msgs) > 0)
             published_names = set(published_msgs[-1].name)
             self.assertTrue(
                 waist_joint_set.issubset(published_names),
-                "Waist joints must be published when left Grip is engaged in internal IK!",
+                "Waist joints must be published when left Grip is engaged in v23 _control_tick!",
             )
         finally:
             node.destroy_node()
