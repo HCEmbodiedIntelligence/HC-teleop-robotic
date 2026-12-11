@@ -43,6 +43,10 @@ const $$ = (selector, root=document) => [...root.querySelectorAll(selector)];
 let config = null;
 let profilesData = {active:'', profiles:[], standard_topics:{}};
 let ws = null;
+let wsConnected = false;
+let authPromptPromise = null;
+let statusPollTimer = null;
+const STATUS_FALLBACK_POLL_MS = 3000;
 let pendingVrPose = null;
 let vrPoseFramePending = false;
 let interventionPending = false;
@@ -116,8 +120,135 @@ function toast(message, error=false) {
   toast.timer = setTimeout(() => el.className='', 3200);
 }
 
+async function submitAuthToken(token) {
+  const loginResp = await fetch('/api/auth/login', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ token: String(token).trim() }),
+  });
+  if (!loginResp.ok) return false;
+  if (!wsConnected && typeof connectWebSocket === 'function' && typeof WebSocket === 'function') {
+    try {
+      if (ws && ws.readyState < 2) ws.close();
+      else connectWebSocket();
+    } catch (_) {}
+  }
+  return true;
+}
+
+function authenticateWithDialog() {
+  if (typeof document === 'undefined' || typeof document.createElement !== 'function' || !document.body) {
+    return null;
+  }
+  const existing = document.getElementById?.('hcAuthDialog');
+  if (existing) existing.remove?.();
+  const dialog = document.createElement('dialog');
+  if (typeof dialog.showModal !== 'function') return null;
+  dialog.id = 'hcAuthDialog';
+  dialog.setAttribute('aria-labelledby', 'hcAuthTitle');
+  dialog.style.width = 'min(440px, calc(100vw - 32px))';
+  dialog.style.overscrollBehavior = 'contain';
+  dialog.innerHTML = `
+    <form novalidate>
+      <div class="dialog-title">
+        <div>
+          <h1 id="hcAuthTitle" style="margin:0;font-size:16px;">连接认证</h1>
+          <p class="form-help">当前连接需要认证令牌，请输入服务启动日志中的 LAN session token。</p>
+        </div>
+        <button type="button" id="hcAuthClose" class="dialog-close" aria-label="关闭">&times;</button>
+      </div>
+      <label for="hcAuthTokenInput" style="display:block;margin-top:12px;">认证令牌 (Token)</label>
+      <input id="hcAuthTokenInput" name="token" type="password" autocomplete="current-password"
+             autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="done"
+             required autofocus style="width:100%;min-height:44px;box-sizing:border-box;margin-top:6px;">
+      <p id="hcAuthError" role="status" aria-live="polite" style="color:var(--red,#cf1322);font-size:12px;min-height:1.2em;margin:6px 0 0;"></p>
+      <div class="dialog-actions">
+        <button type="button" id="hcAuthCancel">取消</button>
+        <button type="submit" id="hcAuthSubmit" class="primary">登录</button>
+      </div>
+    </form>`;
+  document.body.appendChild(dialog);
+  const form = dialog.querySelector('form');
+  const input = dialog.querySelector('#hcAuthTokenInput');
+  const errEl = dialog.querySelector('#hcAuthError');
+  const submitBtn = dialog.querySelector('#hcAuthSubmit');
+  const closeBtn = dialog.querySelector('#hcAuthClose');
+  const cancelBtn = dialog.querySelector('#hcAuthCancel');
+  return new Promise(resolve => {
+    let settled = false;
+    const finish = ok => {
+      if (settled) return;
+      settled = true;
+      try { if (dialog.open) dialog.close(); } catch (_) {}
+      dialog.remove?.();
+      resolve(ok);
+    };
+    input?.addEventListener?.('input', () => {
+      if (errEl) errEl.textContent = '';
+    });
+    closeBtn?.addEventListener?.('click', () => finish(false));
+    cancelBtn?.addEventListener?.('click', () => finish(false));
+    dialog.addEventListener?.('cancel', () => finish(false));
+    form?.addEventListener?.('submit', async e => {
+      e.preventDefault();
+      const val = String(input?.value || '').trim();
+      if (!val) {
+        if (errEl) errEl.textContent = '请输入认证令牌。';
+        input?.focus?.();
+        return;
+      }
+      if (submitBtn) submitBtn.disabled = true;
+      try {
+        const ok = await submitAuthToken(val);
+        if (ok) {
+          finish(true);
+        } else {
+          if (errEl) errEl.textContent = '令牌无效，请核对启动日志后重试。';
+          input?.focus?.();
+        }
+      } catch (_) {
+        if (errEl) errEl.textContent = '认证请求失败，请检查网络连接。';
+      } finally {
+        if (submitBtn) submitBtn.disabled = false;
+      }
+    });
+    dialog.showModal();
+  });
+}
+
+async function ensureAuthenticated() {
+  if (authPromptPromise) return authPromptPromise;
+  authPromptPromise = (async () => {
+    if (typeof fetch !== 'function') return false;
+    try {
+      const statusResp = await fetch('/api/auth/status', { credentials: 'same-origin' });
+      if (statusResp?.ok) {
+        const st = await statusResp.json();
+        if (st?.authenticated) return true;
+      }
+    } catch (_) {}
+    const dialogPromise = authenticateWithDialog();
+    if (dialogPromise !== null) return dialogPromise;
+    const promptFn = (typeof window !== 'undefined' && typeof window.prompt === 'function')
+      ? window.prompt.bind(window)
+      : (typeof prompt === 'function' ? prompt : null);
+    if (!promptFn) return false;
+    const token = promptFn('当前连接需要认证令牌，请输入服务启动日志中的 LAN session token：');
+    if (!token || !String(token).trim()) return false;
+    const ok = await submitAuthToken(token);
+    if (!ok && typeof toast === 'function') toast('令牌无效，认证失败', true);
+    return ok;
+  })().finally(() => {
+    authPromptPromise = null;
+  });
+  return authPromptPromise;
+}
+
 async function api(url, options={}) {
-  const request = {...options};
+  const retried = Boolean(options._authRetried);
+  const request = {credentials: 'same-origin', ...options};
+  delete request._authRetried;
   if (request.body && !(request.body instanceof FormData)) {
     request.headers = {'Content-Type':'application/json', ...(request.headers||{})};
   }
@@ -126,6 +257,11 @@ async function api(url, options={}) {
     const body=await response.text();
     let payload;
     try {payload=JSON.parse(body);} catch(_) {}
+    if (response.status === 401 && url !== '/api/auth/login' && !retried && typeof ensureAuthenticated === 'function') {
+      if (await ensureAuthenticated()) {
+        return api(url, { ...options, _authRetried: true });
+      }
+    }
     if(payload?.control_runtime)renderControlRuntime(payload.control_runtime);
     const error = new Error(payload?.control_runtime?.error||payload?.error||payload?.detail||body||`${response.status}`);
     error.status = response.status;
@@ -666,17 +802,44 @@ function renderTeleopStatus(event) {
   } catch(_) {}
 }
 
+function isPageVisible() {
+  if (typeof document === 'undefined') return true;
+  if (document.hidden === true) return false;
+  if (typeof document.visibilityState === 'string' && document.visibilityState !== 'visible') return false;
+  return true;
+}
+
+async function refreshStatus() {
+  try { renderStatus(await api('/api/status')); } catch (_) { renderSafetyButton({}); }
+}
+
+function updateStatusPolling({ immediate = false } = {}) {
+  if (statusPollTimer !== null) {
+    clearInterval(statusPollTimer);
+    statusPollTimer = null;
+  }
+  if (!isPageVisible()) return;
+  if (immediate) refreshStatus();
+  if (wsConnected) return;
+  statusPollTimer = setInterval(() => {
+    if (!wsConnected && isPageVisible()) refreshStatus();
+  }, STATUS_FALLBACK_POLL_MS);
+}
+
 function connectWebSocket() {
   const scheme=location.protocol==='https:'?'wss':'ws';
   ws=new WebSocket(`${scheme}://${location.host}/ws`);
   ws.onopen=()=>{
+    wsConnected=true;
     $('#connectionDot').className='online';
     $('#connectionText').textContent='网页已连接中间件';
+    updateStatusPolling();
   };
   ws.onmessage=event=>{
     try {
       const value=JSON.parse(event.data);
       if(value.kind==='connected')renderStatus(value.payload);
+      else if(value.kind==='status'){if(isPageVisible())renderStatus(value.payload);}
       else if(value.kind==='vr_pose')queueVrPose(value.payload||{});
       else if(value.kind==='ros_message'&&value.topic==='/status/teleop')renderTeleopStatus(value);
       else if(value.kind==='ros_message'&&value.topic==='/action/joint_states')updateJointMonitor(value,'command');
@@ -693,8 +856,10 @@ function connectWebSocket() {
     } catch (_) {}
   };
   ws.onclose=()=>{
+    wsConnected=false;
     $('#connectionDot').className='offline';
     $('#connectionText').textContent='连接断开，正在重试';
+    updateStatusPolling();
     setTimeout(connectWebSocket,1500);
   };
 }
@@ -3296,8 +3461,19 @@ async function init() {
   route();
   bindSimulationControls();
   loadSimulation();
-  setInterval(()=>{if(document.visibilityState==='visible')loadSimulation();},2000);
+  setInterval(()=>{if(isPageVisible())loadSimulation();},2000);
   window.addEventListener('hashchange',route);
+  try {
+    if (typeof fetch === 'function') {
+      const authResp = await fetch('/api/auth/status', { credentials: 'same-origin' });
+      if (authResp?.ok) {
+        const authState = await authResp.json();
+        if (authState?.auth_required && !authState?.authenticated) {
+          await ensureAuthenticated();
+        }
+      }
+    }
+  } catch (_) {}
   try {
     config=await api('/api/config');
     for(const item of config.ros?.subscriptions||[]) {
@@ -3310,9 +3486,7 @@ async function init() {
   try {profilesData=await api('/api/robot-profiles');renderProfiles();renderStandardTopics();renderRecordingRules();}
   catch(error){toast(error.message,true);}
   connectWebSocket();
-  const update=async()=>{try{renderStatus(await api('/api/status'));}catch(_){renderSafetyButton({});} };
-  update();
-  setInterval(update,1000);
+  updateStatusPolling({ immediate: true });
   $('#refreshTopics').onclick=loadTopics;
   $('#recordTopic').onchange=()=>{
     const match=discoveredTopics.find(item=>item.topic===$('#recordTopic').value.trim());
@@ -3780,7 +3954,10 @@ async function init() {
   if($('#sourceVr'))$('#sourceVr').onclick=()=>setControlSource('vr');
   if($('#sourceMotion'))$('#sourceMotion').onclick=()=>setControlSource('motion');
   if($('#sourceExoskeleton'))$('#sourceExoskeleton').onclick=()=>setControlSource('exoskeleton');
-  document.addEventListener('visibilitychange', () => updateDatasetPolling(location.hash.slice(1)));
+  document.addEventListener('visibilitychange', () => {
+    updateDatasetPolling(location.hash.slice(1));
+    updateStatusPolling({ immediate: isPageVisible() });
+  });
   configureProfileDialog();
 }
 

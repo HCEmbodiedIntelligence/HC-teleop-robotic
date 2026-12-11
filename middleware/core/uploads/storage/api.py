@@ -2,43 +2,87 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import html
 import json
-from typing import Any
-from urllib.parse import urlsplit
+from typing import Any, Callable
 
 from aiohttp import web
 
+from ...config import (
+    check_write_origin,
+    effective_request_origin,
+    is_loopback_remote,
+    resolve_server_security,
+)
 from .base import StorageError
+
+SECURITY_CONFIG_KEY: web.AppKey[Callable[[], dict[str, Any]]] = web.AppKey(
+    "hc_security_config", Callable
+)
+AUTH_TOKEN_PROVIDER_KEY: web.AppKey[Callable[[], str]] = web.AppKey(
+    "hc_auth_token_provider", Callable
+)
+
+
+def _request_security(request: web.Request) -> dict[str, Any]:
+    getter = request.app.get(SECURITY_CONFIG_KEY)
+    if callable(getter):
+        return getter()
+    legacy = request.app.get("security_config")
+    if isinstance(legacy, dict):
+        return legacy
+    return resolve_server_security({})
+
+
+def _extract_header_token(request: web.Request) -> str:
+    auth_header = str(request.headers.get("Authorization") or "").strip()
+    if auth_header.lower().startswith("bearer "):
+        return auth_header[7:].strip()
+    return str(request.headers.get("X-HC-Auth-Token") or "").strip()
+
+
+def _has_valid_header_token(request: web.Request, security: dict[str, Any]) -> bool:
+    header_tok = _extract_header_token(request)
+    if not header_tok:
+        return False
+    provider = request.app.get(AUTH_TOKEN_PROVIDER_KEY)
+    expected_token = (
+        str(provider() or "")
+        if callable(provider)
+        else str(security.get("auth_token") or "")
+    )
+    return bool(expected_token and hmac.compare_digest(header_tok, expected_token))
 
 
 def _check_origin(request: web.Request) -> None:
-    origin = request.headers.get("Origin")
-    if origin and urlsplit(origin).netloc != request.host:
-        raise web.HTTPForbidden(text="origin mismatch")
+    security = _request_security(request)
+    ok, reason = check_write_origin(
+        request,
+        security,
+        has_header_token=_has_valid_header_token(request, security),
+    )
+    if not ok:
+        raise StorageError(
+            "ORIGIN_FORBIDDEN",
+            reason or "origin mismatch",
+            status=403,
+        )
 
 
 def _is_local_request(request: web.Request) -> bool:
-    """Allow local browser cookie import only when the HTTP request originates from this host."""
-    remote = str(request.remote or "").strip()
-    if not remote:
+    """Allow local browser cookie import only for direct loopback requests (127.0.0.1 / ::1)."""
+    if request.headers.get("X-Forwarded-For"):
         return False
-    if remote.startswith("::ffff:"):
-        remote = remote[7:]
-    if remote in ("127.0.0.1", "::1", "localhost"):
-        return True
-    try:
-        from ...network import local_addresses
-
-        local_ips = {ip for _iface, ip in local_addresses()}
-        return remote in local_ips
-    except Exception:
-        return False
+    return is_loopback_remote(request.remote)
 
 
 def _callback_url(request: web.Request) -> str:
-    scheme = request.headers.get("X-Forwarded-Proto") or request.scheme or "http"
-    host = request.headers.get("X-Forwarded-Host") or request.host
+    security = _request_security(request)
+    public_base = str(security.get("public_base_url") or "").strip()
+    if public_base:
+        return f"{public_base.rstrip('/')}/api/storage/oauth/callback"
+    scheme, host = effective_request_origin(request, security)
     return f"{scheme}://{host}/api/storage/oauth/callback"
 
 
@@ -70,6 +114,7 @@ def _oauth_callback_html(
         if (detailEl) detailEl.textContent = '正在向本机安全保存 Access Token…';
         fetch('/api/storage/oauth/web-complete', {
           method: 'POST',
+          credentials: 'same-origin',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ state: hashState, access_token: accessToken, expires_in: expiresIn }),
         })
@@ -169,6 +214,27 @@ def register_storage_routes(app: web.Application, runtime: Any) -> None:
                     status=400,
                     headers={"Cache-Control": "no-store"},
                 )
+
+        return wrapper
+
+    def _wrap_html(handler):
+        async def wrapper(request: web.Request) -> web.StreamResponse:
+            try:
+                resp = await handler(request)
+            except StorageError as exc:
+                body = _oauth_callback_html(False, "授权失败", exc.message, exc.to_dict())
+                resp = web.Response(text=body, content_type="text/html", status=exc.status)
+            except (ValueError, KeyError, TypeError) as exc:
+                body = _oauth_callback_html(
+                    False,
+                    "授权失败",
+                    f"回调参数无效：{exc}",
+                    {"code": "OAUTH_CALLBACK_INVALID", "error": str(exc)},
+                )
+                resp = web.Response(text=body, content_type="text/html", status=400)
+            resp.headers["Cache-Control"] = "no-store"
+            resp.headers["Referrer-Policy"] = "no-referrer"
+            return resp
 
         return wrapper
 
@@ -459,7 +525,7 @@ def register_storage_routes(app: web.Application, runtime: Any) -> None:
     app.router.add_post("/api/storage/oauth/web-start", _wrap(oauth_web_start))
     app.router.add_post("/api/storage/oauth/web-poll", _wrap(oauth_web_poll))
     app.router.add_post("/api/storage/oauth/web-complete", _wrap(oauth_web_complete))
-    app.router.add_get("/api/storage/oauth/callback", oauth_callback)
+    app.router.add_get("/api/storage/oauth/callback", _wrap_html(oauth_callback))
 
     app.router.add_get("/api/storage/jobs", _wrap(get_jobs))
     app.router.add_post("/api/storage/jobs", _wrap(create_jobs))

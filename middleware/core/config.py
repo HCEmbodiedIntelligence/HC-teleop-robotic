@@ -1,17 +1,20 @@
 from __future__ import annotations
 
 import copy
+import ipaddress
 import math
 import os
+import re
 import tempfile
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import yaml
 
 
 DEFAULT_CONFIG: dict[str, Any] = {
-    "server": {"host": "0.0.0.0", "port": 7876},
+    "server": {"host": "127.0.0.1", "port": 7876},
     "robot_profiles": {"root": "../adapters/robots", "active": "x1"},
     "simulation": {"headless": False, "with_control": True, "debug_joints": False, "startup_timeout_sec": 120},
     "ros": {
@@ -99,6 +102,315 @@ ROBOT_MIDDLEWARE_DEFAULTS: dict[str, Any] = {
     },
     "vr": {"pose_timeout_ms": 600, "web_pose_hz": 10.0},
 }
+
+
+_COOKIE_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+_HOST_LABEL_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def _strip_ipv4_mapped(remote: str | None) -> str:
+    value = str(remote or "").strip()
+    if value.startswith("::ffff:"):
+        value = value[7:]
+    if "%" in value:
+        value = value.split("%", 1)[0]
+    return value
+
+
+def is_loopback_remote(remote: str | None) -> bool:
+    """Return True only for true loopback client addresses (127.0.0.0/8, ::1, localhost)."""
+    value = _strip_ipv4_mapped(remote)
+    if not value:
+        return False
+    if value.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(value).is_loopback
+    except ValueError:
+        return False
+
+
+def is_trusted_proxy(
+    remote: str | None, trusted_proxies: tuple[str, ...] | list[str]
+) -> bool:
+    """Return True only when remote IP falls within an explicitly trusted proxy CIDR."""
+    if not trusted_proxies:
+        return False
+    value = _strip_ipv4_mapped(remote)
+    if not value:
+        return False
+    try:
+        addr = ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    for entry in trusted_proxies:
+        try:
+            net = ipaddress.ip_network(str(entry).strip(), strict=False)
+        except ValueError:
+            continue
+        if addr in net:
+            return True
+    return False
+
+
+def sanitize_host_header(raw_host: str | None) -> str:
+    """Validate and normalize Host / X-Forwarded-Host header values against injection."""
+    raw = str(raw_host or "").split(",", 1)[0].strip()
+    if not raw or len(raw) > 255:
+        return ""
+    if any(ch in raw for ch in ("/", "\\", "?", "#", "@", " ", "\t", "\r", "\n", "\x00")):
+        return ""
+    if raw.startswith("["):
+        end_idx = raw.find("]")
+        if end_idx <= 1:
+            return ""
+        ipv6_part = raw[1:end_idx]
+        rest = raw[end_idx + 1 :]
+        try:
+            ipaddress.IPv6Address(ipv6_part)
+        except ValueError:
+            return ""
+        if rest:
+            if not rest.startswith(":") or not rest[1:].isdigit():
+                return ""
+            port = int(rest[1:])
+            if not 1 <= port <= 65535:
+                return ""
+        return raw.lower()
+    if ":" in raw:
+        host_part, port_part = raw.rsplit(":", 1)
+        if not host_part or not port_part.isdigit():
+            return ""
+        port = int(port_part)
+        if not 1 <= port <= 65535:
+            return ""
+    else:
+        host_part = raw
+    if not _HOST_LABEL_RE.fullmatch(host_part) or ".." in host_part:
+        return ""
+    return raw.lower()
+
+
+def normalize_origin(raw: str | None) -> str:
+    """Normalize an HTTP(S) origin string; returns '' for invalid or wildcard origins."""
+    value = str(raw or "").strip()
+    if not value or value == "*" or value.lower() == "null":
+        return ""
+    if any(ord(ch) < 32 or ch.isspace() for ch in value):
+        return ""
+    try:
+        parsed = urlsplit(value)
+    except ValueError:
+        return ""
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https") or not parsed.netloc:
+        return ""
+    if parsed.username is not None or parsed.password is not None:
+        return ""
+    if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+        return ""
+    if parsed.path == "/" and value.endswith("/"):
+        # Origins do not carry trailing slashes; accept normalized form if valid host.
+        pass
+    elif parsed.path:
+        return ""
+    host = sanitize_host_header(parsed.netloc)
+    if not host:
+        return ""
+    return f"{scheme}://{host}"
+
+
+def _normalize_public_base_url(raw: str | None) -> str:
+    value = str(raw or "").strip()
+    if not value:
+        return ""
+    if any(ord(ch) < 32 or ch.isspace() for ch in value):
+        raise ConfigError("server.public_base_url must not contain whitespace or control characters")
+    try:
+        parsed = urlsplit(value)
+    except ValueError as exc:
+        raise ConfigError(f"server.public_base_url is invalid: {exc}") from exc
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https") or not parsed.netloc:
+        raise ConfigError("server.public_base_url must be an http:// or https:// URL")
+    if parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment:
+        raise ConfigError("server.public_base_url must not include credentials, query, or fragment")
+    host = sanitize_host_header(parsed.netloc)
+    if not host:
+        raise ConfigError("server.public_base_url has an invalid host")
+    clean_path = parsed.path.rstrip("/")
+    return f"{scheme}://{host}{clean_path}"
+
+
+def _parse_bool_env(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    normalized = raw.strip().lower()
+    if normalized in {"1", "true", "yes", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "off"}:
+        return False
+    return default
+
+
+def resolve_server_security(config: dict[str, Any] | None) -> dict[str, Any]:
+    """Resolve effective server CORS, proxy, auth, and WS publish settings."""
+    server = (config or {}).get("server") or {}
+    if not isinstance(server, dict):
+        server = {}
+
+    raw_origins = server.get("allowed_origins") or []
+    env_origins = os.environ.get("HC_ALLOWED_ORIGINS")
+    if env_origins is not None:
+        raw_origins = [item.strip() for item in env_origins.split(",") if item.strip()]
+    allowed_origins: list[str] = []
+    for item in raw_origins:
+        norm = normalize_origin(item)
+        if norm and norm not in allowed_origins:
+            allowed_origins.append(norm)
+
+    raw_proxies = server.get("trusted_proxies") or []
+    env_proxies = os.environ.get("HC_TRUSTED_PROXIES")
+    if env_proxies is not None:
+        raw_proxies = [item.strip() for item in env_proxies.split(",") if item.strip()]
+    trusted_proxies: list[str] = []
+    for item in raw_proxies:
+        try:
+            net = str(ipaddress.ip_network(str(item).strip(), strict=False))
+        except ValueError:
+            continue
+        if net not in trusted_proxies:
+            trusted_proxies.append(net)
+
+    raw_base = os.environ.get("HC_PUBLIC_BASE_URL")
+    if raw_base is None:
+        raw_base = str(server.get("public_base_url") or "")
+    try:
+        public_base_url = _normalize_public_base_url(raw_base) if str(raw_base).strip() else ""
+    except ConfigError:
+        public_base_url = ""
+
+    auth_cfg = server.get("auth") if isinstance(server.get("auth"), dict) else {}
+    auth_enabled = _parse_bool_env("HC_AUTH_ENABLED", bool(auth_cfg.get("enabled", True)))
+    auth_token = os.environ.get("HC_AUTH_TOKEN")
+    if auth_token is None:
+        auth_token = str(auth_cfg.get("token") or "")
+    else:
+        auth_token = auth_token.strip()
+    auth_require_loopback = _parse_bool_env(
+        "HC_AUTH_REQUIRE_LOOPBACK", bool(auth_cfg.get("require_on_loopback", False))
+    )
+    cookie_name = str(auth_cfg.get("cookie_name") or "hc_teleop_session").strip()
+    if not _COOKIE_NAME_RE.fullmatch(cookie_name):
+        cookie_name = "hc_teleop_session"
+
+    ws_pub_cfg = (
+        server.get("ws_ros_publish") if isinstance(server.get("ws_ros_publish"), dict) else {}
+    )
+    ws_ros_publish_enabled = _parse_bool_env(
+        "HC_WS_ROS_PUBLISH_ENABLED", bool(ws_pub_cfg.get("enabled", False))
+    )
+    raw_topics = ws_pub_cfg.get("allowed_topics") or []
+    env_topics = os.environ.get("HC_WS_ROS_PUBLISH_TOPICS")
+    if env_topics is not None:
+        raw_topics = [item.strip() for item in env_topics.split(",") if item.strip()]
+    ws_ros_publish_topics = tuple(
+        dict.fromkeys(str(t).strip() for t in raw_topics if str(t).strip().startswith("/"))
+    )
+    raw_topic_types = ws_pub_cfg.get("allowed_topic_types") or {}
+    ws_ros_publish_topic_types: dict[str, str] = {}
+    if isinstance(raw_topic_types, dict):
+        for k, v in raw_topic_types.items():
+            ks = str(k).strip()
+            vs = str(v).strip()
+            if ks.startswith("/") and vs.count("/") == 2:
+                ws_ros_publish_topic_types[ks] = vs
+
+    return {
+        "allowed_origins": tuple(allowed_origins),
+        "trusted_proxies": tuple(trusted_proxies),
+        "public_base_url": public_base_url,
+        "auth_enabled": auth_enabled,
+        "auth_token": auth_token,
+        "auth_require_loopback": auth_require_loopback,
+        "auth_cookie_name": cookie_name,
+        "ws_ros_publish_enabled": ws_ros_publish_enabled,
+        "ws_ros_publish_topics": ws_ros_publish_topics,
+        "ws_ros_publish_topic_types": ws_ros_publish_topic_types,
+    }
+
+
+def effective_request_origin(request: Any, security: dict[str, Any]) -> tuple[str, str]:
+    """Return (scheme, host), honoring X-Forwarded-* only from trusted_proxies."""
+    req_scheme = (getattr(request, "scheme", None) or "http").lower()
+    if req_scheme not in ("http", "https"):
+        req_scheme = "http"
+    req_host = sanitize_host_header(getattr(request, "host", "")) or str(getattr(request, "host", "") or "")
+    remote = getattr(request, "remote", None)
+    headers = getattr(request, "headers", {})
+    if is_trusted_proxy(remote, security.get("trusted_proxies") or ()):
+        fwd_proto = str(headers.get("X-Forwarded-Proto", "")).split(",", 1)[0].strip().lower()
+        if fwd_proto in ("http", "https"):
+            req_scheme = fwd_proto
+        fwd_host = sanitize_host_header(headers.get("X-Forwarded-Host"))
+        if fwd_host:
+            req_host = fwd_host
+    return req_scheme, req_host
+
+
+def is_origin_allowed(request: Any, origin_header: str, security: dict[str, Any]) -> bool:
+    """Return True iff origin_header matches same-origin or server.allowed_origins."""
+    norm = normalize_origin(origin_header)
+    if not norm:
+        return False
+    allowed = set(security.get("allowed_origins") or ())
+    if norm in allowed:
+        return True
+    req_scheme = (getattr(request, "scheme", None) or "http").lower()
+    req_host = sanitize_host_header(getattr(request, "host", ""))
+    if req_scheme in ("http", "https") and req_host and norm == f"{req_scheme}://{req_host}":
+        return True
+    eff_scheme, eff_host = effective_request_origin(request, security)
+    eff_host_clean = sanitize_host_header(eff_host)
+    if eff_scheme in ("http", "https") and eff_host_clean and norm == f"{eff_scheme}://{eff_host_clean}":
+        return True
+    return False
+
+
+def check_write_origin(
+    request: Any, security: dict[str, Any], *, has_header_token: bool = False
+) -> tuple[bool, str]:
+    """Validate Origin/Referer/Sec-Fetch-Site for non-idempotent requests."""
+    headers = getattr(request, "headers", {})
+    origin = headers.get("Origin")
+    if origin is not None:
+        if is_origin_allowed(request, origin, security):
+            return True, ""
+        return False, "origin mismatch"
+
+    sec_fetch_site = str(headers.get("Sec-Fetch-Site", "")).strip().lower()
+    if sec_fetch_site and sec_fetch_site not in ("same-origin", "none"):
+        return False, "cross-site request rejected"
+
+    referer = headers.get("Referer")
+    if referer:
+        try:
+            parsed = urlsplit(str(referer).strip())
+            ref_origin = f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme and parsed.netloc else ""
+        except ValueError:
+            ref_origin = ""
+        if ref_origin and is_origin_allowed(request, ref_origin, security):
+            return True, ""
+        return False, "referer mismatch"
+
+    if has_header_token:
+        return True, ""
+    if headers.get("Sec-Fetch-Mode"):
+        return False, "missing Origin header"
+    if is_loopback_remote(getattr(request, "remote", None)) and not headers.get("X-Forwarded-For"):
+        return True, ""
+    return False, "missing Origin header on non-loopback request"
 
 
 class ConfigError(ValueError):
@@ -220,7 +532,88 @@ def validate_config(config: dict[str, Any]) -> dict[str, Any]:
     }:
         raise ConfigError("hardware_enable_topic must differ from VR enable and emergency stop")
 
-    _port(value["server"]["port"], "server.port")
+    server = value.get("server")
+    if not isinstance(server, dict):
+        raise ConfigError("server must be an object")
+    host = server.get("host")
+    if not isinstance(host, str) or not host.strip():
+        raise ConfigError("server.host must be a non-empty string")
+    server["host"] = host.strip()
+    _port(server.get("port"), "server.port")
+    if "allowed_origins" in server:
+        raw_origins = server["allowed_origins"]
+        if not isinstance(raw_origins, list):
+            raise ConfigError("server.allowed_origins must be an array")
+        norm_origins: list[str] = []
+        for idx, item in enumerate(raw_origins):
+            if not isinstance(item, str) or item.strip() == "*":
+                raise ConfigError(f"server.allowed_origins[{idx}] must be a concrete origin (wildcard * is forbidden)")
+            norm = normalize_origin(item)
+            if not norm:
+                raise ConfigError(f"server.allowed_origins[{idx}] must be a valid http:// or https:// origin")
+            if norm not in norm_origins:
+                norm_origins.append(norm)
+        server["allowed_origins"] = norm_origins
+    if "trusted_proxies" in server:
+        raw_proxies = server["trusted_proxies"]
+        if not isinstance(raw_proxies, list):
+            raise ConfigError("server.trusted_proxies must be an array")
+        norm_proxies: list[str] = []
+        for idx, item in enumerate(raw_proxies):
+            if not isinstance(item, str) or not item.strip():
+                raise ConfigError(f"server.trusted_proxies[{idx}] must be an IP or CIDR string")
+            try:
+                net = str(ipaddress.ip_network(item.strip(), strict=False))
+            except ValueError as exc:
+                raise ConfigError(f"server.trusted_proxies[{idx}] is invalid: {exc}") from exc
+            if net not in norm_proxies:
+                norm_proxies.append(net)
+        server["trusted_proxies"] = norm_proxies
+    if "public_base_url" in server:
+        raw_base = server["public_base_url"]
+        if not isinstance(raw_base, str):
+            raise ConfigError("server.public_base_url must be a string")
+        server["public_base_url"] = _normalize_public_base_url(raw_base) if raw_base.strip() else ""
+    if "auth" in server:
+        auth_cfg = server["auth"]
+        if not isinstance(auth_cfg, dict):
+            raise ConfigError("server.auth must be an object")
+        for bool_key in ("enabled", "require_on_loopback"):
+            if bool_key in auth_cfg and type(auth_cfg[bool_key]) is not bool:
+                raise ConfigError(f"server.auth.{bool_key} must be boolean")
+        if "token" in auth_cfg and not isinstance(auth_cfg["token"], str):
+            raise ConfigError("server.auth.token must be a string")
+        if "cookie_name" in auth_cfg:
+            cname = auth_cfg["cookie_name"]
+            if not isinstance(cname, str) or not _COOKIE_NAME_RE.fullmatch(cname.strip()):
+                raise ConfigError("server.auth.cookie_name must be 1..64 ASCII token characters")
+            auth_cfg["cookie_name"] = cname.strip()
+    if "ws_ros_publish" in server:
+        ws_pub = server["ws_ros_publish"]
+        if not isinstance(ws_pub, dict):
+            raise ConfigError("server.ws_ros_publish must be an object")
+        if "enabled" in ws_pub and type(ws_pub["enabled"]) is not bool:
+            raise ConfigError("server.ws_ros_publish.enabled must be boolean")
+        if "allowed_topics" in ws_pub:
+            topics = ws_pub["allowed_topics"]
+            if not isinstance(topics, list) or any(
+                not isinstance(t, str) or not t.strip().startswith("/") for t in topics
+            ):
+                raise ConfigError("server.ws_ros_publish.allowed_topics must be an array of /topic strings")
+            ws_pub["allowed_topics"] = [t.strip() for t in topics]
+        if "allowed_topic_types" in ws_pub:
+            ttypes = ws_pub["allowed_topic_types"]
+            if not isinstance(ttypes, dict) or any(
+                not isinstance(k, str)
+                or not k.strip().startswith("/")
+                or not isinstance(v, str)
+                or v.strip().count("/") != 2
+                for k, v in ttypes.items()
+            ):
+                raise ConfigError(
+                    "server.ws_ros_publish.allowed_topic_types must map /topic to package/msg/Type"
+                )
+            ws_pub["allowed_topic_types"] = {k.strip(): v.strip() for k, v in ttypes.items()}
     _port(value["vr"]["pose_port"], "vr.pose_port")
     _port(value["vr"]["discovery_port"], "vr.discovery_port")
     _port(value["vr"]["outbound_port"], "vr.outbound_port")
