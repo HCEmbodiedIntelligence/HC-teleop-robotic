@@ -38,6 +38,17 @@ from .control_worker import (
 )
 
 
+def _clone_snapshot(value):
+    """浅层递归克隆快照容器（dict/list/tuple），避免持锁或全量 copy.deepcopy 开销。"""
+    if isinstance(value, dict):
+        return {k: _clone_snapshot(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_clone_snapshot(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(_clone_snapshot(v) for v in value)
+    return value
+
+
 class _ParentLiveness:
     """复用单个 poller 在每个检查点检测父进程 sentinel 存活状态。"""
 
@@ -148,14 +159,19 @@ class CoreProcessClient:
 
     def snapshot(self):
         with self._lock:
-            result = copy.deepcopy(self._cache)
+            cache = self._cache
             failure = self._failure
-            result.setdefault("control_process", {}).update(
-                observer_ros_errors=self._observer_ros_errors,
-                observer_ros_last_error=self._observer_ros_last_error,
-                fallback_stop_completed=self._fallback_completed.is_set(),
-                fallback_stop_error=self._fallback_error,
-            )
+            observer_ros_errors = self._observer_ros_errors
+            observer_ros_last_error = self._observer_ros_last_error
+            fallback_stop_completed = self._fallback_completed.is_set()
+            fallback_stop_error = self._fallback_error
+        result = _clone_snapshot(cache)
+        result.setdefault("control_process", {}).update(
+            observer_ros_errors=observer_ros_errors,
+            observer_ros_last_error=observer_ros_last_error,
+            fallback_stop_completed=fallback_stop_completed,
+            fallback_stop_error=fallback_stop_error,
+        )
         if failure:
             result.update(state="error", error=failure)
             result.setdefault("command_mux", {})["output_enabled"] = False
@@ -213,7 +229,9 @@ class CoreProcessClient:
         finally:
             lock.release()
         with self._lock:
-            self._cache.setdefault("command_mux", {})["output_enabled"] = False
+            mux = dict(self._cache.get("command_mux") or {})
+            mux["output_enabled"] = False
+            self._cache = {**self._cache, "command_mux": mux}
         return generation
 
     def _failed(self, reason):
@@ -392,16 +410,19 @@ class CoreProcessClient:
                 reply = self.channels["replies"].get(timeout=0.01)
                 self._cache_snapshot(reply.get("snapshot"))
                 with self._lock:
+                    updates = {}
                     if "ownership" in reply:
-                        self._cache["ownership"] = reply["ownership"]
+                        updates["ownership"] = reply["ownership"]
                     if "authorization_fence" in reply:
-                        self._cache["authorization_fence"] = reply[
-                            "authorization_fence"
+                        updates["authorization_fence"] = reply["authorization_fence"]
+                    if "snapshot_monotonic_ns" in reply:
+                        updates["snapshot_monotonic_ns"] = reply[
+                            "snapshot_monotonic_ns"
                         ]
-                    self._cache["snapshot_monotonic_ns"] = reply.get(
-                        "snapshot_monotonic_ns",
-                        self._cache.get("snapshot_monotonic_ns", 0),
-                    )
+                    elif "snapshot_monotonic_ns" not in self._cache:
+                        updates["snapshot_monotonic_ns"] = 0
+                    if updates:
+                        self._cache = {**self._cache, **updates}
                 with self._pending_lock:
                     pending = self._pending.get(reply["id"])
                     if pending is not None:
