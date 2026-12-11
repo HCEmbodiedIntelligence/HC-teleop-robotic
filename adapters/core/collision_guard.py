@@ -16,6 +16,7 @@ from .collision_safety import (
     evaluate_pybullet_collision,
     improves_collision_clearance,
 )
+from .teleop_state import get_state_field, set_state_field
 
 
 def initialize_collision_safety(node: Any) -> None:
@@ -53,7 +54,7 @@ def initialize_collision_safety(node: Any) -> None:
         float(node.collision_home_tolerance),
         float(node.collision_escape_epsilon),
     )
-    node._cpp_collision_guard = guard
+    set_state_field(node, "collision", "cpp_guard", "_cpp_collision_guard", guard)
     adjusted = 0
     if guard is not None:
         for name_a, name_b, clearance in guard.pair_clearances():
@@ -71,7 +72,11 @@ def initialize_collision_safety(node: Any) -> None:
             node.collision_home_tolerance,
             collision_links=node.collision_links,
         )
-    backend = "cpp" if node._cpp_collision_guard is not None else "pybullet"
+    backend = (
+        "cpp"
+        if get_state_field(node, "collision", "cpp_guard", "_cpp_collision_guard", None) is not None
+        else "pybullet"
+    )
     node.get_logger().info(
         "collision avoidance ready: "
         f"{len(node.collision_pairs)} protected pairs, "
@@ -90,7 +95,7 @@ def collision_for_command(
 ) -> tuple[str, str, float, float] | None:
     if not node.collision_enabled or not node.collision_pairs:
         return None
-    cpp_guard = getattr(node, "_cpp_collision_guard", None)
+    cpp_guard = get_state_field(node, "collision", "cpp_guard", "_cpp_collision_guard", None)
     if cpp_guard is not None:
         base_state = getattr(node, "joint_state", None)
         if base_state:

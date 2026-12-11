@@ -31,8 +31,11 @@ class WaistTrackingTests(unittest.TestCase):
         rclpy.shutdown()
 
     def make_enabled_waist_node(self, path):
-        # Waist tests explicitly enable the feature; launch mode is not a preset.
+        # Waist tests explicitly enable the feature on the crouched waist test posture
+        # and include waist joints in startup homing (without mutating production YAML).
         config = yaml.safe_load(path.read_text())
+        config["robot"]["initial_joints"].update(leg_1=0.5, leg_2=1.2, zhi=-0.6)
+        config["control"].pop("home_joint_names", None)
         config["body"].update(enabled=True, waist_joint_names=["leg_1", "leg_2", "zhi"], ik_iterations=20)
         config["robot"]["urdf_path"] = str(path.parent / config["robot"]["urdf_path"])
         with tempfile.TemporaryDirectory() as directory:
@@ -436,26 +439,42 @@ class WaistTrackingTests(unittest.TestCase):
 
     def test_sim_waist_initializes_and_resets_to_home(self):
         """Verify SimRobotController initializes folding_waist to initial_joints and resets on reset_home()."""
-        from simulation.general_sim_robot_control_node_ros2 import SimRobotController
-        cfg_path = Path(__file__).resolve().parents[1] / "adapters/robots/x1/vr_configs.yml"
-        sim_node = SimRobotController(str(cfg_path), init_debug=False, headless=True)
+        import sys
+
+        root_dir = Path(__file__).resolve().parents[1]
+        sim_dir = str(root_dir / "simulation")
+        added_path = False
+        if sim_dir not in sys.path:
+            sys.path.insert(0, sim_dir)
+            added_path = True
         try:
-            expected_home = [0.5, 1.2, -0.6]
-            self.assertEqual(len(sim_node.folding_waist.joint_pos), 3)
-            for actual, exp in zip(sim_node.folding_waist.joint_pos, expected_home):
-                self.assertAlmostEqual(actual, exp, places=3)
+            from simulation.general_sim_robot_control_node_ros2 import SimRobotController
 
-            # Perturb waist joints
-            sim_node.reset_j(sim_node.folding_waist.joint_index, [0.0, 0.0, 0.0])
-            for actual in sim_node.folding_waist.joint_pos:
-                self.assertAlmostEqual(actual, 0.0, delta=0.05)
+            cfg_path = root_dir / "adapters/robots/x1/vr_configs.yml"
+            teleop_cfg = yaml.safe_load((root_dir / "adapters/robots/x1/arm_teleop.yaml").read_text())
+            init_joints = teleop_cfg["robot"]["initial_joints"]
+            expected_home = [float(init_joints[name]) for name in ("leg_1", "leg_2", "zhi")]
+            sim_node = SimRobotController(str(cfg_path), init_debug=False, headless=True)
+            try:
+                self.assertEqual(len(sim_node.folding_waist.joint_pos), 3)
+                for actual, exp in zip(sim_node.folding_waist.joint_pos, expected_home):
+                    self.assertAlmostEqual(actual, exp, places=3)
 
-            # Call reset_home
-            sim_node.reset_home()
-            for actual, exp in zip(sim_node.folding_waist.joint_pos, expected_home):
-                self.assertAlmostEqual(actual, exp, places=3)
+                # Perturb waist joints away from configured home
+                perturbed = [0.5, 1.0, -0.3]
+                sim_node.reset_j(sim_node.folding_waist.joint_index, perturbed)
+                for actual, exp_p in zip(sim_node.folding_waist.joint_pos, perturbed):
+                    self.assertAlmostEqual(actual, exp_p, delta=0.05)
+
+                # Call reset_home
+                sim_node.reset_home()
+                for actual, exp in zip(sim_node.folding_waist.joint_pos, expected_home):
+                    self.assertAlmostEqual(actual, exp, places=3)
+            finally:
+                sim_node.destroy_node()
         finally:
-            sim_node.destroy_node()
+            if added_path and sim_dir in sys.path:
+                sys.path.remove(sim_dir)
 
     def test_teleop_node_startup_homing_when_waist_deviated(self):
         """Verify RobotArmTeleopNode triggers homing on startup if waist joints deviate from home."""
@@ -479,10 +498,12 @@ class WaistTrackingTests(unittest.TestCase):
             # Homing should have been triggered
             self.assertTrue(node.homing)
 
-            # Step control ticks until homing completes (max 200 ticks = 2.0s)
+            # Step control ticks with advancing monotonic clock until 1.2 rad waist homing settles
             now = 100.0
-            for _ in range(200):
+            node._monotonic = lambda: now
+            for _ in range(400):
                 now += 0.01
+                node.joint_state_stamp = now
                 cmd = node._command_seed()
                 node._generic_control_tick(now, feedback_fresh=True, command=cmd)
                 node.joint_state.update(node.last_command)
