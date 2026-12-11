@@ -63,3 +63,4 @@ tests/test_topic_recorder.py
 tests/test_x1_public_replay.py
 tests/test_control_batch1_fixes.py
 tests/test_batch2_control_and_vr.py
+tests/test_batch2_adapters_slim.py
