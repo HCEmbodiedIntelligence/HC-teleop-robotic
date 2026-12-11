@@ -366,15 +366,18 @@ class SftpProvider(StorageProvider):
         except Exception:
             return False
 
+    def _acquire_session_locked(self) -> tuple[paramiko.SSHClient, paramiko.SFTPClient, bool]:
+        if self._is_session_alive_locked():
+            return self._client, self._sftp, True  # type: ignore[return-value]
+        self._reset_session_locked()
+        client, sftp = self._connect()
+        self._client = client
+        self._sftp = sftp
+        return client, sftp, False
+
     def _acquire_session(self) -> tuple[paramiko.SSHClient, paramiko.SFTPClient, bool]:
         with self._conn_lock:
-            if self._is_session_alive_locked():
-                return self._client, self._sftp, True  # type: ignore[return-value]
-            self._reset_session_locked()
-            client, sftp = self._connect()
-            self._client = client
-            self._sftp = sftp
-            return client, sftp, False
+            return self._acquire_session_locked()
 
     def _connect(self) -> tuple[paramiko.SSHClient, paramiko.SFTPClient]:
         host = str(self.config["host"]).strip()
@@ -474,17 +477,18 @@ class SftpProvider(StorageProvider):
                     ) from exc
 
     def _run_with_session(self, fn):
-        for attempt in range(2):
-            _client, sftp, reused = self._acquire_session()
-            try:
-                return fn(sftp)
-            except (EOFError, OSError, paramiko.SSHException) as exc:
-                self.close()
-                if reused and attempt == 0:
-                    continue
-                raise StorageError(
-                    "SFTP_IO_ERROR", f"SFTP 操作失败：{exc}", retryable=True
-                ) from exc
+        with self._conn_lock:
+            for attempt in range(2):
+                _client, sftp, reused = self._acquire_session_locked()
+                try:
+                    return fn(sftp)
+                except (EOFError, OSError, paramiko.SSHException) as exc:
+                    self._reset_session_locked()
+                    if reused and attempt == 0:
+                        continue
+                    raise StorageError(
+                        "SFTP_IO_ERROR", f"SFTP 操作失败：{exc}", retryable=True
+                    ) from exc
 
     def test_connection(self) -> ConnectionResult:
         base_path = normalize_remote_path(
@@ -560,60 +564,75 @@ class SftpProvider(StorageProvider):
         part_path = clean + ".hc_upload.part"
         chunk_size = 512 * 1024
 
-        _client, sftp, _reused = self._acquire_session()
-        try:
-            self._ensure_dir_with_sftp(sftp, parent)
-            resume_offset = 0
-            if checkpoint and checkpoint.get("part_path") == part_path:
+        with self._conn_lock:
+            for attempt in range(2):
+                _client, sftp, reused = self._acquire_session_locked()
+                wrote_bytes = False
                 try:
-                    remote_stat = sftp.stat(part_path)
-                    if 0 <= int(remote_stat.st_size or 0) <= total_size:
-                        resume_offset = int(remote_stat.st_size or 0)
-                except FileNotFoundError:
+                    self._ensure_dir_with_sftp(sftp, parent)
                     resume_offset = 0
+                    if checkpoint and checkpoint.get("part_path") == part_path:
+                        try:
+                            remote_stat = sftp.stat(part_path)
+                            if 0 <= int(remote_stat.st_size or 0) <= total_size:
+                                resume_offset = int(remote_stat.st_size or 0)
+                        except FileNotFoundError:
+                            resume_offset = 0
 
-            if save_checkpoint:
-                save_checkpoint({"part_path": part_path, "offset": resume_offset})
-            if progress_cb:
-                progress_cb(resume_offset, total_size)
-
-            mode = "ab" if resume_offset > 0 else "wb"
-            sent = resume_offset
-            with local_path.open("rb") as src, sftp.open(part_path, mode) as dst:
-                dst.set_pipelined(True)
-                if resume_offset > 0:
-                    src.seek(resume_offset)
-                while True:
-                    self._check_abort(cancel_event, pause_event)
-                    chunk = src.read(chunk_size)
-                    if not chunk:
-                        break
-                    dst.write(chunk)
-                    sent += len(chunk)
+                    if save_checkpoint:
+                        save_checkpoint({"part_path": part_path, "offset": resume_offset})
                     if progress_cb:
-                        progress_cb(sent, total_size)
-                    if save_checkpoint and (
-                        sent % (4 * 1024 * 1024) < chunk_size or sent == total_size
-                    ):
-                        save_checkpoint({"part_path": part_path, "offset": sent})
+                        progress_cb(resume_offset, total_size)
 
-            try:
-                sftp.posix_rename(part_path, clean)
-            except OSError:
-                try:
-                    sftp.remove(clean)
-                except FileNotFoundError:
-                    pass
-                sftp.rename(part_path, clean)
-        except BaseException as exc:
-            if cancel_event is not None and cancel_event.is_set():
-                try:
-                    sftp.remove(part_path)
-                except OSError:
-                    pass
-            if isinstance(exc, (EOFError, OSError, paramiko.SSHException)):
-                self.close()
-            raise
+                    mode = "ab" if resume_offset > 0 else "wb"
+                    sent = resume_offset
+                    with local_path.open("rb") as src, sftp.open(part_path, mode) as dst:
+                        dst.set_pipelined(True)
+                        if resume_offset > 0:
+                            src.seek(resume_offset)
+                        while True:
+                            self._check_abort(cancel_event, pause_event)
+                            chunk = src.read(chunk_size)
+                            if not chunk:
+                                break
+                            dst.write(chunk)
+                            wrote_bytes = True
+                            sent += len(chunk)
+                            if progress_cb:
+                                progress_cb(sent, total_size)
+                            if save_checkpoint and (
+                                sent % (4 * 1024 * 1024) < chunk_size or sent == total_size
+                            ):
+                                save_checkpoint({"part_path": part_path, "offset": sent})
+
+                    try:
+                        sftp.posix_rename(part_path, clean)
+                    except OSError:
+                        try:
+                            sftp.remove(clean)
+                        except FileNotFoundError:
+                            pass
+                        sftp.rename(part_path, clean)
+                    break
+                except BaseException as exc:
+                    cancelled = bool(cancel_event is not None and cancel_event.is_set())
+                    paused = bool(pause_event is not None and pause_event.is_set())
+                    if cancelled:
+                        try:
+                            sftp.remove(part_path)
+                        except OSError:
+                            pass
+                    if isinstance(exc, (EOFError, OSError, paramiko.SSHException)):
+                        self._reset_session_locked()
+                        if (
+                            reused
+                            and attempt == 0
+                            and not wrote_bytes
+                            and not cancelled
+                            and not paused
+                        ):
+                            continue
+                    raise
 
         return UploadResult(
             remote_path=clean,

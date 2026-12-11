@@ -1942,3 +1942,131 @@ def test_storage_http_origin_and_callback_headers(tmp_path):
             mgr.stop()
 
     asyncio.run(_run())
+
+
+
+def test_storage_forged_authorization_header_cannot_bypass_origin_check(tmp_path):
+    from middleware.core.uploads.storage.api import AUTH_TOKEN_PROVIDER_KEY
+
+    async def _run():
+        data_dir = tmp_path / "recordings"
+        data_dir.mkdir()
+        mgr = GenericUploadManager(tmp_path / "storage", data_dir)
+        mgr.start()
+        runtime = SimpleNamespace(storage_uploads=mgr)
+        app = web.Application()
+        app[AUTH_TOKEN_PROVIDER_KEY] = lambda: "real-secret-token"
+        register_storage_routes(app, runtime)
+
+        try:
+            async with TestClient(TestServer(app)) as client:
+                # Forged Bearer / X-HC-Auth-Token on non-loopback (X-Forwarded-For) without Origin -> 403
+                for hdrs in (
+                    {"Authorization": "Bearer fake-token", "X-Forwarded-For": "192.168.1.50"},
+                    {"X-HC-Auth-Token": "fake-token", "X-Forwarded-For": "192.168.1.50"},
+                ):
+                    r = await client.post("/api/storage/settings", json={"enabled": True}, headers=hdrs)
+                    assert r.status == 403
+                    assert (await r.json())["code"] == "ORIGIN_FORBIDDEN"
+
+                # Valid token passes origin check
+                r_ok = await client.post(
+                    "/api/storage/settings",
+                    json={"enabled": True},
+                    headers={"Authorization": "Bearer real-secret-token", "X-Forwarded-For": "192.168.1.50"},
+                )
+                assert r_ok.status == 200
+        finally:
+            mgr.stop()
+
+    asyncio.run(_run())
+
+
+def test_sftp_upload_file_retries_once_on_stale_session_before_writing(tmp_path):
+    from middleware.core.uploads.storage.providers.sftp import SftpProvider
+
+    src = tmp_path / "clip.bin"
+    src.write_bytes(b"payload-123")
+    connect_calls = 0
+
+    class FakeFile:
+        def __init__(self, store: dict[str, bytes], p: str) -> None:
+            self.store = store
+            self.path = p
+            self.buf = bytearray()
+
+        def set_pipelined(self, _flag: bool) -> None:
+            pass
+
+        def write(self, data: bytes) -> None:
+            self.buf.extend(data)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            self.store[self.path] = bytes(self.buf)
+
+    class StaleThenHealthySftp:
+        def __init__(self, fail_first_stat: bool) -> None:
+            self.fail_first_stat = fail_first_stat
+            self.files: dict[str, bytes] = {}
+            self.dirs: set[str] = {"/"}
+            self.closed = False
+
+        def get_channel(self):
+            return SimpleNamespace(closed=self.closed)
+
+        def stat(self, p: str):
+            if self.fail_first_stat:
+                raise EOFError("stale sftp channel")
+            if p in self.dirs:
+                return SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_size=0)
+            if p in self.files:
+                return SimpleNamespace(st_mode=stat.S_IFREG | 0o644, st_size=len(self.files[p]))
+            raise FileNotFoundError(p)
+
+        def mkdir(self, p: str) -> None:
+            self.dirs.add(p)
+
+        def open(self, p: str, _mode: str):
+            return FakeFile(self.files, p)
+
+        def posix_rename(self, s: str, d: str) -> None:
+            self.files[d] = self.files.pop(s)
+
+        def close(self) -> None:
+            self.closed = True
+
+    class FakeClient:
+        def __init__(self) -> None:
+            self.active = True
+
+        def get_transport(self):
+            return SimpleNamespace(is_active=lambda: self.active)
+
+        def close(self) -> None:
+            self.active = False
+
+    provider = SftpProvider(
+        {"host": "10.0.0.5", "port": 22, "username": "u", "password": "p", "base_path": "/data"}
+    )
+    sessions = []
+
+    def fake_connect():
+        nonlocal connect_calls
+        connect_calls += 1
+        c = FakeClient()
+        s = StaleThenHealthySftp(fail_first_stat=False)
+        sessions.append((c, s))
+        return c, s
+
+    with patch.object(provider, "_connect", side_effect=fake_connect):
+        # Prime cached session, then make it fail at stat stage during upload_file
+        provider.test_connection()
+        sessions[0][1].fail_first_stat = True
+        res = provider.upload_file(src, "/data/run1/clip.bin")
+        assert connect_calls == 2
+        assert res.size == 11
+        assert sessions[1][1].files["/data/run1/clip.bin"] == b"payload-123"
+        provider.close()

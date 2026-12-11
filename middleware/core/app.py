@@ -65,7 +65,7 @@ from .robot.simulation import SimulationService, register_simulation_routes
 from .runtime_mode import configure_environment
 from .uploads.platform_api import register_platform_routes
 from .uploads.storage import GenericUploadManager, register_storage_routes
-from .uploads.storage.api import SECURITY_CONFIG_KEY
+from .uploads.storage.api import AUTH_TOKEN_PROVIDER_KEY, SECURITY_CONFIG_KEY
 from .uploads.upload_integration import (
     register_runtime_upload_routes,
     start_runtime_uploads,
@@ -613,7 +613,6 @@ _PUBLIC_PATHS = frozenset(
 )
 _WRITE_METHODS = frozenset({"POST", "PUT", "DELETE", "PATCH"})
 _SESSION_TTL_SEC = 86400
-AUTH_TOKEN_PROVIDER_KEY: web.AppKey[Any] = web.AppKey("auth_token_provider", Any)
 
 
 def _is_public_path(path: str) -> bool:
@@ -711,6 +710,90 @@ def _apply_cors_headers(
         response.headers["Vary"] = "Origin"
 
 
+async def _security_middleware_core(
+    request: web.Request,
+    handler: Any,
+    security: dict[str, Any],
+    expected_token: str,
+    *,
+    enforce_auth: bool,
+) -> web.StreamResponse:
+    origin = request.headers.get("Origin")
+    origin_allowed = bool(origin and is_origin_allowed(request, origin, security))
+    if origin is not None and not origin_allowed:
+        if request.method in _WRITE_METHODS or request.method == "OPTIONS" or request.path == "/ws":
+            resp = web.json_response(
+                {
+                    "ok": False,
+                    "code": "ORIGIN_FORBIDDEN",
+                    "error": "origin not allowed",
+                },
+                status=403,
+                headers={"Cache-Control": "no-store"},
+            )
+            _apply_cors_headers(resp, origin, False)
+            return resp
+
+    if request.method == "OPTIONS":
+        resp = web.Response(status=204)
+        _apply_cors_headers(resp, origin, origin_allowed)
+        return resp
+
+    header_tok = _extract_header_token(request)
+    has_valid_header_token = bool(
+        expected_token and header_tok and hmac.compare_digest(header_tok, expected_token)
+    )
+
+    if enforce_auth and request.method in _WRITE_METHODS and request.path.startswith("/api/"):
+        ok_origin, reason = check_write_origin(
+            request, security, has_header_token=has_valid_header_token
+        )
+        if not ok_origin:
+            resp = web.json_response(
+                {
+                    "ok": False,
+                    "code": "ORIGIN_FORBIDDEN",
+                    "error": reason or "origin mismatch",
+                },
+                status=403,
+                headers={"Cache-Control": "no-store"},
+            )
+            _apply_cors_headers(resp, origin, origin_allowed)
+            return resp
+
+    if enforce_auth and not _is_public_path(request.path) and (
+        request.path.startswith("/api/") or request.path == "/ws"
+    ):
+        if _auth_required_for_request(request, security) and not _is_authenticated_request(
+            request,
+            expected_token,
+            security["auth_cookie_name"],
+            allow_query_token=(request.path == "/ws"),
+        ):
+            resp = web.json_response(
+                {
+                    "ok": False,
+                    "code": "AUTH_REQUIRED",
+                    "error": "authentication required",
+                },
+                status=401,
+                headers={
+                    "WWW-Authenticate": "Bearer",
+                    "Cache-Control": "no-store",
+                },
+            )
+            _apply_cors_headers(resp, origin, origin_allowed)
+            return resp
+
+    try:
+        response = await handler(request)
+    except web.HTTPException as exc:
+        _apply_cors_headers(exc, origin, origin_allowed)
+        raise
+    _apply_cors_headers(response, origin, origin_allowed)
+    return response
+
+
 def _build_security_middleware(
     store: ConfigStore,
     get_expected_token: Any,
@@ -720,105 +803,23 @@ def _build_security_middleware(
         request: web.Request, handler: Any
     ) -> web.StreamResponse:
         security = resolve_server_security(store.value)
-        origin = request.headers.get("Origin")
-        origin_allowed = bool(origin and is_origin_allowed(request, origin, security))
-        if origin is not None and not origin_allowed:
-            if request.method in _WRITE_METHODS or request.method == "OPTIONS" or request.path == "/ws":
-                resp = web.json_response(
-                    {
-                        "ok": False,
-                        "code": "ORIGIN_FORBIDDEN",
-                        "error": "origin not allowed",
-                    },
-                    status=403,
-                    headers={"Cache-Control": "no-store"},
-                )
-                _apply_cors_headers(resp, origin, False)
-                return resp
-
-        if request.method == "OPTIONS":
-            resp = web.Response(status=204)
-            _apply_cors_headers(resp, origin, origin_allowed)
-            return resp
-
         expected_token = str(get_expected_token() or "")
-        header_tok = _extract_header_token(request)
-        has_valid_header_token = bool(
-            expected_token and header_tok and hmac.compare_digest(header_tok, expected_token)
+        return await _security_middleware_core(
+            request, handler, security, expected_token, enforce_auth=True
         )
-
-        if request.method in _WRITE_METHODS and request.path.startswith("/api/"):
-            ok_origin, reason = check_write_origin(
-                request, security, has_header_token=has_valid_header_token
-            )
-            if not ok_origin:
-                resp = web.json_response(
-                    {
-                        "ok": False,
-                        "code": "ORIGIN_FORBIDDEN",
-                        "error": reason or "origin mismatch",
-                    },
-                    status=403,
-                    headers={"Cache-Control": "no-store"},
-                )
-                _apply_cors_headers(resp, origin, origin_allowed)
-                return resp
-
-        if not _is_public_path(request.path) and (
-            request.path.startswith("/api/") or request.path == "/ws"
-        ):
-            if _auth_required_for_request(request, security) and not _is_authenticated_request(
-                request,
-                expected_token,
-                security["auth_cookie_name"],
-                allow_query_token=(request.path == "/ws"),
-            ):
-                resp = web.json_response(
-                    {
-                        "ok": False,
-                        "code": "AUTH_REQUIRED",
-                        "error": "authentication required",
-                    },
-                    status=401,
-                    headers={
-                        "WWW-Authenticate": "Bearer",
-                        "Cache-Control": "no-store",
-                    },
-                )
-                _apply_cors_headers(resp, origin, origin_allowed)
-                return resp
-
-        try:
-            response = await handler(request)
-        except web.HTTPException as exc:
-            _apply_cors_headers(exc, origin, origin_allowed)
-            raise
-        _apply_cors_headers(response, origin, origin_allowed)
-        return response
 
     return security_middleware
 
 
 @web.middleware
 async def cors_middleware(request: web.Request, handler: Any) -> web.StreamResponse:
-    security = resolve_server_security({})
-    origin = request.headers.get("Origin")
-    origin_allowed = bool(origin and is_origin_allowed(request, origin, security))
-    if origin is not None and not origin_allowed and (
-        request.method in _WRITE_METHODS or request.method == "OPTIONS" or request.path == "/ws"
-    ):
-        resp = web.json_response(
-            {"ok": False, "code": "ORIGIN_FORBIDDEN", "error": "origin not allowed"},
-            status=403,
-        )
-        _apply_cors_headers(resp, origin, False)
-        return resp
-    if request.method == "OPTIONS":
-        response: web.StreamResponse = web.Response(status=204)
-    else:
-        response = await handler(request)
-    _apply_cors_headers(response, origin, origin_allowed)
-    return response
+    sec_getter = request.app.get(SECURITY_CONFIG_KEY)
+    security = sec_getter() if callable(sec_getter) else resolve_server_security({})
+    tok_getter = request.app.get(AUTH_TOKEN_PROVIDER_KEY)
+    expected_token = str(tok_getter() or "") if callable(tok_getter) else str(security.get("auth_token") or "")
+    return await _security_middleware_core(
+        request, handler, security, expected_token, enforce_auth=False
+    )
 
 
 def _build_simulation_guard_middleware(
@@ -910,6 +911,11 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
     simulation = SimulationService(store, profiles)
 
     ephemeral_auth_token = secrets.token_urlsafe(24)
+    initial_security = resolve_server_security(config)
+    if initial_security["auth_enabled"] and not initial_security["auth_token"]:
+        msg = f"[auth] LAN session token (use to log in): {ephemeral_auth_token}"
+        print(msg, flush=True)
+        logging.getLogger(__name__).info(msg)
 
     def get_security_config() -> dict[str, Any]:
         return resolve_server_security(store.value)

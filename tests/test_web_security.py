@@ -248,3 +248,57 @@ def test_websocket_origin_ros_publish_allowlist_and_status_push(tmp_path: Path):
                 await ws.close()
 
     asyncio.run(scenario())
+
+
+
+def test_ephemeral_token_logged_on_startup_and_cors_middleware_honors_app_config(
+    tmp_path: Path, capsys
+):
+    from aiohttp import web
+    from middleware.core.app import cors_middleware
+    from middleware.core.config import resolve_server_security
+    from middleware.core.uploads.storage.api import SECURITY_CONFIG_KEY
+
+    # 1. No fixed token -> ephemeral token printed once on create_app
+    cfg_ephemeral = tmp_path / "ephemeral.yaml"
+    cfg_ephemeral.write_text("ros:\n  enabled: false\nvr:\n  enabled: false\n", encoding="utf-8")
+    with patch.object(MiddlewareRuntime, "start", AsyncMock()), patch.object(
+        MiddlewareRuntime, "stop", AsyncMock()
+    ):
+        app = create_app(ConfigStore(cfg_ephemeral))
+        out = capsys.readouterr().out
+        expected_tok = app[AUTH_TOKEN_PROVIDER_KEY]()
+        assert f"[auth] LAN session token (use to log in): {expected_tok}" in out
+
+    # 2. Fixed token configured -> plaintext token is NOT printed
+    cfg_fixed = tmp_path / "fixed.yaml"
+    cfg_fixed.write_text(
+        "ros:\n  enabled: false\nvr:\n  enabled: false\n"
+        "server:\n  host: 127.0.0.1\n  port: 7876\n  auth:\n    token: static-secret-999\n",
+        encoding="utf-8",
+    )
+    with patch.object(MiddlewareRuntime, "start", AsyncMock()), patch.object(
+        MiddlewareRuntime, "stop", AsyncMock()
+    ):
+        create_app(ConfigStore(cfg_fixed))
+        out_fixed = capsys.readouterr().out
+        assert "static-secret-999" not in out_fixed
+
+    # 3. Standalone cors_middleware reads SECURITY_CONFIG_KEY from app
+    async def check_cors():
+        app = web.Application(middlewares=[cors_middleware])
+        app[SECURITY_CONFIG_KEY] = lambda: resolve_server_security(
+            {"server": {"allowed_origins": ["https://console.example"]}}
+        )
+        async def ping(_req):
+            return web.json_response({"ok": True})
+
+        app.router.add_get("/ping", ping)
+        async with TestClient(TestServer(app)) as client:
+            r_ok = await client.options("/ping", headers={"Origin": "https://console.example"})
+            assert r_ok.status == 204
+            assert r_ok.headers.get("Access-Control-Allow-Origin") == "https://console.example"
+            r_bad = await client.options("/ping", headers={"Origin": "https://evil.example"})
+            assert r_bad.status == 403
+
+    asyncio.run(check_cors())

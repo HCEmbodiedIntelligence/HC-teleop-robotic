@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import html
 import json
 from typing import Any, Callable
@@ -19,6 +20,9 @@ from .base import StorageError
 SECURITY_CONFIG_KEY: web.AppKey[Callable[[], dict[str, Any]]] = web.AppKey(
     "hc_security_config", Callable
 )
+AUTH_TOKEN_PROVIDER_KEY: web.AppKey[Callable[[], str]] = web.AppKey(
+    "hc_auth_token_provider", Callable
+)
 
 
 def _request_security(request: web.Request) -> dict[str, Any]:
@@ -31,13 +35,32 @@ def _request_security(request: web.Request) -> dict[str, Any]:
     return resolve_server_security({})
 
 
+def _extract_header_token(request: web.Request) -> str:
+    auth_header = str(request.headers.get("Authorization") or "").strip()
+    if auth_header.lower().startswith("bearer "):
+        return auth_header[7:].strip()
+    return str(request.headers.get("X-HC-Auth-Token") or "").strip()
+
+
+def _has_valid_header_token(request: web.Request, security: dict[str, Any]) -> bool:
+    header_tok = _extract_header_token(request)
+    if not header_tok:
+        return False
+    provider = request.app.get(AUTH_TOKEN_PROVIDER_KEY)
+    expected_token = (
+        str(provider() or "")
+        if callable(provider)
+        else str(security.get("auth_token") or "")
+    )
+    return bool(expected_token and hmac.compare_digest(header_tok, expected_token))
+
+
 def _check_origin(request: web.Request) -> None:
     security = _request_security(request)
-    has_header_token = bool(
-        request.headers.get("Authorization") or request.headers.get("X-HC-Auth-Token")
-    )
     ok, reason = check_write_origin(
-        request, security, has_header_token=has_header_token
+        request,
+        security,
+        has_header_token=_has_valid_header_token(request, security),
     )
     if not ok:
         raise StorageError(
