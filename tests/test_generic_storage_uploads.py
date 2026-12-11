@@ -1595,3 +1595,350 @@ def test_aliyun_web_qr_firefox_snappy_onedrive_public_and_hf_local(tmp_path):
     assert hf_res["imported_from"] == "~/.cache/huggingface/token"
     assert hf_res["check"]["account"] == "local_hf_robot"
     assert "hf_local_cached_secret_777" not in json.dumps(hf_res)
+
+
+
+# ── [S-2] SFTP hardening: private key path restriction, host-key TOFU/mismatch, session reuse ──
+
+
+def test_sftp_rejects_arbitrary_host_key_paths_and_allows_inline_or_managed(tmp_path):
+    import io
+    import paramiko
+    from middleware.core.uploads.storage.providers.sftp import _load_private_key
+
+    # Generate an in-memory Ed25519 or RSA key for testing without touching host ~/.ssh
+    rsa_key = paramiko.RSAKey.generate(2048)
+    buf = io.StringIO()
+    rsa_key.write_private_key(buf)
+    pem_text = buf.getvalue()
+
+    loaded_inline = _load_private_key(pem_text, None)
+    assert loaded_inline.get_name() == "ssh-rsa"
+
+    # Arbitrary host paths must be rejected cleanly
+    for bad_path in ("~/.ssh/id_rsa", "/etc/passwd", "../secret.pem", "./id_ed25519", "/tmp/any_key"):
+        with pytest.raises(StorageError) as err:
+            _load_private_key(bad_path, None)
+        assert err.value.code == "SFTP_KEY_PATH_FORBIDDEN"
+
+    # Managed keys directory works for plain filenames, blocks traversal & symlinks
+    managed_dir = tmp_path / "managed_keys"
+    managed_dir.mkdir()
+    key_file = managed_dir / "cluster_a.pem"
+    key_file.write_text(pem_text, encoding="utf-8")
+    outside_file = tmp_path / "outside.pem"
+    outside_file.write_text(pem_text, encoding="utf-8")
+    symlink_file = managed_dir / "link.pem"
+    symlink_file.symlink_to(outside_file)
+
+    with patch.dict(os.environ, {"HC_SFTP_KEYS_DIR": str(managed_dir)}):
+        loaded_managed = _load_private_key("managed:cluster_a.pem", None)
+        assert loaded_managed.get_name() == "ssh-rsa"
+        for escaped in ("managed:../outside.pem", "managed:sub/key.pem", "managed:.hidden", "managed:link.pem"):
+            with pytest.raises(StorageError) as err:
+                _load_private_key(escaped, None)
+            assert err.value.code == "SFTP_KEY_PATH_FORBIDDEN"
+
+
+def test_sftp_host_key_policy_blocks_unknown_persists_tofu_and_rejects_mismatch(tmp_path):
+    import paramiko
+    from middleware.core.uploads.storage.providers.sftp import (
+        SftpProvider,
+        _ManagedKnownHostsPolicy,
+        _key_fingerprint_sha256,
+    )
+
+    kh_path = tmp_path / "sftp_known_hosts"
+    host_key_1 = paramiko.RSAKey.generate(2048)
+    host_key_2 = paramiko.RSAKey.generate(2048)
+    fp1 = _key_fingerprint_sha256(host_key_1)
+    fp2 = _key_fingerprint_sha256(host_key_2)
+    assert fp1 != fp2
+
+    # 1. Unknown host without fingerprint or TOFU -> SFTP_HOST_KEY_UNKNOWN with SHA256 fingerprint
+    client = paramiko.SSHClient()
+    policy_strict = _ManagedKnownHostsPolicy(kh_path)
+    with pytest.raises(StorageError) as unk_err:
+        policy_strict.missing_host_key(client, "gpu.internal", host_key_1)
+    assert unk_err.value.code == "SFTP_HOST_KEY_UNKNOWN"
+    assert fp1 in unk_err.value.message
+    assert not kh_path.exists()
+
+    # 2. Wrong expected fingerprint -> SFTP_HOST_KEY_MISMATCH
+    policy_wrong_fp = _ManagedKnownHostsPolicy(kh_path, expected_fingerprint=fp2)
+    with pytest.raises(StorageError) as mis_err:
+        policy_wrong_fp.missing_host_key(client, "gpu.internal", host_key_1)
+    assert mis_err.value.code == "SFTP_HOST_KEY_MISMATCH"
+    assert not kh_path.exists()
+
+    # 3. Matching fingerprint -> trusts & persists to known_hosts with 0600
+    policy_match_fp = _ManagedKnownHostsPolicy(kh_path, expected_fingerprint=fp1)
+    policy_match_fp.missing_host_key(client, "gpu.internal", host_key_1)
+    assert kh_path.is_file()
+    assert (kh_path.stat().st_mode & 0o777) == 0o600
+
+    # 4. Subsequent load + mismatched host key -> BadHostKeyException mapped to SFTP_HOST_KEY_MISMATCH
+    provider = SftpProvider(
+        {
+            "host": "gpu.internal",
+            "port": 22,
+            "username": "trainer",
+            "password": "secret",
+            "base_path": "/data",
+            "_known_hosts_path": str(kh_path),
+        }
+    )
+
+    def fake_connect(**kwargs):
+        raise paramiko.BadHostKeyException("gpu.internal", host_key_2, host_key_1)
+
+    with patch("paramiko.SSHClient.connect", side_effect=fake_connect):
+        with pytest.raises(StorageError) as bad_err:
+            provider._connect()
+        assert bad_err.value.code == "SFTP_HOST_KEY_MISMATCH"
+
+
+def test_sftp_reuses_session_and_reconnects_after_drop(tmp_path):
+    from middleware.core.uploads.storage.providers.sftp import SftpProvider
+
+    src_a = tmp_path / "a.bin"
+    src_b = tmp_path / "b.bin"
+    src_a.write_bytes(b"hello-a")
+    src_b.write_bytes(b"hello-b")
+
+    connect_calls = 0
+    sessions = []
+
+    class FakeFile:
+        def __init__(self, store: dict[str, bytes], path: str) -> None:
+            self.store = store
+            self.path = path
+            self.buf = bytearray()
+
+        def set_pipelined(self, _flag: bool) -> None:
+            pass
+
+        def write(self, data: bytes) -> None:
+            self.buf.extend(data)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            self.store[self.path] = bytes(self.buf)
+
+    class FakeSftp:
+        def __init__(self) -> None:
+            self.files: dict[str, bytes] = {}
+            self.dirs: set[str] = {"/"}
+            self.closed = False
+
+        def get_channel(self):
+            return SimpleNamespace(closed=self.closed)
+
+        def stat(self, p: str):
+            if p in self.dirs:
+                return SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_size=0)
+            if p in self.files:
+                return SimpleNamespace(st_mode=stat.S_IFREG | 0o644, st_size=len(self.files[p]))
+            raise FileNotFoundError(p)
+
+        def mkdir(self, p: str) -> None:
+            self.dirs.add(p)
+
+        def open(self, p: str, _mode: str):
+            return FakeFile(self.files, p)
+
+        def posix_rename(self, src: str, dst: str) -> None:
+            self.files[dst] = self.files.pop(src)
+
+        def close(self) -> None:
+            self.closed = True
+
+    class FakeClient:
+        def __init__(self, active: bool = True) -> None:
+            self.active = active
+            self.closed = False
+
+        def get_transport(self):
+            return SimpleNamespace(is_active=lambda: self.active)
+
+        def close(self) -> None:
+            self.closed = True
+            self.active = False
+
+    provider = SftpProvider(
+        {"host": "10.0.0.5", "port": 22, "username": "u", "password": "p", "base_path": "/data"}
+    )
+
+    def fake_connect():
+        nonlocal connect_calls
+        connect_calls += 1
+        c, s = FakeClient(), FakeSftp()
+        sessions.append((c, s))
+        return c, s
+
+    with patch.object(provider, "_connect", side_effect=fake_connect):
+        provider.ensure_dir("/data/run1")
+        res_a = provider.upload_file(src_a, "/data/run1/a.bin")
+        res_b = provider.upload_file(src_b, "/data/run1/b.bin")
+        assert connect_calls == 1
+        assert res_a.size == 7 and res_b.size == 7
+        assert sessions[0][1].files["/data/run1/a.bin"] == b"hello-a"
+        assert sessions[0][1].files["/data/run1/b.bin"] == b"hello-b"
+
+        # Simulate dropped transport -> test_connection transparently reconnects once
+        sessions[0][0].active = False
+        conn = provider.test_connection()
+        assert conn.ok is True
+        assert connect_calls == 2
+        provider.close()
+        assert sessions[1][0].closed is True
+
+
+# ── [S-3] & [S-4] Storage API: X-Forwarded-* trust, Origin enforcement, local loopback guard ──
+
+
+def test_storage_api_callback_url_origin_and_local_guard(tmp_path):
+    from middleware.core.config import resolve_server_security
+    from middleware.core.uploads.storage.api import (
+        SECURITY_CONFIG_KEY,
+        _callback_url,
+        _is_local_request,
+    )
+
+    def make_req(
+        *,
+        remote="127.0.0.1",
+        host="127.0.0.1:7876",
+        scheme="http",
+        headers=None,
+        app_security=None,
+    ):
+        app = {}
+        if app_security is not None:
+            app[SECURITY_CONFIG_KEY] = lambda: app_security
+        return SimpleNamespace(
+            remote=remote,
+            host=host,
+            scheme=scheme,
+            headers=headers or {},
+            app=app,
+        )
+
+    # 1. Untrusted remote cannot spoof X-Forwarded-Host / X-Forwarded-Proto
+    spoofed_req = make_req(
+        remote="192.168.1.99",
+        host="robot.local:7876",
+        headers={
+            "X-Forwarded-Proto": "https",
+            "X-Forwarded-Host": "evil.attacker.com",
+        },
+        app_security=resolve_server_security({"server": {"trusted_proxies": ["10.0.0.0/8"]}}),
+    )
+    assert _callback_url(spoofed_req) == "http://robot.local:7876/api/storage/oauth/callback"
+
+    # 2. Trusted proxy honors validated X-Forwarded-Proto/Host (and rejects CRLF/path injection)
+    proxied_req = make_req(
+        remote="10.0.0.2",
+        host="127.0.0.1:7876",
+        headers={
+            "X-Forwarded-Proto": "https",
+            "X-Forwarded-Host": "teleop.corp.example:8443",
+        },
+        app_security=resolve_server_security({"server": {"trusted_proxies": ["10.0.0.0/8"]}}),
+    )
+    assert _callback_url(proxied_req) == "https://teleop.corp.example:8443/api/storage/oauth/callback"
+
+    injected_req = make_req(
+        remote="10.0.0.2",
+        host="127.0.0.1:7876",
+        headers={
+            "X-Forwarded-Proto": "javascript",
+            "X-Forwarded-Host": "evil.com/steal?x=1",
+        },
+        app_security=resolve_server_security({"server": {"trusted_proxies": ["10.0.0.0/8"]}}),
+    )
+    assert _callback_url(injected_req) == "http://127.0.0.1:7876/api/storage/oauth/callback"
+
+    # 3. public_base_url takes precedence
+    pub_req = make_req(
+        remote="10.0.0.2",
+        host="127.0.0.1:7876",
+        headers={"X-Forwarded-Host": "other.example"},
+        app_security=resolve_server_security(
+            {"server": {"trusted_proxies": ["10.0.0.0/8"], "public_base_url": "https://portal.example/sub"}}
+        ),
+    )
+    assert _callback_url(pub_req) == "https://portal.example/sub/api/storage/oauth/callback"
+
+    # 4. _is_local_request strictly allows loopback without X-Forwarded-For, rejects LAN IPs
+    assert _is_local_request(make_req(remote="127.0.0.1")) is True
+    assert _is_local_request(make_req(remote="::1")) is True
+    assert _is_local_request(make_req(remote="::ffff:127.0.0.1")) is True
+    assert _is_local_request(make_req(remote="127.0.0.1", headers={"X-Forwarded-For": "192.168.1.50"})) is False
+    assert _is_local_request(make_req(remote="192.168.1.50")) is False
+    assert _is_local_request(make_req(remote="172.168.200.227")) is False
+
+
+def test_storage_http_origin_and_callback_headers(tmp_path):
+    async def _run():
+        data_dir = tmp_path / "recordings"
+        data_dir.mkdir()
+        mgr = GenericUploadManager(tmp_path / "storage", data_dir)
+        mgr.start()
+        runtime = SimpleNamespace(storage_uploads=mgr)
+        app = web.Application()
+        register_storage_routes(app, runtime)
+
+        try:
+            async with TestClient(TestServer(app)) as client:
+                # Forged Origin & Origin: null rejected with 403
+                r_bad = await client.post(
+                    "/api/storage/settings",
+                    json={"enabled": True},
+                    headers={"Origin": "https://evil.example"},
+                )
+                assert r_bad.status == 403
+                assert (await r_bad.json())["code"] == "ORIGIN_FORBIDDEN"
+
+                r_null = await client.post(
+                    "/api/storage/settings",
+                    json={"enabled": True},
+                    headers={"Origin": "null"},
+                )
+                assert r_null.status == 403
+
+                # Cross-site Sec-Fetch-Site without Origin rejected with 403
+                r_sec = await client.post(
+                    "/api/storage/settings",
+                    json={"enabled": True},
+                    headers={"Sec-Fetch-Site": "cross-site"},
+                )
+                assert r_sec.status == 403
+
+                # Browser Sec-Fetch-Mode without Origin header rejected with 403
+                r_no_orig = await client.post(
+                    "/api/storage/settings",
+                    json={"enabled": True},
+                    headers={"Sec-Fetch-Mode": "cors"},
+                )
+                assert r_no_orig.status == 403
+
+                # Non-loopback simulated via X-Forwarded-For without Origin/token rejected with 403
+                r_xff = await client.post(
+                    "/api/storage/settings",
+                    json={"enabled": True},
+                    headers={"X-Forwarded-For": "192.168.1.50"},
+                )
+                assert r_xff.status == 403
+
+                # OAuth callback HTML sets Cache-Control: no-store & Referrer-Policy: no-referrer
+                cb = await client.get("/api/storage/oauth/callback?state=s1")
+                assert cb.status == 200
+                assert cb.headers.get("Cache-Control") == "no-store"
+                assert cb.headers.get("Referrer-Policy") == "no-referrer"
+        finally:
+            mgr.stop()
+
+    asyncio.run(_run())

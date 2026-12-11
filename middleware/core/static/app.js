@@ -43,6 +43,9 @@ const $$ = (selector, root=document) => [...root.querySelectorAll(selector)];
 let config = null;
 let profilesData = {active:'', profiles:[], standard_topics:{}};
 let ws = null;
+let wsConnected = false;
+let statusPollTimer = null;
+const STATUS_FALLBACK_POLL_MS = 3000;
 let pendingVrPose = null;
 let vrPoseFramePending = false;
 let interventionPending = false;
@@ -666,17 +669,44 @@ function renderTeleopStatus(event) {
   } catch(_) {}
 }
 
+function isPageVisible() {
+  if (typeof document === 'undefined') return true;
+  if (document.hidden === true) return false;
+  if (typeof document.visibilityState === 'string' && document.visibilityState !== 'visible') return false;
+  return true;
+}
+
+async function refreshStatus() {
+  try { renderStatus(await api('/api/status')); } catch (_) { renderSafetyButton({}); }
+}
+
+function updateStatusPolling({ immediate = false } = {}) {
+  if (statusPollTimer !== null) {
+    clearInterval(statusPollTimer);
+    statusPollTimer = null;
+  }
+  if (!isPageVisible()) return;
+  if (immediate) refreshStatus();
+  if (wsConnected) return;
+  statusPollTimer = setInterval(() => {
+    if (!wsConnected && isPageVisible()) refreshStatus();
+  }, STATUS_FALLBACK_POLL_MS);
+}
+
 function connectWebSocket() {
   const scheme=location.protocol==='https:'?'wss':'ws';
   ws=new WebSocket(`${scheme}://${location.host}/ws`);
   ws.onopen=()=>{
+    wsConnected=true;
     $('#connectionDot').className='online';
     $('#connectionText').textContent='网页已连接中间件';
+    updateStatusPolling();
   };
   ws.onmessage=event=>{
     try {
       const value=JSON.parse(event.data);
       if(value.kind==='connected')renderStatus(value.payload);
+      else if(value.kind==='status'){if(isPageVisible())renderStatus(value.payload);}
       else if(value.kind==='vr_pose')queueVrPose(value.payload||{});
       else if(value.kind==='ros_message'&&value.topic==='/status/teleop')renderTeleopStatus(value);
       else if(value.kind==='ros_message'&&value.topic==='/action/joint_states')updateJointMonitor(value,'command');
@@ -693,8 +723,10 @@ function connectWebSocket() {
     } catch (_) {}
   };
   ws.onclose=()=>{
+    wsConnected=false;
     $('#connectionDot').className='offline';
     $('#connectionText').textContent='连接断开，正在重试';
+    updateStatusPolling();
     setTimeout(connectWebSocket,1500);
   };
 }
@@ -3296,7 +3328,7 @@ async function init() {
   route();
   bindSimulationControls();
   loadSimulation();
-  setInterval(()=>{if(document.visibilityState==='visible')loadSimulation();},2000);
+  setInterval(()=>{if(isPageVisible())loadSimulation();},2000);
   window.addEventListener('hashchange',route);
   try {
     config=await api('/api/config');
@@ -3310,9 +3342,7 @@ async function init() {
   try {profilesData=await api('/api/robot-profiles');renderProfiles();renderStandardTopics();renderRecordingRules();}
   catch(error){toast(error.message,true);}
   connectWebSocket();
-  const update=async()=>{try{renderStatus(await api('/api/status'));}catch(_){renderSafetyButton({});} };
-  update();
-  setInterval(update,1000);
+  updateStatusPolling({ immediate: true });
   $('#refreshTopics').onclick=loadTopics;
   $('#recordTopic').onchange=()=>{
     const match=discoveredTopics.find(item=>item.topic===$('#recordTopic').value.trim());
@@ -3780,7 +3810,10 @@ async function init() {
   if($('#sourceVr'))$('#sourceVr').onclick=()=>setControlSource('vr');
   if($('#sourceMotion'))$('#sourceMotion').onclick=()=>setControlSource('motion');
   if($('#sourceExoskeleton'))$('#sourceExoskeleton').onclick=()=>setControlSource('exoskeleton');
-  document.addEventListener('visibilitychange', () => updateDatasetPolling(location.hash.slice(1)));
+  document.addEventListener('visibilitychange', () => {
+    updateDatasetPolling(location.hash.slice(1));
+    updateStatusPolling({ immediate: isPageVisible() });
+  });
   configureProfileDialog();
 }
 

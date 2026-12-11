@@ -5,10 +5,13 @@ import asyncio
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import copy
+import hashlib
+import hmac
 import json
 import logging
 import os
 from pathlib import Path
+import secrets
 import socket
 import sys
 import threading
@@ -21,7 +24,12 @@ from adapters.core.runtime_config import unified_profile
 from .config import (
     ConfigError,
     ConfigStore,
+    check_write_origin,
+    effective_request_origin,
+    is_loopback_remote,
+    is_origin_allowed,
     isolated_control_process_enabled,
+    resolve_server_security,
     validate_config,
 )
 from .control.intervention_api import register_intervention_routes
@@ -57,6 +65,7 @@ from .robot.simulation import SimulationService, register_simulation_routes
 from .runtime_mode import configure_environment
 from .uploads.platform_api import register_platform_routes
 from .uploads.storage import GenericUploadManager, register_storage_routes
+from .uploads.storage.api import SECURITY_CONFIG_KEY
 from .uploads.upload_integration import (
     register_runtime_upload_routes,
     start_runtime_uploads,
@@ -591,15 +600,224 @@ class MiddlewareRuntime:
         }
 
 
+_PUBLIC_PATHS = frozenset(
+    {
+        "/",
+        "/dashboard/",
+        "/health",
+        "/api/auth/status",
+        "/api/auth/login",
+        "/api/auth/logout",
+        "/api/storage/oauth/callback",
+    }
+)
+_WRITE_METHODS = frozenset({"POST", "PUT", "DELETE", "PATCH"})
+_SESSION_TTL_SEC = 86400
+AUTH_TOKEN_PROVIDER_KEY: web.AppKey[Any] = web.AppKey("auth_token_provider", Any)
+
+
+def _is_public_path(path: str) -> bool:
+    return path in _PUBLIC_PATHS or path.startswith("/static/")
+
+
+def _extract_header_token(request: web.Request) -> str:
+    auth_header = str(request.headers.get("Authorization") or "").strip()
+    if auth_header.lower().startswith("bearer "):
+        return auth_header[7:].strip()
+    return str(request.headers.get("X-HC-Auth-Token") or "").strip()
+
+
+def _sign_session_payload(payload: str, secret: str) -> str:
+    return hmac.new(
+        secret.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+
+
+def _make_session_cookie(secret: str, ttl_sec: int = _SESSION_TTL_SEC) -> str:
+    expires = int(time.time()) + ttl_sec
+    nonce = secrets.token_hex(12)
+    payload = f"{expires}.{nonce}"
+    sig = _sign_session_payload(payload, secret)
+    return f"{payload}.{sig}"
+
+
+def _verify_session_cookie(cookie_value: str | None, secret: str) -> bool:
+    if not cookie_value or not secret:
+        return False
+    parts = str(cookie_value).split(".")
+    if len(parts) != 3:
+        return False
+    expires_raw, nonce, sig = parts
+    if not expires_raw.isdigit() or not nonce or not sig:
+        return False
+    if int(expires_raw) < int(time.time()):
+        return False
+    expected_sig = _sign_session_payload(f"{expires_raw}.{nonce}", secret)
+    return hmac.compare_digest(sig, expected_sig)
+
+
+def _is_authenticated_request(
+    request: web.Request,
+    expected_token: str,
+    cookie_name: str,
+    *,
+    allow_query_token: bool = False,
+) -> bool:
+    if not expected_token:
+        return False
+    header_tok = _extract_header_token(request)
+    if header_tok and hmac.compare_digest(header_tok, expected_token):
+        return True
+    if _verify_session_cookie(request.cookies.get(cookie_name), expected_token):
+        return True
+    if allow_query_token:
+        query_tok = str(request.query.get("token") or "").strip()
+        if query_tok and hmac.compare_digest(query_tok, expected_token):
+            return True
+    return False
+
+
+def _auth_required_for_request(
+    request: web.Request, security: dict[str, Any]
+) -> bool:
+    if not security.get("auth_enabled", True):
+        return False
+    if security.get("auth_require_loopback", False):
+        return True
+    if request.headers.get("X-Forwarded-For"):
+        return True
+    return not is_loopback_remote(request.remote)
+
+
+def _apply_cors_headers(
+    response: web.StreamResponse,
+    origin: str | None,
+    origin_allowed: bool,
+) -> None:
+    if origin and origin_allowed:
+        response.headers["Access-Control-Allow-Origin"] = origin
+        response.headers["Access-Control-Allow-Credentials"] = "true"
+        response.headers["Access-Control-Allow-Headers"] = (
+            "Content-Type, Authorization, X-HC-Auth-Token"
+        )
+        response.headers["Access-Control-Allow-Methods"] = (
+            "GET,POST,PUT,DELETE,OPTIONS"
+        )
+    vary = response.headers.get("Vary")
+    if vary:
+        if "Origin" not in [item.strip() for item in vary.split(",")]:
+            response.headers["Vary"] = f"{vary}, Origin"
+    else:
+        response.headers["Vary"] = "Origin"
+
+
+def _build_security_middleware(
+    store: ConfigStore,
+    get_expected_token: Any,
+):
+    @web.middleware
+    async def security_middleware(
+        request: web.Request, handler: Any
+    ) -> web.StreamResponse:
+        security = resolve_server_security(store.value)
+        origin = request.headers.get("Origin")
+        origin_allowed = bool(origin and is_origin_allowed(request, origin, security))
+        if origin is not None and not origin_allowed:
+            if request.method in _WRITE_METHODS or request.method == "OPTIONS" or request.path == "/ws":
+                resp = web.json_response(
+                    {
+                        "ok": False,
+                        "code": "ORIGIN_FORBIDDEN",
+                        "error": "origin not allowed",
+                    },
+                    status=403,
+                    headers={"Cache-Control": "no-store"},
+                )
+                _apply_cors_headers(resp, origin, False)
+                return resp
+
+        if request.method == "OPTIONS":
+            resp = web.Response(status=204)
+            _apply_cors_headers(resp, origin, origin_allowed)
+            return resp
+
+        expected_token = str(get_expected_token() or "")
+        header_tok = _extract_header_token(request)
+        has_valid_header_token = bool(
+            expected_token and header_tok and hmac.compare_digest(header_tok, expected_token)
+        )
+
+        if request.method in _WRITE_METHODS and request.path.startswith("/api/"):
+            ok_origin, reason = check_write_origin(
+                request, security, has_header_token=has_valid_header_token
+            )
+            if not ok_origin:
+                resp = web.json_response(
+                    {
+                        "ok": False,
+                        "code": "ORIGIN_FORBIDDEN",
+                        "error": reason or "origin mismatch",
+                    },
+                    status=403,
+                    headers={"Cache-Control": "no-store"},
+                )
+                _apply_cors_headers(resp, origin, origin_allowed)
+                return resp
+
+        if not _is_public_path(request.path) and (
+            request.path.startswith("/api/") or request.path == "/ws"
+        ):
+            if _auth_required_for_request(request, security) and not _is_authenticated_request(
+                request,
+                expected_token,
+                security["auth_cookie_name"],
+                allow_query_token=(request.path == "/ws"),
+            ):
+                resp = web.json_response(
+                    {
+                        "ok": False,
+                        "code": "AUTH_REQUIRED",
+                        "error": "authentication required",
+                    },
+                    status=401,
+                    headers={
+                        "WWW-Authenticate": "Bearer",
+                        "Cache-Control": "no-store",
+                    },
+                )
+                _apply_cors_headers(resp, origin, origin_allowed)
+                return resp
+
+        try:
+            response = await handler(request)
+        except web.HTTPException as exc:
+            _apply_cors_headers(exc, origin, origin_allowed)
+            raise
+        _apply_cors_headers(response, origin, origin_allowed)
+        return response
+
+    return security_middleware
+
+
 @web.middleware
 async def cors_middleware(request: web.Request, handler: Any) -> web.StreamResponse:
+    security = resolve_server_security({})
+    origin = request.headers.get("Origin")
+    origin_allowed = bool(origin and is_origin_allowed(request, origin, security))
+    if origin is not None and not origin_allowed and (
+        request.method in _WRITE_METHODS or request.method == "OPTIONS" or request.path == "/ws"
+    ):
+        resp = web.json_response(
+            {"ok": False, "code": "ORIGIN_FORBIDDEN", "error": "origin not allowed"},
+            status=403,
+        )
+        _apply_cors_headers(resp, origin, False)
+        return resp
     if request.method == "OPTIONS":
         response: web.StreamResponse = web.Response(status=204)
     else:
         response = await handler(request)
-    response.headers["Access-Control-Allow-Origin"] = "*"
-    response.headers["Access-Control-Allow-Headers"] = "Content-Type"
-    response.headers["Access-Control-Allow-Methods"] = "GET,POST,PUT,DELETE,OPTIONS"
+    _apply_cors_headers(response, origin, origin_allowed)
     return response
 
 
@@ -691,13 +909,23 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
     profiles = RobotProfileManager(selected_profile_root(config, store.path.parent))
     simulation = SimulationService(store, profiles)
 
+    ephemeral_auth_token = secrets.token_urlsafe(24)
+
+    def get_security_config() -> dict[str, Any]:
+        return resolve_server_security(store.value)
+
+    def get_expected_token() -> str:
+        return get_security_config()["auth_token"] or ephemeral_auth_token
+
     app = web.Application(
         client_max_size=100 * 1024 * 1024,
         middlewares=[
-            cors_middleware,
+            _build_security_middleware(store, get_expected_token),
             _build_simulation_guard_middleware(store, runtime, simulation),
         ],
     )
+    app[SECURITY_CONFIG_KEY] = get_security_config
+    app[AUTH_TOKEN_PROVIDER_KEY] = get_expected_token
     static_dir = Path(__file__).parent / "static"
 
     async def index(_request: web.Request) -> web.FileResponse:
@@ -709,8 +937,68 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
     async def get_status(_request: web.Request) -> web.Response:
         return web.json_response(runtime.status())
 
+    async def auth_status(request: web.Request) -> web.Response:
+        security = get_security_config()
+        expected = get_expected_token()
+        required = _auth_required_for_request(request, security)
+        authenticated = (not required) or _is_authenticated_request(
+            request, expected, security["auth_cookie_name"]
+        )
+        return web.json_response(
+            {
+                "authenticated": authenticated,
+                "auth_required": required,
+                "is_loopback": is_loopback_remote(request.remote)
+                and not bool(request.headers.get("X-Forwarded-For")),
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def auth_login(request: web.Request) -> web.Response:
+        security = get_security_config()
+        expected = get_expected_token()
+        try:
+            body = await request.json()
+        except (json.JSONDecodeError, ValueError, TypeError) as exc:
+            raise web.HTTPBadRequest(text="invalid JSON") from exc
+        supplied = str((body or {}).get("token") or "").strip() if isinstance(body, dict) else ""
+        if not expected or not supplied or not hmac.compare_digest(supplied, expected):
+            return web.json_response(
+                {"ok": False, "code": "AUTH_INVALID", "error": "invalid token"},
+                status=401,
+                headers={"Cache-Control": "no-store"},
+            )
+        resp = web.json_response(
+            {"ok": True, "authenticated": True},
+            headers={"Cache-Control": "no-store"},
+        )
+        scheme, _host = effective_request_origin(request, security)
+        resp.set_cookie(
+            security["auth_cookie_name"],
+            _make_session_cookie(expected),
+            max_age=_SESSION_TTL_SEC,
+            httponly=True,
+            samesite="Lax",
+            secure=(scheme == "https"),
+            path="/",
+        )
+        return resp
+
+    async def auth_logout(_request: web.Request) -> web.Response:
+        security = get_security_config()
+        resp = web.json_response(
+            {"ok": True, "authenticated": False},
+            headers={"Cache-Control": "no-store"},
+        )
+        resp.del_cookie(security["auth_cookie_name"], path="/")
+        return resp
+
     async def get_config(_request: web.Request) -> web.Response:
-        return web.json_response(store.value)
+        snapshot = copy.deepcopy(store.value)
+        auth_cfg = snapshot.get("server", {}).get("auth")
+        if isinstance(auth_cfg, dict) and auth_cfg.get("token"):
+            auth_cfg["token"] = "***"
+        return web.json_response(snapshot)
 
     async def put_config(request: web.Request) -> web.Response:
         if runtime.recorder is not None and runtime.recorder.is_recording():
@@ -724,6 +1012,17 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
             )
         try:
             proposed = await request.json()
+            if isinstance(proposed, dict):
+                p_server = proposed.get("server")
+                cur_auth = store.value.get("server", {}).get("auth")
+                if (
+                    isinstance(p_server, dict)
+                    and isinstance(p_server.get("auth"), dict)
+                    and p_server["auth"].get("token") == "***"
+                    and isinstance(cur_auth, dict)
+                    and "token" in cur_auth
+                ):
+                    p_server["auth"]["token"] = cur_auth["token"]
             old_server = dict(store.value["server"])
             old_profile_root = store.value["robot_profiles"]["root"]
             saved = store.save(proposed)
@@ -755,6 +1054,10 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
             raise web.HTTPBadRequest(text=str(exc)) from exc
 
     async def websocket(request: web.Request) -> web.WebSocketResponse:
+        security = get_security_config()
+        origin = request.headers.get("Origin")
+        if origin is not None and not is_origin_allowed(request, origin, security):
+            raise web.HTTPForbidden(text="origin not allowed")
         # 遥测与 RTP 共享事件循环；同步 deflate 压缩会卡顿视频。
         ws = web.WebSocketResponse(
             heartbeat=20, max_msg_size=1024 * 1024, compress=False
@@ -786,13 +1089,49 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
                             }
                         )
                     elif data.get("kind") == "ros_publish":
+                        security = get_security_config()
+                        if not security["ws_ros_publish_enabled"]:
+                            await ws.send_json(
+                                {
+                                    "kind": "publish_ack",
+                                    "accepted": False,
+                                    "error": "ros_publish disabled",
+                                }
+                            )
+                            continue
+                        topic = data.get("topic", "")
+                        msg_type = data.get("msg_type", "")
+                        payload = data.get("payload", {})
+                        allowed_topics = security["ws_ros_publish_topics"]
+                        allowed_types = security["ws_ros_publish_topic_types"]
+                        if (
+                            not isinstance(topic, str)
+                            or topic not in allowed_topics
+                            or not isinstance(msg_type, str)
+                            or msg_type.count("/") != 2
+                            or not isinstance(payload, dict)
+                        ):
+                            await ws.send_json(
+                                {
+                                    "kind": "publish_ack",
+                                    "accepted": False,
+                                    "error": "topic not in ros_publish allowlist",
+                                }
+                            )
+                            continue
+                        expected_type = allowed_types.get(topic)
+                        if expected_type and expected_type != msg_type:
+                            await ws.send_json(
+                                {
+                                    "kind": "publish_ack",
+                                    "accepted": False,
+                                    "error": "msg_type not allowed for topic",
+                                }
+                            )
+                            continue
                         accepted = bool(
                             runtime.ros
-                            and runtime.ros.publish(
-                                data.get("topic", ""),
-                                data.get("msg_type", ""),
-                                data.get("payload", {}),
-                            )
+                            and runtime.ros.publish(topic, msg_type, payload)
                         )
                         await ws.send_json({"kind": "publish_ack", "accepted": accepted})
                 elif message.type == WSMsgType.ERROR:
@@ -803,6 +1142,18 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
         return ws
 
     viewer_sender: asyncio.Task | None = None
+    status_pusher: asyncio.Task | None = None
+
+    async def _stream_status_updates() -> None:
+        while True:
+            await asyncio.sleep(1.0)
+            if not runtime.websockets:
+                continue
+            try:
+                snapshot = runtime.status()
+            except Exception:
+                continue
+            runtime.broadcaster.schedule(envelope("status", "middleware", snapshot))
 
     platform_local = platform_gateway = managed_owner = None
 
@@ -876,6 +1227,7 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
                         if child_socket is not None:
                             child_socket.close()
             viewer_sender = asyncio.create_task(_stream_simulation_frames(simulation))
+            status_pusher = asyncio.create_task(_stream_status_updates())
         except BaseException:
             # aiohttp does not complete normal startup/cleanup if a startup
             # signal raises. Do not leave a handler/worker attached to a failed
@@ -891,11 +1243,17 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
             raise
 
     async def shutdown(_app: web.Application) -> None:
+        nonlocal viewer_sender, status_pusher
         # Keep cameras and the interlock available until the gateway releases its lease.
         await stop_gateway()
+        if status_pusher is not None:
+            status_pusher.cancel()
+            await asyncio.gather(status_pusher, return_exceptions=True)
+            status_pusher = None
         if viewer_sender is not None:
             viewer_sender.cancel()
             await asyncio.gather(viewer_sender, return_exceptions=True)
+            viewer_sender = None
         await runtime.broadcaster.close_all()
         async with simulation.lock:
             await simulation.stop()
@@ -916,6 +1274,9 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
     app.router.add_static("/static/", static_dir)
     app.router.add_get("/api/status", get_status)
     app.router.add_get("/health", get_status)
+    app.router.add_get("/api/auth/status", auth_status)
+    app.router.add_post("/api/auth/login", auth_login)
+    app.router.add_post("/api/auth/logout", auth_logout)
     app.router.add_get("/api/config", get_config)
     app.router.add_put("/api/config", put_config)
     app.router.add_get("/ws", websocket)
