@@ -191,16 +191,32 @@ class CoreProcessClient:
             return self.boot, -1, -1
         return (self.boot, -1, -1) if self._failure else result
 
+    def _acquire_shared_lock(
+        self, shared, name: str, *, max_attempts: int = 3, attempt_timeout: float = 0.02
+    ):
+        """有界退避获取跨进程共享锁：容忍瞬时调度争抢，若子进程已死或预算耗尽则快速安全停机。"""
+        lock = shared.get_lock()
+        for attempt in range(max_attempts):
+            if self._failure:
+                return None
+            if lock.acquire(timeout=attempt_timeout):
+                return lock
+            if self.process is not None and not self.process.is_alive():
+                break
+            if attempt + 1 < max_attempts:
+                time.sleep(0.001)
+        self._failed(
+            "control shared " + name + " lock timed out; explicit restart required"
+        )
+        return None
+
     def _shared_value(self, name, value=None, *, write=False):
         """超时保护共享值访问，防止被强杀的子进程在孤儿锁上拖死父进程。"""
         if self._failure:
             raise RuntimeError(self._failure)
         shared = self.channels[name]
-        lock = shared.get_lock()
-        if not lock.acquire(timeout=0.02):
-            self._failed(
-                "control shared " + name + " lock timed out; explicit restart required"
-            )
+        lock = self._acquire_shared_lock(shared, name)
+        if lock is None:
             raise RuntimeError(self._failure)
         try:
             if self._failure:
@@ -215,11 +231,8 @@ class CoreProcessClient:
         if self._failure:
             return -1
         shared = self.channels["parent_generation"]
-        lock = shared.get_lock()
-        if not lock.acquire(timeout=0.02):
-            self._failed(
-                "control shared parent_generation lock timed out; explicit restart required"
-            )
+        lock = self._acquire_shared_lock(shared, "parent_generation")
+        if lock is None:
             return -1
         try:
             if self._failure:

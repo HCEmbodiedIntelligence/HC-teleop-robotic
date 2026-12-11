@@ -362,26 +362,48 @@ class IsolatedRosBridge:
             return self._client.submit_replay_raw(topic, msg_type, raw_data)
         return self._telemetry.publish_raw(topic, msg_type, raw_data)
 
-    def publish_replay_servo(self, group: str, raw_data: bytes) -> bool:
-        # Synchronous admission keeps the groups ordered and reports revocation before completion.
-        return self._client.call("publish_replay_servo", group, raw_data)
+    _SIMPLE_FORWARD_OPS = frozenset(
+        {
+            "replay_alignment_status",
+            "pause_replay_alignment",
+            "resume_replay_alignment",
+            "cancel_replay_alignment",
+            "replay_delivery_complete",
+            "begin_replay",
+            "request_manual_home",
+        }
+    )
 
-    def start_replay_alignment(self, arm_raw: Any, hand_raws: Any = None, *, expected_fence: Any = None) -> Any:
+    def _rpc(
+        self,
+        op: str,
+        *args: Any,
+        expected_fence: Any = None,
+        urgent: bool = False,
+        revoke: bool = False,
+        **kwargs: Any,
+    ) -> Any:
+        generation = self._client.revoke_intent() if revoke else None
         return self._client.call(
-            "start_replay_alignment", arm_raw, hand_raws, expected_fence=expected_fence
+            op,
+            *args,
+            expected_fence=expected_fence,
+            urgent=urgent,
+            negative_generation=generation,
+            **kwargs,
         )
 
-    def replay_alignment_status(self) -> Any:
-        return self._client.call("replay_alignment_status")
+    def __getattr__(self, name: str) -> Any:
+        if name in self._SIMPLE_FORWARD_OPS:
+            return lambda: self._client.call(name)
+        raise AttributeError(name)
 
-    def pause_replay_alignment(self) -> Any:
-        return self._client.call("pause_replay_alignment")
+    def publish_replay_servo(self, group: str, raw_data: bytes) -> bool:
+        # Synchronous admission keeps the groups ordered and reports revocation before completion.
+        return self._rpc("publish_replay_servo", group, raw_data)
 
-    def resume_replay_alignment(self) -> Any:
-        return self._client.call("resume_replay_alignment")
-
-    def cancel_replay_alignment(self) -> Any:
-        return self._client.call("cancel_replay_alignment")
+    def start_replay_alignment(self, arm_raw: Any, hand_raws: Any = None, *, expected_fence: Any = None) -> Any:
+        return self._rpc("start_replay_alignment", arm_raw, hand_raws, expected_fence=expected_fence)
 
     def emergency_stop(self, topic: str, reason: str) -> bool:
         generation = self._client.revoke_intent()
@@ -390,58 +412,41 @@ class IsolatedRosBridge:
         )
 
     def set_command_output_enabled(self, enabled: bool, *, expected_fence: Any = None) -> Any:
-        generation = None
-        if not enabled:
-            generation = self._client.revoke_intent()
-        return self._client.call(
+        return self._rpc(
             "set_command_output_enabled",
             bool(enabled),
             expected_fence=expected_fence,
             urgent=not enabled,
-            negative_generation=generation,
+            revoke=not enabled,
         )
 
-    def consume_vr_release(self, deadline, *, expected_fence):
-        return self._client.call("consume_vr_release", deadline, expected_fence=expected_fence, urgent=True)
+    def consume_vr_release(self, deadline: Any, *, expected_fence: Any) -> Any:
+        return self._rpc("consume_vr_release", deadline, expected_fence=expected_fence, urgent=True)
 
-    def pause_on_vr_release(self, *, expected_fence):
-        return self._client.call("pause_on_vr_release", expected_fence=expected_fence, urgent=True)
+    def pause_on_vr_release(self, *, expected_fence: Any) -> Any:
+        return self._rpc("pause_on_vr_release", expected_fence=expected_fence, urgent=True)
 
     def resume_output(self, stop_topic: str, *, expected_fence: Any) -> Any:
-        return self._client.call(
-            "resume_output", stop_topic, expected_fence=expected_fence
-        )
+        return self._rpc("resume_output", stop_topic, expected_fence=expected_fence)
 
     def recover_intervention(self, *, expected_fence: Any = None) -> Any:
-        return self._client.call("recover_intervention", expected_fence=expected_fence)
+        return self._rpc("recover_intervention", expected_fence=expected_fence)
 
     def set_control_source(self, source: str) -> Any:
         source = str(source).strip().lower()
         if source not in {"vr", "exoskeleton", "motion"}:
             raise ValueError("control source must be vr, exoskeleton or motion")
-        return self._client.call("set_control_source", source, urgent=True)
-
-    def replay_delivery_complete(self) -> bool:
-        return self._client.call("replay_delivery_complete")
-
-    def begin_replay(self) -> Any:
-        return self._client.call("begin_replay")
+        return self._rpc("set_control_source", source, urgent=True)
 
     def request_replay_home(self, *, output_resumed: bool, expected_fence: Any) -> Any:
-        return self._client.call(
+        return self._rpc(
             "request_replay_home",
             output_resumed=output_resumed,
             expected_fence=expected_fence,
         )
 
     def end_replay(self, require_reset: bool = True) -> Any:
-        generation = self._client.revoke_intent()
-        return self._client.call(
-            "end_replay", require_reset, urgent=True, negative_generation=generation
-        )
-
-    def request_manual_home(self) -> Any:
-        return self._client.call("request_manual_home")
+        return self._rpc("end_replay", require_reset, urgent=True, revoke=True)
 
     def control_ready(self) -> bool:
         return bool(self._client.snapshot().get("control_ready"))
@@ -455,7 +460,7 @@ class IsolatedRosBridge:
         preparing_capture: bool = False,
         expected_fence: Any = None,
     ) -> Any:
-        return self._client.call(
+        return self._rpc(
             "apply_intervention",
             name,
             data,
