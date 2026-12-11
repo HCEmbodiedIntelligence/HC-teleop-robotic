@@ -132,6 +132,11 @@ class CameraProcessService:
             return None
         return self._request("snapshot", timeout=3)
 
+    def latest_jpeg(self, quality: int = 80) -> bytes | None:
+        if self._process is None or self._closed.is_set():
+            return None
+        return self._request("snapshot_jpeg", int(quality), timeout=3)
+
     async def offer(self, data: dict[str, Any]) -> dict[str, str]:
         return await asyncio.to_thread(self._request, "offer", data)
 
@@ -228,6 +233,10 @@ def _camera_worker(connection, config: dict[str, Any], domain_id: int):
                         result = camera.receiver_report(value)
                     elif operation == "snapshot":
                         result = camera.latest()
+                    elif operation == "snapshot_jpeg":
+                        result = camera.latest_jpeg(
+                            quality=int(value) if value is not None else 80
+                        )
                     else:
                         raise ValueError("unknown camera operation")
                     send(("response", request_id, True, result))

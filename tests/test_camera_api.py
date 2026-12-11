@@ -115,3 +115,81 @@ def test_missing_stream_when_other_stream_enabled_warns_once_and_reports_stream_
             assert len(payload["streams"]) == 1
 
     _run(scenario())
+
+
+
+def test_snapshot_and_mjpeg_prefer_latest_jpeg_passthrough_without_reencoding():
+    async def scenario():
+        class _PassthroughCamera(_FakeCamera):
+            def __init__(self) -> None:
+                super().__init__("head")
+                self.calls: list[int] = []
+
+            def latest_jpeg(self, quality: int = 80) -> bytes:
+                self.calls.append(quality)
+                return b"\xff\xd8\xff\xe0fake-jpeg-" + str(quality).encode("ascii")
+
+            def latest(self):
+                raise AssertionError("latest() fallback must not be called when latest_jpeg exists")
+
+        cam = _PassthroughCamera()
+        runtime = _FakeRuntime({"enabled": True}, {"head": cam})
+        app = web.Application()
+        register_camera_routes(app, runtime)
+
+        with patch("cv2.imencode", side_effect=AssertionError("main loop cv2.imencode forbidden")):
+            async with TestClient(TestServer(app)) as client:
+                snap = await client.get("/api/camera/snapshot/head")
+                assert snap.status == 200
+                assert snap.content_type == "image/jpeg"
+                assert await snap.read() == b"\xff\xd8\xff\xe0fake-jpeg-85"
+
+                stream = await client.get("/api/camera/stream/head")
+                assert stream.status == 200
+                chunk = await asyncio.wait_for(stream.content.readuntil(b"\r\n\r\n"), timeout=2.0)
+                assert b"Content-Type: image/jpeg" in chunk
+                body = await asyncio.wait_for(stream.content.readuntil(b"\r\n"), timeout=2.0)
+                assert body == b"\xff\xd8\xff\xe0fake-jpeg-80\r\n"
+                stream.close()
+        assert cam.calls[:2] == [85, 80]
+
+    _run(scenario())
+
+
+def test_snapshot_and_mjpeg_fallback_latest_offloads_cv2_imencode_from_event_loop():
+    import threading
+    import numpy as np
+
+    async def scenario():
+        loop_thread_id = threading.get_ident()
+        encode_threads: list[int] = []
+
+        class _LatestOnlyCamera(_FakeCamera):
+            def latest(self):
+                return np.zeros((16, 16, 3), dtype=np.uint8)
+
+        def fake_imencode(_ext, _frame, _params):
+            encode_threads.append(threading.get_ident())
+            return True, np.frombuffer(b"\xff\xd8\xff\xd9", dtype=np.uint8)
+
+        runtime = _FakeRuntime({"enabled": True}, {"head": _LatestOnlyCamera("head")})
+        app = web.Application()
+        register_camera_routes(app, runtime)
+
+        with patch("cv2.imencode", side_effect=fake_imencode):
+            async with TestClient(TestServer(app)) as client:
+                snap = await client.get("/api/camera/snapshot/head")
+                assert snap.status == 200
+                assert await snap.read() == b"\xff\xd8\xff\xd9"
+
+                stream = await client.get("/api/camera/stream/head")
+                assert stream.status == 200
+                await asyncio.wait_for(stream.content.readuntil(b"\r\n\r\n"), timeout=2.0)
+                body = await asyncio.wait_for(stream.content.readuntil(b"\r\n"), timeout=2.0)
+                assert body == b"\xff\xd8\xff\xd9\r\n"
+                stream.close()
+
+        assert len(encode_threads) >= 2
+        assert all(tid != loop_thread_id for tid in encode_threads)
+
+    _run(scenario())

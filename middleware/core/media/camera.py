@@ -19,6 +19,18 @@ except ImportError:
     np = None
 
 
+def _is_jpeg_payload(fmt: str, data: Any) -> bool:
+    fmt_lower = fmt.lower()
+    if "png" in fmt_lower or "16uc" in fmt_lower:
+        return False
+    try:
+        if isinstance(data, (bytes, bytearray, memoryview)):
+            return len(data) >= 2 and data[0] == 0xFF and data[1] == 0xD8
+        return len(data) >= 2 and int(data[0]) == 0xFF and int(data[1]) == 0xD8
+    except Exception:
+        return False
+
+
 class CameraService:
     """Multi-source camera streaming service with WebRTC projection for VR headsets.
 
@@ -54,6 +66,15 @@ class CameraService:
         self._decode_thread: threading.Thread | None = None
         self._decode_event = threading.Event()
         self._encoded_latest: bytes | None = None
+        self._passthrough_jpeg_data: Any = None
+        self._passthrough_jpeg_arrival_ns = 0
+        self._passthrough_jpeg_seq = 0
+        self._passthrough_jpeg_cache_seq = 0
+        self._passthrough_jpeg_cache_bytes: bytes | None = None
+        self._jpeg_cache: dict[int, tuple[tuple[str, int], float, bytes]] = {}
+        self._jpeg_consumer_until = 0.0
+        max_mjpeg_fps = float(config.get("mjpeg_max_fps", 30.0) or 30.0)
+        self._jpeg_cache_min_interval = (1.0 / max_mjpeg_fps) if max_mjpeg_fps > 0 else 0.0
         self._pcs: set[Any] = set()
         self._stats_tasks: set[asyncio.Task[Any]] = set()
         self._frame_waiters: set[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = set()
@@ -139,9 +160,20 @@ class CameraService:
             frame = None
             if hasattr(msg, "data") and hasattr(msg, "format"):
                 self._record_capture_frame(topic)
+                fmt = str(getattr(msg, "format", "") or "")
+                is_jpeg = _is_jpeg_payload(fmt, msg.data)
+                if is_jpeg:
+                    with self._lock:
+                        self._passthrough_jpeg_data = msg.data
+                        self._passthrough_jpeg_arrival_ns = arrival_ns
+                        self._passthrough_jpeg_seq += 1
+                        self._passthrough_jpeg_cache_seq = 0
+                        self._passthrough_jpeg_cache_bytes = None
                 # 没有 VR 客户端观看该路画面时，只统计输入帧率，不做 JPEG
-                # 解码。多相机总开关关闭后可立即释放 CPU。
-                if not self._pcs and not self._frame_waiters:
+                # 解码。MJPEG/快照对原始 JPEG 直接透传；非 JPEG（如深度 PNG）仅在有近期快照/流消费者时按需解码。
+                if not self._pcs and not self._frame_waiters and (
+                    is_jpeg or time.monotonic() >= self._jpeg_consumer_until
+                ):
                     return
                 with self._lock:
                     if self._encoded_latest is not None:
@@ -153,11 +185,15 @@ class CameraService:
                 return
             elif hasattr(msg, "data") and hasattr(msg, "encoding"):
                 self._record_capture_frame(topic)
-                if not self._pcs and not self._frame_waiters:
+                if (
+                    not self._pcs
+                    and not self._frame_waiters
+                    and time.monotonic() >= self._jpeg_consumer_until
+                ):
                     return
                 if np is not None and cv2 is not None:
                     if msg.encoding in ("bgr8", "8UC3"):
-                        frame = np.frombuffer(msg.data, dtype=np.uint8).reshape((msg.height, msg.width, 3)).copy()
+                        frame = np.frombuffer(msg.data, dtype=np.uint8).reshape((msg.height, msg.width, 3))
                     elif msg.encoding == "rgb8":
                         rgb = np.frombuffer(msg.data, dtype=np.uint8).reshape((msg.height, msg.width, 3))
                         frame = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
@@ -229,6 +265,13 @@ class CameraService:
             waiters = list(self._frame_waiters)
             self._frame_waiters.clear()
             self._latest = None
+            self._passthrough_jpeg_data = None
+            self._passthrough_jpeg_arrival_ns = 0
+            self._passthrough_jpeg_seq = 0
+            self._passthrough_jpeg_cache_seq = 0
+            self._passthrough_jpeg_cache_bytes = None
+            self._jpeg_cache.clear()
+            self._jpeg_consumer_until = 0.0
             self._frames_received = 0
             self._status["state"] = "stopped"
             self._status["capture_fps"] = 0.0
@@ -301,6 +344,76 @@ class CameraService:
             if self._latest is not None:
                 return self._latest
         return self._generate_placeholder()
+
+    def latest_jpeg(self, quality: int = 80) -> bytes | None:
+        """Return JPEG bytes, passing through CompressedImage JPEG payloads or caching BGR encodes."""
+        quality = max(1, min(100, int(quality)))
+        now = time.monotonic()
+        passthrough_raw: Any = None
+        passthrough_seq = 0
+        frame: Any = None
+        source_tag: tuple[str, int] | None = None
+
+        with self._lock:
+            self._jpeg_consumer_until = now + 2.0
+            if (
+                self._passthrough_jpeg_data is not None
+                and self._passthrough_jpeg_arrival_ns >= self._frame_arrival_ns
+            ):
+                if (
+                    self._passthrough_jpeg_cache_seq == self._passthrough_jpeg_seq
+                    and self._passthrough_jpeg_cache_bytes is not None
+                ):
+                    return self._passthrough_jpeg_cache_bytes
+                passthrough_raw = self._passthrough_jpeg_data
+                passthrough_seq = self._passthrough_jpeg_seq
+            else:
+                frame = self._latest
+                source_tag = (
+                    ("frame", self._frame_sequence)
+                    if frame is not None
+                    else ("placeholder", int(time.time()))
+                )
+                cached = self._jpeg_cache.get(quality)
+                if cached is not None:
+                    cached_tag, cached_at, cached_bytes = cached
+                    if cached_tag == source_tag:
+                        return cached_bytes
+                    if (
+                        source_tag[0] == "frame"
+                        and cached_tag[0] == "frame"
+                        and self._jpeg_cache_min_interval > 0.0
+                        and (now - cached_at) < self._jpeg_cache_min_interval
+                    ):
+                        return cached_bytes
+
+        if passthrough_raw is not None:
+            jpeg_bytes = (
+                passthrough_raw
+                if isinstance(passthrough_raw, bytes)
+                else bytes(passthrough_raw)
+            )
+            with self._lock:
+                if self._passthrough_jpeg_seq == passthrough_seq:
+                    self._passthrough_jpeg_cache_seq = passthrough_seq
+                    self._passthrough_jpeg_cache_bytes = jpeg_bytes
+            return jpeg_bytes
+
+        if frame is None:
+            frame = self._generate_placeholder()
+        if frame is None or cv2 is None:
+            return None
+        success, encoded = cv2.imencode(
+            ".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, quality]
+        )
+        if not success:
+            return None
+        jpeg_bytes = encoded.tobytes()
+        with self._lock:
+            if len(self._jpeg_cache) >= 8 and quality not in self._jpeg_cache:
+                self._jpeg_cache.clear()
+            self._jpeg_cache[quality] = (source_tag, now, jpeg_bytes)
+        return jpeg_bytes
 
     def _generate_placeholder(self) -> Any:
         if np is None:
