@@ -68,13 +68,21 @@ def register_teleop_routes(
                     text="请先握住右 Grip 完成人工接管，确认硬件就绪后再回零"
                 )
             return web.json_response({"accepted": True}, status=202)
+        if getattr(runtime, "_safety_reason", ""):
+            raise web.HTTPConflict(text="安全停机仍有效，请先解除急停后再回零")
+        ros_status = runtime.ros.status() if runtime.ros else {}
+        command_mux = ros_status.get("command_mux", {}) if isinstance(ros_status, dict) else {}
         source = (
-            runtime.ros.status().get("command_mux", {}).get("source", "vr")
+            command_mux.get("source", "vr")
             if runtime.ros
             else store.value.get("ros", {}).get("command_mux", {}).get("source", "vr")
         )
         if source != "vr":
             raise web.HTTPConflict(text="回零仅在 VR/IK 控制源下可用")
+        if runtime.ros is not None and command_mux.get("hardware_ready") is False:
+            raise web.HTTPConflict(text="硬件未就绪，暂不能回零")
+        if runtime.ros is not None and command_mux.get("output_enabled") is False:
+            raise web.HTTPConflict(text="控制输出未开启，请先解除急停或恢复控制后再回零")
         if runtime.ros is not None:
             runtime.ros.publish("/teleop/arm/home", "std_msgs/msg/Bool", {"data": True})
         return web.json_response({"accepted": True}, status=202)

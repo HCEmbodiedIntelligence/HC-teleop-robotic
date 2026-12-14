@@ -398,7 +398,8 @@ function renderIntervention(status,capture) {
   setText('#controlSourceHint',state==='OFF'?'选择普通控制源，或点击“开始模型控制”允许推理端下发动作。':
     dagger?'DAgger 已开启：右 Grip 接管，松开交还模型。':'模型控制已开启，DAgger 关闭：手柄不会抢占模型。');
   const homeButton=$('#interventionHome');
-  if(homeButton)homeButton.disabled=interventionPending||!dagger||state!=='MANUAL'||!status?.gripped;
+  const canHome=!needsRestart&&(state==='OFF'||(dagger&&state==='MANUAL'&&Boolean(status?.gripped)));
+  if(homeButton)homeButton.disabled=interventionPending||!canHome;
   const captureMode=$('#interventionCaptureMode');
   if(captureMode) {
     if(capture?.capture_mode)captureMode.value=capture.capture_mode;
@@ -408,7 +409,7 @@ function renderIntervention(status,capture) {
   const labels={OFF:'模型控制未开启',HOLD:'机器人已暂停',AUTO:'模型控制中',TAKEOVER:'正在接管',MANUAL:'手柄控制中',RETURNING:'等待模型控制授权',FAULT:'故障暂停',ESTOP:'急停暂停'};
   setText('#interventionState',labels[state]||state);
   const details=[dagger?'DAgger 已开启':'DAgger 已关闭'];
-  if(state==='OFF')details.push(supported?'点击“开始模型控制”，推理端即可下发动作；需要人工接管时再开启 DAgger。':'等待控制后端就绪（不要求头显在线）。');
+  if(state==='OFF')details.push(supported?'可先点击“回零”复位，或点击“开始模型控制”允许推理端下发动作；需要人工接管时再开启 DAgger。':'等待控制后端就绪（不要求头显在线）。');
   else if(state==='AUTO')details.push('推理端可下发动作');
   else if(state==='HOLD')details.push('点击“继续模型控制”恢复动作');
   if(dagger) {

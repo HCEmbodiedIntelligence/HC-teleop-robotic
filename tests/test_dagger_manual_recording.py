@@ -108,3 +108,45 @@ def test_home_http_routes_to_current_authority_and_uses_runtime_source(tmp_path,
             assert response.status==202
             ros.publish.assert_called_once_with('/teleop/arm/home','std_msgs/msg/Bool',{'data':True})
     asyncio.run(check())
+
+
+def test_teleop_home_in_off_state_rejects_safety_stop_and_unready_hardware(tmp_path, monkeypatch):
+    import asyncio
+    from unittest.mock import AsyncMock
+    from aiohttp.test_utils import TestClient, TestServer
+    import middleware.core.app as app_module
+    from middleware.core.config import ConfigStore, validate_config
+    runtime=app_module.MiddlewareRuntime(validate_config({}),tmp_path)
+    runtime.start=AsyncMock()
+    runtime.stop=AsyncMock()
+    mux_status={'source':'vr','hardware_ready':True,'output_enabled':True}
+    ros=SimpleNamespace(ownership=SimpleNamespace(active=False),request_manual_home=Mock(return_value=False),
+                        status=lambda:{'command_mux':dict(mux_status)},publish=Mock(return_value=True))
+    runtime.ros=ros
+    monkeypatch.setattr(app_module,'MiddlewareRuntime',lambda *a:runtime)
+    store=ConfigStore(tmp_path/'config.yaml')
+    async def check():
+        app=app_module.create_app(store)
+        async with TestClient(TestServer(app)) as client:
+            runtime._safety_reason='estop'
+            response=await client.post('/api/teleop/home')
+            assert response.status==409
+            ros.publish.assert_not_called()
+
+            runtime._safety_reason=''
+            mux_status['hardware_ready']=False
+            response=await client.post('/api/teleop/home')
+            assert response.status==409
+            ros.publish.assert_not_called()
+
+            mux_status['hardware_ready']=True
+            mux_status['output_enabled']=False
+            response=await client.post('/api/teleop/home')
+            assert response.status==409
+            ros.publish.assert_not_called()
+
+            mux_status['output_enabled']=True
+            response=await client.post('/api/teleop/home')
+            assert response.status==202
+            ros.publish.assert_called_once_with('/teleop/arm/home','std_msgs/msg/Bool',{'data':True})
+    asyncio.run(check())

@@ -114,9 +114,22 @@ test('fault reset remains paused and no held Grip blocks model-only start',async
   assert.equal(p.buttons.start_model.disabled,true);
 });
 
-test('home requires DAgger manual authority and displays Grip guidance outside the button',async()=>{
+test('home works in OFF before/after model control or in DAgger manual authority',async()=>{
   const p=page();
-  for(const state of ['OFF','HOLD','AUTO','FAULT']) {
+  // Before starting model control: state=OFF, dagger=false, gripped=false -> home enabled
+  assert.equal(p.get('#interventionHome').disabled,false);
+  assert.match(p.get('#interventionReadiness').textContent,/回零/);
+  await p.get('#interventionHome').onclick();
+  assert.equal(p.posts.at(-1).action,'home');
+
+  // After starting and ending model control: back to OFF -> home enabled again
+  await p.buttons.start_model.onclick();
+  assert.equal(p.get('#interventionHome').disabled,true);
+  await p.buttons.disable.onclick();
+  assert.equal(p.state.state,'OFF');
+  assert.equal(p.get('#interventionHome').disabled,false);
+
+  for(const state of ['HOLD','AUTO','FAULT','ESTOP','TAKEOVER','RETURNING']) {
     Object.assign(p.state,{state,dagger_enabled:true,gripped:true});p.render();
     assert.equal(p.get('#interventionHome').disabled,true);
   }
@@ -125,6 +138,9 @@ test('home requires DAgger manual authority and displays Grip guidance outside t
   assert.match(p.get('#interventionReadiness').textContent,/保持右 Grip/);
   await p.get('#interventionHome').onclick();
   assert.equal(p.posts.at(-1).action,'home');
+
+  delete p.state.dagger_enabled;p.state.state='OFF';p.render();
+  assert.equal(p.get('#interventionHome').disabled,true);
 });
 
 test('pending request cannot be duplicated or enabled by polling',async()=>{
