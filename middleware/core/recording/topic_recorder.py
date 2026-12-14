@@ -447,6 +447,12 @@ def _mcap_writer_process(
         )
         if x1_capture and action_label_policy else None
     )
+    from .x1l_recording_action import X1lRecordingActionBuffer, ordinary_x1l_capture
+    x1l_action_buffer = (
+        X1lRecordingActionBuffer()
+        if label_buffer is None and ordinary_x1l_capture(metadata, recording_topics)
+        else None
+    )
     schemas: dict[str, int] = {}
     channels: dict[tuple[str, str], int] = {}
     capture_audit = (CaptureAudit(capture_window=capture_window)
@@ -562,6 +568,13 @@ def _mcap_writer_process(
                     return
                 if label_buffer is not None and ev.get('topic') in label_buffer.TOPICS:
                     label_buffer.offer(ev)
+                elif (
+                    x1l_action_buffer is not None
+                    and ev.get('topic') in x1l_action_buffer.TOPICS
+                    and ev.get('msg_type') == 'sensor_msgs/msg/JointState'
+                    and isinstance(ev.get('_raw'), bytes)
+                ):
+                    x1l_action_buffer.offer(ev)
                 else:
                     write_event(ev)
 
@@ -601,6 +614,9 @@ def _mcap_writer_process(
                         if label_buffer is not None:
                             for output in label_buffer.ready(time.time_ns()):
                                 write_event(output)
+                        if x1l_action_buffer is not None:
+                            for output in x1l_action_buffer.ready(time.time_ns()):
+                                write_event(output)
                         if bulk_queue is None:
                             try:
                                 batch.append(event_queue.get(timeout=.1))
@@ -635,6 +651,9 @@ def _mcap_writer_process(
                     if label_buffer is not None:
                         for output in label_buffer.ready(time.time_ns()):
                             write_event(output)
+                    if x1l_action_buffer is not None:
+                        for output in x1l_action_buffer.ready(time.time_ns()):
+                            write_event(output)
                     with ingress_lock:
                         _counter_add(messages, len(batch))
                         _counter_add(queued_bytes, -batch_bytes)
@@ -650,6 +669,11 @@ def _mcap_writer_process(
                         write_event(output)
                     writer.add_metadata('hc_teleop.action_labels', {
                         'json': json.dumps(label_buffer.summary(), separators=(',', ':'))})
+                if x1l_action_buffer is not None:
+                    for output in x1l_action_buffer.ready(time.time_ns(), final=True):
+                        write_event(output)
+                    writer.add_metadata('hc_teleop.x1l_action_completion', {
+                        'json': json.dumps(x1l_action_buffer.summary(), separators=(',', ':'))})
                 if arm_samples and wire_copies == arm_samples:
                     writer.add_metadata(PUBLISHED_WIRE_METADATA, {
                         'topic': ACTION_TOPIC, 'source': 'driver_publish_cdr',

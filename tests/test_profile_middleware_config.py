@@ -230,3 +230,41 @@ def test_failed_second_replace_restores_first_file(deployment):
     assert {p: p.read_bytes() for p in before} == before
     assert store.value['vr']['pose_timeout_ms'] == 600
     assert not list(path.parent.glob('.middleware.yaml.*'))
+
+
+def test_x1l_records_22_spec_topics_without_throttling():
+    profile_path = Path(__file__).resolve().parents[1] / 'adapters/robots/x1l/middleware.yaml'
+    profile = yaml.safe_load(profile_path.read_text())
+    expected_types = {
+        '/observation/joint_states': 'sensor_msgs/msg/JointState',
+        '/observation/hands/joint_states': 'sensor_msgs/msg/JointState',
+        '/observation/left_arm/pose': 'geometry_msgs/msg/PoseStamped',
+        '/observation/right_arm/pose': 'geometry_msgs/msg/PoseStamped',
+        '/observation/left_arm/twist': 'geometry_msgs/msg/TwistStamped',
+        '/observation/right_arm/twist': 'geometry_msgs/msg/TwistStamped',
+        '/action/left_arm/pose': 'geometry_msgs/msg/PoseStamped',
+        '/action/right_arm/pose': 'geometry_msgs/msg/PoseStamped',
+        '/action/joint_states': 'sensor_msgs/msg/JointState',
+        '/action/right_hand/joint_states': 'sensor_msgs/msg/JointState',
+        '/action/left_hand/joint_states': 'sensor_msgs/msg/JointState',
+        '/observation/cameras/head/color/compressed': 'sensor_msgs/msg/CompressedImage',
+        '/observation/cameras/head/depth/compressed': 'sensor_msgs/msg/CompressedImage',
+        '/observation/cameras/head/camera_info': 'sensor_msgs/msg/CameraInfo',
+        '/observation/cameras/head/extrinsics': 'geometry_msgs/msg/TransformStamped',
+        '/observation/cameras/left_wrist/color/compressed': 'sensor_msgs/msg/CompressedImage',
+        '/observation/cameras/left_wrist/depth/compressed': 'sensor_msgs/msg/CompressedImage',
+        '/observation/cameras/left_wrist/camera_info': 'sensor_msgs/msg/CameraInfo',
+        '/observation/cameras/left_wrist/extrinsics': 'geometry_msgs/msg/TransformStamped',
+        '/observation/cameras/right_wrist/color/compressed': 'sensor_msgs/msg/CompressedImage',
+        '/observation/cameras/right_wrist/depth/compressed': 'sensor_msgs/msg/CompressedImage',
+        '/observation/cameras/right_wrist/camera_info': 'sensor_msgs/msg/CameraInfo',
+        '/observation/cameras/right_wrist/extrinsics': 'geometry_msgs/msg/TransformStamped',
+    }
+    selected = {
+        item['topic']: item for item in recording_subscriptions(profile['ros'])
+    }
+    assert set(selected) == set(expected_types)
+    assert '/observation/hands/joint_states' in selected
+    for topic, expected_type in expected_types.items():
+        assert selected[topic]['type'] == expected_type
+        assert selected[topic]['max_hz'] == 0.0

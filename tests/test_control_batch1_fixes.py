@@ -574,8 +574,8 @@ def test_d4_x1l_middleware_yaml_quotas_and_expected_joints():
         "/observation/cameras/right_wrist/camera_info",
         "/observation/cameras/right_wrist/extrinsics",
     ):
-        assert by_topic[topic]["target_hz"] == 30.0
-        assert by_topic[topic]["max_hz"] == 30.0
+        assert "target_hz" not in by_topic[topic]
+        assert by_topic[topic]["max_hz"] == 0.0
 
     expected_18 = [
         *(f"Joint{i}_R" for i in range(1, 8)),

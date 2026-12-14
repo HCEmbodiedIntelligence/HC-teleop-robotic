@@ -138,23 +138,23 @@ ros:
     event_max_hz: 20.0
     qos_reliability: reliable
   - topic: /action/right_hand/joint_states
-    description: 右手控制目标（11 个物理手指关节连续目标 + gripper_bin 二值 0/1）
+    description: 右手控制目标（10 个物理手指关节连续目标 + gripper_bin 二值 0/1）
     type: sensor_msgs/msg/JointState
     enabled: true
     outputs:
     - websocket
     - record
-    max_hz: 30.0
+    max_hz: 0.0
     event_max_hz: 10.0
     qos_reliability: reliable
   - topic: /action/left_hand/joint_states
-    description: 左手控制目标（11 个物理手指关节连续目标 + gripper_bin 二值 0/1）
+    description: 左手控制目标（10 个物理手指关节连续目标 + gripper_bin 二值 0/1）
     type: sensor_msgs/msg/JointState
     enabled: true
     outputs:
     - websocket
     - record
-    max_hz: 30.0
+    max_hz: 0.0
     event_max_hz: 10.0
     qos_reliability: reliable
   - topic: /observation/cameras/head/color/compressed
@@ -181,7 +181,7 @@ ros:
     enabled: true
     outputs:
     - record
-    max_hz: 30.0
+    max_hz: 0.0
     event_max_hz: 0.0
     qos_reliability: reliable
   - topic: /observation/cameras/head/extrinsics
@@ -190,7 +190,7 @@ ros:
     enabled: true
     outputs:
     - record
-    max_hz: 30.0
+    max_hz: 0.0
     event_max_hz: 0.0
     qos_reliability: reliable
   - topic: /observation/cameras/left_wrist/color/compressed
@@ -217,7 +217,7 @@ ros:
     enabled: true
     outputs:
     - record
-    max_hz: 30.0
+    max_hz: 0.0
     event_max_hz: 0.0
     qos_reliability: reliable
   - topic: /observation/cameras/left_wrist/extrinsics
@@ -226,7 +226,7 @@ ros:
     enabled: true
     outputs:
     - record
-    max_hz: 30.0
+    max_hz: 0.0
     event_max_hz: 0.0
     qos_reliability: reliable
   - topic: /observation/cameras/right_wrist/color/compressed
@@ -253,7 +253,7 @@ ros:
     enabled: true
     outputs:
     - record
-    max_hz: 30.0
+    max_hz: 0.0
     event_max_hz: 0.0
     qos_reliability: reliable
   - topic: /observation/cameras/right_wrist/extrinsics
@@ -262,7 +262,7 @@ ros:
     enabled: true
     outputs:
     - record
-    max_hz: 30.0
+    max_hz: 0.0
     event_max_hz: 0.0
     qos_reliability: reliable
   - topic: /status/base
