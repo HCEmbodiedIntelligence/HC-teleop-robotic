@@ -232,6 +232,7 @@ control:
   target_pose_topic: /action/ee_poses
   controller_target_pose_topic: /control/solver/ee_targets
   actual_pose_topic: /observation/ee_poses
+  actual_pose_from_hardware: true  # 实机模式由 hc_tj_marvin_bridge 发布硬件 SDK FK，避免与 PyBullet 混发 /observation/ee_poses。
   status_topic: /status/teleop
   safety_stop_topic: /control/emergency_stop
   enable_topic: /control/teleop/enabled

@@ -828,7 +828,7 @@ class TopicPlayer:
                         '/events/recording/action_provenance',
                         '/events/recording/sample_provenance',
                     ))
-                    live_x1 = "x1" in {self._recorded_profile_id, str(self._get_active_profile() or "").strip()}
+                    live_x1 = bool({"x1", "x1l"} & {self._recorded_profile_id, str(self._get_active_profile() or "").strip()})
                     if live_x1:
                         # X1 captures store the final joint command. Solver labels,
                         # hardware smoother output, live joint feedback, status and
