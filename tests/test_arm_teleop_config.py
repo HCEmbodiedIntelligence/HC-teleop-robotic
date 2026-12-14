@@ -83,6 +83,48 @@ class ArmTeleopConfigTests(unittest.TestCase):
             [3800, 4096, 66, 1899, 2300, 2300, 1932, 604, 2094, 408],
         )
 
+    def test_left_hand_angles_match_rs485_demo_motor_positions(self):
+        mappings = [
+            ((-0.4, -1.121), (4096, 800)),
+            ((-0.045, 1.642), (4096, 0)),
+            ((0.0, -1.0), (4096, 0)),
+            ((0.05, 0.13), (4096, 0)),
+            ((0.0, 2.5), (4096, 0)),
+            ((0.0, 2.5), (4096, 0)),
+            ((-0.13, -0.05), (0, 4096)),
+            ((0.0, 2.5), (4096, 0)),
+            ((-0.13, 0.05), (4096, 0)),
+            ((0.0, 2.5), (4096, 0)),
+        ]
+
+        def motor_positions(joint_positions):
+            result = []
+            for position, (input_range, output_range) in zip(
+                joint_positions, mappings
+            ):
+                ratio = (position - input_range[0]) / (
+                    input_range[1] - input_range[0]
+                )
+                ratio = min(1.0, max(0.0, ratio))
+                motor = output_range[0] + ratio * (
+                    output_range[1] - output_range[0]
+                )
+                result.append(int(motor))
+            return result
+
+        robots_dir = Path(__file__).resolve().parents[1] / "adapters" / "robots"
+        for profile in ("x1", "x1l"):
+            cfg = yaml.safe_load((robots_dir / profile / "arm_teleop.yaml").read_text(encoding="utf-8"))
+            left = cfg["grippers"]["left"]
+            self.assertEqual(
+                motor_positions(left["finger_open"]),
+                [3800, 0, 4096, 2197, 4096, 4096, 0, 4096, 4096, 4096],
+            )
+            self.assertEqual(
+                motor_positions(left["finger_closed"]),
+                [3800, 0, 66, 2197, 2300, 2300, 2164, 604, 2002, 408],
+            )
+
     def test_robot_profile_uses_only_standard_command_topics(self):
         control = self.load_config()["control"]
         self.assertNotIn("command_smoothing", control)

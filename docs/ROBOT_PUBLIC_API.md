@@ -34,6 +34,14 @@ humanoid 分支的历史软件验收使用实际 Motion/IK/最终 RTC、HC 中�
 
 OpenArmX 的 base frame 是 `openarmx_body_link0`，X1 是 `zhi_Link`。保留各机型坐标约定，不保证同一个 ServoP 数值在不同机器人上到达同一物理位置。目标 frame 必须是本机已知 frame，并可转换到该组 base；未知 frame、非有限值、零四元数会拒绝。
 
+### X1L 缺轴处理
+
+X1L 多路复用器的输入只包含本帧明确请求的关节及有限位置。对于缺轴输入，多路复用器检查缺失关节是否有新鲜反馈。反馈只用于检查，旧目标和测量值均不填入空位。
+
+`/action/joint_states` 保留原始时间戳和 18 轴顺序，依次是右臂 7 轴、左臂 7 轴、`JGJ_Joint`、`QGJ_Joint`、`YGJ_Joint`、`QG_Joint`。位置中的 `NaN` 表示该轴本帧无命令。执行端应跳过该轴，停止延续旧目标。松开左 Grip 后的双臂帧不再续发腰部目标，早于该帧的独立腰部命令也会被拒绝。X1 保留自身轴序与控制逻辑。
+
+MCAP 保留命令空位。只含腰部指令的帧中，14 个臂轴均为空。要求双臂位置完整的转换器需识别这些帧，不可用零值或采样位置替代空位。实测状态仍从 `/observation/joint_states` 读取。
+
 ## Servo 和 Move 的执行语义
 
 Servo 输入采用 best-effort、volatile、keep-last 1；可靠发布者也可与该订阅匹配。每条目标应使用当前同步 ROS 时钟的非零时间戳。服务端依据描述中的 `input_stamp_max_age_s`、未来容差、反馈时效、许可代际及 Servo lease 拒绝陈旧输入。

@@ -19,6 +19,7 @@ except ModuleNotFoundError:
     class Float64MultiArray:
         data: list[float] = field(default_factory=list)
 
+from middleware.core.robot.x1l_action import X1L_ACTION_JOINTS
 from .arm_teleop_math import (
     blend_three_layer_base_velocity,
     clamp_step,
@@ -109,11 +110,16 @@ def update_body(node: Any, command: dict[str, float]) -> None:
         solution[yaw_offset] = np.clip(
             yaw_target, body.lower[yaw_offset], body.upper[yaw_offset]
         )
-    previous = np.asarray(
-        [node.last_command.get(name, node.joint_state[name]) for name in body.joint_names]
-    )
-    if yaw_offset is not None:
-        previous[yaw_offset] = body.last_solution[yaw_offset]
+    if frozenset(getattr(node, "controlled_names", ())) == X1L_ACTION_JOINTS:
+        # engage_body seeds every axis from the new clutch's measured pose.
+        # last_command may still contain a target from before the release.
+        previous = body.last_solution
+    else:
+        previous = np.asarray(
+            [node.last_command.get(name, node.joint_state[name]) for name in body.joint_names]
+        )
+        if yaw_offset is not None:
+            previous[yaw_offset] = body.last_solution[yaw_offset]
     solution = clamp_step(
         solution,
         previous,

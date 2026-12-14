@@ -12,6 +12,7 @@ from typing import Any, Callable
 from .motion_grips import MotionGripPublication
 from .servo_recording import ServoJRequest
 from .handover_hold import _HANDOVER_HOLD_SPEC, _HOLD_ATTR_BY_SOURCE
+from ..robot.x1l_action import X1L_ACTION_JOINTS, X1L_WAIST_JOINTS, x1l_action_positions
 
 
 def _copy_actor_message(message: Any) -> Any:
@@ -72,7 +73,7 @@ class CommandDispatcher:
         *,
         now_monotonic: float | None = None,
     ) -> bool:
-        """缓存最新合法 /observation/joint_states 基线供缺轴补齐使用。"""
+        """缓存合法反馈。X1L 只用它检查缺轴反馈是否可用。"""
         try:
             names = tuple(getattr(message, "name", ()))
             positions = getattr(message, "position", ())
@@ -128,7 +129,9 @@ class CommandDispatcher:
         if not all(name in expected_set for name in names):
             return None, None, "unexpected_joint_schema"
 
-        last_targets = getattr(bridge, "_mux_schema_last_targets", None) or {}
+        x1l = expected_set == X1L_ACTION_JOINTS
+        if x1l and names == expected_joints:
+            return message, {}, None
         obs_map: dict[str, float] = {}
         obs_entry = getattr(bridge, "_mux_observation_joints", None)
         if isinstance(obs_entry, tuple) and len(obs_entry) == 2:
@@ -138,25 +141,33 @@ class CommandDispatcher:
                 obs_map = raw_obs
 
         resolved: dict[str, float] = {}
-        for joint in expected_joints:
-            if joint in incoming:
-                resolved[joint] = incoming[joint]
-            elif joint in last_targets:
-                resolved[joint] = float(last_targets[joint])
-            elif joint in obs_map:
-                val = float(obs_map[joint])
-                if not math.isfinite(val):
-                    return None, None, "incomplete_joint_schema"
-                resolved[joint] = val
-            else:
+        if x1l:
+            # A released clutch must not keep an old waist target alive on
+            # every arm tick. Do not seed the target cache, even on full frames.
+            ordered = x1l_action_positions(expected_joints, incoming, obs_map)
+            if ordered is None:
                 return None, None, "incomplete_joint_schema"
-
-        if names == expected_joints:
-            return message, resolved, None
+        else:
+            last_targets = getattr(bridge, "_mux_schema_last_targets", None) or {}
+            for joint in expected_joints:
+                if joint in incoming:
+                    resolved[joint] = incoming[joint]
+                elif joint in last_targets:
+                    resolved[joint] = float(last_targets[joint])
+                elif joint in obs_map:
+                    val = float(obs_map[joint])
+                    if not math.isfinite(val):
+                        return None, None, "incomplete_joint_schema"
+                    resolved[joint] = val
+                else:
+                    return None, None, "incomplete_joint_schema"
+            if names == expected_joints:
+                return message, resolved, None
+            ordered = [resolved[joint] for joint in expected_joints]
 
         normalized = _copy_actor_message(message)
         normalized.name = list(expected_joints)
-        normalized.position = [resolved[joint] for joint in expected_joints]
+        normalized.position = ordered
         if hasattr(normalized, "velocity"):
             normalized.velocity = []
         if hasattr(normalized, "effort"):
@@ -676,12 +687,25 @@ class CommandDispatcher:
                 normalized_message = candidate_message
                 resolved_targets = None
                 if expected_joints:
+                    # X1L arm-only frames release waist control. An older
+                    # waist frame can be waiting in the actor's other slot.
+                    if (
+                        bridge._expected_action_joints_set == X1L_ACTION_JOINTS
+                        and not X1L_WAIST_JOINTS.isdisjoint(candidate_message.name)
+                        and stamp <= max(
+                            bridge._source_stamps.get((source, "arms"), 0),
+                            bridge._source_stamps.get((source, "other"), 0),
+                        )
+                    ):
+                        bridge._mux_rejected += 1
+                        bridge._mux_rejection_reasons[source + ":stale_or_reordered"] += 1
+                        return False
                     normalized_message, resolved_targets, schema_error = (
                         CommandDispatcher.normalize_action_joint_state(
                             bridge,
                             candidate_message,
                             expected_joints=expected_joints,
-                            now_monotonic=now,
+                            now_monotonic=time.monotonic(),
                         )
                     )
                     if schema_error is not None:
@@ -712,7 +736,7 @@ class CommandDispatcher:
                     wire_cdr = None
                 commit_done = bridge._command_instant(timing)
                 send(message)
-                if resolved_targets is not None:
+                if resolved_targets:
                     bridge._mux_schema_last_targets.update(resolved_targets)
                 if grip_intent is not None:
                     bridge._grip_targets.sent(grip_intent)

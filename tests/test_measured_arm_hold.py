@@ -603,3 +603,102 @@ def test_estop_and_resume_clear_latched_hold_without_jumping(teleop):
     sagged = feedback_message(teleop, .28)
     teleop._joint_state_callback(sagged)
     assert_only_measured(teleop, sagged, expected=resumed)
+
+
+
+def test_x1l_configured_measured_hold_max_age_keeps_hold_continuous_under_jitter(monkeypatch):
+    import math
+    import rclpy
+    from rclpy.time import Time
+    from adapters.core.arm_teleop_node import RobotArmTeleopNode
+
+    monkeypatch.setenv("ROS_LOCALHOST_ONLY", "1")
+    domain = os.getenv("ROS_DOMAIN_ID", "")
+    if not domain.isdecimal() or not 200 <= int(domain) <= 232:
+        monkeypatch.setenv("ROS_DOMAIN_ID", "229")
+
+    config = Path(__file__).resolve().parents[1] / "adapters/robots/x1l/arm_teleop.yaml"
+    rclpy.init(args=[])
+    try:
+        node = RobotArmTeleopNode(str(config), backend="v23")
+        try:
+            assert node._measured_arm_hold_max_age_ns() == 150_000_000
+            node.initial_homing_done = True
+            node.enabled = node.hardware_ready = True
+            node._monotonic = Mock(return_value=100.0)
+            node.command_pub = Mock()
+            node.finger_pubs = {side: Mock() for side in node.finger_pubs}
+
+            base = 10_000_000_000
+            clock = Mock()
+            clock.now.return_value = Time(nanoseconds=base)
+            node.get_clock = Mock(return_value=clock)
+
+            # Latch initial idle arm hold, then exercise active solver -> rapid clutch release/tap under jitter.
+            first = feedback_message(node, 0.12)
+            node._joint_state_callback(first)
+            assert_only_measured(node, first)
+
+            set_grip(node, True)
+            node._control_tick()
+            assert node.arms["right"].active
+            clock.now.return_value = Time(nanoseconds=base + 10_000_000)
+            node._monotonic.return_value += 0.01
+            solver_target = arm_message(node, 0.22)
+            node._generic_command_callback(solver_target)
+            node.command_pub.publish.assert_called_once()
+            node.command_pub.publish.reset_mock()
+
+            # Release clutch and supply feedback with 80ms and 150ms scheduler lag (within X1L 150ms hold bound).
+            set_grip(node, False)
+            clock.now.return_value = Time(nanoseconds=base + 120_000_000)
+            node._monotonic.return_value += node.idle_holds.period
+            jitter_80 = feedback_message(node, 0.15, age_ns=80_000_000)
+            node._joint_state_callback(jitter_80)
+            assert_only_measured(node, jitter_80)
+
+            clock.now.return_value = Time(nanoseconds=base + 210_000_000)
+            node._monotonic.return_value += node.idle_holds.period
+            jitter_150 = feedback_message(node, 0.10, age_ns=150_000_000)
+            node._joint_state_callback(jitter_150)
+            assert_only_measured(node, jitter_150, expected=jitter_80)
+
+            # Feedback older than 150ms (150ms+1ns and 200ms) must still be rejected.
+            for over_age in (150_000_001, 200_000_000):
+                clock.now.return_value = Time(nanoseconds=base + 300_000_000 + over_age)
+                node._monotonic.return_value += node.idle_holds.period
+                stale = feedback_message(node, 0.05, age_ns=over_age)
+                node._joint_state_callback(stale)
+                node.command_pub.publish.assert_not_called()
+
+            # Emergency stop must still stop output and clear latched holds immediately.
+            node._disable_teleop("emergency stop topic")
+            assert not node.idle_holds.latched
+            clock.now.return_value = Time(nanoseconds=base + 600_000_000)
+            node._monotonic.return_value += node.idle_holds.period
+            node._joint_state_callback(feedback_message(node, 0.08, age_ns=10_000_000))
+            node.command_pub.publish.assert_not_called()
+        finally:
+            node.destroy_node()
+    finally:
+        rclpy.shutdown()
+
+
+def test_invalid_measured_arm_hold_max_age_rejected():
+    from adapters.core.arm_teleop_config import _validate_control_section
+
+    base_control = {
+        "rate_hz": 100.0,
+        "clutch_threshold": 0.55,
+        "axis_mapping": [[0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+    }
+    for valid in (None, 30.0, 150.0, 250.0):
+        cfg = dict(base_control)
+        if valid is not None:
+            cfg["measured_arm_hold_max_age_ms"] = valid
+        _validate_control_section(cfg)
+
+    for bad in (0.0, -5.0, 250.1, float("nan"), float("inf")):
+        cfg = dict(base_control, measured_arm_hold_max_age_ms=bad)
+        with pytest.raises(ValueError, match="measured_arm_hold_max_age_ms"):
+            _validate_control_section(cfg)

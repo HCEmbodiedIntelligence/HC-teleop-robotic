@@ -17,9 +17,13 @@ from .pose_prediction import BoundedPosePredictor
 MEASURED_ARM_HOLD_MAX_AGE_NS = 30_000_000
 
 
-def measured_arm_feedback_fresh(now_ns: int, stamp_ns: int) -> bool:
+def measured_arm_feedback_fresh(
+    now_ns: int,
+    stamp_ns: int,
+    max_age_ns: int = MEASURED_ARM_HOLD_MAX_AGE_NS,
+) -> bool:
     # Match the allowed ROS clock lead while preserving the original sample stamp.
-    return stamp_ns > 0 and -20_000_000 <= now_ns - stamp_ns <= MEASURED_ARM_HOLD_MAX_AGE_NS
+    return stamp_ns > 0 and -20_000_000 <= now_ns - stamp_ns <= max_age_ns
 
 
 class MeasuredHoldCadence:

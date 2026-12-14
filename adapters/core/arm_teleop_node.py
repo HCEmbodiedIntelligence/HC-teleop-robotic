@@ -104,6 +104,7 @@ from .teleop_publishers import (
     publish_target_poses,
 )
 from .teleop_state import (
+    MEASURED_ARM_HOLD_MAX_AGE_NS,
     ArmRuntime,
     BodyRuntime,
     MeasuredHoldCadence,
@@ -658,11 +659,7 @@ class RobotArmTeleopNode(Node):
             self._joint_state_callback,
             qos_profile_sensor_data
             if self.backend == "motion"
-            else (
-                solver_sub_qos
-                if self.backend in {"v23", "generic"}
-                else latest_reliable_qos
-            ),
+            else latest_reliable_qos,
         )
         if self.external_ik:
             self.create_subscription(
@@ -1442,8 +1439,18 @@ class RobotArmTeleopNode(Node):
             held.update(self.idle_holds.hold_for(side, arm.joint_names, self.joint_state))
         return {name: held[name] for name in self.arm_joint_names}
 
+    def _measured_arm_hold_max_age_ns(self) -> int:
+        raw_ms = self.control.get("measured_arm_hold_max_age_ms")
+        if raw_ms is None:
+            return MEASURED_ARM_HOLD_MAX_AGE_NS
+        return int(round(float(raw_ms) * 1_000_000))
+
     def _hold_sample_fresh(self, stamp_ns: int) -> bool:
-        return measured_arm_feedback_fresh(self.get_clock().now().nanoseconds, stamp_ns)
+        return measured_arm_feedback_fresh(
+            self.get_clock().now().nanoseconds,
+            stamp_ns,
+            max_age_ns=self._measured_arm_hold_max_age_ns(),
+        )
 
     def _manual_arm_sides(self, now: float) -> set[str]:
         right = self.arms["right"]

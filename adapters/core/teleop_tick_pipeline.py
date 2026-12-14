@@ -12,6 +12,8 @@ import numpy as np
 from sensor_msgs.msg import JointState
 from std_msgs.msg import Bool
 
+from middleware.core.robot.x1l_action import X1L_ACTION_JOINTS, x1l_action_positions
+
 from .arm_teleop_config import _measure_clocks, _record_elapsed
 from .arm_teleop_math import (
     binary_trigger_state,
@@ -49,6 +51,10 @@ def should_enforce_full_joint_schema(node: Any) -> bool:
     """Return whether command_pub must emit the fixed full-joint schema."""
     control = getattr(node, "control", None) or {}
     if "fixed_joint_schema" in control:
+        # The mux validates finite source values before it adds empty slots.
+        if (control.get("command_topic") == "/control/vr/joint_states"
+                and frozenset(getattr(node, "controlled_names", ())) == X1L_ACTION_JOINTS):
+            return False
         return bool(control["fixed_joint_schema"])
     return str(control.get("command_topic", "")) == "/action/joint_states"
 
@@ -60,7 +66,7 @@ def build_full_schema_joint_state(
     *,
     frame_id: str = "",
 ) -> tuple[JointState | None, dict[str, float] | None]:
-    """Build a fixed-order full-joint JointState using last_command or joint_state."""
+    """Build fixed-order output, keeping uncommanded X1L axes absent."""
     expected = tuple(dict.fromkeys(getattr(node, "controlled_names", ()) or ()))
     if not expected:
         return None, None
@@ -75,6 +81,14 @@ def build_full_schema_joint_state(
             return None, None
     last_command = getattr(node, "last_command", None) or {}
     joint_state = getattr(node, "joint_state", None) or {}
+    if expected_set == X1L_ACTION_JOINTS:
+        positions = x1l_action_positions(expected, values, joint_state)
+        if positions is None:
+            return None, None
+        msg = JointState(name=list(expected), position=positions)
+        msg.header.stamp = stamp
+        msg.header.frame_id = frame_id
+        return msg, dict(values)
     resolved: dict[str, float] = {}
     for name in expected:
         if name in values:
@@ -835,7 +849,12 @@ def forward_generic_command(
                     # Bump overtake state once per transition so repeated older
                     # samples cannot endlessly reset manual_solver_seen and
                     # starve both solver output and feedback holds.
-                    if age_ns <= MEASURED_ARM_HOLD_MAX_AGE_NS and not overtake_pending:
+                    hold_max_age_ns = (
+                        node._measured_arm_hold_max_age_ns()
+                        if hasattr(node, "_measured_arm_hold_max_age_ns")
+                        else MEASURED_ARM_HOLD_MAX_AGE_NS
+                    )
+                    if age_ns <= hold_max_age_ns and not overtake_pending:
                         if cmd_state is not None:
                             cmd_state.solver_overtake_pending = True
                             cmd_state.manual_solver_stamp_ns = stamp_ns

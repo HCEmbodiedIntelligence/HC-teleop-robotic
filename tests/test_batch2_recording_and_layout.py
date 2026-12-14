@@ -190,3 +190,79 @@ def test_gitattributes_mesh_lfs_rules() -> None:
     for ext in ("stl", "STL", "dae", "DAE", "obj", "OBJ"):
         expected = f"adapters/robots/**/meshes/*.{ext} filter=lfs diff=lfs merge=lfs -text"
         assert expected in content
+
+
+def test_common_env_rmw_isolation_and_overrides() -> None:
+    clean_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in {
+            "RMW_IMPLEMENTATION",
+            "CYCLONEDDS_URI",
+            "ROS_DOMAIN_ID",
+            "HC_RMW_IMPLEMENTATION",
+            "HC_ROS_DOMAIN_ID",
+        }
+    }
+
+    cyclone_res = subprocess.run(
+        [
+            "bash",
+            "-c",
+            'source tools/runtime/common_env.sh && hc_configure_rmw && '
+            'printf "%s\\n%s\\n%s\\n" "$RMW_IMPLEMENTATION" "${CYCLONEDDS_URI:-unset}" "${ROS_DOMAIN_ID:-unset}"',
+        ],
+        cwd=ROOT,
+        env={
+            **clean_env,
+            "RMW_IMPLEMENTATION": "rmw_cyclonedds_cpp",
+            "CYCLONEDDS_URI": "file:///tmp/cyclone.xml",
+            "ROS_DOMAIN_ID": "21",
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert cyclone_res.stdout.strip().splitlines() == ["rmw_fastrtps_cpp", "unset", "unset"]
+    assert "Ignoring inherited RMW_IMPLEMENTATION=rmw_cyclonedds_cpp" in cyclone_res.stderr
+    assert "Ignoring inherited CycloneDDS ROS_DOMAIN_ID=21" in cyclone_res.stderr
+
+    normal_res = subprocess.run(
+        [
+            "bash",
+            "-c",
+            'source tools/runtime/common_env.sh && hc_configure_rmw && '
+            'printf "%s\\n%s\\n" "$RMW_IMPLEMENTATION" "${ROS_DOMAIN_ID:-unset}"',
+        ],
+        cwd=ROOT,
+        env={**clean_env, "ROS_DOMAIN_ID": "14"},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert normal_res.stdout.strip().splitlines() == ["rmw_fastrtps_cpp", "14"]
+    assert normal_res.stderr == ""
+
+    override_res = subprocess.run(
+        [
+            "bash",
+            "-c",
+            'source tools/runtime/common_env.sh && hc_configure_rmw && '
+            'printf "%s\\n%s\\n%s\\n" "$RMW_IMPLEMENTATION" "${CYCLONEDDS_URI:-unset}" "${ROS_DOMAIN_ID:-unset}"',
+        ],
+        cwd=ROOT,
+        env={
+            **clean_env,
+            "HC_RMW_IMPLEMENTATION": "rmw_cyclonedds_cpp",
+            "CYCLONEDDS_URI": "file:///tmp/c.xml",
+            "HC_ROS_DOMAIN_ID": "7",
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert override_res.stdout.strip().splitlines() == [
+        "rmw_cyclonedds_cpp",
+        "file:///tmp/c.xml",
+        "7",
+    ]

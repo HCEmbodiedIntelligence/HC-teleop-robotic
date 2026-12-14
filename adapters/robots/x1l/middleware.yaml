@@ -144,7 +144,6 @@ ros:
     outputs:
     - websocket
     - record
-    target_hz: 30.0
     max_hz: 30.0
     event_max_hz: 10.0
     qos_reliability: reliable
@@ -155,7 +154,6 @@ ros:
     outputs:
     - websocket
     - record
-    target_hz: 30.0
     max_hz: 30.0
     event_max_hz: 10.0
     qos_reliability: reliable
@@ -183,7 +181,6 @@ ros:
     enabled: true
     outputs:
     - record
-    target_hz: 30.0
     max_hz: 30.0
     event_max_hz: 0.0
     qos_reliability: reliable
@@ -193,7 +190,6 @@ ros:
     enabled: true
     outputs:
     - record
-    target_hz: 30.0
     max_hz: 30.0
     event_max_hz: 0.0
     qos_reliability: reliable
@@ -221,7 +217,6 @@ ros:
     enabled: true
     outputs:
     - record
-    target_hz: 30.0
     max_hz: 30.0
     event_max_hz: 0.0
     qos_reliability: reliable
@@ -231,7 +226,6 @@ ros:
     enabled: true
     outputs:
     - record
-    target_hz: 30.0
     max_hz: 30.0
     event_max_hz: 0.0
     qos_reliability: reliable
@@ -259,7 +253,6 @@ ros:
     enabled: true
     outputs:
     - record
-    target_hz: 30.0
     max_hz: 30.0
     event_max_hz: 0.0
     qos_reliability: reliable
@@ -269,7 +262,6 @@ ros:
     enabled: true
     outputs:
     - record
-    target_hz: 30.0
     max_hz: 30.0
     event_max_hz: 0.0
     qos_reliability: reliable
@@ -576,7 +568,7 @@ ros:
     - YGJ_Joint
     - QG_Joint
   intervention:
-    legacy_topics: false
+    legacy_topics: true
     automatic_recording: true
     max_arm_velocity_rad_s: 0.25
     max_target_error_rad: 0.3

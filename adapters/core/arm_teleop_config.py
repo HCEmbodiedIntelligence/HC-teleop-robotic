@@ -136,6 +136,10 @@ def _validate_control_section(control: dict[str, Any]) -> None:
     filter_alpha = float(control.get("target_filter_alpha", 1.0))
     if not math.isfinite(filter_alpha) or not 0.0 < filter_alpha <= 1.0:
         raise ValueError("control.target_filter_alpha must be in (0, 1]")
+    if control.get("measured_arm_hold_max_age_ms") is not None:
+        hold_max_age_ms = float(control["measured_arm_hold_max_age_ms"])
+        if not math.isfinite(hold_max_age_ms) or not 0.0 < hold_max_age_ms <= 250.0:
+            raise ValueError("control.measured_arm_hold_max_age_ms must be in (0, 250] ms")
 
 
 def _validate_collision_section(control: dict[str, Any]) -> None:

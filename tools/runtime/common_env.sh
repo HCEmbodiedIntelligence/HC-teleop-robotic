@@ -15,6 +15,30 @@ hc_setup_pythonpath() {
   export PYTHONPATH="${root}:${root}/upload_client:${HC_TELEOP_DEPS_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
 }
 
+hc_configure_rmw() {
+  local inherited_rmw="${RMW_IMPLEMENTATION:-}"
+  local inherited_cyclone_uri="${CYCLONEDDS_URI:-}"
+  if [[ -n "${HC_RMW_IMPLEMENTATION:-}" ]]; then
+    export RMW_IMPLEMENTATION="${HC_RMW_IMPLEMENTATION}"
+  else
+    if [[ -n "${inherited_rmw}" && "${inherited_rmw}" != "rmw_fastrtps_cpp" ]]; then
+      echo "[HC] Ignoring inherited RMW_IMPLEMENTATION=${inherited_rmw}; defaulting to rmw_fastrtps_cpp (set HC_RMW_IMPLEMENTATION to override)." >&2
+    fi
+    export RMW_IMPLEMENTATION="rmw_fastrtps_cpp"
+  fi
+
+  if [[ "${RMW_IMPLEMENTATION}" != "rmw_cyclonedds_cpp" ]]; then
+    unset CYCLONEDDS_URI
+  fi
+
+  if [[ -n "${HC_ROS_DOMAIN_ID:-}" ]]; then
+    export ROS_DOMAIN_ID="${HC_ROS_DOMAIN_ID}"
+  elif [[ -z "${HC_RMW_IMPLEMENTATION:-}" && "${inherited_rmw}" == "rmw_cyclonedds_cpp" && -n "${inherited_cyclone_uri}" && -n "${ROS_DOMAIN_ID:-}" ]]; then
+    echo "[HC] Ignoring inherited CycloneDDS ROS_DOMAIN_ID=${ROS_DOMAIN_ID}; using configured domain_id (set HC_ROS_DOMAIN_ID to override)." >&2
+    unset ROS_DOMAIN_ID
+  fi
+}
+
 hc_source_ros_humble() {
   local root="${1:-}"
   local allow_parent="${2:-0}"

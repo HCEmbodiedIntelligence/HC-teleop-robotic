@@ -24,6 +24,7 @@ if [[ "${MODE}" != "--check" && ! -f "${CONFIG_V23}" ]]; then
   exit 2
 fi
 
+hc_configure_rmw
 hc_source_ros_humble "${PROJECT_ROOT}" 0
 
 _resolve_v23_cpu() {

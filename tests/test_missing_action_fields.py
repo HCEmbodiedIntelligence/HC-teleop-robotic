@@ -170,7 +170,12 @@ def test_mcap_projection_replay_and_hardware_ignore_missing_fields(tmp_path, mon
     bridge._drain_commands(node, {}, get_message, set_message_fields)
     replayed, = [m for t,m in rig.wire if t == topics[0]]
     assert replayed.name == action.name and finite_values(replayed) == values
-    motor = SimpleNamespace(hardware_ready=True, last_target_time=-1.)
+    motor = SimpleNamespace(
+        hardware_ready=True,
+        last_target_time=-1.,
+        disabled_joint_names=set(),
+        holding_gap=False,
+    )
     JointCommandSmootherNode._target_callback(motor, replayed)
     assert dict(zip(motor.target_names, motor.target_positions)) == {
         n:v for n,v in values.items() if n not in b.sim_joints}

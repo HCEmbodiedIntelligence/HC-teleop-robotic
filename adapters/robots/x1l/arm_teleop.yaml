@@ -184,10 +184,10 @@ grippers:
     - L_pinky_abad_joint
     - L_pinky_pip_joint
     finger_open:
-    - -0.4
-    - -0.045
+    - -0.46475
+    - 1.642
     - 0.0
-    - 0.05
+    - 0.08708984375
     - 0.0
     - 0.0
     - -0.13
@@ -195,16 +195,16 @@ grippers:
     - -0.13
     - 0.0
     finger_closed:
-    - -1.121
+    - -0.46475
     - 1.642
-    - -1.0
-    - 0.13
-    - 2.5
-    - 2.5
-    - -0.05
-    - 2.5
-    - 0.05
-    - 2.5
+    - -0.98388671875
+    - 0.08708984375
+    - 1.09619140625
+    - 1.09619140625
+    - -0.087734375
+    - 2.13134765625
+    - -0.037978515625
+    - 2.2509765625
     # 对应 HC_X1 omnihand_o10_rs485_bridge hand_config.hpp leftFingerRange()，与官方 OmniHand2025Solver(true) 一致（m1/m3/m6/m8 镜像），按 [t=0 并指/张开, t=1 分指/对掌/握拳] 排列。
     finger_joint_limits:
     - [-0.4, -1.121]
@@ -219,6 +219,7 @@ grippers:
     - [0.0, 2.5]
 control:
   backend: v23
+  legacy_intervention: true
   enabled_on_start: true
   rate_hz: 100.0
   vr_data_topic: /vrdata
@@ -248,6 +249,9 @@ control:
   pose_timeout: 0.5
   input_timeout: 0.5
   joint_state_timeout: 0.5
+  # X1L 12 核同时承载 6 路相机压缩与遥操，反馈在偶发高负载下可达 35-120 ms；
+  # 150 ms 保持态容忍度仍严格低于 250 ms 反馈超时与看门狗，防止松开/点按离合时 /action/joint_states 断流。
+  measured_arm_hold_max_age_ms: 150.0
   axis_mapping:
     - [0.0, 0.0, 1.0]
     - [-1.0, 0.0, 0.0]

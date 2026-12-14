@@ -115,3 +115,18 @@ def test_truncated_mcap_metadata_is_best_effort_and_does_not_raise(tmp_path):
     for raw in (b'', b'not mcap', b'\x89MCAP0\r\n'):
         source.write_bytes(raw)
         assert read_capture_metadata(source) == {}
+
+
+
+def test_sensor_preroll_allow_extra_buffers_non_warm_topics():
+    warm = event(10_000_000_000, topic="/observation/cameras/head/color/compressed")
+    extra = event(10_005_000_000, topic="/observation/cameras/head/depth/image_rect_raw/compressedDepth")
+    preroll = SensorPreroll([warm["topic"]], seconds=0.5, byte_budget=1024)
+
+    preroll.remember(1.0, warm)
+    preroll.remember(1.01, extra)
+    assert [ev["topic"] for _, ev in preroll.snapshot(1.02)] == [warm["topic"]]
+
+    preroll.remember(1.03, extra, allow_extra=True)
+    assert [ev["topic"] for _, ev in preroll.snapshot(1.04)] == [warm["topic"], extra["topic"]]
+    assert preroll.snapshot(1.60) == []

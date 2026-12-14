@@ -62,6 +62,7 @@ if [[ ! -d "${HC_TELEOP_DEPS_DIR}/aiohttp" ]] && ! /usr/bin/python3 -c "import a
   exit 2
 fi
 
+hc_configure_rmw
 hc_source_ros_humble "${PROJECT_ROOT}" 1
 hc_source_motion_setup "${HC_MOTION_INSTALL}"
 hc_setup_pythonpath "${PROJECT_ROOT}"

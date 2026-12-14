@@ -199,6 +199,8 @@ kill <PID>
 | 最终执行 | `/action/joint_states`、`/action/base/command`、`/action/{left,right}_hand/joint_states` | 下发给仿真或硬件边界的最终关节、底盘与灵巧手命令 |
 | 状态观测 | `/observation/joint_states`、`/observation/ee_poses`、`/observation/cameras/.../compressed`、`/status/hardware/ready`、`/status/teleop` | 实测反馈、相机流与系统状态 |
 
+X1L 的 `/action/joint_states` 与 MCAP 保持 18 轴顺序。松开左 Grip 后，双臂指令中的四个腰轴标为 `NaN`，执行端跳过这些轴。再次抓合时，腰部从当前反馈位置按原限速起步。X1 沿用原有布局。详见[缺轴处理](docs/ROBOT_PUBLIC_API.md#x1l-缺轴处理)。
+
 ---
 
 ## 诊断工具与测试验证

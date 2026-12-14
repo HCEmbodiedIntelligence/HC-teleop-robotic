@@ -37,6 +37,29 @@ else
     export PYTHONUNBUFFERED=1
     export PYTHONPATH="${1}:${1}/upload_client:${HC_TELEOP_DEPS_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
   }
+  hc_configure_rmw() {
+    local inherited_rmw="${RMW_IMPLEMENTATION:-}"
+    local inherited_cyclone_uri="${CYCLONEDDS_URI:-}"
+    if [[ -n "${HC_RMW_IMPLEMENTATION:-}" ]]; then
+      export RMW_IMPLEMENTATION="${HC_RMW_IMPLEMENTATION}"
+    else
+      if [[ -n "${inherited_rmw}" && "${inherited_rmw}" != "rmw_fastrtps_cpp" ]]; then
+        echo "[HC] Ignoring inherited RMW_IMPLEMENTATION=${inherited_rmw}; defaulting to rmw_fastrtps_cpp (set HC_RMW_IMPLEMENTATION to override)." >&2
+      fi
+      export RMW_IMPLEMENTATION="rmw_fastrtps_cpp"
+    fi
+
+    if [[ "${RMW_IMPLEMENTATION}" != "rmw_cyclonedds_cpp" ]]; then
+      unset CYCLONEDDS_URI
+    fi
+
+    if [[ -n "${HC_ROS_DOMAIN_ID:-}" ]]; then
+      export ROS_DOMAIN_ID="${HC_ROS_DOMAIN_ID}"
+    elif [[ -z "${HC_RMW_IMPLEMENTATION:-}" && "${inherited_rmw}" == "rmw_cyclonedds_cpp" && -n "${inherited_cyclone_uri}" && -n "${ROS_DOMAIN_ID:-}" ]]; then
+      echo "[HC] Ignoring inherited CycloneDDS ROS_DOMAIN_ID=${ROS_DOMAIN_ID}; using configured domain_id (set HC_ROS_DOMAIN_ID to override)." >&2
+      unset ROS_DOMAIN_ID
+    fi
+  }
   hc_resolve_ros_domains() {
     local domain_values
     domain_values="$(/usr/bin/python3 -m middleware.core.runtime_mode "$1" --shell-values)"
@@ -236,6 +259,7 @@ fi
 # middleware 与 sim 模式均归类为 simulation（隔离仿真域）；仅 teleop 归类为 teleop（真机硬件域）
 export HC_RUNTIME_MODE=simulation
 [[ "${MODE}" != teleop ]] || export HC_RUNTIME_MODE=teleop
+hc_configure_rmw
 
 # ------------------------------------------------------------------------------
 # 6. middleware 模式专属入口（仅启动中间件，完成后直接退出）
@@ -350,12 +374,14 @@ else
       exit 2
     }
     export FASTRTPS_DEFAULT_PROFILES_FILE
+    export FASTDDS_DEFAULT_PROFILES_FILE="${FASTRTPS_DEFAULT_PROFILES_FILE}"
   elif [[ -f "${HOME}/shm_profile.xml" ]]; then
     # 否则若用户主目录下存在默认共享内存/网卡配置文件 shm_profile.xml，则自动启用
     export FASTRTPS_DEFAULT_PROFILES_FILE="${HOME}/shm_profile.xml"
+    export FASTDDS_DEFAULT_PROFILES_FILE="${FASTRTPS_DEFAULT_PROFILES_FILE}"
   else
     # 两者均不存在时回退至中间件默认 DDS 传输设置并打印提示
-    unset FASTRTPS_DEFAULT_PROFILES_FILE
+    unset FASTRTPS_DEFAULT_PROFILES_FILE FASTDDS_DEFAULT_PROFILES_FILE
     echo "[HC] Fast DDS profile not found; using the middleware default transport." >&2
   fi
 fi

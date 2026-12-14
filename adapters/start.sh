@@ -47,6 +47,7 @@ if [[ -z "${LOG_DIR}" ]]; then
 fi
 mkdir -p "${LOG_DIR}"
 
+hc_configure_rmw
 hc_source_ros_humble "${PROJECT_ROOT}" 0
 export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-$(PYTHONPATH="${PROJECT_ROOT}" /usr/bin/python3 -m adapters.core.runtime_config domain "${MIDDLEWARE_CONFIG}")}"
 hc_setup_pythonpath "${PROJECT_ROOT}"
