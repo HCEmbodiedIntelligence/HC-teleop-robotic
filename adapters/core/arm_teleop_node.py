@@ -716,6 +716,11 @@ class RobotArmTeleopNode(Node):
                 self._solver_reset_ack_callback,
                 solver_sub_qos,
             )
+            cmd_raw_kwargs = (
+                {"raw": True}
+                if (cmd_node is not self and _supports_raw_subscription(cmd_node))
+                else {}
+            )
             cmd_node.create_subscription(
                 JointState,
                 self.control.get(
@@ -723,6 +728,7 @@ class RobotArmTeleopNode(Node):
                 ),
                 self._generic_command_callback,
                 solver_sub_qos,
+                **cmd_raw_kwargs,
             )
         self.create_subscription(
             Bool,
@@ -1589,7 +1595,8 @@ class RobotArmTeleopNode(Node):
 
     def _flush_measured_arm_hold(self) -> None:
         with self._command_state_lock:
-            feedback = self.idle_holds.take(self._monotonic())
+            take_now = self._monotonic()
+            feedback = self.idle_holds.take(take_now)
             if feedback is None:
                 return
             stamp = feedback.header.stamp
@@ -1625,7 +1632,7 @@ class RobotArmTeleopNode(Node):
             self.command_pub.publish(target)
             with self._command_state_lock:
                 record_action_publish_gap(self, publish_started_ns)
-                self.idle_holds.sent(self._monotonic())
+                self.idle_holds.sent(take_now)
                 self._last_arm_output_stamp_ns = stamp_ns
                 self._solver_overtake_pending = False
                 self.last_command.update(published_values)

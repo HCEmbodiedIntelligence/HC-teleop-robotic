@@ -76,10 +76,11 @@ class FastH264Encoder(h264.H264Encoder):
                 "maxrate": str(bitrate), "bufsize": str(max(1, bitrate // 4)),
             }
         else:
+            codec.thread_count = 2
             codec.options = {
                 "level": "31", "preset": "ultrafast", "tune": "zerolatency",
                 "x264-params": (
-                    "keyint=300:min-keyint=60:scenecut=0:intra-refresh=1:"
+                    "threads=2:keyint=300:min-keyint=60:scenecut=0:intra-refresh=1:"
                     "bframes=0:ref=1:sliced-threads=1:slice-max-size=1100:"
                     f"vbv-maxrate={max(1, bitrate // 1000)}:"
                     f"vbv-bufsize={max(1, bitrate // 4000)}"

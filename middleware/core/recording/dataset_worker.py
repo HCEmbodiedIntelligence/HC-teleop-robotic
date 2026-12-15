@@ -128,6 +128,11 @@ def main():
         projection = DatasetTopics(node, request['config'])
         qos_observer = QosEventObserver([node])
         qos_observer.start()
+        import gc
+        gc.collect()
+        if hasattr(gc, 'freeze'):
+            gc.freeze()
+        gc.set_threshold(50000, 20, 20)
         print(json.dumps(dict(state='ready', pid=os.getpid())), flush=True)
         while not stopped.is_set():
             before = projection.callbacks_handled

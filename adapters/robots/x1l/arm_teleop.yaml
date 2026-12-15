@@ -58,8 +58,10 @@ body:
   target_filter_alpha: 0.45
   joint_lower: [-0.75, 0.45, -0.85, -0.610865]
   joint_upper: [-0.15, 1.50, -0.08, 0.610865]
-  max_joint_velocity: 0.55
-  # 100 Hz 热启动增量跟踪下每周期限速步长仅 0.0055 rad，4 次迭代上限 0.32 rad（>58x），避免 15 次 PyBullet 雅可比阻塞主控定时器。
+  # 与实机腰部驱动 25.0 deg/s (0.436 rad/s) 硬件限速对齐，并限制最大超前跟踪误差，避免松开左离合瞬间目标回跳。
+  max_joint_velocity: 0.44
+  max_tracking_error: 0.06
+  # 100 Hz 热启动增量跟踪下每周期限速步长仅 0.0044 rad，4 次迭代上限 0.32 rad（>70x），避免 15 次 PyBullet 雅可比阻塞主控定时器。
   ik_iterations: 4
   ik_damping: 0.05
   ik_max_update: 0.08
@@ -242,14 +244,17 @@ control:
   clutch_axis: 1
   clutch_threshold: 0.55
   clutch_release_threshold: 0.30
+  # 松开右 Grip 时冻结 v23 逆解积分器，重新按下时以最新实测关节角（含新腰部姿态）复位积分器后再放行，根除动腰后接管双臂跳变。
+  clutch_reset_on_release: true
   home_gesture_axis: 2
   home_gesture_threshold: 0.70
   home_gesture_release_threshold: 0.25
   # 松开双 Grip 且双摇杆回中后，同时向外拨动双摇杆即可触发回零。
   home_gesture_requires_grips_released: true
   home_gesture_hold_seconds: 0.0
-  home_joint_velocity: 0.5
-  home_tolerance: 0.015
+  home_joint_velocity: 0.8
+  home_joint_acceleration: 1.6
+  home_tolerance: 0.05
   pose_timeout: 0.5
   input_timeout: 0.5
   joint_state_timeout: 0.5
@@ -267,6 +272,8 @@ control:
   max_displacement: 0.6
   orientation_enabled: true
   orientation_weight: 0.35
+  target_position_deadband: 0.003
+  target_orientation_deadband: 0.01
   target_filter_alpha: 0.4
   # 先验证运动学与遥操作链路，碰撞模型未标定。
   collision_avoidance_enabled: false

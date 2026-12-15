@@ -299,9 +299,14 @@ def test_dataset_topics_uses_best_effort_depth_1_subscription_qos():
     DatasetTopics(QosNode(), {'joint_groups': {'left_arm': ['Joint1_L', 'Joint2_L']}})
     assert qos_seen
     from rclpy.qos import ReliabilityPolicy
-    assert {'/observation/joint_states', '/action/joint_states'} <= {t for t, _ in qos_seen}
+    joint_sources = {'/observation/joint_states', '/action/joint_states'}
+    assert joint_sources <= {t for t, _ in qos_seen}
     for topic, qos in qos_seen:
-        expected_depth = 1 if topic.startswith('/io_teleop/') else 16
+        expected_depth = (
+            1
+            if topic.startswith('/io_teleop/')
+            else (64 if topic in joint_sources else 16)
+        )
         assert qos.depth == expected_depth, f"{topic} expected depth={expected_depth}, got {qos.depth}"
         assert qos.reliability == ReliabilityPolicy.BEST_EFFORT
 

@@ -931,3 +931,127 @@ def test_aux_hand_timer_decouples_x1l_hand_publish_and_skips_control_tick_double
             cmd_node.destroy_node()
     finally:
         rclpy.shutdown()
+
+
+def test_x1l_post_waist_clutch_reengage_blocks_drifted_solver_and_keeps_100hz_hold_under_dds_jitter(
+    monkeypatch,
+):
+    import rclpy
+    from rclpy.time import Time
+    from std_msgs.msg import Header
+    from adapters.core.arm_teleop_node import RobotArmTeleopNode
+
+    monkeypatch.setenv("ROS_LOCALHOST_ONLY", "1")
+    monkeypatch.setenv("ROS_DOMAIN_ID", "230")
+    config = Path(__file__).resolve().parents[1] / "adapters/robots/x1l/arm_teleop.yaml"
+    rclpy.init(args=[])
+    try:
+        node = RobotArmTeleopNode(str(config), backend="v23")
+        try:
+            node.initial_homing_done = True
+            node.enabled = node.hardware_ready = True
+            base_ns = node.get_clock().now().nanoseconds
+            clock = Mock()
+            node.get_clock = Mock(return_value=clock)
+            mono = [100.0]
+            node._monotonic = lambda: mono[0]
+            published = []
+
+            def fake_publish(msg):
+                # Simulate 2.5 ms DDS publish overhead that previously shifted next_due.
+                mono[0] += 0.0025
+                published.append(msg)
+
+            node.command_pub = Mock(publish=Mock(side_effect=fake_publish))
+            node.solver_clutch_pub = Mock()
+
+            def set_time_ms(ms: float) -> None:
+                clock.now.return_value = Time(nanoseconds=base_ns + int(ms * 1_000_000))
+                mono[0] = 100.0 + ms / 1000.0
+
+            # 1. Engage right Grip and emit an active arm IK frame.
+            set_time_ms(0.0)
+            fb0 = feedback_message(node, 0.0)
+            for idx, n in enumerate(fb0.name):
+                fb0.position[idx] = float(node.initial_joints[n])
+            node._joint_state_callback(fb0)
+            published.clear()
+
+            set_time_ms(10.0)
+            set_grip(node, True)
+            node._control_tick()
+            assert node.arms["right"].active
+            sol0 = arm_message(node, 0.0)
+            for idx, n in enumerate(sol0.name):
+                sol0.position[idx] = float(node.initial_joints[n])
+            node._generic_command_callback(sol0)
+            assert len(published) == 1
+            published.clear()
+
+            # 2. Release right Grip, then engage left Grip and move waist QG_Joint +0.35 rad.
+            # Simultaneously verify 20 frames with +-4.2 ms DDS arrival jitter suffer 0 hold drops.
+            set_time_ms(20.0)
+            set_grip(node, False, left_grip=True)
+            node._control_tick()
+            assert node._clutch_solver_held is True
+            assert node.solver_rearm.blocked is True
+
+            hold_start_count = len(published)
+            for k in range(1, 21):
+                source_ms = 20.0 + k * 10.0
+                jitter_ms = 4.2 if (k % 2 == 1) else -0.2
+                set_time_ms(source_ms + jitter_ms)
+                fb = feedback_message(node, 0.0, age_ns=int(max(0.0, jitter_ms) * 1_000_000))
+                for idx, n in enumerate(fb.name):
+                    val = float(node.initial_joints[n])
+                    if n == "QG_Joint":
+                        val += 0.35 * (k / 20.0)
+                    fb.position[idx] = val
+                node._joint_state_callback(fb)
+            assert len(published) - hold_start_count == 20
+
+            # 3. Re-press right Grip while a drifted pre-waist solver target (-0.52 rad jump) arrives.
+            set_time_ms(230.0)
+            set_grip(node, True, left_grip=False)
+            node._control_tick()
+            assert node._clutch_resume_pending is True
+            assert node.solver_rearm.blocked is True
+
+            drifted = arm_message(node, 0.0)
+            for idx, n in enumerate(drifted.name):
+                drifted.position[idx] = float(node.initial_joints[n]) - (
+                    0.5262 if n == "Joint1_R" else 0.0
+                )
+            before_drifted = len(published)
+            node._generic_command_callback(drifted)
+            # Stale/drifted pre-reset solver frame MUST be blocked!
+            assert len(published) == before_drifted
+
+            # 4. Complete clutch reset ACK + post-reset solver frame anchored at current pose.
+            set_time_ms(240.0)
+            ack = Header()
+            ack.frame_id = "clutch"
+            ack.stamp = Time(nanoseconds=base_ns + 240_000_000).to_msg()
+            node._solver_reset_ack_callback(ack)
+
+            set_time_ms(250.0)
+            fresh_sol = arm_message(node, 0.0)
+            for idx, n in enumerate(fresh_sol.name):
+                fresh_sol.position[idx] = float(node.initial_joints[n])
+            node._generic_command_callback(fresh_sol)
+            node._control_tick()
+            assert not node.solver_rearm.blocked
+
+            set_time_ms(260.0)
+            smooth_sol = arm_message(node, 0.0)
+            for idx, n in enumerate(smooth_sol.name):
+                smooth_sol.position[idx] = float(node.initial_joints[n]) + (
+                    0.004 if n == "Joint1_R" else 0.0
+                )
+            node._generic_command_callback(smooth_sol)
+            last_sent = dict(zip(published[-1].name, published[-1].position))
+            assert abs(last_sent["Joint1_R"] - (node.initial_joints["Joint1_R"] + 0.004)) < 1e-6
+        finally:
+            node.destroy_node()
+    finally:
+        rclpy.shutdown()

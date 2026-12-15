@@ -171,6 +171,10 @@ class CameraProcessService:
 def _camera_worker(connection, config: dict[str, Any], domain_id: int):
     """Spawn entrypoint; inherit no live ROS contexts or locks from the parent."""
     import os
+    try:
+        os.nice(5)
+    except OSError:
+        pass
     from .camera import CameraService
     camera = CameraService(config, domain_id)
     context = node = executor = ros_thread = None

@@ -22,6 +22,11 @@ class DatasetTopics:
             history=HistoryPolicy.KEEP_LAST,
             reliability=ReliabilityPolicy.BEST_EFFORT,
         )
+        joint_sub_qos = QoSProfile(
+            depth=64,
+            history=HistoryPolicy.KEEP_LAST,
+            reliability=ReliabilityPolicy.BEST_EFFORT,
+        )
 
         self.node = node
         self._JointState = JointState
@@ -37,6 +42,16 @@ class DatasetTopics:
             use_raw = isinstance(node, _RclpyNode)
         except ImportError:
             use_raw = False
+        self._use_raw = use_raw
+        self._reusable_obs_poses = (
+            {'left': PoseStamped(), 'right': PoseStamped()} if use_raw else None
+        )
+        self._reusable_obs_twists = (
+            {'left': TwistStamped(), 'right': TwistStamped()} if use_raw else None
+        )
+        self._reusable_act_poses = (
+            {'left': PoseStamped(), 'right': PoseStamped()} if use_raw else None
+        )
         if use_raw:
             from rclpy.serialization import deserialize_message
 
@@ -81,13 +96,13 @@ class DatasetTopics:
                 ]
                 if getattr(self.camera_metadata, 'kinematics', None) is not None:
                     obs_pose_pubs.append(self.camera_metadata.publishers[EXTRINSICS_TOPIC])
-                subscribe(JointState, source, self._on_observation_joints, pubs + obs_pose_pubs)
+                subscribe(JointState, source, self._on_observation_joints, pubs + obs_pose_pubs, qos=joint_sub_qos)
             else:
                 act_pose_pubs = [
                     self.publisher('/action/left_arm/pose', PoseStamped),
                     self.publisher('/action/right_arm/pose', PoseStamped),
                 ]
-                subscribe(JointState, source, self._on_action_joints, pubs + act_pose_pubs)
+                subscribe(JointState, source, self._on_action_joints, pubs + act_pose_pubs, qos=joint_sub_qos)
 
         self._prev_obs_positions: dict[str, float] = {}
         self._prev_obs_stamp_ns: int | None = None
@@ -128,7 +143,7 @@ class DatasetTopics:
 
 
     def publisher(self, topic, cls):
-        pub = self.node.create_publisher(cls, topic, 10)
+        pub = self.node.create_publisher(cls, topic, 64)
         self.publishers[topic] = pub
         return pub
 
@@ -236,7 +251,11 @@ class DatasetTopics:
                     continue
                 (px, py, pz), (qx, qy, qz, qw) = fk_res
             if want_pose:
-                out_pose = PoseStamped()
+                out_pose = (
+                    self._reusable_obs_poses[side]
+                    if self._reusable_obs_poses is not None
+                    else PoseStamped()
+                )
                 out_pose.header.stamp = msg.header.stamp
                 out_pose.header.frame_id = self.arm_kinematics.base_link
                 out_pose.pose.position.x, out_pose.pose.position.y, out_pose.pose.position.z = px, py, pz
@@ -248,7 +267,11 @@ class DatasetTopics:
                 ) = qx, qy, qz, qw
                 pose_pub.publish(out_pose)
             if want_twist:
-                out_twist = TwistStamped()
+                out_twist = (
+                    self._reusable_obs_twists[side]
+                    if self._reusable_obs_twists is not None
+                    else TwistStamped()
+                )
                 out_twist.header.stamp = msg.header.stamp
                 out_twist.header.frame_id = self.arm_kinematics.base_link
                 out_twist.twist.linear.x, out_twist.twist.linear.y, out_twist.twist.linear.z = vx, vy, vz
@@ -283,7 +306,11 @@ class DatasetTopics:
             if fk_res is None:
                 continue
             (px, py, pz), (qx, qy, qz, qw) = fk_res
-            out_pose = PoseStamped()
+            out_pose = (
+                self._reusable_act_poses[side]
+                if self._reusable_act_poses is not None
+                else PoseStamped()
+            )
             out_pose.header.stamp = msg.header.stamp
             out_pose.header.frame_id = self.arm_kinematics.base_link
             out_pose.pose.position.x, out_pose.pose.position.y, out_pose.pose.position.z = px, py, pz

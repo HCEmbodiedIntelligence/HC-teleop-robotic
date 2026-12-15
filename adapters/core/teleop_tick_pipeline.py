@@ -5,8 +5,14 @@ from __future__ import annotations
 from contextlib import nullcontext
 import logging
 import math
+import struct
 import time
 from typing import Any, Callable
+
+try:
+    from builtin_interfaces.msg import Time as RosTimeMsg
+except ImportError:
+    RosTimeMsg = None  # type: ignore[misc,assignment]
 
 import numpy as np
 from sensor_msgs.msg import JointState
@@ -656,9 +662,38 @@ def publish_generic_grippers(node: Any, now: float) -> None:
             node.last_command.update(command)
 
 
+def _unpack_solver_command_input(
+    message: JointState | bytes | bytearray | memoryview,
+) -> tuple[int, int, int, str, Any, Any] | None:
+    if isinstance(message, (bytes, bytearray, memoryview)):
+        from middleware.core.recording.recording_cdr import read_joint_state
+
+        raw = message if isinstance(message, bytes) else bytes(message)
+        if len(raw) < 16 or raw[:2] not in (b"\x00\x00", b"\x00\x01"):
+            return None
+        try:
+            fields = read_joint_state(raw)
+        except ValueError:
+            return None
+        endian = "<" if raw[1] else ">"
+        sec, nanosec, flen = struct.unpack_from(endian + "iII", fields.header_prefix, 4)
+        frame_id = (
+            fields.header_prefix[16 : 16 + flen - 1].decode("utf-8", errors="replace")
+            if flen > 1
+            else ""
+        )
+        stamp_ns = int(sec) * 1_000_000_000 + int(nanosec)
+        return sec, nanosec, stamp_ns, frame_id, fields.name, fields.position
+    sec = int(message.header.stamp.sec)
+    nanosec = int(message.header.stamp.nanosec)
+    stamp_ns = sec * 1_000_000_000 + nanosec
+    frame_id = getattr(message.header, "frame_id", "") or ""
+    return sec, nanosec, stamp_ns, frame_id, message.name, message.position
+
+
 def generic_command_callback(
     node: Any,
-    message: JointState,
+    message: JointState | bytes,
     *,
     measure_clocks: Callable[[], tuple[int, int]] = _measure_clocks,
 ) -> None:
@@ -667,10 +702,20 @@ def generic_command_callback(
         forward_generic_command(node, message, measure_clocks=measure_clocks)
         return
     started = measure_clocks()
-    source_ns = (
-        int(message.header.stamp.sec) * 1_000_000_000
-        + int(message.header.stamp.nanosec)
-    )
+    if isinstance(message, (bytes, bytearray, memoryview)):
+        raw_view = message if isinstance(message, bytes) else bytes(message)
+        if len(raw_view) >= 12 and raw_view[:2] in (b"\x00\x00", b"\x00\x01"):
+            s_sec, s_nsec = struct.unpack_from(
+                "<iI" if raw_view[1] else ">iI", raw_view, 4
+            )
+            source_ns = int(s_sec) * 1_000_000_000 + int(s_nsec)
+        else:
+            source_ns = 0
+    else:
+        source_ns = (
+            int(message.header.stamp.sec) * 1_000_000_000
+            + int(message.header.stamp.nanosec)
+        )
     received_wall_ns = time.time_ns()
     # This is observation only. Avoid an additional native ROS Clock.now()
     # read on the forwarding path. Simulated/foreign epoch headers cannot
@@ -717,10 +762,14 @@ def generic_command_callback(
 
 def forward_generic_command(
     node: Any,
-    message: JointState,
+    message: JointState | bytes,
     *,
     measure_clocks: Callable[[], tuple[int, int]] = _measure_clocks,
 ) -> str | None:
+    unpacked = _unpack_solver_command_input(message)
+    if unpacked is None:
+        return 'length_mismatch'
+    msg_sec, msg_nanosec, stamp_ns, msg_frame_id, msg_names, msg_positions = unpacked
     state_lock = _lock_for(node, "_command_state_lock")
     with state_lock:
         if getattr(node, "intervention", None) and node.intervention.active:
@@ -731,14 +780,12 @@ def forward_generic_command(
             return 'source_feedback_pending'
         if node.backend == "motion":
             return 'motion_backend'  # Shared RTC output goes directly to the selected boundary.
-        if len(message.name) != len(message.position):
+        if len(msg_names) != len(msg_positions):
             return 'length_mismatch'
-        if not all(math.isfinite(float(value)) for value in message.position):
+        if not all(math.isfinite(float(value)) for value in msg_positions):
             return 'nonfinite_position'
         measured_hold = node.backend == "v23"
         if measured_hold:
-            stamp = message.header.stamp
-            stamp_ns = stamp.sec * 1_000_000_000 + stamp.nanosec
             if stamp_ns <= 0 or not -50_000_000 <= node.get_clock().now().nanoseconds - stamp_ns <= 250_000_000:
                 return 'stale_solver_target'
         now = node._monotonic()
@@ -753,16 +800,12 @@ def forward_generic_command(
         if not node._ensure_vr_feedback():
             return 'stale_feedback'
         if node.solver_rearm.blocked:
-            stamp_ns = (
-                int(message.header.stamp.sec) * 1_000_000_000
-                + int(message.header.stamp.nanosec)
-            )
-            if (node.hardware_ready and message.header.frame_id != "solver_clutch_hold"
+            if (node.hardware_ready and msg_frame_id != "solver_clutch_hold"
                     and node.solver_rearm.observe_solver_output(stamp_ns)):
                 node.get_logger().info(
                     "fresh post-reset IK output received; release and press right Grip to resume"
                 )
-        merged = dict(zip(message.name, (float(value) for value in message.position)))
+        merged = dict(zip(msg_names, (float(value) for value in msg_positions)))
         if measured_hold:
             if node.stop_reason:
                 node.idle_holds.clear_latched()
@@ -804,19 +847,24 @@ def forward_generic_command(
     pending_latched_holds: dict[str, float] | None = {} if enforce_schema else None
     with publish_lock:
         with (state_lock if (measured_hold or enforce_schema) else nullcontext()):
+            if isinstance(message, (bytes, bytearray, memoryview)):
+                stamp_msg = RosTimeMsg(sec=msg_sec, nanosec=msg_nanosec)
+            else:
+                stamp_msg = message.header.stamp
             if enforce_schema:
                 output, output_values = build_full_schema_joint_state(
                     node,
                     merged,
-                    message.header.stamp,
-                    frame_id=getattr(message.header, "frame_id", ""),
+                    stamp_msg,
+                    frame_id=msg_frame_id,
                     out_latched_holds=pending_latched_holds,
                 )
                 if output is None or output_values is None:
                     return 'incomplete_joint_schema'
             else:
                 output = JointState()
-                output.header = message.header
+                output.header.stamp = stamp_msg
+                output.header.frame_id = msg_frame_id
                 output.name = list(merged)
                 output.position = [merged[name] for name in output.name]
                 output_values = merged
@@ -894,8 +942,7 @@ def forward_generic_command(
                     metrics['_publication_gaps'].append((started[0], gap))
                 metrics['published_total'] += 1
                 metrics['last_published_monotonic_ns'] = started[0]
-                metrics['last_published_source_stamp_ns'] = (
-                    int(message.header.stamp.sec)*1_000_000_000 + int(message.header.stamp.nanosec))
+                metrics['last_published_source_stamp_ns'] = stamp_ns
                 record_action_publish_gap(node, started[0], metrics=metrics)
         with state_lock:
             node.last_command.update(output_values)
@@ -1020,7 +1067,7 @@ def generic_control_tick(
                 arm.reference_local_ee = None
                 arm.target_world = None
             elif not arms_requested:
-                if arm.target_local is None:
+                if arm.target_local is None or (node.body.active and node.external_ik):
                     arm.target_local = node._relative_pose(
                         node._link_pose(arm.base_index), node._link_pose(arm.ee_index)
                     )

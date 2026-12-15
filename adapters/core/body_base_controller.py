@@ -120,6 +120,22 @@ def update_body(node: Any, command: dict[str, float]) -> None:
         float(node.body_config["max_joint_velocity"])
         / float(node.control["rate_hz"]),
     )
+    raw_track_err = node.body_config.get("max_tracking_error")
+    if raw_track_err is not None:
+        max_track_err = float(raw_track_err)
+        measured_state = getattr(node, "joint_state", None) or {}
+        if max_track_err > 0.0 and measured_state:
+            solution = solution.copy()
+            for idx, name in enumerate(body.joint_names):
+                if name in measured_state:
+                    q_meas = float(measured_state[name])
+                    solution[idx] = float(
+                        np.clip(
+                            solution[idx],
+                            max(float(body.lower[idx]), q_meas - max_track_err),
+                            min(float(body.upper[idx]), q_meas + max_track_err),
+                        )
+                    )
     body.last_solution = solution
     node._set_group(body.joint_indices, solution)
     for name, value in zip(body.joint_names, solution):

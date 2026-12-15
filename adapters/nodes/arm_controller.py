@@ -70,22 +70,28 @@ def main() -> None:
         )
         command_executor = create_single_threaded_executor()
         command_executor.add_node(command_node)
+        aux_executor = create_single_threaded_executor()
+        aux_executor.add_node(aux_node)
+        executor = create_single_threaded_executor()
+        executor.add_node(node)
+        import gc
+
+        gc.collect()
+        if hasattr(gc, "freeze"):
+            gc.freeze()
+        gc.set_threshold(50000, 20, 20)
         command_thread = threading.Thread(
             target=command_executor.spin,
             name="arm-command-executor",
             daemon=True,
         )
         command_thread.start()
-        aux_executor = create_single_threaded_executor()
-        aux_executor.add_node(aux_node)
         aux_thread = threading.Thread(
             target=aux_executor.spin,
             name="arm-aux-executor",
             daemon=True,
         )
         aux_thread.start()
-        executor = create_single_threaded_executor()
-        executor.add_node(node)
         executor.spin()
     except (KeyboardInterrupt, ExternalShutdownException, RCLError):
         pass

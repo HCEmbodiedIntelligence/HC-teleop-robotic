@@ -58,16 +58,20 @@ class MeasuredHoldCadence:
         return dict(latched)
 
     def take(self, now: float) -> JointState | None:
-        # Allow normal arrival jitter near the deadline. An early send still
-        # spends its full period, so it cannot raise the sustained output rate.
-        if now + self.period * .25 < self.next_due:
+        # Phase-locked jitter window: admit 100 Hz hardware streams across normal
+        # +-4.5 ms DDS transport jitter while still capping >100 Hz sources to rate_hz.
+        if now + self.period * .45 < self.next_due:
             return None
         sample, self.pending = self.pending, None
         return sample
 
     def sent(self, now: float) -> None:
-        # A scheduling stall earns no credit to send a burst on recovery.
-        self.next_due = max(now, self.next_due) + self.period
+        # Advance the phase-locked deadline by one period in steady state, but
+        # earn no burst credit after a >0.5-period scheduling stall.
+        if self.next_due < now - self.period * .5:
+            self.next_due = now + self.period
+        else:
+            self.next_due += self.period
 
 
 @dataclass

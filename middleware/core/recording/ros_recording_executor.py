@@ -750,6 +750,12 @@ def _raw_recording_process(
         for item, source in idle_readers:
             create_subscription(item, source, recording=False,
                                 warm=item['topic'] in warm_topics)
+        import gc
+
+        gc.collect()
+        if hasattr(gc, "freeze"):
+            gc.freeze()
+        gc.set_threshold(50000, 20, 20)
         publish_status("monitoring" if ros_subscriptions else "standby")
         last_status = time.monotonic()
         while not stop_event.is_set():

@@ -392,6 +392,9 @@ def publish_homing_command(
     fallback_to_last: bool = False,
 ) -> None:
     """Build and publish the homing JointState message and update last_command."""
+    import time
+    from .teleop_tick_pipeline import record_action_publish_gap
+
     message = JointState()
     message.header.stamp = node.get_clock().now().to_msg()
     message.name = node._homing_joint_names()
@@ -402,6 +405,12 @@ def publish_homing_command(
         ]
     else:
         message.position = [float(command[name]) for name in message.name]
-    node.command_pub.publish(message)
-    node.last_command.update(command)
+    publish_lock = getattr(node, "_command_publish_lock", None) or nullcontext()
+    state_lock = getattr(node, "_command_state_lock", None) or nullcontext()
+    with publish_lock:
+        publish_started_ns = time.monotonic_ns()
+        node.command_pub.publish(message)
+        with state_lock:
+            record_action_publish_gap(node, publish_started_ns)
+            node.last_command.update(command)
 
