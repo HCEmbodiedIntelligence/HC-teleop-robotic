@@ -18,7 +18,7 @@ class DatasetTopics:
         from std_msgs.msg import Float64MultiArray, String
         from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
         dataset_sub_qos = QoSProfile(
-            depth=1,
+            depth=16,
             history=HistoryPolicy.KEEP_LAST,
             reliability=ReliabilityPolicy.BEST_EFFORT,
         )
@@ -40,7 +40,8 @@ class DatasetTopics:
         if use_raw:
             from rclpy.serialization import deserialize_message
 
-        def subscribe(cls, topic, callback, target_pubs=()):
+        def subscribe(cls, topic, callback, target_pubs=(), *, qos=None):
+            sub_qos = dataset_sub_qos if qos is None else qos
             if use_raw and target_pubs:
                 targets = tuple(target_pubs)
                 def filtered(msg_or_raw, _cls=cls, _cb=callback, _targets=targets):
@@ -51,13 +52,13 @@ class DatasetTopics:
                         msg_or_raw = deserialize_message(msg_or_raw, _cls)
                     _cb(msg_or_raw)
                 self.subscriptions.append(node.create_subscription(
-                    cls, topic, filtered, dataset_sub_qos, raw=True))
+                    cls, topic, filtered, sub_qos, raw=True))
                 return
             def counted(msg, _cb=callback):
                 self.callbacks_handled += 1
                 _cb(msg)
             self.subscriptions.append(node.create_subscription(
-                cls, topic, counted, dataset_sub_qos))
+                cls, topic, counted, sub_qos))
 
         from ..media.camera_metadata import CameraMetadata, EXTRINSICS_TOPIC
 

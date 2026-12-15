@@ -59,10 +59,12 @@ class DecodedVrFrame:
     input_mode: str | None = None
 
 
-def decode_vr_frame(payload: str, *, trigger_axis: int = 0, tag_right_grip=False) -> DecodedVrFrame | None:
+def decode_vr_frame(
+    payload: str | dict, *, trigger_axis: int = 0, tag_right_grip=False
+) -> DecodedVrFrame | None:
     """Convert the unified /vrdata JSON envelope into typed ROS inputs."""
     try:
-        value = json.loads(payload)
+        value = payload if isinstance(payload, dict) else json.loads(payload)
         if not isinstance(value, dict):
             return None
         tracking = value.get("tracking", {})
@@ -76,6 +78,7 @@ def decode_vr_frame(payload: str, *, trigger_axis: int = 0, tag_right_grip=False
         if received_ns < 0 or (sample_time is not None and not math.isfinite(float(sample_time))):
             return None
         sample_time = float(sample_time) if sample_time is not None else None
+        stamp_sec, stamp_nanosec = divmod(received_ns, 1_000_000_000)
         decoded_poses: dict[str, PoseStamped] = {}
         for name in ("head", "left", "right"):
             source = poses.get(name)
@@ -88,18 +91,17 @@ def decode_vr_frame(payload: str, *, trigger_axis: int = 0, tag_right_grip=False
             if not isinstance(quaternion, list) or len(quaternion) != 4:
                 continue
             result = PoseStamped()
-            result.header.stamp.sec, result.header.stamp.nanosec = divmod(received_ns, 1_000_000_000)
-            (
-                result.pose.position.x,
-                result.pose.position.y,
-                result.pose.position.z,
-            ) = [float(item) for item in position]
-            (
-                result.pose.orientation.x,
-                result.pose.orientation.y,
-                result.pose.orientation.z,
-                result.pose.orientation.w,
-            ) = [float(item) for item in quaternion]
+            result.header.stamp.sec = stamp_sec
+            result.header.stamp.nanosec = stamp_nanosec
+            pos_out = result.pose.position
+            pos_out.x = float(position[0])
+            pos_out.y = float(position[1])
+            pos_out.z = float(position[2])
+            orn_out = result.pose.orientation
+            orn_out.x = float(quaternion[0])
+            orn_out.y = float(quaternion[1])
+            orn_out.z = float(quaternion[2])
+            orn_out.w = float(quaternion[3])
             decoded_poses[name] = result
 
         decoded_inputs: dict[str, Joy] = {}
@@ -121,7 +123,8 @@ def decode_vr_frame(payload: str, *, trigger_axis: int = 0, tag_right_grip=False
                 side == "right" and ((pressed_mask & 1) or (held_mask & 1))
             )
             joy = Joy()
-            joy.header.stamp.sec, joy.header.stamp.nanosec = divmod(received_ns, 1_000_000_000)
+            joy.header.stamp.sec = stamp_sec
+            joy.header.stamp.nanosec = stamp_nanosec
             # Keep the Joy layout for other controls; availability below decides
             # whether an axis may drive a gripper.
             joy.axes = [

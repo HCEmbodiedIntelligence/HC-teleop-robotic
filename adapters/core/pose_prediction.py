@@ -5,29 +5,76 @@ import math
 import numpy as np
 
 
+def _cap3(vx: float, vy: float, vz: float, limit: float) -> tuple[float, float, float]:
+    norm = math.sqrt(vx * vx + vy * vy + vz * vz)
+    if norm <= limit or norm < 1e-12:
+        return vx, vy, vz
+    scale = limit / norm
+    return vx * scale, vy * scale, vz * scale
+
+
 def _cap(vector, limit):
-    norm = float(np.linalg.norm(vector))
-    return vector * min(1.0, limit / max(norm, 1e-12))
+    vx, vy, vz = float(vector[0]), float(vector[1]), float(vector[2])
+    cx, cy, cz = _cap3(vx, vy, vz, float(limit))
+    return np.array((cx, cy, cz), dtype=float)
+
+
+def _qmul(
+    ax: float, ay: float, az: float, aw: float,
+    bx: float, by: float, bz: float, bw: float,
+) -> tuple[float, float, float, float]:
+    return (
+        aw * bx + bw * ax + (ay * bz - az * by),
+        aw * by + bw * ay + (az * bx - ax * bz),
+        aw * bz + bw * az + (ax * by - ay * bx),
+        aw * bw - (ax * bx + ay * by + az * bz),
+    )
 
 
 def _multiply(a, b):
-    return np.r_[a[3]*b[:3] + b[3]*a[:3] + np.cross(a[:3], b[:3]),
-                 a[3]*b[3] - np.dot(a[:3], b[:3])]
+    return np.array(
+        _qmul(
+            float(a[0]), float(a[1]), float(a[2]), float(a[3]),
+            float(b[0]), float(b[1]), float(b[2]), float(b[3]),
+        ),
+        dtype=float,
+    )
+
+
+def _rotvec_tuples(
+    ax: float, ay: float, az: float, aw: float,
+    bx: float, by: float, bz: float, bw: float,
+) -> tuple[float, float, float]:
+    qx, qy, qz, qw = _qmul(ax, ay, az, aw, -bx, -by, -bz, bw)
+    if qw < 0.0:
+        qx, qy, qz, qw = -qx, -qy, -qz, -qw
+    size = math.sqrt(qx * qx + qy * qy + qz * qz)
+    scale = 2.0 * math.atan2(size, max(0.0, qw)) / max(size, 1e-12)
+    return qx * scale, qy * scale, qz * scale
 
 
 def _rotation_vector(a, b):
-    q = _multiply(a, np.r_[-b[:3], b[3]])
-    if q[3] < 0:
-        q = -q
-    size = float(np.linalg.norm(q[:3]))
-    return q[:3] * (2 * math.atan2(size, max(0.0, q[3])) / max(size, 1e-12))
+    return np.array(
+        _rotvec_tuples(
+            float(a[0]), float(a[1]), float(a[2]), float(a[3]),
+            float(b[0]), float(b[1]), float(b[2]), float(b[3]),
+        ),
+        dtype=float,
+    )
 
 
 def _rotate(q, vector):
-    angle = float(np.linalg.norm(vector))
-    delta = np.r_[vector * (math.sin(angle / 2) / max(angle, 1e-12)), math.cos(angle / 2)]
-    result = _multiply(delta, q)
-    return result / np.linalg.norm(result)
+    vx, vy, vz = float(vector[0]), float(vector[1]), float(vector[2])
+    angle = math.sqrt(vx * vx + vy * vy + vz * vz)
+    half = 0.5 * angle
+    s = math.sin(half) / max(angle, 1e-12)
+    rx, ry, rz, rw = _qmul(
+        vx * s, vy * s, vz * s, math.cos(half),
+        float(q[0]), float(q[1]), float(q[2]), float(q[3]),
+    )
+    rn = math.sqrt(rx * rx + ry * ry + rz * rz + rw * rw)
+    inv = 1.0 / rn
+    return np.array((rx * inv, ry * inv, rz * inv, rw * inv), dtype=float)
 
 
 class BoundedPosePredictor:
@@ -55,12 +102,21 @@ class BoundedPosePredictor:
         self.angular_correction = np.zeros(3)
 
     def observe(self, pose, stamp, sample_time=None):
-        position, quaternion = (np.asarray(v, dtype=float).copy() for v in pose)
-        if (not math.isfinite(stamp) or not np.all(np.isfinite(position))
-                or not np.all(np.isfinite(quaternion)) or np.linalg.norm(quaternion) < 1e-8):
+        p_src, q_src = pose
+        px, py, pz = float(p_src[0]), float(p_src[1]), float(p_src[2])
+        qx, qy, qz, qw = float(q_src[0]), float(q_src[1]), float(q_src[2]), float(q_src[3])
+        qnorm = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+        if (
+            not math.isfinite(stamp)
+            or not math.isfinite(px + py + pz + qnorm)
+            or qnorm < 1e-8
+        ):
             self.reset()
             return
-        quaternion /= np.linalg.norm(quaternion)
+        inv_q = 1.0 / qnorm
+        qx, qy, qz, qw = qx * inv_q, qy * inv_q, qz * inv_q, qw * inv_q
+        position = np.array((px, py, pz), dtype=float)
+        quaternion = np.array((qx, qy, qz, qw), dtype=float)
         if sample_time is not None and not math.isfinite(sample_time):
             self.reset()
             return
@@ -74,13 +130,27 @@ class BoundedPosePredictor:
                 self.correction = _cap(predicted[0] - position, self.max_distance)
                 self.angular_correction = _cap(_rotation_vector(predicted[1], quaternion), self.max_angle)
             else:
-                self.correction *= math.exp(-age / self.decay)
-                self.angular_correction *= math.exp(-age / self.decay)
+                fade = math.exp(-age / self.decay)
+                self.correction *= fade
+                self.angular_correction *= fade
         dt = sample_time - self.sample_time if sample_time is not None and self.sample_time is not None else age
         # A repeated/out-of-order sample or a long outage must not seed a catch-up velocity.
         if old is not None and 0.002 <= dt <= 0.10 and age <= 0.10:
-            self.velocity = _cap((position - old[0]) / dt, 0.4)
-            self.angular_velocity = _cap(_rotation_vector(quaternion, old[1]) / dt, 0.8)
+            inv_dt = 1.0 / dt
+            old_p, old_q = old
+            vx, vy, vz = _cap3(
+                (px - float(old_p[0])) * inv_dt,
+                (py - float(old_p[1])) * inv_dt,
+                (pz - float(old_p[2])) * inv_dt,
+                0.4,
+            )
+            rx, ry, rz = _rotvec_tuples(
+                qx, qy, qz, qw,
+                float(old_q[0]), float(old_q[1]), float(old_q[2]), float(old_q[3]),
+            )
+            wx, wy, wz = _cap3(rx * inv_dt, ry * inv_dt, rz * inv_dt, 0.8)
+            self.velocity[:] = (vx, vy, vz)
+            self.angular_velocity[:] = (wx, wy, wz)
         else:
             self.velocity[:] = 0.0
             self.angular_velocity[:] = 0.0

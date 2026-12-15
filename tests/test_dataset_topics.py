@@ -301,7 +301,8 @@ def test_dataset_topics_uses_best_effort_depth_1_subscription_qos():
     from rclpy.qos import ReliabilityPolicy
     assert {'/observation/joint_states', '/action/joint_states'} <= {t for t, _ in qos_seen}
     for topic, qos in qos_seen:
-        assert qos.depth == 1, f"{topic} expected depth=1, got {qos.depth}"
+        expected_depth = 1 if topic.startswith('/io_teleop/') else 16
+        assert qos.depth == expected_depth, f"{topic} expected depth={expected_depth}, got {qos.depth}"
         assert qos.reliability == ReliabilityPolicy.BEST_EFFORT
 
 
@@ -358,3 +359,58 @@ def test_dataset_topics_shares_single_joint_subscription_with_camera_metadata(mo
     assert ext is not None
     assert ext['source'] == 'urdf_joint_states'
     assert dt.camera_metadata.joints is not None
+
+
+
+def test_dataset_topics_drains_burst_without_depth1_overwrite_drops(monkeypatch):
+    import time
+    rclpy = pytest.importorskip('rclpy')
+    from rclpy.context import Context
+    from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
+    from sensor_msgs.msg import JointState as RosJointState
+    from middleware.core.control.ros_executor import CachedWaitSetExecutor
+
+    monkeypatch.setenv('ROS_LOCALHOST_ONLY', '1')
+    monkeypatch.setenv('ROS_DOMAIN_ID', '230')
+    context = Context()
+    rclpy.init(args=[], context=context, domain_id=230)
+    node = rclpy.create_node('test_dataset_burst', context=context,
+                             enable_rosout=False, start_parameter_services=False)
+    executor = CachedWaitSetExecutor(context=context)
+    executor.add_node(node)
+    sub = None
+    src_pub = None
+    try:
+        dt = DatasetTopics(node, {'joint_groups': {'left_arm': ['Joint1_L', 'Joint2_L']}})
+        out_msgs = []
+        sub_qos = QoSProfile(depth=16, history=HistoryPolicy.KEEP_LAST, reliability=ReliabilityPolicy.RELIABLE)
+        sub = node.create_subscription(RosJointState, '/action/left_arm/joint_states', out_msgs.append, sub_qos)
+        src_pub = node.create_publisher(RosJointState, '/action/joint_states',
+                                      QoSProfile(depth=16, history=HistoryPolicy.KEEP_LAST, reliability=ReliabilityPolicy.RELIABLE))
+
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and (
+            src_pub.get_subscription_count() == 0
+            or dt.publishers['/action/left_arm/joint_states'].get_subscription_count() == 0
+        ):
+            executor.spin_once(timeout_sec=0.02)
+
+        for i in range(8):
+            msg = RosJointState(name=['Joint1_L', 'Joint2_L'], position=[float(i), float(i) + 0.5])
+            msg.header.stamp.sec = 100
+            msg.header.stamp.nanosec = i * 10_000_000
+            src_pub.publish(msg)
+
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and len(out_msgs) < 8:
+            executor.spin_once(timeout_sec=0.02)
+
+        assert [m.position[0] for m in out_msgs] == [float(i) for i in range(8)]
+    finally:
+        if sub is not None:
+            node.destroy_subscription(sub)
+        if src_pub is not None:
+            node.destroy_publisher(src_pub)
+        executor.shutdown(timeout_sec=1.0)
+        node.destroy_node()
+        context.try_shutdown()

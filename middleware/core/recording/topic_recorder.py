@@ -24,7 +24,7 @@ from ..robot.robot_api import GRIP_TARGETS, SERVO_J_HAND_STATE
 from .x1_recording import ordinary_x1_capture
 from .capture_window import (
     AUDIT_METADATA, WINDOW_METADATA, CaptureAudit, CaptureWindow, JointSourceIntervals,
-    buffered_sensor, read_capture_metadata,
+    buffered_sensor, read_capture_metadata, sample_time,
 )
 
 
@@ -358,14 +358,15 @@ class _StartupTopicAligner:
         self.buffer_bytes += int(event.get("_queue_bytes") or len(event.get("_raw") or b""))
         topic = str(event.get("topic") or "")
         if topic in self.required_topics and topic not in self.first_seen_ns:
-            self.first_seen_ns[topic] = int(event.get("stamp_ns") or time.time_ns())
+            ev_stamp, _ = sample_time(event) if "stamp_ns" in event else (0, "receive")
+            self.first_seen_ns[topic] = int(ev_stamp or event.get("stamp_ns") or time.time_ns())
         if len(self.first_seen_ns) >= len(self.required_topics):
             aligned_start_ns = max(self.first_seen_ns.values())
             cutoff_ns = aligned_start_ns - self.lead_tolerance_ns
             kept = [
                 item
                 for item in self.buffer
-                if int(item.get("stamp_ns") or 0) >= cutoff_ns
+                if int((sample_time(item)[0] if "stamp_ns" in item else 0) or item.get("stamp_ns") or 0) >= cutoff_ns
             ]
             trimmed = len(self.buffer) - len(kept)
             self.summary = {

@@ -59,7 +59,8 @@ body:
   joint_lower: [-0.75, 0.45, -0.85, -0.610865]
   joint_upper: [-0.15, 1.50, -0.08, 0.610865]
   max_joint_velocity: 0.55
-  ik_iterations: 15
+  # 100 Hz 热启动增量跟踪下每周期限速步长仅 0.0055 rad，4 次迭代上限 0.32 rad（>58x），避免 15 次 PyBullet 雅可比阻塞主控定时器。
+  ik_iterations: 4
   ik_damping: 0.05
   ik_max_update: 0.08
   ik_posture_gain: 0.20

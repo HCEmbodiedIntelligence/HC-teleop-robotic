@@ -116,9 +116,12 @@ def main():
     node = None
     executor = None
     qos_observer = None
+    import fcntl
     try:
-        rclpy.init(args=[], domain_id=domain)
-        node = rclpy.create_node(request['node_name'], enable_rosout=False, start_parameter_services=False)
+        with open('/tmp/hc_fastrtps_participant.lock', 'a+') as _participant_lock:
+            fcntl.flock(_participant_lock.fileno(), fcntl.LOCK_EX)
+            rclpy.init(args=[], domain_id=domain)
+            node = rclpy.create_node(request['node_name'], enable_rosout=False, start_parameter_services=False)
         executor = create_single_threaded_executor(SingleThreadedExecutor)
         executor.add_node(node)
         stop_guard = node.create_guard_condition(lambda: None)
@@ -129,13 +132,13 @@ def main():
         while not stopped.is_set():
             before = projection.callbacks_handled
             executor.spin_once(timeout_sec=0.02)
-            if projection.callbacks_handled != before:
+            if projection.callbacks_handled != before or getattr(executor, '_cb_iter', None) is not None:
                 for _ in range(128):
                     if stopped.is_set():
                         break
                     step_before = projection.callbacks_handled
                     executor.spin_once(timeout_sec=0.0)
-                    if projection.callbacks_handled == step_before:
+                    if projection.callbacks_handled == step_before and getattr(executor, '_cb_iter', None) is None:
                         break
     except Exception as error:
         print(json.dumps(dict(state='error', error=f'{type(error).__name__}: {error}')), flush=True)

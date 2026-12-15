@@ -3,6 +3,9 @@
 All wire types are existing ROS standard types. No device button is interpreted
 by the ownership manager, and no untagged pose can become an intervention target.
 """
+import collections
+from contextlib import nullcontext
+import inspect
 import json
 import math
 import threading
@@ -113,51 +116,146 @@ class InterventionTeleop:
         self.home_pub = node.create_publisher(JointState, '/internal/vr/owned_home', 1)
         node.create_subscription(Header, '/internal/vr/home_request', self.home_request, 1)
         node.create_timer(.05, self.heartbeat)
+        self._String = String
         self._hand_lock = threading.Lock()
         self.hand_feedback = {}
         self.hand_commands = {}
+        self._raw_hand_feedback = collections.deque(maxlen=4)
+        self._raw_hand_commands = {}
         self.last_hand_step = 0.0
         self.relative_grips = {}
         hand_sub_node = getattr(node, '_aux_node', None) or node
         if node.backend == 'v23' or node.motion_grips:
-            from rclpy.qos import qos_profile_sensor_data
+            try:
+                from rclpy.node import Node as _RclpyNode
+                from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
+                hand_latest_qos = QoSProfile(
+                    depth=1,
+                    history=HistoryPolicy.KEEP_LAST,
+                    reliability=ReliabilityPolicy.BEST_EFFORT,
+                )
+                create_sub = getattr(hand_sub_node, 'create_subscription', None)
+                supports_raw = isinstance(hand_sub_node, _RclpyNode) and (
+                    getattr(create_sub, '__func__', None) is _RclpyNode.create_subscription
+                    or any(
+                        param.kind == inspect.Parameter.VAR_KEYWORD or param.name == 'raw'
+                        for param in inspect.signature(create_sub).parameters.values()
+                    )
+                )
+                sub_kwargs = {'raw': True} if supports_raw else {}
+            except ImportError:
+                from rclpy.qos import qos_profile_sensor_data
+                hand_latest_qos = qos_profile_sensor_data
+                sub_kwargs = {}
             if not node.config['grippers'].get('feedback_in_joint_state', False):
-                hand_sub_node.create_subscription(JointState, '/observation/hands/joint_states', self.hands, qos_profile_sensor_data)
+                hand_sub_node.create_subscription(
+                    JointState, '/observation/hands/joint_states', self.hands, hand_latest_qos, **sub_kwargs
+                )
             for side in (node.grip_controllers if node.backend == 'v23' else node.motion_grips):
                 topic = node.config['grippers'][side]['finger_topic']
-                hand_sub_node.create_subscription(JointState, topic,
-                    lambda msg, side=side: self.hand_command(msg, side), qos_profile_sensor_data)
+                hand_sub_node.create_subscription(
+                    JointState,
+                    topic,
+                    lambda msg, side=side: self.hand_command(msg, side),
+                    hand_latest_qos,
+                    **sub_kwargs,
+                )
+
+    @staticmethod
+    def _unpack_joint_message(message):
+        if isinstance(message, (bytes, bytearray, memoryview)):
+            from middleware.core.recording.capture_window import header_stamp_ns
+            from middleware.core.recording.recording_cdr import read_joint_state
+            raw = message if isinstance(message, bytes) else bytes(message)
+            try:
+                fields = read_joint_state(raw)
+            except ValueError:
+                return None
+            stamp = header_stamp_ns(raw, 'sensor_msgs/msg/JointState') or 0
+            return stamp, fields.name, fields.position
+        stamp = message.header.stamp.sec * 1_000_000_000 + message.header.stamp.nanosec
+        return stamp, message.name, message.position
+
+    def _apply_hand_command_locked(self, side, stamp, names, positions, reference_clock_ns):
+        if (len(names) != len(positions) or len(set(names)) != len(names)
+                or not all(math.isfinite(v) for v in positions)
+                or not -.05 <= (reference_clock_ns - stamp)*1e-9 <= .25):
+            return
+        allowed_names = self.node.config['grippers'][side]['finger_joint_names']
+        for name, value in zip(names, positions):
+            if (name in allowed_names or
+                    name in {'gripper', 'gripper_bin'}) and (
+                    stamp > self.hand_commands.get(name, (0, 0))[1]):
+                self.hand_commands[name] = (value, stamp)
+
+    def _apply_hands_locked(self, stamp, names, positions, seen_mono, reference_clock_ns):
+        if (len(names) != len(positions) or len(set(names)) != len(names)
+                or not all(math.isfinite(v) for v in positions)
+                or not -.05 <= (reference_clock_ns - stamp)*1e-9 <= .25):
+            return
+        seen = seen_mono
+        if self.node.backend == 'motion':
+            seen -= max(0., (reference_clock_ns - stamp)*1e-9)
+        self.hand_feedback.update({name: (q, seen) for name, q in zip(names, positions)})
+
+    def _materialize_raw_hands_locked(self):
+        raw_fb = getattr(self, '_raw_hand_feedback', None)
+        while raw_fb:
+            raw_bytes, arrival_mono, arrival_clock_ns = raw_fb.popleft()
+            unpacked = self._unpack_joint_message(raw_bytes)
+            if unpacked is not None:
+                self._apply_hands_locked(*unpacked, arrival_mono, arrival_clock_ns)
+        raw_cmd = getattr(self, '_raw_hand_commands', None)
+        if raw_cmd:
+            for side, (raw_bytes, arrival_clock_ns) in list(raw_cmd.items()):
+                unpacked = self._unpack_joint_message(raw_bytes)
+                if unpacked is not None:
+                    self._apply_hand_command_locked(side, *unpacked, arrival_clock_ns)
+            raw_cmd.clear()
 
     def hand_command(self, message, side):
         """Remember the last final setpoint for a bounded X1 hand handover."""
-        stamp = message.header.stamp.sec*1_000_000_000 + message.header.stamp.nanosec
-        if (len(message.name) != len(message.position) or len(set(message.name)) != len(message.name)
-                or not all(math.isfinite(v) for v in message.position)
-                or not -.05 <= (self.node.get_clock().now().nanoseconds-stamp)*1e-9 <= .25):
+        if isinstance(message, (bytes, bytearray, memoryview)):
+            if len(message) < 24:
+                return
+            now_clock_ns = self.node.get_clock().now().nanoseconds
+            raw_bytes = message if isinstance(message, bytes) else bytes(message)
+            with (getattr(self, '_hand_lock', None) or nullcontext()):
+                self._raw_hand_commands[side] = (raw_bytes, now_clock_ns)
             return
-        with self._hand_lock:
-            for name, value in zip(message.name, message.position):
-                if (name in self.node.config['grippers'][side]['finger_joint_names'] or
-                        name in {'gripper', 'gripper_bin'}) and (
-                        stamp > self.hand_commands.get(name, (0, 0))[1]):
-                    self.hand_commands[name] = (value, stamp)
+        unpacked = self._unpack_joint_message(message)
+        if unpacked is None:
+            return
+        now_clock_ns = self.node.get_clock().now().nanoseconds
+        with (getattr(self, '_hand_lock', None) or nullcontext()):
+            self._apply_hand_command_locked(side, *unpacked, now_clock_ns)
 
     def hands(self, message):
-        stamp = message.header.stamp.sec*1_000_000_000 + message.header.stamp.nanosec
-        if (len(message.name) != len(message.position) or len(set(message.name)) != len(message.name)
-                or not all(math.isfinite(v) for v in message.position)
-                or not -.05 <= (self.node.get_clock().now().nanoseconds-stamp)*1e-9 <= .25):
+        if isinstance(message, (bytes, bytearray, memoryview)):
+            if len(message) < 24:
+                return
+            now_mono = time.monotonic()
+            now_clock_ns = self.node.get_clock().now().nanoseconds
+            raw_bytes = message if isinstance(message, bytes) else bytes(message)
+            with (getattr(self, '_hand_lock', None) or nullcontext()):
+                self._raw_hand_feedback.append((raw_bytes, now_mono, now_clock_ns))
+            return
+        unpacked = self._unpack_joint_message(message)
+        if unpacked is None:
             return
         seen = time.monotonic()
-        if self.node.backend == 'motion':
-            seen -= max(0., (self.node.get_clock().now().nanoseconds-stamp)*1e-9)
-        with self._hand_lock:
-            self.hand_feedback.update({name: (q, seen) for name, q in zip(message.name, message.position)})
+        now_clock_ns = self.node.get_clock().now().nanoseconds
+        with (getattr(self, '_hand_lock', None) or nullcontext()):
+            self._apply_hands_locked(*unpacked, seen, now_clock_ns)
 
     def observe(self, payload):
-        from std_msgs.msg import String
+        String = getattr(self, '_String', None)
+        if String is None:
+            from std_msgs.msg import String
         try:
-            value = json.loads(payload)
+            value = payload if isinstance(payload, dict) else json.loads(payload)
+            if not isinstance(value, dict):
+                raise ValueError('invalid /vrdata envelope')
             stamp = value['hc_received_ns']
             if type(stamp) is not int or stamp <= 0:
                 raise ValueError('invalid HC reception timestamp')
@@ -205,7 +303,9 @@ class InterventionTeleop:
             self._resume_armed = False
 
     def heartbeat(self, success=True, reason=''):
-        from std_msgs.msg import String
+        String = getattr(self, '_String', None)
+        if String is None:
+            from std_msgs.msg import String
         if not success:
             self.ack_error = reason
         # Only an open grant is a lease. During revoke/HOLD the output is
@@ -278,7 +378,8 @@ class InterventionTeleop:
                 now-node.joint_state_stamp > min(.2, node.control['joint_state_timeout'])):
             raise ValueError('fresh tracked controllers and measured feedback required')
         node._sync_model()
-        with self._hand_lock:
+        with (getattr(self, '_hand_lock', None) or nullcontext()):
+            self._materialize_raw_hands_locked()
             hand_feedback = dict(self.hand_feedback)
             hand_commands = dict(self.hand_commands)
         if node.backend == 'v23':
@@ -332,7 +433,8 @@ class InterventionTeleop:
             return
         grip = node.motion_grips[side]
         wall = node.get_clock().now().nanoseconds
-        with self._hand_lock:
+        with (getattr(self, '_hand_lock', None) or nullcontext()):
+            self._materialize_raw_hands_locked()
             hand_commands = dict(self.hand_commands)
             hand_feedback = dict(self.hand_feedback)
         sent = {n: q for n, (q, ns) in hand_commands.items() if -.05 <= (wall-ns)*1e-9 <= .25}
@@ -362,7 +464,8 @@ class InterventionTeleop:
                 msg = JointState(name=[grip.name, *grip.native_names], position=positions)
                 msg.header.stamp = node.get_clock().now().to_msg()
                 msg.header.frame_id = self.token.key()+'#'
-                node.finger_pubs[side].publish(msg)
+                with (getattr(node, '_hand_publish_lock', None) or nullcontext()):
+                    node.finger_pubs[side].publish(msg)
 
     def can_home(self):
         now = time.monotonic()

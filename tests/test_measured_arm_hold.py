@@ -830,3 +830,104 @@ def test_aux_node_isolates_vrhand_and_hand_loopback_subscriptions(monkeypatch):
             cmd_node.destroy_node()
     finally:
         rclpy.shutdown()
+
+
+def test_aux_hand_timer_decouples_x1l_hand_publish_and_skips_control_tick_double_publish(monkeypatch):
+    import rclpy
+    from rclpy.serialization import serialize_message
+    from sensor_msgs.msg import JointState as RosJointState
+    from adapters.core.arm_teleop_node import RobotArmTeleopNode
+
+    monkeypatch.setenv("ROS_LOCALHOST_ONLY", "1")
+    monkeypatch.setenv("ROS_DOMAIN_ID", "230")
+    config = Path(__file__).resolve().parents[1] / "adapters/robots/x1l/arm_teleop.yaml"
+    rclpy.init(args=[])
+    try:
+        cmd_node = rclpy.create_node(
+            "test_cmd_hand_decouple", enable_rosout=False, start_parameter_services=False
+        )
+        aux_node = rclpy.create_node(
+            "test_aux_hand_decouple", enable_rosout=False, start_parameter_services=False
+        )
+        node = RobotArmTeleopNode(
+            str(config), backend="v23", command_node=cmd_node, aux_node=aux_node
+        )
+        try:
+            assert node._aux_hand_timer is not None
+            clock_now = [100.0]
+            node._monotonic = lambda: clock_now[0]
+            node.hardware_ready = True
+            now_ns = node.get_clock().now().nanoseconds
+            names = node._homing_joint_names()
+            for name in names:
+                node.joint_state[name] = 0.0
+            node.joint_state_stamp = clock_now[0]
+            node.joint_state_source_ns = now_ns
+
+            sent = {side: [] for side in node.finger_pubs}
+            for side in node.finger_pubs:
+                node.finger_pubs[side] = type(
+                    "SpyPub", (), {"publish": lambda self, msg, s=side: sent[s].append(msg)}
+                )()
+
+            from sensor_msgs.msg import Joy
+            for side in ("left", "right"):
+                joy = Joy()
+                joy.axes = [0.4, 0.0]
+                node.arms[side].joy = joy
+                node.arms[side].joy_stamp = clock_now[0]
+                node.arms[side].trigger_present = True
+                node.arms[side].clutch_latched = True
+
+            # Main _control_tick must NOT publish hands when _aux_hand_timer owns them.
+            node._control_tick()
+            assert sent["right"] == []
+            assert sent["left"] == []
+
+            # _aux_hand_tick publishes steadily at 100 Hz.
+            node._aux_hand_tick()
+            clock_now[0] += 0.01
+            node._aux_hand_tick()
+            assert len(sent["right"]) == 2
+            assert len(sent["left"]) == 2
+
+            # Stale joy inside update_grippers must NOT mutate arm.clutch_latched.
+            node.arms["right"].clutch_latched = True
+            clock_now[0] += 1.0
+            node.joint_state_stamp = clock_now[0]
+            node.joint_state_source_ns = node.get_clock().now().nanoseconds
+            node._aux_hand_tick()
+            assert node.arms["right"].clutch_latched is True
+
+            # Lazy raw bytes in InterventionTeleop must not deserialize until anchor().
+            deserialize_calls = 0
+            orig_unpack = node.intervention._unpack_joint_message
+
+            def spy_unpack(msg):
+                nonlocal deserialize_calls
+                deserialize_calls += 1
+                return orig_unpack(msg)
+
+            monkeypatch.setattr(node.intervention, "_unpack_joint_message", spy_unpack)
+            now_msg = node.get_clock().now().to_msg()
+            hand_fb = RosJointState(
+                name=list(node.config["grippers"]["right"]["finger_joint_names"])[:2],
+                position=[0.1, -0.5],
+            )
+            hand_fb.header.stamp = now_msg
+            raw_fb = serialize_message(hand_fb)
+            node.intervention.hands(raw_fb)
+            node.intervention.hand_command(raw_fb, "right")
+            assert deserialize_calls == 0
+
+            with node.intervention._hand_lock:
+                node.intervention._materialize_raw_hands_locked()
+            assert deserialize_calls == 2
+            assert "R_thumb_roll_joint" in node.intervention.hand_feedback
+            assert "R_thumb_roll_joint" in node.intervention.hand_commands
+        finally:
+            node.destroy_node()
+            aux_node.destroy_node()
+            cmd_node.destroy_node()
+    finally:
+        rclpy.shutdown()

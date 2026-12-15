@@ -194,10 +194,12 @@ def _should_publish_hand_command(
             and prev_bin is not None
             and binary_state != prev_bin
         )
+        period = 1.0 / max_hz
+        tolerance = min(0.002, period * 0.1)
         if (
             prev_time is not None
             and not binary_changed
-            and (now - prev_time) < (1.0 / max_hz) - 1e-6
+            and (now - prev_time) < period - tolerance
         ):
             return False
     last_times[side] = now
@@ -437,13 +439,26 @@ def update_grippers(node: Any, command: dict[str, float], now: float) -> None:
         )
     )
     max_step = retarget_max_vel / rate_hz
+    shared_stamp_msg = None
+
+    def get_stamp_msg():
+        nonlocal shared_stamp_msg
+        if shared_stamp_msg is None:
+            shared_stamp_msg = node.get_clock().now().to_msg()
+        return shared_stamp_msg
 
     for side, controller in node.grip_controllers.items():
         cfg = grippers_cfg[side]
         arm = node.arms[controller]
         trigger = None
         joy = getattr(arm, "joy", None)
-        if (node._input_fresh(arm, now) and arm.trigger_present and joy is not None
+        if "_input_fresh" in getattr(node, "__dict__", {}):
+            joy_fresh = bool(node._input_fresh(arm, now))
+        elif callable(getattr(node, "_joy_input_fresh", None)):
+            joy_fresh = bool(node._joy_input_fresh(arm, now))
+        else:
+            joy_fresh = bool(node._input_fresh(arm, now))
+        if (joy_fresh and arm.trigger_present and joy is not None
                 and 0 <= axis < len(joy.axes) and 0 <= joy.axes[axis] <= 1):
             trigger = float(joy.axes[axis])
         proof = ""
@@ -513,7 +528,7 @@ def update_grippers(node: Any, command: dict[str, float], now: float) -> None:
                 node, side, now, binary_state=rate_binary_state, bypass=bypass_hand_rate
             ):
                 finger = JointState()
-                finger.header.stamp = node.get_clock().now().to_msg()
+                finger.header.stamp = get_stamp_msg()
                 finger.header.frame_id = proof
                 finger.name = list(cfg["finger_joint_names"])
                 finger.position = smoothed.tolist()
@@ -537,7 +552,7 @@ def update_grippers(node: Any, command: dict[str, float], now: float) -> None:
                 node, side, now, binary_state=float(trigger), bypass=True
             ):
                 finger = JointState(name=[motion_grip.name], position=[trigger])
-                finger.header.stamp = node.get_clock().now().to_msg()
+                finger.header.stamp = get_stamp_msg()
                 node.finger_pubs[side].publish(finger)
             continue
         if node.config["grippers"].get("hand_command_mode") == "gripper":
@@ -550,7 +565,7 @@ def update_grippers(node: Any, command: dict[str, float], now: float) -> None:
                 node, side, now, binary_state=binary, bypass=bypass_hand_rate
             ):
                 finger = JointState(name=["gripper", "gripper_bin"], position=[continuous, binary])
-                finger.header.stamp = node.get_clock().now().to_msg()
+                finger.header.stamp = get_stamp_msg()
                 finger.header.frame_id = proof
                 node.finger_pubs[side].publish(finger)
             continue
@@ -571,7 +586,7 @@ def update_grippers(node: Any, command: dict[str, float], now: float) -> None:
             node, side, now, binary_state=rate_binary_state, bypass=bypass_hand_rate
         ):
             finger = JointState()
-            finger.header.stamp = node.get_clock().now().to_msg()
+            finger.header.stamp = get_stamp_msg()
             finger.header.frame_id = proof
             finger.name = list(cfg["finger_joint_names"])
             cached = cached_open_closed
@@ -633,9 +648,10 @@ def publish_motion_aux(node: Any) -> None:
 
 def publish_generic_grippers(node: Any, now: float) -> None:
     command: dict[str, float] = {}
-    node._update_grippers(command, now)
+    with _lock_for(node, "_hand_publish_lock"):
+        node._update_grippers(command, now)
     if command:
-        with (getattr(node, "_command_state_lock", None) or nullcontext()):
+        with _lock_for(node, "_command_state_lock"):
             node.generic_aux_command.update(command)
             node.last_command.update(command)
 
@@ -939,7 +955,8 @@ def generic_control_tick(
             return
         publish_homing_command(node, command, fallback_to_last=True)
         node._publish_target_poses()
-        node._publish_generic_grippers(now)
+        if getattr(node, "_aux_hand_timer", None) is None:
+            node._publish_generic_grippers(now)
         node._publish_status(now, feedback_fresh)
         return
 
@@ -1016,7 +1033,8 @@ def generic_control_tick(
             f"right clutch engaged: {node.backend} controller owns both arms"
         )
     # 灵巧手指令始终常驻下发，食指扳机按压即可实时连续开合（无需持续按住 Grip 离合）
-    node._publish_generic_grippers(now)
+    if getattr(node, "_aux_hand_timer", None) is None:
+        node._publish_generic_grippers(now)
 
     if node.backend == "motion":
         node._publish_motion_aux()
@@ -1067,7 +1085,10 @@ def _publisher_has_subscribers(publisher: Any) -> bool:
     count_fn = getattr(publisher, "get_subscription_count", None)
     if not callable(count_fn):
         return True
-    return int(count_fn()) > 0
+    try:
+        return int(count_fn()) > 0
+    except (TypeError, ValueError):
+        return True
 
 
 def _should_sync_and_publish_actual(

@@ -215,10 +215,34 @@ def solve_waist(
     all_dofs_fn = getattr(node, "_all_dof_positions", None)
     dof_positions = list(all_dofs_fn()) if callable(all_dofs_fn) else None
     jac_accepts_positions = dof_positions is not None
+    converged_state: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
     for _ in range(int(node.body_config["ik_iterations"])):
         node._set_group(body.joint_indices, q)
         position, orientation = node._link_pose(link_index)
         rotation_delta = orientation_error(target_orientation, orientation)
+        if ik_mode == "3dof":
+            fwd_error = float(fwd_axis @ (target_position - position))
+            height_error = float(up_axis @ (target_position - position))
+            pitch_error = float(pitch_axis @ rotation_delta)
+            if (
+                abs(fwd_error) < 0.002
+                and abs(height_error) < 0.002
+                and abs(pitch_error) < 0.002
+            ):
+                converged_state = (position, orientation, rotation_delta)
+                break
+        elif ik_mode == "2dof":
+            height_error = float(target_position[2] - position[2])
+            pitch_error = float(pitch_axis @ rotation_delta)
+            if abs(height_error) < 0.002 and abs(pitch_error) < 0.002:
+                converged_state = (position, orientation, rotation_delta)
+                break
+        else:
+            error = np.r_[target_position - position, float(pitch_axis @ rotation_delta)]
+            if np.linalg.norm(error) < 0.002:
+                converged_state = (position, orientation, rotation_delta)
+                break
+
         if jac_accepts_positions and dof_positions is not None:
             for dof_idx, q_val in zip(body.dof_indices, q):
                 dof_positions[dof_idx] = float(q_val)
@@ -233,15 +257,6 @@ def solve_waist(
         angular_world = (base_rotation @ angular)[:, pitch_dofs]
 
         if ik_mode == "3dof":
-            fwd_error = float(fwd_axis @ (target_position - position))
-            height_error = float(up_axis @ (target_position - position))
-            pitch_error = float(pitch_axis @ rotation_delta)
-            if (
-                abs(fwd_error) < 0.002
-                and abs(height_error) < 0.002
-                and abs(pitch_error) < 0.002
-            ):
-                break
             fwd_weight = float(node.body_config.get("ik_forward_weight", 0.5))
             error = np.array(
                 [fwd_error * fwd_weight, height_error, pitch_error], dtype=float
@@ -262,11 +277,7 @@ def solve_waist(
                     matrix @ matrix.T + np.eye(3) * damping * damping, error
                 )
         elif ik_mode == "2dof":
-            height_error = float(target_position[2] - position[2])
-            pitch_error = float(pitch_axis @ rotation_delta)
             error = np.array([height_error, pitch_error], dtype=float)
-            if abs(height_error) < 0.002 and abs(pitch_error) < 0.002:
-                break
             matrix = np.vstack(
                 [
                     linear_world[2:3, :],
@@ -281,9 +292,6 @@ def solve_waist(
                 posture = q_home - q[pitch_offsets]
                 update += nullspace @ (posture * posture_gain)
         else:
-            error = np.r_[target_position - position, float(pitch_axis @ rotation_delta)]
-            if np.linalg.norm(error) < 0.002:
-                break
             matrix = np.vstack(
                 [
                     linear_world,
@@ -297,13 +305,22 @@ def solve_waist(
         max_update = float(node.body_config["ik_max_update"])
         if norm > max_update:
             update *= max_update / norm
-        q[pitch_offsets] = np.clip(q[pitch_offsets] + update, lower, upper)
-    node._set_group(body.joint_indices, q)
-    position, orientation = node._link_pose(link_index)
+        prev_pitch = q[pitch_offsets].copy()
+        next_pitch = np.clip(prev_pitch + update, lower, upper)
+        step_max = float(np.max(np.abs(next_pitch - prev_pitch))) if len(pitch_offsets) else 0.0
+        q[pitch_offsets] = next_pitch
+        if step_max < 1e-6:
+            if step_max == 0.0:
+                converged_state = (position, orientation, rotation_delta)
+            break
+    if converged_state is not None:
+        position, orientation, final_rot_delta = converged_state
+    else:
+        node._set_group(body.joint_indices, q)
+        position, orientation = node._link_pose(link_index)
+        final_rot_delta = orientation_error(target_orientation, orientation)
     body.forward_error = abs(float(fwd_axis @ (target_position - position)))
     body.lift_error = abs(float(target_position[2] - position[2]))
-    body.pitch_error = abs(
-        float(pitch_axis @ orientation_error(target_orientation, orientation))
-    )
+    body.pitch_error = abs(float(pitch_axis @ final_rot_delta))
     return q
 

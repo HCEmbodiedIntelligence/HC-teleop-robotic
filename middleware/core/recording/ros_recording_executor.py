@@ -555,16 +555,19 @@ def _raw_recording_process(
             from ..control.ros_qos import warm_recording_subscription_qos
         from rosidl_runtime_py.utilities import get_message
 
+        import fcntl
         domain_id = int(config.get("domain_id", 14))
         context = Context()
-        rclpy.init(args=[], context=context, domain_id=domain_id)
         node_name = f"{config.get('node_name', 'hc_teleop_middleware')}_recorder"
-        node = rclpy.create_node(
-            node_name,
-            context=context,
-            enable_rosout=False,
-            start_parameter_services=False,
-        )
+        with open("/tmp/hc_fastrtps_participant.lock", "a+") as _participant_lock:
+            fcntl.flock(_participant_lock.fileno(), fcntl.LOCK_EX)
+            rclpy.init(args=[], context=context, domain_id=domain_id)
+            node = rclpy.create_node(
+                node_name,
+                context=context,
+                enable_rosout=False,
+                start_parameter_services=False,
+            )
         executor = create_single_threaded_executor(SingleThreadedExecutor, context=context)
         executor.add_node(node)
         qos_observer = QosEventObserver([node])

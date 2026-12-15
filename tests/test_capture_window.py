@@ -130,3 +130,54 @@ def test_sensor_preroll_allow_extra_buffers_non_warm_topics():
     preroll.remember(1.03, extra, allow_extra=True)
     assert [ev["topic"] for _, ev in preroll.snapshot(1.04)] == [warm["topic"], extra["topic"]]
     assert preroll.snapshot(1.60) == []
+
+
+def test_camera_info_and_extrinsics_use_header_clock_and_startup_aligner_preserves_rgbd_pair():
+    from middleware.core.recording.topic_recorder import _StartupTopicAligner
+
+    window = CaptureWindow(mp.get_context("spawn"))
+    window.reset(True, action_at_publication=True)
+    window.open(10_000_000_000)
+    window.request_stop(11_000_000_000)
+
+    for msg_type, topic in (
+        ("sensor_msgs/msg/CameraInfo", "/observation/cameras/head/camera_info"),
+        ("geometry_msgs/msg/TransformStamped", "/observation/cameras/head/extrinsics"),
+    ):
+        pre_stop = dict(
+            event(10_995_000_000, received=11_060_000_000, topic=topic),
+            msg_type=msg_type,
+        )
+        post_stop = dict(
+            event(11_005_000_000, received=11_060_000_000, topic=topic),
+            msg_type=msg_type,
+        )
+        assert window.allows(pre_stop) == (True, "header")
+        assert window.allows(post_stop) == (False, "header")
+
+    # Simultaneous RGB-D exposures where head/depth PNG arrives 36 ms after wrist/color JPEG
+    # must NOT trim wrist/color frame 0 when header.stamp is aligned within 2 ms.
+    aligner = _StartupTopicAligner(
+        {
+            "/observation/cameras/left_wrist/color/compressed",
+            "/observation/cameras/head/depth/compressed",
+        },
+        0.35,
+    )
+    wrist_color_f0 = event(
+        10_201_835_470,
+        received=10_216_500_000,
+        topic="/observation/cameras/left_wrist/color/compressed",
+    )
+    head_depth_f0 = event(
+        10_203_842_000,
+        received=10_252_719_401,
+        topic="/observation/cameras/head/depth/compressed",
+    )
+    assert aligner.offer(wrist_color_f0) == []
+    kept = aligner.offer(head_depth_f0)
+    assert [item["topic"] for item in kept] == [
+        "/observation/cameras/left_wrist/color/compressed",
+        "/observation/cameras/head/depth/compressed",
+    ]
+    assert aligner.summary["trimmed_events"] == 0

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
+import inspect
 import json
 import math
 import os
@@ -136,6 +137,26 @@ from .teleop_tick_pipeline import (
 from .vr_input import decode_vr_frame
 
 
+def _supports_raw_subscription(target_node: Any) -> bool:
+    try:
+        from rclpy.node import Node as _RclpyNode
+    except ImportError:
+        return False
+    if not isinstance(target_node, _RclpyNode):
+        return False
+    create_sub = getattr(target_node, "create_subscription", None)
+    if getattr(create_sub, "__func__", None) is _RclpyNode.create_subscription:
+        return True
+    try:
+        params = inspect.signature(create_sub).parameters.values()
+        return any(
+            p.kind == inspect.Parameter.VAR_KEYWORD or p.name == "raw"
+            for p in params
+        )
+    except (TypeError, ValueError):
+        return False
+
+
 class RobotArmTeleopNode(Node):
     """Profile-driven bimanual teleop node with a two-clutch state machine."""
 
@@ -218,7 +239,9 @@ class RobotArmTeleopNode(Node):
         self._command_state_lock = threading.RLock()
         self._model_lock = threading.RLock()
         self._vr_hand_targets_lock = threading.Lock()
+        self._hand_publish_lock = threading.Lock()
         self._command_publish_lock = threading.Lock()
+        self._aux_hand_timer = None
         self.config_path = Path(config_path).expanduser().resolve()
         with self.config_path.open(encoding="utf-8") as stream:
             self.config = yaml.safe_load(stream)
@@ -666,11 +689,24 @@ class RobotArmTeleopNode(Node):
         )
         if self.external_ik:
             solver_sub_node = self if self.backend == "motion" else aux_node
+            solver_status_qos = (
+                solver_sub_qos
+                if self.backend == "motion"
+                else QoSProfile(
+                    depth=1,
+                    history=HistoryPolicy.KEEP_LAST,
+                    reliability=ReliabilityPolicy.BEST_EFFORT,
+                )
+            )
+            solver_raw_kwargs = (
+                {"raw": True} if _supports_raw_subscription(solver_sub_node) else {}
+            )
             solver_sub_node.create_subscription(
                 JointState,
                 self.control.get("solver_topic", "/status/solver/joint_states"),
                 self._solver_callback,
-                solver_sub_qos,
+                solver_status_qos,
+                **solver_raw_kwargs,
             )
             self.solver_reset_ack_sub = self.create_subscription(
                 Header,
@@ -709,17 +745,22 @@ class RobotArmTeleopNode(Node):
             self._hardware_ready_callback,
             latest_reliable_qos,
         )
+        vr_latest_qos = QoSProfile(
+            depth=1,
+            history=HistoryPolicy.KEEP_LAST,
+            reliability=ReliabilityPolicy.BEST_EFFORT,
+        )
         self.create_subscription(
             String,
             self.control.get("vr_data_topic", "/vrdata"),
             self._vr_data_callback,
-            qos_profile_sensor_data,
+            vr_latest_qos,
         )
         aux_node.create_subscription(
             String,
             self.control.get("vr_hand_topic", "/vrhand"),
             self._vr_hand_callback,
-            qos_profile_sensor_data,
+            vr_latest_qos,
         )
         # O(1) non-blocking service handlers stay serialized on this executor with _control_tick so ArmRuntime stays lock-free.
         self.create_service(Trigger, "/teleop/arm/enable", self._enable_service)
@@ -734,6 +775,12 @@ class RobotArmTeleopNode(Node):
         self.timer = self.create_timer(
             1.0 / float(self.control["rate_hz"]), self._control_tick
         )
+        if self._aux_node is not None and not bool(
+            self.config.get("grippers", {}).get("include_sim_joints", True)
+        ):
+            self._aux_hand_timer = self._aux_node.create_timer(
+                1.0 / float(self.control["rate_hz"]), self._aux_hand_tick
+            )
 
     def _init_intervention_and_diagnostics(self) -> None:
         self.intervention = None
@@ -790,22 +837,18 @@ class RobotArmTeleopNode(Node):
     @staticmethod
     def _read_pose(message: PoseStamped) -> tuple[np.ndarray, np.ndarray] | None:
         pose = message.pose
-        values = np.asarray(
-            [
-                pose.position.x,
-                pose.position.y,
-                pose.position.z,
-                pose.orientation.x,
-                pose.orientation.y,
-                pose.orientation.z,
-                pose.orientation.w,
-            ],
-            dtype=float,
-        )
-        norm = float(np.linalg.norm(values[3:]))
-        if not np.all(np.isfinite(values)) or norm < 1e-8:
+        pos = pose.position
+        orn = pose.orientation
+        px, py, pz = float(pos.x), float(pos.y), float(pos.z)
+        qx, qy, qz, qw = float(orn.x), float(orn.y), float(orn.z), float(orn.w)
+        norm = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+        if not math.isfinite(px + py + pz + norm) or norm < 1e-8:
             return None
-        return values[:3], values[3:] / norm
+        inv = 1.0 / norm
+        return (
+            np.array((px, py, pz), dtype=float),
+            np.array((qx * inv, qy * inv, qz * inv, qw * inv), dtype=float),
+        )
 
     def _input_source_stamp(self, message, timeout: float) -> float | None:
         now = self._monotonic()
@@ -838,7 +881,8 @@ class RobotArmTeleopNode(Node):
         arm.pose_source_ns = source_ns
         arm.pose = pose
         arm.pose_stamp = stamp
-        arm.predictor.observe(pose, stamp, sample_time)
+        if bool(self.control.get("pose_prediction_enabled", False)):
+            arm.predictor.observe(pose, stamp, sample_time)
 
     def _base_pose_callback(self, message: PoseStamped) -> None:
         pose = self._read_pose(message)
@@ -880,17 +924,27 @@ class RobotArmTeleopNode(Node):
             )
             if new_ns and new_ns <= old_ns:
                 return
-            arm.joy = message
-            arm.joy_stamp = stamp
-            arm.trigger_present = trigger_present
+            with (getattr(self, "_hand_publish_lock", None) or nullcontext()):
+                arm.trigger_present = trigger_present
+                arm.joy_stamp = stamp
+                arm.joy = message
 
     def _vr_data_callback(self, message: String) -> None:
+        raw_payload = message.data
+        parsed_payload: Any = raw_payload
+        if isinstance(raw_payload, str):
+            try:
+                parsed_payload = json.loads(raw_payload)
+            except ValueError:
+                parsed_payload = raw_payload
         if getattr(self, "intervention", None):
-            self.intervention.observe(message.data)
+            self.intervention.observe(parsed_payload)
+        if not isinstance(parsed_payload, dict):
+            return
         grippers_cfg = (getattr(self, "config", None) or {}).get("grippers") or {}
         trigger_axis = int(grippers_cfg.get("trigger_axis", 0))
         frame = decode_vr_frame(
-            message.data,
+            parsed_payload,
             trigger_axis=trigger_axis,
             tag_right_grip=getattr(self, "tag_right_grip", False),
         )
@@ -1030,10 +1084,11 @@ class RobotArmTeleopNode(Node):
             self._solver_overtake_pending = False
             self._action_last_published_monotonic_ns = 0
             self._release_all(send_base_zero=True)
-            self.arms["right"].joy = None  # A cached release cannot rearm the solver.
-            for arm in self.arms.values():
-                arm.grip_target = None
-                arm.trigger_present = False
+            with (getattr(self, "_hand_publish_lock", None) or nullcontext()):
+                self.arms["right"].joy = None  # A cached release cannot rearm the solver.
+                for arm in self.arms.values():
+                    arm.grip_target = None
+                    arm.trigger_present = False
             self.body.smoothed_head_pose = None
             self.homing = False
             self.generic_aux_command.clear()
@@ -1175,7 +1230,32 @@ class RobotArmTeleopNode(Node):
         self._reset_control_references()
         return False
 
-    def _solver_callback(self, message: JointState) -> None:
+    def _solver_callback(self, message: JointState | bytes) -> None:
+        if isinstance(message, (bytes, bytearray, memoryview)):
+            if len(message) < 24:
+                return
+            if self.backend != "motion":
+                self.solver_stamp = self._monotonic()
+                self.solver_message_count += 1
+                return
+            from middleware.core.recording.capture_window import header_stamp_ns
+            from middleware.core.recording.recording_cdr import read_joint_state
+
+            raw = message if isinstance(message, bytes) else bytes(message)
+            try:
+                fields = read_joint_state(raw)
+            except ValueError:
+                return
+            if len(fields.name) != len(fields.position):
+                return
+            if not all(math.isfinite(float(value)) for value in fields.position):
+                return
+            self.solver_stamp = self._monotonic()
+            self.solver_message_count += 1
+            if self.hardware_ready:
+                stamp_ns = header_stamp_ns(raw, "sensor_msgs/msg/JointState") or 0
+                self.solver_rearm.observe_solver_output(stamp_ns)
+            return
         if len(message.name) != len(message.position):
             return
         if not all(math.isfinite(float(value)) for value in message.position):
@@ -1422,6 +1502,12 @@ class RobotArmTeleopNode(Node):
         if arm.joy is None or len(arm.joy.axes) <= index:
             return 0.0
         return float(arm.joy.axes[index])
+
+    def _joy_input_fresh(self, arm: ArmRuntime, now: float) -> bool:
+        return (
+            arm.joy is not None
+            and now - arm.joy_stamp <= float(self.control["input_timeout"])
+        )
 
     def _input_fresh(self, arm: ArmRuntime, now: float) -> bool:
         fresh = (
@@ -1901,6 +1987,37 @@ class RobotArmTeleopNode(Node):
 
     def _publish_motion_aux(self) -> None:
         publish_motion_aux(self)
+
+    def _command_seed_ready(self) -> bool:
+        required = (
+            self.arms["right"].joint_names
+            + self.arms["left"].joint_names
+            + self.body.joint_names
+        )
+        return all(name in self.joint_state for name in required)
+
+    def _aux_hand_tick(self) -> None:
+        if not self.enabled or not self.hardware_ready:
+            return
+        if self.control_source != "vr" or self.source_feedback_pending:
+            return
+        intervention = getattr(self, "intervention", None)
+        if intervention and intervention.active:
+            return
+        if self.homing and self.backend == "motion":
+            return
+        now = self._monotonic()
+        if now - self.joint_state_stamp > float(self.control["joint_state_timeout"]):
+            return
+        if not self._command_seed_ready():
+            return
+        if (
+            self.backend != "motion"
+            and not self.homing
+            and not self._complete_feedback_fresh()
+        ):
+            return
+        self._publish_generic_grippers(now)
 
     def _publish_generic_grippers(self, now: float) -> None:
         publish_generic_grippers(self, now)

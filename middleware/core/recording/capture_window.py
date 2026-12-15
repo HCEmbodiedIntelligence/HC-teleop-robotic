@@ -14,9 +14,10 @@ PREROLL_NS = 250_000_000
 LATE_ARRIVAL_NS = 250_000_000
 _HEADER_TYPES = {
     'sensor_msgs/msg/JointState', 'sensor_msgs/msg/Image',
-    'sensor_msgs/msg/CompressedImage', 'geometry_msgs/msg/PoseStamped',
-    'geometry_msgs/msg/PoseArray', 'geometry_msgs/msg/TwistStamped',
-    'geometry_msgs/msg/WrenchStamped', 'nav_msgs/msg/Odometry',
+    'sensor_msgs/msg/CompressedImage', 'sensor_msgs/msg/CameraInfo',
+    'geometry_msgs/msg/PoseStamped', 'geometry_msgs/msg/PoseArray',
+    'geometry_msgs/msg/TwistStamped', 'geometry_msgs/msg/WrenchStamped',
+    'geometry_msgs/msg/TransformStamped', 'nav_msgs/msg/Odometry',
     'std_msgs/msg/Header',
 }
 

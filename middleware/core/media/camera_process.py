@@ -184,6 +184,7 @@ def _camera_worker(connection, config: dict[str, Any], domain_id: int):
         nonlocal context, node, executor, ros_thread
         camera.start()
         if str(config.get("source", "ros")).lower() == "ros":
+            import fcntl
             import rclpy
             from rclpy.context import Context
             from rclpy.executors import SingleThreadedExecutor
@@ -191,8 +192,10 @@ def _camera_worker(connection, config: dict[str, Any], domain_id: int):
             from sensor_msgs.msg import CompressedImage, Image
             from ..control.ros_executor import create_single_threaded_executor
             context = Context()
-            rclpy.init(args=[], context=context, domain_id=domain_id)
-            node = rclpy.create_node(f"hc_camera_video_{os.getpid()}", context=context)
+            with open("/tmp/hc_fastrtps_participant.lock", "a+") as _participant_lock:
+                fcntl.flock(_participant_lock.fileno(), fcntl.LOCK_EX)
+                rclpy.init(args=[], context=context, domain_id=domain_id)
+                node = rclpy.create_node(f"hc_camera_video_{os.getpid()}", context=context)
             topic = config.get("custom_topic") or config.get("topic", "/observation/cameras/head/color/compressed")
             image_type = CompressedImage if "compressed" in topic else Image
             node.create_subscription(image_type, topic,

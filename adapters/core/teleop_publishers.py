@@ -27,29 +27,33 @@ def arm_base_frame(node: Any) -> str:
     return cached
 
 
+_HEAD_VIS_MIN_INTERVAL_SEC = 0.04
+
+
 def pose_from_tuple(position: Any, orientation: Any) -> Pose:
-    return Pose(
-        position=Point(
-            x=float(position[0]), y=float(position[1]), z=float(position[2])
-        ),
-        orientation=Quaternion(
-            x=float(orientation[0]),
-            y=float(orientation[1]),
-            z=float(orientation[2]),
-            w=float(orientation[3]),
-        ),
-    )
+    p = Pose()
+    pos = p.position
+    pos.x = float(position[0])
+    pos.y = float(position[1])
+    pos.z = float(position[2])
+    orn = p.orientation
+    orn.x = float(orientation[0])
+    orn.y = float(orientation[1])
+    orn.z = float(orientation[2])
+    orn.w = float(orientation[3])
+    return p
 
 
 def publish_hand_triggers(node: Any, inputs: dict[str, Joy], present: frozenset[str]) -> None:
     if not _publisher_has_subscribers(getattr(node, "hand_trigger_pub", None)):
         return
     message = PoseArray()
-    message.header.stamp = node.get_clock().now().to_msg()
     # Every Joy from this envelope carries the same gateway receipt stamp.
     joy = next(iter(inputs.values()), None)
     if joy is not None and (joy.header.stamp.sec or joy.header.stamp.nanosec):
         message.header.stamp = joy.header.stamp
+    else:
+        message.header.stamp = node.get_clock().now().to_msg()
     message.header.frame_id = "vr_hand_triggers_left_right"
     message.poses = [Pose(), Pose()]
     threshold = float(node.config["grippers"].get("binary_trigger_threshold", 0.5))
@@ -79,16 +83,22 @@ def publish_target_poses(node: Any) -> None:
     )
     if not intervention_active and not target_active and not controller_active:
         return
+    need_target_poses = intervention_active or target_active
+    need_controller_poses = intervention_active or controller_active
     stamp = node.get_clock().now().to_msg()
     frame_id = node._arm_base_frame()
-    message = PoseArray()
-    message.header.stamp = stamp
-    message.header.frame_id = frame_id
-    controller_message = PoseArray()
-    controller_message.header.stamp = stamp
-    controller_message.header.frame_id = (
-        "generic_task_bases" if node.external_ik else frame_id
-    )
+    message = None
+    if need_target_poses:
+        message = PoseArray()
+        message.header.stamp = stamp
+        message.header.frame_id = frame_id
+    controller_message = None
+    if need_controller_poses:
+        controller_message = PoseArray()
+        controller_message.header.stamp = stamp
+        controller_message.header.frame_id = (
+            "generic_task_bases" if node.external_ik else frame_id
+        )
     link_poses: dict[int, Any] = {}
 
     def link_pose(index: int) -> Any:
@@ -98,13 +108,15 @@ def publish_target_poses(node: Any) -> None:
             link_poses[index] = pose
         return pose
 
-    need_controller_poses = intervention_active or controller_active
     for side in ("right", "left"):
         arm = node.arms[side]
         local = arm.target_local or node._relative_pose(
             link_pose(arm.base_index), link_pose(arm.ee_index)
         )
-        message.poses.append(pose_from_tuple(local[0], local[1]))
+        local_pose_msg = None
+        if message is not None:
+            local_pose_msg = pose_from_tuple(local[0], local[1])
+            message.poses.append(local_pose_msg)
         controller_local = local
         if node.external_ik and need_controller_poses:
             target_world = node._world_pose(link_pose(arm.base_index), local)
@@ -117,12 +129,14 @@ def publish_target_poses(node: Any) -> None:
         # solver already enforces the robot's real joint limits and applies
         # singularity damping; clipping this target used to create a false
         # wall at 0.62-0.65 m and made otherwise reachable poses impossible.
-        if need_controller_poses:
+        if controller_message is not None:
             controller_message.poses.append(
-                pose_from_tuple(controller_local[0], controller_local[1])
+                local_pose_msg
+                if (local_pose_msg is not None and controller_local is local)
+                else pose_from_tuple(controller_local[0], controller_local[1])
             )
     if (
-        need_controller_poses
+        controller_message is not None
         and node.external_ik
         and bool(node.body_config.get("include_in_controller_tasks", False))
     ):
@@ -136,9 +150,9 @@ def publish_target_poses(node: Any) -> None:
         else:
             node.intervention.poses(message)
         return
-    if target_active:
+    if target_active and message is not None:
         node.target_pub.publish(message)
-    if controller_active:
+    if controller_active and controller_message is not None:
         node.controller_target_pub.publish(controller_message)
 
 
@@ -148,7 +162,10 @@ def _publisher_has_subscribers(publisher: Any) -> bool:
     count_fn = getattr(publisher, "get_subscription_count", None)
     if not callable(count_fn):
         return True
-    return int(count_fn()) > 0
+    try:
+        return int(count_fn()) > 0
+    except (TypeError, ValueError):
+        return True
 
 
 def publish_actual_poses(node: Any) -> None:
@@ -157,6 +174,17 @@ def publish_actual_poses(node: Any) -> None:
     if not actual_active and not record_active:
         head_pub = getattr(node, "head_visualization_pub", None)
         if head_pub is None or _publisher_has_subscribers(head_pub):
+            monotonic_fn = getattr(node, "_monotonic", None)
+            now_mono = float(monotonic_fn()) if callable(monotonic_fn) else None
+            last_vis = getattr(node, "_last_head_vis_publish_mono", None)
+            if (
+                now_mono is not None
+                and last_vis is not None
+                and 0.0 <= (now_mono - last_vis) < _HEAD_VIS_MIN_INTERVAL_SEC
+            ):
+                return
+            if now_mono is not None:
+                node._last_head_vis_publish_mono = now_mono
             stamp = node.get_clock().now().to_msg()
             with (getattr(node, "_model_lock", None) or nullcontext()):
                 node._publish_head_tracking_poses(stamp=stamp)

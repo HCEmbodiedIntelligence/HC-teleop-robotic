@@ -154,7 +154,7 @@ class LegacyTopicControl:
         self.subscriptions = []
         # Each of these private topics carries only one target channel. The
         # shared owned-target topic intentionally retains its separate depth 10.
-        actor_target_qos = (QoSProfile(depth=1, history=HistoryPolicy.KEEP_LAST,
+        actor_target_qos = (QoSProfile(depth=8, history=HistoryPolicy.KEEP_LAST,
                             reliability=ReliabilityPolicy.BEST_EFFORT)
                             if bridge._control_actor_mode else None)
         def subscribe(kind, topic, callback, qos=qos_profile_sensor_data, *, hand=False):
