@@ -77,7 +77,7 @@ def recording_subscriptions(config: dict[str, Any], *, include_public=True) -> l
 
 
 def recording_reader_groups(config, subscriptions):
-    """Isolate bulk RGB-D traffic from high-rate joint recording for any configured profile."""
+    """Isolate bulk RGB-D, pose/twist, and camera metadata streams into dedicated readers."""
     profile = str(
         config.get('legacy_control_profile')
         or config.get('robot_api_profile')
@@ -86,16 +86,41 @@ def recording_reader_groups(config, subscriptions):
     ).strip()
     if not profile:
         return [('all', subscriptions)]
-    images, small = [], []
+    images, poses, camera_meta, small = [], [], [], []
     for item in subscriptions:
-        target = images if item.get('type') in {
+        msg_type = item.get('type')
+        if msg_type in {
             'sensor_msgs/msg/Image', 'sensor_msgs/msg/CompressedImage',
             'sensor_msgs/msg/PointCloud2',
-        } else small
-        target.append(item)
-    if not (images and small) and not (is_x1(config) and isolated_control_process_enabled(config)):
+        }:
+            images.append(item)
+        elif msg_type in {
+            'geometry_msgs/msg/PoseStamped', 'geometry_msgs/msg/TwistStamped',
+            'geometry_msgs/msg/PoseArray',
+        }:
+            poses.append(item)
+        elif msg_type in {
+            'sensor_msgs/msg/CameraInfo', 'geometry_msgs/msg/TransformStamped',
+        }:
+            camera_meta.append(item)
+        else:
+            small.append(item)
+    non_images = small + poses + camera_meta
+    if not (images and non_images) and not (is_x1(config) and isolated_control_process_enabled(config)):
         return [('all', subscriptions)]
-    return [(name, items) for name, items in [('small', small), ('images', images)] if items] or [('small', [])]
+    if not small and non_images:
+        small = non_images
+        poses, camera_meta = [], []
+    return [
+        (name, items)
+        for name, items in [
+            ('small', small),
+            ('poses', poses),
+            ('camera_meta', camera_meta),
+            ('images', images),
+        ]
+        if items
+    ] or [('small', [])]
 
 
 def recording_inputs(topic: str, config: dict[str, Any]) -> tuple[str, ...]:
@@ -603,13 +628,20 @@ def _raw_recording_process(
                     else:
                         preroll.remember(now, event)
 
+            sub_qos = (
+                qos_profile_sensor_data
+                if (topic == '/action/joint_states' and config.get('record_action_at_publication', False))
+                else (
+                    warm_recording_subscription_qos(item) if warm else recording_subscription_qos(item)
+                    if recording
+                    else qos_profile_sensor_data
+                )
+            )
             ros_subscriptions[source] = node.create_subscription(
                 message_type,
                 source,
                 callback,
-                warm_recording_subscription_qos(item) if warm else recording_subscription_qos(item)
-                if recording
-                else qos_profile_sensor_data,
+                sub_qos,
                 raw=True,
             )
             subscription_modes[source] = mode
@@ -728,7 +760,7 @@ def _raw_recording_process(
                 capture_active = False
             if ros_subscriptions:
                 executor.spin_once(timeout_sec=0.02)
-                for _ in range(32):
+                for _ in range(128):
                     if (
                         getattr(executor, '_cb_iter', None) is None
                         or stop_event.is_set()

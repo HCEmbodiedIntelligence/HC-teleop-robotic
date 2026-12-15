@@ -732,3 +732,43 @@ def test_command_node_receives_joint_state_subscription(monkeypatch, tmp_path):
             cmd_node.destroy_node()
     finally:
         rclpy.shutdown()
+
+
+def test_aux_node_isolates_vrhand_and_hand_loopback_subscriptions(monkeypatch):
+    import rclpy
+    from adapters.core.arm_teleop_node import RobotArmTeleopNode
+
+    monkeypatch.setenv("ROS_LOCALHOST_ONLY", "1")
+    monkeypatch.setenv("ROS_DOMAIN_ID", "230")
+    config = Path(__file__).resolve().parents[1] / "adapters/robots/x1l/arm_teleop.yaml"
+    rclpy.init(args=[])
+    try:
+        cmd_node = rclpy.create_node(
+            "test_cmd_iso_node", enable_rosout=False, start_parameter_services=False
+        )
+        aux_node = rclpy.create_node(
+            "test_aux_iso_node", enable_rosout=False, start_parameter_services=False
+        )
+        subscribed_on_aux = []
+        orig_aux_sub = aux_node.create_subscription
+
+        def spy_aux_sub(msg_type, topic, callback, qos, *args, **kwargs):
+            subscribed_on_aux.append(topic)
+            return orig_aux_sub(msg_type, topic, callback, qos, *args, **kwargs)
+
+        aux_node.create_subscription = spy_aux_sub
+        node = RobotArmTeleopNode(
+            str(config), backend="v23", command_node=cmd_node, aux_node=aux_node
+        )
+        try:
+            assert node.control.get("vr_hand_topic", "/vrhand") in subscribed_on_aux
+            assert node.control.get("solver_topic", "/status/solver/joint_states") in subscribed_on_aux
+            assert "/observation/hands/joint_states" in subscribed_on_aux
+            assert "/action/right_hand/joint_states" in subscribed_on_aux
+            assert "/action/left_hand/joint_states" in subscribed_on_aux
+        finally:
+            node.destroy_node()
+            aux_node.destroy_node()
+            cmd_node.destroy_node()
+    finally:
+        rclpy.shutdown()

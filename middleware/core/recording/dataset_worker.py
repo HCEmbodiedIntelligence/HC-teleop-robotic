@@ -128,7 +128,7 @@ def main():
         print(json.dumps(dict(state='ready', pid=os.getpid())), flush=True)
         while not stopped.is_set():
             executor.spin_once(timeout_sec=0.02)
-            for _ in range(32):
+            for _ in range(128):
                 if getattr(executor, '_cb_iter', None) is None or stopped.is_set():
                     break
                 executor.spin_once(timeout_sec=0.0)

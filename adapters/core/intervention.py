@@ -5,6 +5,7 @@ by the ownership manager, and no untagged pose can become an intervention target
 """
 import json
 import math
+import threading
 import time
 import uuid
 
@@ -112,17 +113,19 @@ class InterventionTeleop:
         self.home_pub = node.create_publisher(JointState, '/internal/vr/owned_home', 1)
         node.create_subscription(Header, '/internal/vr/home_request', self.home_request, 1)
         node.create_timer(.05, self.heartbeat)
+        self._hand_lock = threading.Lock()
         self.hand_feedback = {}
         self.hand_commands = {}
         self.last_hand_step = 0.0
         self.relative_grips = {}
+        hand_sub_node = getattr(node, '_aux_node', None) or node
         if node.backend == 'v23' or node.motion_grips:
             from rclpy.qos import qos_profile_sensor_data
             if not node.config['grippers'].get('feedback_in_joint_state', False):
-                node.create_subscription(JointState, '/observation/hands/joint_states', self.hands, qos_profile_sensor_data)
+                hand_sub_node.create_subscription(JointState, '/observation/hands/joint_states', self.hands, qos_profile_sensor_data)
             for side in (node.grip_controllers if node.backend == 'v23' else node.motion_grips):
                 topic = node.config['grippers'][side]['finger_topic']
-                node.create_subscription(JointState, topic,
+                hand_sub_node.create_subscription(JointState, topic,
                     lambda msg, side=side: self.hand_command(msg, side), qos_profile_sensor_data)
 
     def hand_command(self, message, side):
@@ -132,11 +135,12 @@ class InterventionTeleop:
                 or not all(math.isfinite(v) for v in message.position)
                 or not -.05 <= (self.node.get_clock().now().nanoseconds-stamp)*1e-9 <= .25):
             return
-        for name, value in zip(message.name, message.position):
-            if (name in self.node.config['grippers'][side]['finger_joint_names'] or
-                    name in {'gripper', 'gripper_bin'}) and (
-                    stamp > self.hand_commands.get(name, (0, 0))[1]):
-                self.hand_commands[name] = (value, stamp)
+        with self._hand_lock:
+            for name, value in zip(message.name, message.position):
+                if (name in self.node.config['grippers'][side]['finger_joint_names'] or
+                        name in {'gripper', 'gripper_bin'}) and (
+                        stamp > self.hand_commands.get(name, (0, 0))[1]):
+                    self.hand_commands[name] = (value, stamp)
 
     def hands(self, message):
         stamp = message.header.stamp.sec*1_000_000_000 + message.header.stamp.nanosec
@@ -147,7 +151,8 @@ class InterventionTeleop:
         seen = time.monotonic()
         if self.node.backend == 'motion':
             seen -= max(0., (self.node.get_clock().now().nanoseconds-stamp)*1e-9)
-        self.hand_feedback.update({name: (q, seen) for name, q in zip(message.name, message.position)})
+        with self._hand_lock:
+            self.hand_feedback.update({name: (q, seen) for name, q in zip(message.name, message.position)})
 
     def observe(self, payload):
         from std_msgs.msg import String
@@ -273,8 +278,11 @@ class InterventionTeleop:
                 now-node.joint_state_stamp > min(.2, node.control['joint_state_timeout'])):
             raise ValueError('fresh tracked controllers and measured feedback required')
         node._sync_model()
+        with self._hand_lock:
+            hand_feedback = dict(self.hand_feedback)
+            hand_commands = dict(self.hand_commands)
         if node.backend == 'v23':
-            for name, (q, stamp) in self.hand_feedback.items():
+            for name, (q, stamp) in hand_feedback.items():
                 if now-stamp <= .25:
                     node.joint_state[name] = q
         for arm in node.arms.values():
@@ -302,7 +310,7 @@ class InterventionTeleop:
                     opened, closed = cfg['finger_open'][index], cfg['finger_closed'][index]
                     previous = q
                     if node.backend == 'v23' and not node.config['grippers'].get('feedback_in_joint_state', False):
-                        measured = self.hand_feedback.get(name)
+                        measured = hand_feedback.get(name)
                         if not measured or now-measured[1] > .25:
                             continue
                         q = previous = measured[0]
@@ -310,7 +318,7 @@ class InterventionTeleop:
                         # An axis whose endpoints coincide has one legal target.
                         lo, hi = sorted((opened, closed))
                         previous = min(hi, max(lo, q))
-                        sent = self.hand_commands.get(name)
+                        sent = hand_commands.get(name)
                         if not lo <= q <= hi and sent and lo <= sent[0] <= hi:
                             age = (node.get_clock().now().nanoseconds-sent[1])*1e-9
                             if -.05 <= age <= .25:
@@ -324,11 +332,14 @@ class InterventionTeleop:
             return
         grip = node.motion_grips[side]
         wall = node.get_clock().now().nanoseconds
-        sent = {n: q for n, (q, ns) in self.hand_commands.items() if -.05 <= (wall-ns)*1e-9 <= .25}
+        with self._hand_lock:
+            hand_commands = dict(self.hand_commands)
+            hand_feedback = dict(self.hand_feedback)
+        sent = {n: q for n, (q, ns) in hand_commands.items() if -.05 <= (wall-ns)*1e-9 <= .25}
         if node.config['grippers'].get('feedback_in_joint_state', False):
             measured = (node.joint_state if -.05 <= (wall-node.joint_state_source_ns)*1e-9 <= .25 else {})
         else:
-            measured = {n: q for n, (q, seen) in self.hand_feedback.items() if now-seen <= .25}
+            measured = {n: q for n, (q, seen) in hand_feedback.items() if now-seen <= .25}
         for posture in (sent, measured):
             if all(n in posture and min(a,b) <= posture[n] <= max(a,b)
                    for n,a,b in zip(grip.native_names, grip.opened, grip.closed)):

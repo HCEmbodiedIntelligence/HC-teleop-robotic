@@ -210,9 +210,11 @@ class RobotArmTeleopNode(Node):
         backend: str | None = None,
         *,
         command_node: Node | None = None,
+        aux_node: Node | None = None,
     ):
         super().__init__("hc_robot_vr_teleop")
         self._command_node = command_node
+        self._aux_node = aux_node
         self._command_state_lock = threading.RLock()
         self._model_lock = threading.RLock()
         self._vr_hand_targets_lock = threading.Lock()
@@ -534,6 +536,7 @@ class RobotArmTeleopNode(Node):
             depth=4,
         )
         cmd_node = self._command_node if self._command_node is not None else self
+        aux_node = self._aux_node if self._aux_node is not None else self
         self.command_pub = cmd_node.create_publisher(
             JointState, self.control["command_topic"], command_pub_qos
         )
@@ -662,7 +665,8 @@ class RobotArmTeleopNode(Node):
             else latest_reliable_qos,
         )
         if self.external_ik:
-            self.create_subscription(
+            solver_sub_node = self if self.backend == "motion" else aux_node
+            solver_sub_node.create_subscription(
                 JointState,
                 self.control.get("solver_topic", "/status/solver/joint_states"),
                 self._solver_callback,
@@ -711,7 +715,7 @@ class RobotArmTeleopNode(Node):
             self._vr_data_callback,
             qos_profile_sensor_data,
         )
-        self.create_subscription(
+        aux_node.create_subscription(
             String,
             self.control.get("vr_hand_topic", "/vrhand"),
             self._vr_hand_callback,
@@ -746,9 +750,9 @@ class RobotArmTeleopNode(Node):
         )
         from middleware.core.control.qos_event_observer import QosEventObserver
 
-        observed_nodes = (
-            [self, self._command_node] if self._command_node is not None else [self]
-        )
+        observed_nodes = [
+            n for n in (self, self._command_node, self._aux_node) if n is not None
+        ]
         self._qos_event_observer = QosEventObserver(
             observed_nodes,
             enabled=(

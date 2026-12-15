@@ -45,16 +45,29 @@ def main() -> None:
     rclpy.init(args=ros_args)
     node = None
     command_node = None
+    aux_node = None
     executor = None
     command_executor = None
+    aux_executor = None
     command_thread = None
+    aux_thread = None
     try:
         command_node = rclpy.create_node(
             "hc_robot_vr_teleop_cmd",
             enable_rosout=False,
             start_parameter_services=False,
         )
-        node = RobotArmTeleopNode(args.config, backend=args.backend, command_node=command_node)
+        aux_node = rclpy.create_node(
+            "hc_robot_vr_teleop_aux",
+            enable_rosout=False,
+            start_parameter_services=False,
+        )
+        node = RobotArmTeleopNode(
+            args.config,
+            backend=args.backend,
+            command_node=command_node,
+            aux_node=aux_node,
+        )
         command_executor = create_single_threaded_executor()
         command_executor.add_node(command_node)
         command_thread = threading.Thread(
@@ -63,26 +76,40 @@ def main() -> None:
             daemon=True,
         )
         command_thread.start()
+        aux_executor = create_single_threaded_executor()
+        aux_executor.add_node(aux_node)
+        aux_thread = threading.Thread(
+            target=aux_executor.spin,
+            name="arm-aux-executor",
+            daemon=True,
+        )
+        aux_thread.start()
         executor = create_single_threaded_executor()
         executor.add_node(node)
         executor.spin()
     except (KeyboardInterrupt, ExternalShutdownException, RCLError):
         pass
     finally:
-        if command_executor is not None:
-            command_executor.shutdown(timeout_sec=1.0)
-            if command_node is not None:
-                command_executor.remove_node(command_node)
-        if command_thread is not None:
-            command_thread.join(timeout=1.0)
+        for ex, th, nd in (
+            (command_executor, command_thread, command_node),
+            (aux_executor, aux_thread, aux_node),
+        ):
+            if ex is not None:
+                ex.shutdown(timeout_sec=1.0)
+                if nd is not None:
+                    ex.remove_node(nd)
+            if th is not None:
+                th.join(timeout=1.0)
         if executor is not None:
             executor.shutdown(timeout_sec=1.0)
             if node is not None:
                 executor.remove_node(node)
         # Close RobotArmTeleopNode (and its QosEventObserver) before destroying
-        # command_node so moved waitables restore cleanly onto command_node first.
+        # helper nodes so moved waitables restore cleanly first.
         if node is not None:
             node.destroy_node()
+        if aux_node is not None:
+            aux_node.destroy_node()
         if command_node is not None:
             command_node.destroy_node()
         if rclpy.ok():

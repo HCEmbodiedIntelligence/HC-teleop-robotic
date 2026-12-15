@@ -146,3 +146,20 @@ def test_preparation_resets_every_reader_and_waits_for_all_before_open():
         receiver.prepare_recording()
     assert len(waits) == 2
 
+
+
+def test_x1l_full_topics_split_into_four_reader_groups():
+    pose = dict(topic='/observation/left_arm/pose', type='geometry_msgs/msg/PoseStamped', outputs=['record'])
+    twist = dict(topic='/observation/left_arm/twist', type='geometry_msgs/msg/TwistStamped', outputs=['record'])
+    cam_info = dict(topic='/observation/cameras/head/camera_info', type='sensor_msgs/msg/CameraInfo', outputs=['record'])
+    extrinsics = dict(topic='/observation/cameras/head/extrinsics', type='geometry_msgs/msg/TransformStamped', outputs=['record'])
+    groups = recording_reader_groups(
+        {'legacy_control_profile': 'x1l', 'isolated_control_process': True},
+        [SMALL, pose, twist, cam_info, extrinsics, COLOR, DEPTH],
+    )
+    assert [name for name, _items in groups] == ['small', 'poses', 'camera_meta', 'images']
+    by_name = dict(groups)
+    assert by_name['small'] == [SMALL]
+    assert by_name['poses'] == [pose, twist]
+    assert by_name['camera_meta'] == [cam_info, extrinsics]
+    assert by_name['images'] == [COLOR, DEPTH]
