@@ -1,9 +1,12 @@
 """Check the A→D seal, byte inventory and identity without a training stack."""
+import ctypes
 import hashlib
 import json
 import os
+import platform
 import stat
 import struct
+import subprocess
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 
@@ -21,30 +24,67 @@ def _crc_table():
 
 CRC_TABLE = _crc_table()
 
-import ctypes
-_fast_crc64 = None
-try:
-    _so_path = Path(__file__).parent / "_crc64.so"
-    if not _so_path.exists():
-        _c_path = Path(__file__).parent / "_crc64.c"
-        if _c_path.exists():
-            import subprocess
-            subprocess.run(["gcc", "-O3", "-shared", "-fPIC", str(_c_path), "-o", str(_so_path)],
-                           check=True, capture_output=True)
-    if _so_path.exists():
-        _clib = ctypes.CDLL(str(_so_path))
-        _clib.update_crc64.argtypes = [ctypes.c_uint64, ctypes.c_char_p, ctypes.c_size_t]
-        _clib.update_crc64.restype = ctypes.c_uint64
-        _fast_crc64 = _clib.update_crc64
-except Exception:
-    _fast_crc64 = None
+
+def _try_load_crc64(so_path: Path):
+    """Load an existing CRC64 shared library and warm up its lookup table once."""
+    clib = ctypes.CDLL(str(so_path))
+    fn = clib.update_crc64
+    fn.argtypes = [ctypes.c_uint64, ctypes.c_char_p, ctypes.c_size_t]
+    fn.restype = ctypes.c_uint64
+    fn(0, b"", 0)
+    return fn
+
+
+def _load_fast_crc64(base_dir: Path | None = None):
+    """Load or compile the host-architecture CRC64 C accelerator."""
+    root = Path(base_dir) if base_dir is not None else Path(__file__).parent
+    c_path = root / "_crc64.c"
+    arch = platform.machine().lower() or "unknown"
+    so_path = root / f"_crc64_{arch}.so"
+
+    need_compile = not so_path.exists()
+    if not need_compile and c_path.exists():
+        try:
+            need_compile = c_path.stat().st_mtime_ns > so_path.stat().st_mtime_ns
+        except OSError:
+            need_compile = True
+
+    if not need_compile:
+        try:
+            return _try_load_crc64(so_path)
+        except OSError:
+            need_compile = True
+
+    if not c_path.exists():
+        return None
+
+    tmp_path = so_path.with_name(f"{so_path.name}.{os.getpid()}.tmp")
+    try:
+        subprocess.run(
+            ["gcc", "-O3", "-shared", "-fPIC", str(c_path), "-o", str(tmp_path)],
+            check=True,
+            capture_output=True,
+        )
+        os.replace(tmp_path, so_path)
+        return _try_load_crc64(so_path)
+    except Exception:
+        return None
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+_fast_crc64 = _load_fast_crc64()
 
 
 def checksum(path, limiter=None):
     sha, crc, size = hashlib.sha256(), (1 << 64)-1, 0
     with open(path, "rb") as stream:
         before = os.fstat(stream.fileno())
-        for block in iter(lambda: stream.read(65536), b""):
+        for block in iter(lambda: stream.read(262144), b""):
             sha.update(block)
             if _fast_crc64 is not None:
                 crc = _fast_crc64(crc, block, len(block))

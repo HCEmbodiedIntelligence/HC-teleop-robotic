@@ -80,7 +80,7 @@ def valid_url(url):
 
 
 DEFAULTS = dict(concurrency=1, part_size_bytes=8*1024**2, bandwidth_bytes_per_second=4*1024**2,
-                read_bytes_per_second=16*1024**2, retry_base_seconds=1, retry_max_seconds=60,
+                read_bytes_per_second=256*1024**2, retry_base_seconds=1, retry_max_seconds=60,
                 max_attempts=0, poll_seconds=5, scan_seconds=30, timeout_seconds=30,
                 processing_endpoint=False, auto_enqueue=True)
 
