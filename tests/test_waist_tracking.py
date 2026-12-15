@@ -732,3 +732,31 @@ class WaistTrackingTests(unittest.TestCase):
         finally:
             node.destroy_node()
 
+    def test_solve_waist_fetches_all_dof_positions_once_across_iterations(self):
+        from adapters.core.pybullet_kinematics import jacobian, solve_waist
+
+        config_path = Path(__file__).resolve().parents[1] / "adapters/robots/x1/arm_teleop.yaml"
+        node = self.make_enabled_waist_node(config_path)
+        try:
+            node._sync_model()
+            target_pos, target_ori = node._link_pose(node.body.torso_index)
+            target_pos = target_pos + np.array([0.0, 0.0, -0.05])
+            seed = np.asarray([node.initial_joints[n] for n in node.body.joint_names], dtype=float)
+
+            all_dof_calls = 0
+            orig_all = node._all_dof_positions
+
+            def counted_all():
+                nonlocal all_dof_calls
+                all_dof_calls += 1
+                return orig_all()
+
+            node._all_dof_positions = counted_all
+            node._jacobian = lambda link_idx, dof_positions=None: jacobian(
+                node, link_idx, dof_positions=dof_positions
+            )
+            sol = solve_waist(node, target_pos, target_ori, seed)
+            self.assertEqual(all_dof_calls, 1)
+            self.assertEqual(sol.shape, seed.shape)
+        finally:
+            node.destroy_node()

@@ -702,3 +702,33 @@ def test_invalid_measured_arm_hold_max_age_rejected():
         cfg = dict(base_control, measured_arm_hold_max_age_ms=bad)
         with pytest.raises(ValueError, match="measured_arm_hold_max_age_ms"):
             _validate_control_section(cfg)
+
+
+def test_command_node_receives_joint_state_subscription(monkeypatch, tmp_path):
+    import rclpy
+    from adapters.core.arm_teleop_node import RobotArmTeleopNode
+
+    monkeypatch.setenv("ROS_LOCALHOST_ONLY", "1")
+    monkeypatch.setenv("ROS_DOMAIN_ID", "229")
+    config = Path(__file__).resolve().parents[1] / "adapters/robots/x1l/arm_teleop.yaml"
+    rclpy.init(args=[])
+    try:
+        cmd_node = rclpy.create_node(
+            "test_cmd_exec_node", enable_rosout=False, start_parameter_services=False
+        )
+        subscribed_on_cmd = []
+        orig_create_sub = cmd_node.create_subscription
+
+        def spy_sub(msg_type, topic, callback, qos, *args, **kwargs):
+            subscribed_on_cmd.append(topic)
+            return orig_create_sub(msg_type, topic, callback, qos, *args, **kwargs)
+
+        cmd_node.create_subscription = spy_sub
+        node = RobotArmTeleopNode(str(config), backend="v23", command_node=cmd_node)
+        try:
+            assert node.control["joint_state_topic"] in subscribed_on_cmd
+        finally:
+            node.destroy_node()
+            cmd_node.destroy_node()
+    finally:
+        rclpy.shutdown()

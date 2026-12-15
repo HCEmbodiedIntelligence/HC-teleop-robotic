@@ -62,6 +62,23 @@ def reset_named_joints(
 
 
 def set_group(node: Any, indices: list[int], values: np.ndarray) -> None:
+    bulk = getattr(bullet, "resetJointStatesMultiDof", None)
+    if (
+        indices
+        and callable(bulk)
+        and getattr(node, "_model_sync_bulk_supported", True) is not False
+    ):
+        try:
+            bulk(
+                node.robot_id,
+                list(indices),
+                [[float(value)] for value in values],
+                targetVelocities=[[0.0]] * len(indices),
+                physicsClientId=node.physics_client,
+            )
+            return
+        except (TypeError, NotImplementedError, bullet.error):
+            node._model_sync_bulk_supported = False
     for index, value in zip(indices, values):
         bullet.resetJointState(
             node.robot_id,
@@ -116,6 +133,17 @@ def world_pose(
 
 
 def all_dof_positions(node: Any) -> list[float]:
+    bulk_get = getattr(bullet, "getJointStates", None)
+    if callable(bulk_get) and node.dof_joint_indices:
+        try:
+            states = bulk_get(
+                node.robot_id,
+                node.dof_joint_indices,
+                physicsClientId=node.physics_client,
+            )
+            return [float(state[0]) for state in states]
+        except (AttributeError, TypeError, NotImplementedError, bullet.error):
+            pass
     return [
         float(
             bullet.getJointState(
@@ -126,12 +154,17 @@ def all_dof_positions(node: Any) -> list[float]:
     ]
 
 
-def jacobian(node: Any, link_index: int) -> tuple[np.ndarray, np.ndarray]:
+def jacobian(
+    node: Any,
+    link_index: int,
+    dof_positions: list[float] | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    positions = node._all_dof_positions() if dof_positions is None else dof_positions
     value = bullet.calculateJacobian(
         node.robot_id,
         link_index,
         [0.0, 0.0, 0.0],
-        node._all_dof_positions(),
+        positions,
         node.zeros,
         node.zeros,
         physicsClientId=node.physics_client,
@@ -179,11 +212,23 @@ def solve_waist(
         else body.torso_index
     )
 
+    all_dofs_fn = getattr(node, "_all_dof_positions", None)
+    dof_positions = list(all_dofs_fn()) if callable(all_dofs_fn) else None
+    jac_accepts_positions = dof_positions is not None
     for _ in range(int(node.body_config["ik_iterations"])):
         node._set_group(body.joint_indices, q)
         position, orientation = node._link_pose(link_index)
         rotation_delta = orientation_error(target_orientation, orientation)
-        linear, angular = node._jacobian(link_index)
+        if jac_accepts_positions and dof_positions is not None:
+            for dof_idx, q_val in zip(body.dof_indices, q):
+                dof_positions[dof_idx] = float(q_val)
+            try:
+                linear, angular = node._jacobian(link_index, dof_positions=dof_positions)
+            except TypeError:
+                jac_accepts_positions = False
+                linear, angular = node._jacobian(link_index)
+        else:
+            linear, angular = node._jacobian(link_index)
         linear_world = (base_rotation @ linear)[:, pitch_dofs]
         angular_world = (base_rotation @ angular)[:, pitch_dofs]
 

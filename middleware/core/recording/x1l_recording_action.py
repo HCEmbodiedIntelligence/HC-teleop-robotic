@@ -69,6 +69,7 @@ class X1lRecordingActionBuffer:
         max_events: int = 1024,
         max_pending_early: int = 64,
         joint_order: tuple[str, ...] = X1L_ACTION_ORDER,
+        synthesize_silent_holds: bool = False,
     ) -> None:
         for name, value in (
             ("delay_ns", delay_ns),
@@ -84,6 +85,7 @@ class X1lRecordingActionBuffer:
         self.max_events = int(max_events)
         self.max_pending_early = max(0, int(max_pending_early))
         self.joint_order = tuple(joint_order)
+        self.synthesize_silent_holds = bool(synthesize_silent_holds)
 
         self.heap: list[tuple[int, int, int, int, dict[str, Any]]] = []
         self.sequence = 0
@@ -244,9 +246,13 @@ class X1lRecordingActionBuffer:
 
                 yield event
 
-                if obs_fields is not None and all(
-                    name in self.latest_obs and math.isfinite(self.latest_obs[name])
-                    for name in self.joint_order
+                if (
+                    self.synthesize_silent_holds
+                    and obs_fields is not None
+                    and all(
+                        name in self.latest_obs and math.isfinite(self.latest_obs[name])
+                        for name in self.joint_order
+                    )
                 ):
                     if sort_ns > self.last_emitted_action_sort_ns:
                         real_silent = (
@@ -301,5 +307,6 @@ class X1lRecordingActionBuffer:
             "delay_ns": self.delay_ns,
             "gap_fill_ns": self.gap_fill_ns,
             "lookahead_ns": self.lookahead_ns,
+            "synthesize_silent_holds": self.synthesize_silent_holds,
             "joint_order": list(self.joint_order),
         }

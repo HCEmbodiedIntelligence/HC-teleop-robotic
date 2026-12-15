@@ -1136,8 +1136,11 @@ def control_tick_body(
             node.base_zero_pending = False
         node._publish_status(now, feedback_fresh)
         return
-    if node.backend == "v23" and node.idle_holds.pending is not None:
-        node._flush_measured_arm_hold()
+    if node.backend == "v23":
+        with _lock_for(node, "_command_state_lock"):
+            has_pending_hold = node.idle_holds.pending is not None
+        if has_pending_hold:
+            node._flush_measured_arm_hold()
     if node.backend != "motion" and node.enabled and not node.homing and not node._ensure_vr_feedback():
         return
     node._generic_control_tick(now, feedback_fresh, command)

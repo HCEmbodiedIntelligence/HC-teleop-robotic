@@ -148,7 +148,7 @@ def test_early_action_before_first_observation_is_backfilled():
 
 
 def test_silent_action_synthesizes_100hz_holds_and_hands_off_cleanly_to_real_action():
-    buf = X1lRecordingActionBuffer()
+    buf = X1lRecordingActionBuffer(synthesize_silent_holds=True)
     t0 = 1_700_000_000_000_000_000
     step_ns = 10_000_000  # 100 Hz
 
@@ -275,7 +275,8 @@ def test_topic_recorder_x1l_end_to_end_mcap_no_nan_and_audit_clean(tmp_path):
         comp = json.loads(metadata["hc_teleop.x1l_action_completion"]["json"])
         assert comp["real_action_frames"] == 1
         assert comp["nan_filled_frames"] == 3
-        assert comp["synthesized_hold_frames"] >= 5
+        assert comp["synthesized_hold_frames"] == 0
+        assert comp["synthesize_silent_holds"] is False
         assert comp["unfilled_action_frames"] == 0
 
         assert "hc_teleop.capture_audit" in metadata
@@ -366,3 +367,25 @@ def test_topic_player_x1l_raw_replay_blocks_record_only_action_and_observations(
     finally:
         player.stop()
 
+
+def test_default_buffer_never_synthesizes_brake_holds_during_motion_gaps():
+    buf = X1lRecordingActionBuffer()
+    t0 = 1_700_000_000_000_000_000
+    step_ns = 10_000_000  # 100 Hz obs
+
+    # Moving robot at 0.4 rad/s with a 60 ms gap in real /action/joint_states (frames 1..5).
+    for i in range(8):
+        ts = t0 + i * step_ns
+        obs_pos = _obs_values(i * 0.004)
+        buf.offer(_joint_event(OBSERVATION_TOPIC, ts, obs_pos))
+        if i in (0, 6, 7):
+            act_pos = _action_values(obs_pos, waist_nan=False, delta=0.05)
+            buf.offer(_joint_event(ACTION_TOPIC, ts, act_pos))
+
+    out = list(buf.ready(t0 + 200_000_000, final=True))
+    actions = [ev for ev in out if ev["topic"] == ACTION_TOPIC]
+    assert len(actions) == 3
+    assert buf.synthesized_hold_frames == 0
+    assert buf.real_action_frames == 3
+    for ev in actions:
+        assert not ev.get("_x1l_synthesized_hold")

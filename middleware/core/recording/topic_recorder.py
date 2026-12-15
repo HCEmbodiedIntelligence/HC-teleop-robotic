@@ -449,7 +449,7 @@ def _mcap_writer_process(
     )
     from .x1l_recording_action import X1lRecordingActionBuffer, ordinary_x1l_capture
     x1l_action_buffer = (
-        X1lRecordingActionBuffer()
+        X1lRecordingActionBuffer(synthesize_silent_holds=False)
         if label_buffer is None and ordinary_x1l_capture(metadata, recording_topics)
         else None
     )

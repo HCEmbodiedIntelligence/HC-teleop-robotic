@@ -653,7 +653,7 @@ class RobotArmTeleopNode(Node):
         self.hand_trigger_pub = self.create_publisher(
             PoseArray, "/observation/hands/triggers", 10
         )
-        self.create_subscription(
+        cmd_node.create_subscription(
             JointState,
             self.control["joint_state_topic"],
             self._joint_state_callback,
@@ -1080,11 +1080,12 @@ class RobotArmTeleopNode(Node):
             if not self.last_command:
                 self.last_command = dict(self.joint_state)
         if pending_check:
-            for arm in self.arms.values():
-                arm.target_local = None
-            self.body.target_base = None
-            self._sync_model()
-            self._ensure_generic_targets()
+            with (getattr(self, "_model_lock", None) or nullcontext()):
+                for arm in self.arms.values():
+                    arm.target_local = None
+                self.body.target_base = None
+                self._sync_model()
+                self._ensure_generic_targets()
             with state_lock:
                 self.source_feedback_pending = False
             if (self.backend == "generic" and self.enabled and self.control_source == "vr"
@@ -1127,7 +1128,7 @@ class RobotArmTeleopNode(Node):
             with state_lock:
                 if not self.homing and not self._can_retain_arm_hold():
                     self.idle_holds.clear_latched()
-            self.idle_holds.pending = message
+                self.idle_holds.pending = message
             self._flush_measured_arm_hold()
         if self.external_ik and self.solver_rearm.observe_feedback():
             cutoff_ns = int(self.get_clock().now().nanoseconds)
@@ -1487,12 +1488,12 @@ class RobotArmTeleopNode(Node):
                 and (name not in self.neck_joint_names or name in self.joint_state)}
 
     def _flush_measured_arm_hold(self) -> None:
-        feedback = self.idle_holds.take(self._monotonic())
-        if feedback is None:
-            return
-        stamp = feedback.header.stamp
-        stamp_ns = stamp.sec * 1_000_000_000 + stamp.nanosec
         with self._command_state_lock:
+            feedback = self.idle_holds.take(self._monotonic())
+            if feedback is None:
+                return
+            stamp = feedback.header.stamp
+            stamp_ns = stamp.sec * 1_000_000_000 + stamp.nanosec
             if not self._measured_hold_due(stamp_ns):
                 return
             values = self._latched_arm_hold_values()
@@ -1722,8 +1723,10 @@ class RobotArmTeleopNode(Node):
     def _all_dof_positions(self) -> list[float]:
         return all_dof_positions(self)
 
-    def _jacobian(self, link_index: int) -> tuple[np.ndarray, np.ndarray]:
-        return jacobian(self, link_index)
+    def _jacobian(
+        self, link_index: int, dof_positions: list[float] | None = None
+    ) -> tuple[np.ndarray, np.ndarray]:
+        return jacobian(self, link_index, dof_positions=dof_positions)
 
     def _solve_waist(
         self,
