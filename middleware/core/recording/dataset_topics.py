@@ -29,6 +29,7 @@ class DatasetTopics:
         self._TwistStamped = TwistStamped
         self.publishers = {}
         self.subscriptions = []
+        self.callbacks_handled = 0
         self.groups = config['joint_groups']
 
         try:
@@ -43,6 +44,7 @@ class DatasetTopics:
             if use_raw and target_pubs:
                 targets = tuple(target_pubs)
                 def filtered(msg_or_raw, _cls=cls, _cb=callback, _targets=targets):
+                    self.callbacks_handled += 1
                     if not any(_has_subscribers(pub) for pub in _targets):
                         return
                     if isinstance(msg_or_raw, (bytes, bytearray, memoryview)):
@@ -51,8 +53,11 @@ class DatasetTopics:
                 self.subscriptions.append(node.create_subscription(
                     cls, topic, filtered, dataset_sub_qos, raw=True))
                 return
+            def counted(msg, _cb=callback):
+                self.callbacks_handled += 1
+                _cb(msg)
             self.subscriptions.append(node.create_subscription(
-                cls, topic, callback, dataset_sub_qos))
+                cls, topic, counted, dataset_sub_qos))
 
         from ..media.camera_metadata import CameraMetadata, EXTRINSICS_TOPIC
 

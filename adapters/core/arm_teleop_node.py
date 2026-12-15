@@ -757,7 +757,7 @@ class RobotArmTeleopNode(Node):
             observed_nodes,
             enabled=(
                 None
-                if self.backend == "v23" and self.config_path.parent.name == "x1"
+                if self.backend == "v23" and self.config_path.parent.name in {"x1", "x1l"}
                 else False
             ),
         )
@@ -1457,6 +1457,12 @@ class RobotArmTeleopNode(Node):
             return MEASURED_ARM_HOLD_MAX_AGE_NS
         return int(round(float(raw_ms) * 1_000_000))
 
+    def _measured_arm_hold_solver_stall_sec(self) -> float:
+        raw_ms = self.control.get("measured_arm_hold_solver_stall_ms")
+        if raw_ms is None:
+            return 0.040
+        return float(raw_ms) * 1e-3
+
     def _hold_sample_fresh(self, stamp_ns: int) -> bool:
         return measured_arm_feedback_fresh(
             self.get_clock().now().nanoseconds,
@@ -1479,8 +1485,12 @@ class RobotArmTeleopNode(Node):
                 or stamp_ns <= self._last_arm_output_stamp_ns or not self._hold_sample_fresh(self.joint_state_source_ns)):
             return False
         now = self._monotonic()
-        # Allow two nominal 100 Hz solver periods before feedback takes over.
-        return not self._manual_arm_sides(now) or now - self._manual_solver_seen >= 0.020
+        # Require a real solver stall (not a single-tick 20 ms scheduling jitter)
+        # before overriding an actively moving clutched arm with measured feedback.
+        return (
+            not self._manual_arm_sides(now)
+            or now - self._manual_solver_seen >= self._measured_arm_hold_solver_stall_sec()
+        )
 
     def _hold_auxiliary_targets(self) -> dict[str, float]:
         # Waist targets disappear on clutch release. Neck and virtual gripper

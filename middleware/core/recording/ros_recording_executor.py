@@ -409,6 +409,7 @@ def _raw_recording_process(
     context = None
     executor = None
     node = None
+    qos_observer = None
     from .recording_frame_log import RecordingFrameLog
     frame_log = RecordingFrameLog('dds_'+str(config.get('_recording_reader_group', 'all')))
     counters = {
@@ -547,6 +548,7 @@ def _raw_recording_process(
         from rclpy.context import Context
         from rclpy.executors import SingleThreadedExecutor
         from ..control.ros_executor import create_single_threaded_executor
+        from ..control.qos_event_observer import QosEventObserver
         from rclpy.qos import qos_profile_sensor_data
         from ..control.ros_qos import recording_subscription_qos
         if sensor_window:
@@ -557,9 +559,16 @@ def _raw_recording_process(
         context = Context()
         rclpy.init(args=[], context=context, domain_id=domain_id)
         node_name = f"{config.get('node_name', 'hc_teleop_middleware')}_recorder"
-        node = rclpy.create_node(node_name, context=context)
+        node = rclpy.create_node(
+            node_name,
+            context=context,
+            enable_rosout=False,
+            start_parameter_services=False,
+        )
         executor = create_single_threaded_executor(SingleThreadedExecutor, context=context)
         executor.add_node(node)
+        qos_observer = QosEventObserver([node])
+        qos_observer.start()
 
         def create_subscription(item: dict[str, Any], source: str, *, recording: bool,
                                 warm: bool = False) -> None:
@@ -759,16 +768,20 @@ def _raw_recording_process(
             if not accepting:
                 capture_active = False
             if ros_subscriptions:
+                before = counters["received"]
                 executor.spin_once(timeout_sec=0.02)
-                for _ in range(128):
-                    if (
-                        getattr(executor, '_cb_iter', None) is None
-                        or stop_event.is_set()
-                        or accepting_event.is_set() != accepting
-                        or reset_event.is_set()
-                    ):
-                        break
-                    executor.spin_once(timeout_sec=0.0)
+                if counters["received"] != before:
+                    for _ in range(128):
+                        if (
+                            stop_event.is_set()
+                            or accepting_event.is_set() != accepting
+                            or reset_event.is_set()
+                        ):
+                            break
+                        step_before = counters["received"]
+                        executor.spin_once(timeout_sec=0.0)
+                        if counters["received"] == step_before:
+                            break
             else:
                 stop_event.wait(0.05)
             now = time.monotonic()
@@ -795,6 +808,11 @@ def _raw_recording_process(
         )
     finally:
         frame_log.close()
+        if qos_observer is not None:
+            try:
+                qos_observer.close()
+            except Exception:
+                pass
         if executor is not None:
             try:
                 if node is not None:

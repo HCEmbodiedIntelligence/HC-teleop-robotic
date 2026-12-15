@@ -420,7 +420,14 @@ class CachedWaitSetExecutor(SingleThreadedExecutor):
                 return next(self._cb_iter)
             except StopIteration:
                 self._cb_iter = None
-        return super().wait_for_ready_callbacks(*args, **kwargs)
+            except TimeoutException:
+                self._cb_iter = None
+                raise
+        try:
+            return super().wait_for_ready_callbacks(*args, **kwargs)
+        except TimeoutException:
+            self._cb_iter = None
+            raise
 
     def shutdown(self, timeout_sec: float | None = None) -> bool:
         try:

@@ -112,3 +112,37 @@ def test_cached_wait_set_handles_waitables_via_qos_observer():
         executor.shutdown(timeout_sec=1.0)
         node.destroy_node()
         context.try_shutdown()
+
+
+def test_cached_wait_set_clears_cb_iter_on_zero_timeout_poll():
+    """TimeoutException on a non-blocking drain poll must clear _cb_iter so drain loops exit."""
+    context = Context()
+    rclpy.init(args=[], context=context, domain_id=231)
+    node = rclpy.create_node('cached_ws_drain_stop_node', context=context,
+                             enable_rosout=False, start_parameter_services=False)
+    executor = CachedWaitSetExecutor(context=context)
+    executor.add_node(node)
+    received = []
+    pub = node.create_publisher(String, '/test/cached_ws/drain_stop', QoSProfile(depth=10))
+    sub = node.create_subscription(String, '/test/cached_ws/drain_stop',
+                                   lambda msg: received.append(msg.data), QoSProfile(depth=10))
+    try:
+        pub.publish(String(data='one'))
+        deadline = time.monotonic() + 1.0
+        while not received and time.monotonic() < deadline:
+            executor.spin_once(timeout_sec=0.02)
+        assert received == ['one']
+
+        # A follow-up 0.0 poll with no remaining messages must clear _cb_iter to None.
+        executor.spin_once(timeout_sec=0.0)
+        assert executor._cb_iter is None
+
+        # An idle blocking timeout must also leave _cb_iter as None.
+        executor.spin_once(timeout_sec=0.005)
+        assert executor._cb_iter is None
+    finally:
+        node.destroy_subscription(sub)
+        node.destroy_publisher(pub)
+        executor.shutdown(timeout_sec=1.0)
+        node.destroy_node()
+        context.try_shutdown()

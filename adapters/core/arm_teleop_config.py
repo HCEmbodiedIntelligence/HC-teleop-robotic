@@ -140,6 +140,12 @@ def _validate_control_section(control: dict[str, Any]) -> None:
         hold_max_age_ms = float(control["measured_arm_hold_max_age_ms"])
         if not math.isfinite(hold_max_age_ms) or not 0.0 < hold_max_age_ms <= 250.0:
             raise ValueError("control.measured_arm_hold_max_age_ms must be in (0, 250] ms")
+    if control.get("measured_arm_hold_solver_stall_ms") is not None:
+        stall_ms = float(control["measured_arm_hold_solver_stall_ms"])
+        if not math.isfinite(stall_ms) or not 0.0 < stall_ms <= 250.0:
+            raise ValueError(
+                "control.measured_arm_hold_solver_stall_ms must be in (0, 250] ms"
+            )
 
 
 def _validate_collision_section(control: dict[str, Any]) -> None:

@@ -703,6 +703,64 @@ def test_invalid_measured_arm_hold_max_age_rejected():
         with pytest.raises(ValueError, match="measured_arm_hold_max_age_ms"):
             _validate_control_section(cfg)
 
+    for valid in (None, 20.0, 40.0, 120.0, 250.0):
+        cfg = dict(base_control)
+        if valid is not None:
+            cfg["measured_arm_hold_solver_stall_ms"] = valid
+        _validate_control_section(cfg)
+
+    for bad in (0.0, -1.0, 250.1, float("nan"), float("inf")):
+        cfg = dict(base_control, measured_arm_hold_solver_stall_ms=bad)
+        with pytest.raises(ValueError, match="measured_arm_hold_solver_stall_ms"):
+            _validate_control_section(cfg)
+
+
+def test_x1l_solver_jitter_does_not_inject_measured_obs_sawtooth(monkeypatch):
+    """While clutch is held on X1L, brief solver jitter below stall threshold must not emit obs hold."""
+    import rclpy
+    from adapters.core.arm_teleop_node import RobotArmTeleopNode
+
+    monkeypatch.setenv("ROS_LOCALHOST_ONLY", "1")
+    monkeypatch.setenv("ROS_DOMAIN_ID", "229")
+    config = Path(__file__).resolve().parents[1] / "adapters/robots/x1l/arm_teleop.yaml"
+    rclpy.init(args=[])
+    try:
+        node = RobotArmTeleopNode(str(config), backend="v23")
+        try:
+            assert node._measured_arm_hold_solver_stall_sec() == pytest.approx(0.120)
+            node.initial_homing_done = True
+            node.enabled = node.hardware_ready = True
+            node._monotonic = Mock(return_value=node._monotonic())
+            node.command_pub = Mock()
+            node.finger_pubs = {side: Mock() for side in node.finger_pubs}
+
+            node._joint_state_callback(feedback_message(node, 0.02))
+            node.command_pub.publish.reset_mock()
+            set_grip(node, True)
+            node._control_tick()
+
+            # Active solver target leads measured obs by 0.06 rad.
+            node._generic_command_callback(arm_message(node, 0.08))
+            node.command_pub.publish.assert_called_once()
+            node.command_pub.publish.reset_mock()
+
+            # A 30 ms scheduling jitter while clutch stays pressed MUST NOT slam action=obs.
+            node._monotonic.return_value += 0.030
+            set_grip(node, True)
+            node._joint_state_callback(feedback_message(node, 0.03))
+            node.command_pub.publish.assert_not_called()
+
+            # Releasing clutch still transitions to measured hold immediately (0 ms delay).
+            set_grip(node, False)
+            node._monotonic.return_value += node.idle_holds.period
+            fb = feedback_message(node, 0.035)
+            node._joint_state_callback(fb)
+            assert_only_measured(node, fb)
+        finally:
+            node.destroy_node()
+    finally:
+        rclpy.shutdown()
+
 
 def test_command_node_receives_joint_state_subscription(monkeypatch, tmp_path):
     import rclpy

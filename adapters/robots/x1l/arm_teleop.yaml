@@ -255,6 +255,9 @@ control:
   # X1L 12 核同时承载 6 路相机压缩与遥操，反馈在偶发高负载下可达 35-120 ms；
   # 150 ms 保持态容忍度仍严格低于 250 ms 反馈超时与看门狗，防止松开/点按离合时 /action/joint_states 断流。
   measured_arm_hold_max_age_ms: 150.0
+  # 离合按住运动中容忍 120 ms 求解器瞬时调度抖动（松开离合仍 0 ms 立即锁存保持），
+  # 防止 20 ms 级抖动在运动中途抢发 action = obs 刹车锯齿帧。
+  measured_arm_hold_solver_stall_ms: 120.0
   axis_mapping:
     - [0.0, 0.0, 1.0]
     - [-1.0, 0.0, 0.0]
