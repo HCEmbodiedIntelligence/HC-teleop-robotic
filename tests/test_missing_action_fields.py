@@ -62,15 +62,24 @@ def test_body_fields_preserve_values_or_nan_without_copying_feedback(manual, bod
     assert original == before
     topic, sent = rig.wire[-1]
     assert topic == '/action/joint_states'
-    assert sent.name == list(b.arm_fields) and len(sent.position) == len(b.arm_fields) == 19
-    assert finite_values(sent) == values
-    assert all(math.isnan(q) for n,q in zip(sent.name, sent.position) if n not in values)
+    assert sent.name == list(b.arm_fields) and len(sent.position) == len(b.arm_fields) == 17
+    assert all(math.isfinite(q) for q in sent.position)
+    expected_values = {n: values[n] if n in values else b.positions[n] for n in b.arm_fields}
+    assert finite_values(sent) == pytest.approx(expected_values)
     assert not set(b.model_only_joints).intersection(b.positions)
     if not body:
         assert not set(b.waist).intersection(b.last_command_stamp)
+        # Verify release-latched hold does not creep on subsequent measured waist drift.
+        b.positions[b.waist[0]] += 0.03
+        next_msg = message(arm_values(b), stamp=b.stamp(sent) + 1_000_000)
+        if manual:
+            b.receive_owned(next_msg, rig.control.token, frame_id='')
+        else:
+            b.program(next_msg, 'arms')
+        assert dict(zip(rig.wire[-1][1].name, rig.wire[-1][1].position)) == pytest.approx(expected_values)
     if manual:
         evidence = rig.control.sent(rig.control.token, sent, time.time_ns())
-        assert dict(zip(evidence['names'], evidence['positions'])) == values
+        assert dict(zip(evidence['names'], evidence['positions'])) == pytest.approx(expected_values)
         json.dumps(evidence, allow_nan=False)
 
 
@@ -78,9 +87,10 @@ def test_named_nan_gaps_are_ignored_but_invalid_partial_commands_still_fail():
     rig = Rig()
     b = rig.boundary
     values = arm_values(b)
+    expected_full = {**{n: b.positions[n] for n in b.waist}, **values}
     full = message({n:values.get(n, math.nan) for n in b.arm_fields})
     b.program(full, 'arms')
-    assert len(rig.wire) == 1 and finite_values(rig.wire[-1][1]) == values
+    assert len(rig.wire) == 1 and finite_values(rig.wire[-1][1]) == pytest.approx(expected_full)
     invalid = message({**values, b.arms[0]:math.nan})
     b.program(invalid, 'arms')
     assert len(rig.wire) == 1
@@ -141,8 +151,9 @@ def test_mcap_projection_replay_and_hardware_ignore_missing_fields(tmp_path, mon
     projector = SimpleNamespace(groups={'waist':list(b.waist)},
         publishers={topics[1]:SimpleNamespace(publish=waist.append)})
     DatasetTopics.joints(projector, 'action', action)
+    expected_physical = {**{n: b.positions[n] for n in b.waist}, **{k: v for k, v in values.items() if k in b.arm_fields}}
     assert waist[0].name == list(b.waist)
-    assert all(math.isfinite(q) == body for q in waist[0].position)
+    assert all(math.isfinite(q) for q in waist[0].position)
     raw = {t:serialize_message(m) for t,m in zip(topics, (action, waist[0]))}
     recorder = TopicRecorder({'directory':str(tmp_path)}, tmp_path,
         topics=[{'topic':t, 'type':'sensor_msgs/msg/JointState'} for t in topics])
@@ -156,7 +167,7 @@ def test_mcap_projection_replay_and_hardware_ignore_missing_fields(tmp_path, mon
             records = {c.topic:m.data for _,c,m in make_reader(stream, validate_crcs=True).iter_messages()}
         assert records == raw
         restored = deserialize_message(records[topics[0]], JointState)
-        assert restored.name == list(b.arm_fields) and finite_values(restored) == values
+        assert restored.name == list(b.arm_fields) and finite_values(restored) == pytest.approx(expected_physical)
     finally:
         recorder.shutdown()
     rig.control.disable()
@@ -169,7 +180,7 @@ def test_mcap_projection_replay_and_hardware_ignore_missing_fields(tmp_path, mon
     assert bridge.publish_raw(topics[0], 'sensor_msgs/msg/JointState', records[topics[0]])
     bridge._drain_commands(node, {}, get_message, set_message_fields)
     replayed, = [m for t,m in rig.wire if t == topics[0]]
-    assert replayed.name == action.name and finite_values(replayed) == values
+    assert replayed.name == action.name and finite_values(replayed) == pytest.approx(expected_physical)
     motor = SimpleNamespace(
         hardware_ready=True,
         last_target_time=-1.,

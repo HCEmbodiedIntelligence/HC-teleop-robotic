@@ -18,12 +18,15 @@ class DatasetTopics:
         from std_msgs.msg import Float64MultiArray, String
         from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
         dataset_sub_qos = QoSProfile(
-            depth=64,
+            depth=1,
             history=HistoryPolicy.KEEP_LAST,
             reliability=ReliabilityPolicy.BEST_EFFORT,
         )
 
         self.node = node
+        self._JointState = JointState
+        self._PoseStamped = PoseStamped
+        self._TwistStamped = TwistStamped
         self.publishers = {}
         self.subscriptions = []
         self.groups = config['joint_groups']
@@ -51,6 +54,14 @@ class DatasetTopics:
             self.subscriptions.append(node.create_subscription(
                 cls, topic, callback, dataset_sub_qos))
 
+        from ..media.camera_metadata import CameraMetadata, EXTRINSICS_TOPIC
+
+        self.camera_metadata = CameraMetadata(
+            node, config.get('camera_metadata', {}), subscribe_joints=False
+        )
+        self.publishers.update(self.camera_metadata.publishers)
+        self.subscriptions.extend(self.camera_metadata.subscriptions)
+
         for category, source in [('observation', '/observation/joint_states'),
                                  ('action', '/action/joint_states')]:
             pubs = [self.publisher(f'/{category}/{group}/joint_states', JointState)
@@ -62,6 +73,8 @@ class DatasetTopics:
                     self.publisher('/observation/left_arm/twist', TwistStamped),
                     self.publisher('/observation/right_arm/twist', TwistStamped),
                 ]
+                if getattr(self.camera_metadata, 'kinematics', None) is not None:
+                    obs_pose_pubs.append(self.camera_metadata.publishers[EXTRINSICS_TOPIC])
                 subscribe(JointState, source, self._on_observation_joints, pubs + obs_pose_pubs)
             else:
                 act_pose_pubs = [
@@ -106,10 +119,7 @@ class DatasetTopics:
             self.publisher('/action/head/pose', PoseStamped),
         )
         subscribe(PoseArray, '/status/head/tracking_poses', self.robot_head, head_pubs)
-        from ..media.camera_metadata import CameraMetadata
-        self.camera_metadata = CameraMetadata(node, config.get('camera_metadata', {}))
-        self.publishers.update(self.camera_metadata.publishers)
-        self.subscriptions.extend(self.camera_metadata.subscriptions)
+
 
     def publisher(self, topic, cls):
         pub = self.node.create_publisher(cls, topic, 10)
@@ -144,8 +154,26 @@ class DatasetTopics:
             pub.publish(JointState(**kwargs))
 
     def _on_observation_joints(self, msg):
+        meta = getattr(self, 'camera_metadata', None)
+        if meta is not None and getattr(meta, 'kinematics', None) is not None:
+            meta.joint_state(msg)
         self.joints('observation', msg)
-        if len(msg.name) != len(msg.position):
+        if self.arm_kinematics is None or len(msg.name) != len(msg.position):
+            return
+        left_pose_pub = self.publishers['/observation/left_arm/pose']
+        right_pose_pub = self.publishers['/observation/right_arm/pose']
+        left_twist_pub = self.publishers['/observation/left_arm/twist']
+        right_twist_pub = self.publishers['/observation/right_arm/twist']
+        want_l_pose = _has_subscribers(left_pose_pub)
+        want_r_pose = _has_subscribers(right_pose_pub)
+        want_l_twist = _has_subscribers(left_twist_pub)
+        want_r_twist = _has_subscribers(right_twist_pub)
+        need_obs_kin = want_l_pose or want_r_pose or want_l_twist or want_r_twist
+        need_act_kin = (
+            _has_subscribers(self.publishers['/action/left_arm/pose'])
+            or _has_subscribers(self.publishers['/action/right_arm/pose'])
+        )
+        if not (need_obs_kin or need_act_kin):
             return
         pos_map = {
             name: float(val)
@@ -153,44 +181,54 @@ class DatasetTopics:
             if math.isfinite(float(val))
         }
         self._latest_obs_positions = pos_map
-        stamp_ns = int(msg.header.stamp.sec) * 1_000_000_000 + int(msg.header.stamp.nanosec)
-        vel_map: dict[str, float] = {}
-        if len(msg.velocity) == len(msg.name):
-            vel_map = {
-                name: float(val)
-                for name, val in zip(msg.name, msg.velocity)
-                if math.isfinite(float(val))
-            }
-        dt = None
-        if self._prev_obs_stamp_ns is not None and stamp_ns > 0 and self._prev_obs_stamp_ns > 0:
-            cand = (stamp_ns - self._prev_obs_stamp_ns) * 1e-9
-            if 0.001 <= cand <= 0.25:
-                dt = cand
-        waist_names = {'leg_1', 'leg_2', 'zhi', 'JGJ_Joint', 'QGJ_Joint', 'YGJ_Joint', 'QG_Joint'}
-        if dt is not None:
-            for name, pos in pos_map.items():
-                if name in self._prev_obs_positions and (
-                    name not in vel_map or (name in waist_names and vel_map.get(name, 0.0) == 0.0)
-                ):
-                    vel_map[name] = (pos - self._prev_obs_positions[name]) / dt
-        self._prev_obs_positions = pos_map
-        if stamp_ns > 0:
-            self._prev_obs_stamp_ns = stamp_ns
-        if self.arm_kinematics is None:
+        if not need_obs_kin:
             return
-        from geometry_msgs.msg import PoseStamped, TwistStamped
-        for side in ('left', 'right'):
-            pose_pub = self.publishers[f'/observation/{side}_arm/pose']
-            twist_pub = self.publishers[f'/observation/{side}_arm/twist']
-            want_pose = _has_subscribers(pose_pub)
-            want_twist = _has_subscribers(twist_pub)
+        need_twist = want_l_twist or want_r_twist
+        vel_map: dict[str, float] = {}
+        if need_twist:
+            stamp_ns = int(msg.header.stamp.sec) * 1_000_000_000 + int(msg.header.stamp.nanosec)
+            if len(msg.velocity) == len(msg.name):
+                vel_map = {
+                    name: float(val)
+                    for name, val in zip(msg.name, msg.velocity)
+                    if math.isfinite(float(val))
+                }
+            dt = None
+            if self._prev_obs_stamp_ns is not None and stamp_ns > 0 and self._prev_obs_stamp_ns > 0:
+                cand = (stamp_ns - self._prev_obs_stamp_ns) * 1e-9
+                if 0.001 <= cand <= 0.25:
+                    dt = cand
+            waist_names = {'leg_1', 'leg_2', 'zhi', 'JGJ_Joint', 'QGJ_Joint', 'YGJ_Joint', 'QG_Joint'}
+            if dt is not None:
+                for name, pos in pos_map.items():
+                    if name in self._prev_obs_positions and (
+                        name not in vel_map or (name in waist_names and vel_map.get(name, 0.0) == 0.0)
+                    ):
+                        vel_map[name] = (pos - self._prev_obs_positions[name]) / dt
+            self._prev_obs_positions = pos_map
+            if stamp_ns > 0:
+                self._prev_obs_stamp_ns = stamp_ns
+        PoseStamped = getattr(self, '_PoseStamped', None)
+        TwistStamped = getattr(self, '_TwistStamped', None)
+        if PoseStamped is None or TwistStamped is None:
+            from geometry_msgs.msg import PoseStamped, TwistStamped
+        for side, want_pose, want_twist, pose_pub, twist_pub in (
+            ('left', want_l_pose, want_l_twist, left_pose_pub, left_twist_pub),
+            ('right', want_r_pose, want_r_twist, right_pose_pub, right_twist_pub),
+        ):
             if not (want_pose or want_twist):
                 continue
-            result = self.arm_kinematics.fk_and_twist(side, pos_map, vel_map)
-            if result is None:
-                continue
-            (px, py, pz), (qx, qy, qz, qw) = result[0]
-            (vx, vy, vz), (wx, wy, wz) = result[1]
+            if want_twist:
+                result = self.arm_kinematics.fk_and_twist(side, pos_map, vel_map)
+                if result is None:
+                    continue
+                (px, py, pz), (qx, qy, qz, qw) = result[0]
+                (vx, vy, vz), (wx, wy, wz) = result[1]
+            else:
+                fk_res = self.arm_kinematics.fk(side, pos_map)
+                if fk_res is None:
+                    continue
+                (px, py, pz), (qx, qy, qz, qw) = fk_res
             if want_pose:
                 out_pose = PoseStamped()
                 out_pose.header.stamp = msg.header.stamp
@@ -215,15 +253,25 @@ class DatasetTopics:
         self.joints('action', msg)
         if self.arm_kinematics is None or len(msg.name) != len(msg.position):
             return
-        from geometry_msgs.msg import PoseStamped
+        left_pose_pub = self.publishers['/action/left_arm/pose']
+        right_pose_pub = self.publishers['/action/right_arm/pose']
+        want_l = _has_subscribers(left_pose_pub)
+        want_r = _has_subscribers(right_pose_pub)
+        if not (want_l or want_r):
+            return
+        PoseStamped = getattr(self, '_PoseStamped', None)
+        if PoseStamped is None:
+            from geometry_msgs.msg import PoseStamped
         pos_map = dict(self._latest_obs_positions)
         for name, val in zip(msg.name, msg.position):
             fval = float(val)
             if math.isfinite(fval):
                 pos_map[name] = fval
-        for side in ('left', 'right'):
-            pose_pub = self.publishers[f'/action/{side}_arm/pose']
-            if not _has_subscribers(pose_pub):
+        for want, side, pose_pub in (
+            (want_l, 'left', left_pose_pub),
+            (want_r, 'right', right_pose_pub),
+        ):
+            if not want:
                 continue
             fk_res = self.arm_kinematics.fk(side, pos_map)
             if fk_res is None:

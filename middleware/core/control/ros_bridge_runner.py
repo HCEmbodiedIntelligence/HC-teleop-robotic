@@ -12,6 +12,26 @@ from ..protocol import envelope
 from .topic_health import TopicHealthTracker
 
 
+def _telemetry_message_payload(
+    message: Any, msg_type_name: str, to_ordereddict: Any
+) -> dict[str, Any]:
+    """Build telemetry JSON dicts, avoiding rosidl_runtime_py reflection for JointState."""
+    if msg_type_name == "sensor_msgs/msg/JointState":
+        header = message.header
+        stamp = header.stamp
+        return {
+            "header": {
+                "stamp": {"sec": int(stamp.sec), "nanosec": int(stamp.nanosec)},
+                "frame_id": str(header.frame_id),
+            },
+            "name": list(message.name),
+            "position": [float(v) if math.isfinite(v) else None for v in message.position],
+            "velocity": [float(v) if math.isfinite(v) else None for v in message.velocity],
+            "effort": [float(v) if math.isfinite(v) else None for v in message.effort],
+        }
+    return to_ordereddict(message)
+
+
 class RosBridgeRunner:
     """将原 619 行 RosBridge._run() 拆解为清晰的分阶段生命周期执行器。"""
 
@@ -75,7 +95,12 @@ class RosBridgeRunner:
         def control_node_for(suffix: str) -> Any:
             if bridge._control_actor_mode:
                 return self.node
-            return rclpy.create_node(base_name + suffix, context=self.context)
+            return rclpy.create_node(
+                base_name + suffix,
+                context=self.context,
+                enable_rosout=False,
+                start_parameter_services=False,
+            )
 
         self.executor = create_single_threaded_executor(
             SingleThreadedExecutor, context=self.context
@@ -118,7 +143,10 @@ class RosBridgeRunner:
 
         if bridge.camera_topics and not bridge._control_actor_mode:
             self.camera_node = rclpy.create_node(
-                base_name + "_camera", context=self.context
+                base_name + "_camera",
+                context=self.context,
+                enable_rosout=False,
+                start_parameter_services=False,
             )
             self.camera_executor = create_single_threaded_executor(
                 SingleThreadedExecutor, context=self.context
@@ -265,7 +293,7 @@ class RosBridgeRunner:
             )
             self.subscription_names.append(topic)
 
-        if CommandDispatcher.expected_action_joints(bridge):
+        if not bridge._legacy_enabled and CommandDispatcher.expected_action_joints(bridge):
             observation_topic = str(
                 mux_config.get("observation_topic", "/observation/joint_states")
             )
@@ -352,13 +380,9 @@ class RosBridgeRunner:
                 payload: dict[str, Any] = {}
                 if "CompressedImage" not in msg_type_name and "Image" not in msg_type_name:
                     try:
-                        payload = message_to_ordereddict(message)
-                        if msg_type_name == "sensor_msgs/msg/JointState":
-                            for field in ("position", "velocity", "effort"):
-                                payload[field] = [
-                                    v if math.isfinite(v) else None
-                                    for v in payload[field]
-                                ]
+                        payload = _telemetry_message_payload(
+                            message, msg_type_name, message_to_ordereddict
+                        )
                     except Exception:
                         payload = {}
                 event = envelope(
@@ -526,6 +550,7 @@ class RosBridgeRunner:
         self.executor_thread.start()
 
         last_discovery = 0.0
+        last_discovered: list[dict[str, Any]] | None = None
         while not bridge._stop.is_set():
             bridge._drain_commands(
                 self.node, self.publishers, get_message, set_message_fields, wait=0.01
@@ -539,7 +564,9 @@ class RosBridgeRunner:
                     {"topic": name, "types": types}
                     for name, types in self.node.get_topic_names_and_types()
                 ]
-                bridge._set_status(discovered_topics=discovered)
+                if discovered != last_discovered:
+                    bridge._set_status(discovered_topics=discovered)
+                    last_discovered = discovered
                 last_discovery = now
 
     def _teardown(self) -> None:

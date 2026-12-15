@@ -148,7 +148,9 @@ def test_dagger_home_keeps_authority_and_exit_returns_vr(monkeypatch):
             home_messages=[m for _,_,m,_ in outputs[before_home:] if m.header.frame_id=='home']
             for message in home_messages:
                 assert set(message.name) == set(bridge._boundary.arm_fields)
-                assert {n for n,q in zip(message.name,message.position) if math.isfinite(q)} == home_axes
+                assert all(math.isfinite(q) for q in message.position)
+                msg_map = dict(zip(message.name, message.position))
+                assert {n: msg_map[n] for n in other_axes} == pytest.approx(other_axes)
             assert {n:values[n] for n in other_axes} == other_axes
             # The middle cycle releases Grip during home. Permit revocation
             # must cancel both the producer and solver home state.

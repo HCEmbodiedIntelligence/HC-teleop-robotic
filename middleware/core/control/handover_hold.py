@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 import time
 from typing import Any
 
@@ -78,6 +79,23 @@ class HandoverHoldController:
             owner.fault(spec["feedback_fault"])
             return
         positions = {name: boundary.positions[name] for name in boundary.arms}
+        prior_holds = getattr(bridge, "_release_latched_holds", None) or {}
+        for name in getattr(boundary, "home_joints", ()):
+            if name in positions:
+                continue
+            if name in boundary.positions and name in boundary.limits:
+                measured = boundary.positions[name]
+                prior = prior_holds.get(name)
+                lo, hi = boundary.limits[name]
+                if (
+                    prior is not None
+                    and math.isfinite(float(prior))
+                    and lo <= float(prior) <= hi
+                    and abs(float(prior) - measured) <= boundary.max_error
+                ):
+                    positions[name] = float(prior)
+                else:
+                    positions[name] = measured
         if not boundary.return_hold_valid(positions):
             owner.fault(spec["pose_fault"])
             return
@@ -154,6 +172,12 @@ class HandoverHoldController:
                 ):
                     return
                 send(message)
+                arm_set = frozenset(getattr(boundary, "arms", ()))
+                bridge._release_latched_holds = {
+                    name: hold.positions[name]
+                    for name in getattr(boundary, "home_joints", ())
+                    if name not in arm_set and name in hold.positions
+                }
                 published_ns, published_mono = time.time_ns(), time.monotonic()
                 hold.next_send_ns = bridge.ownership.clock() + 19_000_000
                 boundary._arm_published()

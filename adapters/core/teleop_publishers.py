@@ -42,6 +42,8 @@ def pose_from_tuple(position: Any, orientation: Any) -> Pose:
 
 
 def publish_hand_triggers(node: Any, inputs: dict[str, Joy], present: frozenset[str]) -> None:
+    if not _publisher_has_subscribers(getattr(node, "hand_trigger_pub", None)):
+        return
     message = PoseArray()
     message.header.stamp = node.get_clock().now().to_msg()
     # Every Joy from this envelope carries the same gateway receipt stamp.
@@ -68,6 +70,15 @@ def publish_hand_triggers(node: Any, inputs: dict[str, Joy], present: frozenset[
 
 
 def publish_target_poses(node: Any) -> None:
+    intervention_active = bool(
+        getattr(node, "intervention", None) and node.intervention.active
+    )
+    target_active = _publisher_has_subscribers(getattr(node, "target_pub", None))
+    controller_active = _publisher_has_subscribers(
+        getattr(node, "controller_target_pub", None)
+    )
+    if not intervention_active and not target_active and not controller_active:
+        return
     stamp = node.get_clock().now().to_msg()
     frame_id = node._arm_base_frame()
     message = PoseArray()
@@ -87,6 +98,7 @@ def publish_target_poses(node: Any) -> None:
             link_poses[index] = pose
         return pose
 
+    need_controller_poses = intervention_active or controller_active
     for side in ("right", "left"):
         arm = node.arms[side]
         local = arm.target_local or node._relative_pose(
@@ -94,7 +106,7 @@ def publish_target_poses(node: Any) -> None:
         )
         message.poses.append(pose_from_tuple(local[0], local[1]))
         controller_local = local
-        if node.external_ik:
+        if node.external_ik and need_controller_poses:
             target_world = node._world_pose(link_pose(arm.base_index), local)
             controller_local = node._relative_pose(
                 link_pose(node.generic_task_base_indices[side]),
@@ -105,24 +117,29 @@ def publish_target_poses(node: Any) -> None:
         # solver already enforces the robot's real joint limits and applies
         # singularity damping; clipping this target used to create a false
         # wall at 0.62-0.65 m and made otherwise reachable poses impossible.
-        controller_message.poses.append(
-            pose_from_tuple(controller_local[0], controller_local[1])
-        )
-    if node.external_ik and bool(
-        node.body_config.get("include_in_controller_tasks", False)
+        if need_controller_poses:
+            controller_message.poses.append(
+                pose_from_tuple(controller_local[0], controller_local[1])
+            )
+    if (
+        need_controller_poses
+        and node.external_ik
+        and bool(node.body_config.get("include_in_controller_tasks", False))
     ):
         torso = node.body.target_base or node._relative_pose(
             node._root_pose(), link_pose(node.body.torso_index)
         )
         controller_message.poses.append(pose_from_tuple(torso[0], torso[1]))
-    if getattr(node, "intervention", None) and node.intervention.active:
+    if intervention_active:
         if node.backend == "v23":
             node.intervention.poses(controller_message, action_pose=message)
         else:
             node.intervention.poses(message)
         return
-    node.target_pub.publish(message)
-    node.controller_target_pub.publish(controller_message)
+    if target_active:
+        node.target_pub.publish(message)
+    if controller_active:
+        node.controller_target_pub.publish(controller_message)
 
 
 def _publisher_has_subscribers(publisher: Any) -> bool:

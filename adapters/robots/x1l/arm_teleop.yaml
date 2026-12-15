@@ -85,6 +85,8 @@ body:
 
 grippers:
   logical_grip_targets: true
+  # 0.0 表示跟随 control.rate_hz (100 Hz) 全速发布，避免与录制端双 30 Hz 拍频掉帧
+  publish_max_hz: 0.0
   grip_sample_rate_hz: 100
   grip_open_threshold: 0.4
   grip_close_threshold: 0.6

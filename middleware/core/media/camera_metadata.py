@@ -101,8 +101,8 @@ class CameraKinematics:
 
 
 class CameraMetadata:
-    def __init__(self, node, config):
-        from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
+    def __init__(self, node, config, *, subscribe_joints: bool = True):
+        from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
         from std_msgs.msg import String
 
         self.node, self.config = node, config
@@ -113,7 +113,9 @@ class CameraMetadata:
             return
         self.infos = {}
         self.joints = None
+        self._raw_joints = None
         self.legacy_received = {}
+        latest_sensor_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
         if 'min_publish_interval_sec' in config and config.get('min_publish_interval_sec') is not None:
             min_interval = float(config['min_publish_interval_sec'])
             if not math.isfinite(min_interval) or min_interval < 0:
@@ -137,7 +139,7 @@ class CameraMetadata:
         for suffix, target in [('calibration', CALIBRATION_TOPIC), ('extrinsics', EXTRINSICS_TOPIC)]:
             self.subscriptions.append(node.create_subscription(
                 String, f'/io_teleop/camera_head/{suffix}',
-                lambda msg, topic=target: self.relay(topic, msg), qos_profile_sensor_data))
+                lambda msg, topic=target: self.relay(topic, msg), latest_sensor_qos))
         if not config.get('enabled', False):
             return
 
@@ -158,9 +160,10 @@ class CameraMetadata:
             for topic in topics:
                 self.subscriptions.append(node.create_subscription(
                     CameraInfo, topic, lambda msg, s=stream, t=topic: self.camera_info(s, t, msg),
-                    qos_profile_sensor_data))
-        self.subscriptions.append(node.create_subscription(
-            JointState, '/observation/joint_states', self.joint_state, qos_profile_sensor_data))
+                    latest_sensor_qos))
+        if subscribe_joints:
+            self.subscriptions.append(node.create_subscription(
+                JointState, '/observation/joint_states', self.joint_state, latest_sensor_qos))
         self.timer = node.create_timer(0.5, self.publish)
 
     def _rate_limited(self, last_times, topic, now):
@@ -184,9 +187,17 @@ class CameraMetadata:
 
     def joint_state(self, message):
         self.joints = None
+        self._raw_joints = (message, time.monotonic())
+
+    def _resolve_joints(self):
+        if self._raw_joints is None:
+            return self.joints
+        message, received = self._raw_joints
+        self._raw_joints = None
         if (len(message.name) != len(message.position) or len(set(message.name)) != len(message.name)
                 or not all(math.isfinite(v) for v in message.position)):
-            return
+            self.joints = None
+            return None
         mapping = self.config.get('joint_mapping', {})
         positions = {}
         for name, value in zip(message.name, message.position):
@@ -196,7 +207,8 @@ class CameraMetadata:
                 name, scale, offset = mapping[name]
                 value = value * scale + offset
             positions[name] = value
-        self.joints = (positions, message.header.stamp, time.monotonic())
+        self.joints = (positions, message.header.stamp, received)
+        return self.joints
 
     def _fresh(self, received, stamp, now):
         if not 0 <= now - received <= self.max_age:
@@ -251,11 +263,13 @@ class CameraMetadata:
                 source = 'tf'
         except TransformException:
             pass
-        if result is None and self.joints is not None:
-            positions, stamp, received = self.joints
-            if self._fresh(received, stamp, now):
-                result = self.kinematics.transform(positions)
-                source = 'urdf_joint_states'
+        if result is None:
+            joints = self._resolve_joints()
+            if joints is not None:
+                positions, stamp, received = joints
+                if self._fresh(received, stamp, now):
+                    result = self.kinematics.transform(positions)
+                    source = 'urdf_joint_states'
         if result is None:
             return None
         translation, rotation = result

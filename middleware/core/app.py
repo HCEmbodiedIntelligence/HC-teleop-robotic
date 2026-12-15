@@ -223,18 +223,19 @@ class MiddlewareRuntime:
         self.config["ros"].pop("robot_api_profile", None)
         self.config["ros"].pop("legacy_control_profile", None)
         self.config["ros"].pop("servo_j_profile", None)
+        self.config["ros"].pop("active_profile_dir", None)
         self.config["ros"].pop("grip_targets", None)
         self.config["ros"].pop("grip_states", None)
         if profile_dir is not None and unified_profile(profile_dir):
             RobotApiProfile(profile_dir)
             self.config["ros"]["robot_api_profile"] = str(profile_dir)
-        elif profile_dir is not None and (profile_dir / "robot_api.yaml").is_file():
-            self.config["ros"]["servo_j_profile"] = str(profile_dir)
-            self.config["ros"]["legacy_control_profile"] = str(profile_dir)
-        elif profile_dir is not None and self.config["ros"].get("intervention", {}).get(
-            "legacy_topics", False
-        ):
-            self.config["ros"]["legacy_control_profile"] = str(profile_dir)
+        elif profile_dir is not None:
+            self.config["ros"]["active_profile_dir"] = str(profile_dir)
+            if (profile_dir / "robot_api.yaml").is_file():
+                self.config["ros"]["servo_j_profile"] = str(profile_dir)
+                self.config["ros"]["legacy_control_profile"] = str(profile_dir)
+            elif self.config["ros"].get("intervention", {}).get("legacy_topics", False):
+                self.config["ros"]["legacy_control_profile"] = str(profile_dir)
 
         info = json.loads(self.session_profile_metadata.get('robot_api_info') or '{}')
         self.config['ros']['public_servo_recording_topics'] = public_servo_topics(info)

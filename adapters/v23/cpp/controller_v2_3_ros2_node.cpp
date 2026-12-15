@@ -271,7 +271,7 @@ class ControllerV23Node : public rclcpp::Node {
         status_sub_opts);
 
     clutch_sub_ = this->create_subscription<std_msgs::msg::Header>(
-        "/control/solver/clutch", feedback_reliable_qos,
+        "/control/solver/clutch", rclcpp::QoS(rclcpp::KeepLast(4)).reliable(),
         [this](const std_msgs::msg::Header::SharedPtr msg) {
           on_clutch(*msg);
         },

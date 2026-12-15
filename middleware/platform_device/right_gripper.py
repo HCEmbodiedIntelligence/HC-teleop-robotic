@@ -106,6 +106,8 @@ class RightGripperBridge:
         from sensor_msgs.msg import JointState
         from std_msgs.msg import Bool
 
+        ready_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
+                               durability=DurabilityPolicy.TRANSIENT_LOCAL)
         try:
             for domain, name in zip(self.domains, ("hc_right_grip_control", "hc_right_grip_output")):
                 context = Context()
@@ -118,8 +120,6 @@ class RightGripperBridge:
                 ex.add_node(node)
                 self.executors.append(ex)
             control, hardware = self.nodes
-            ready_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
-                                   durability=DurabilityPolicy.TRANSIENT_LOCAL)
             self.publisher = hardware.create_publisher(JointState, HARDWARE_OUTPUT, 1)
             self.joint_type = JointState
             feedback = control.create_publisher(JointState, JOINT_FEEDBACK, 1)

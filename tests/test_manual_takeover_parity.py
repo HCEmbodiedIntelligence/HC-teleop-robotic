@@ -48,9 +48,10 @@ def test_takeover_arm_target_matches_ordinary_teleoperation(delta):
     actual = [msg for topic, msg in manual.wire if topic == '/action/joint_states']
     assert len(actual) == 1
     actual_values = dict(zip(actual[0].name, actual[0].position))
-    assert [actual_values[n] for n in expected.name] == list(expected.position) == list(target.position)
-    assert tuple(actual[0].name) == manual.boundary.arm_fields
-    assert all(math.isnan(actual_values[n]) for n in set(actual[0].name)-set(target.name))
+    assert tuple(expected.name) == tuple(actual[0].name) == manual.boundary.arm_fields
+    assert all(math.isfinite(q) for q in actual[0].position)
+    assert list(actual[0].position) == pytest.approx(list(expected.position))
+    assert [actual_values[n] for n in target.name] == pytest.approx(list(target.position))
 
 
 def test_takeover_hand_targets_do_not_receive_a_second_program_slew_limit():

@@ -13,6 +13,7 @@ from xml.etree import ElementTree
 
 import yaml
 
+from ..robot.action_hold import profile_action_joints
 from ..robot.binary_grip import configured_grippers
 
 
@@ -101,13 +102,13 @@ class LegacyTopicControl:
             for side, marker in self.binary_state_joints.items()
             if binary_counts[marker] > 1
         }
-        # The dataset layout includes configured model joints even when their
-        # controller is disabled. Missing commands are NaN, never feedback.
-        self.arm_fields = (self.arms + tuple(n for n in self.teleop['robot']['initial_joints']
-                                            if n not in self.arms)
-                           + tuple(self.teleop['grippers'][s]['sim_joint'] for s in ('right', 'left')
-                                   if s in self.hands and self.teleop['grippers'][s].get('sim_joint') in self.sim_joints))
-        self.model_only_joints = set(self.arm_fields) - set(self.home_joints) - self.sim_joints
+        # Physical controlled action schema (shared across all current & future models).
+        self.arm_fields = profile_action_joints(self.teleop)
+        self.model_only_joints = (
+            set(self.teleop['robot']['initial_joints'])
+            - set(self.home_joints)
+            - self.sim_joints
+        )
         self.positions, self.sample_ns, self.received, self.speeds = {}, {}, {}, {}
         self.last_command_stamp, self.last_command, self.command_time = {}, {}, {}
         self.generation = None
@@ -310,6 +311,8 @@ class LegacyTopicControl:
                 else:
                     self.speeds.pop(name, None)
                 self.positions[name], self.sample_ns[name], self.received[name] = value, stamp, now
+            if allowed is self.state_fields and selected:
+                self.bridge._mux_observation_joints = (dict(self.positions), now)
         return values
 
     def state(self, message):
@@ -373,6 +376,12 @@ class LegacyTopicControl:
             b = float(g >= threshold)
         return g, b
 
+    def _is_full_arm_layout(self, names, extra_allowed=frozenset()):
+        name_set = set(names)
+        return set(self.arm_fields).issubset(name_set) and name_set.issubset(
+            set(self.arm_fields) | self.model_only_joints | set(extra_allowed)
+        )
+
     def program(self, message, channel):
         try:
             if channel in self.hands and self.gripper_mode:
@@ -387,10 +396,10 @@ class LegacyTopicControl:
                         return
                 self.bridge.forward_live_command('motion', selected, self.hand_publishers[channel], token)
                 return
-            values = self.values(message, allow_missing=set(message.name) == set(self.arm_fields))
+            values = self.values(message, allow_missing=self._is_full_arm_layout(message.name))
             names = set(values)
             fields = self.arm_fields if channel == 'arms' else self.hand_fields(channel)
-            allowed = set(fields)
+            allowed = (set(fields) | self.model_only_joints) if channel == 'arms' else set(fields)
             if not names <= allowed:
                 raise ValueError('unsupported own command joints')
             selected = self.select(message, [n for n in fields if n in values and not math.isnan(values[n])])
@@ -415,11 +424,15 @@ class LegacyTopicControl:
     def receive_owned(self, message, token, *, frame_id=None):
         try:
             if self.gripper_mode:
-                values = self.values(message, allow_missing=set(message.name) == set(self.arm_fields))
+                values = self.values(message, allow_missing=self._is_full_arm_layout(message.name))
                 names = set(values)
                 home = frame_id == 'home'
                 prefixed = {f'{s}_{k}': (s, k) for s in self.hands for k in ('gripper', 'gripper_bin')}
-                allowed = set(self.arm_fields) if home else set(self.arm_fields) | set(prefixed)
+                allowed = (
+                    set(self.arm_fields) | self.model_only_joints
+                    if home
+                    else set(self.arm_fields) | self.model_only_joints | set(prefixed)
+                )
                 if token.source != 'vr':
                     return
                 if not names <= allowed:
@@ -452,11 +465,15 @@ class LegacyTopicControl:
             binary_names = self.binary_marker_names | set(self.shared_binary_markers)
             values = self.values(
                 message,
-                allow_missing=(set(message.name) - binary_names) == set(self.arm_fields),
+                allow_missing=self._is_full_arm_layout(set(message.name) - binary_names),
             )
             names = set(values)
             home = frame_id == 'home'
-            allowed = set(self.arm_fields) if home else set(self.arm_fields) | self.hand_names | binary_names
+            allowed = (
+                set(self.arm_fields) | self.model_only_joints
+                if home
+                else set(self.arm_fields) | self.model_only_joints | self.hand_names | binary_names
+            )
             markers = set(self.grip_action_markers.values()) & names
             if any(values[m] not in (0., 1.) for m in markers):
                 raise ValueError('invalid logical grip target')
@@ -534,7 +551,7 @@ class LegacyTopicControl:
                 target = self.target_message(message, ('gripper', 'gripper_bin'), (g, b))
                 target.velocity, target.effort = [], []
                 return target, stamp, generation, hand_side
-            original = self.values(message, allow_missing=set(message.name) == set(self.arm_fields))
+            original = self.values(message, allow_missing=self._is_full_arm_layout(message.name, self.sim_joints | self.binary_marker_names))
             # The owned sender carries its absolute decision alongside a slew-limited
             # posture. Strip it before native validation, serialization and publication.
             decision_fields = set(self.grip_action_markers.values()).intersection(original)
@@ -646,8 +663,17 @@ class LegacyTopicControl:
                 allowed, collision, _ = self.collision.check(measured, values)
                 if not allowed:
                     raise ValueError('collision check refused: '+str(collision))
+            if (
+                not self.driver_arm_groups
+                and getattr(message.header, 'frame_id', '') != 'home'
+                and self._is_full_arm_layout(message.name, self.sim_joints | self.binary_marker_names)
+                and set(values).intersection(self.arms)
+                and not set(self.arms).issubset(values)
+            ):
+                raise ValueError('invalid joint names or positions')
             values.update(labels)
-            values.update(model)
+            if not active:
+                values.update(model)
             names = self.arm_fields if active and set(values).intersection(self.arms) else message.name
             if decision_fields:
                 names = [name for name in names if name not in decision_fields]

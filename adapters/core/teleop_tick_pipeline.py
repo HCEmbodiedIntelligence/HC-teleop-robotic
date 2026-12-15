@@ -12,7 +12,7 @@ import numpy as np
 from sensor_msgs.msg import JointState
 from std_msgs.msg import Bool
 
-from middleware.core.robot.x1l_action import X1L_ACTION_JOINTS, x1l_action_positions
+from middleware.core.robot.action_hold import resolve_action_positions
 
 from .arm_teleop_config import _measure_clocks, _record_elapsed
 from .arm_teleop_math import (
@@ -50,11 +50,10 @@ def _lock_for(node: Any, attr: str) -> Any:
 def should_enforce_full_joint_schema(node: Any) -> bool:
     """Return whether command_pub must emit the fixed full-joint schema."""
     control = getattr(node, "control", None) or {}
+    if str(control.get("command_topic", "")) == "/control/vr/joint_states":
+        # The mux validates finite source values before latching uncommanded slots.
+        return False
     if "fixed_joint_schema" in control:
-        # The mux validates finite source values before it adds empty slots.
-        if (control.get("command_topic") == "/control/vr/joint_states"
-                and frozenset(getattr(node, "controlled_names", ())) == X1L_ACTION_JOINTS):
-            return False
         return bool(control["fixed_joint_schema"])
     return str(control.get("command_topic", "")) == "/action/joint_states"
 
@@ -65,8 +64,9 @@ def build_full_schema_joint_state(
     stamp: Any,
     *,
     frame_id: str = "",
+    out_latched_holds: dict[str, float] | None = None,
 ) -> tuple[JointState | None, dict[str, float] | None]:
-    """Build fixed-order output, keeping uncommanded X1L axes absent."""
+    """Build fixed-order output, latching uncommanded axes once at release."""
     expected = tuple(dict.fromkeys(getattr(node, "controlled_names", ()) or ()))
     if not expected:
         return None, None
@@ -79,40 +79,25 @@ def build_full_schema_joint_state(
                 return None, None
         except (TypeError, ValueError):
             return None, None
-    last_command = getattr(node, "last_command", None) or {}
     joint_state = getattr(node, "joint_state", None) or {}
-    if expected_set == X1L_ACTION_JOINTS:
-        positions = x1l_action_positions(expected, values, joint_state)
-        if positions is None:
-            return None, None
-        msg = JointState(name=list(expected), position=positions)
-        msg.header.stamp = stamp
-        msg.header.frame_id = frame_id
-        return msg, dict(values)
-    resolved: dict[str, float] = {}
-    for name in expected:
-        if name in values:
-            raw = values[name]
-        elif name in last_command:
-            raw = last_command[name]
-        elif name in joint_state:
-            raw = joint_state[name]
-        else:
-            return None, None
-        try:
-            val = float(raw)
-        except (TypeError, ValueError):
-            return None, None
-        if not math.isfinite(val):
-            return None, None
-        resolved[name] = val
-    msg = JointState()
+    active_ok = (
+        bool(getattr(node, "enabled", True))
+        and bool(getattr(node, "hardware_ready", True))
+        and not getattr(node, "stop_reason", "")
+    )
+    prior_holds = getattr(node, "_release_latched_holds", None) if active_ok else {}
+    res = resolve_action_positions(expected, values, joint_state, prior_holds)
+    if res is None:
+        return None, None
+    positions, next_holds = res
+    if out_latched_holds is not None:
+        out_latched_holds.clear()
+        out_latched_holds.update(next_holds)
+    msg = JointState(name=list(expected), position=positions)
     msg.header.stamp = stamp
     if frame_id:
         msg.header.frame_id = frame_id
-    msg.name = list(expected)
-    msg.position = [resolved[name] for name in expected]
-    return msg, resolved
+    return msg, dict(values)
 
 
 def record_action_publish_gap(
@@ -800,6 +785,7 @@ def forward_generic_command(
             return 'collision'
     publish_lock = _lock_for(node, "_command_publish_lock")
     enforce_schema = should_enforce_full_joint_schema(node)
+    pending_latched_holds: dict[str, float] | None = {} if enforce_schema else None
     with publish_lock:
         with (state_lock if (measured_hold or enforce_schema) else nullcontext()):
             if enforce_schema:
@@ -808,6 +794,7 @@ def forward_generic_command(
                     merged,
                     message.header.stamp,
                     frame_id=getattr(message.header, "frame_id", ""),
+                    out_latched_holds=pending_latched_holds,
                 )
                 if output is None or output_values is None:
                     return 'incomplete_joint_schema'
@@ -896,6 +883,8 @@ def forward_generic_command(
                 record_action_publish_gap(node, started[0], metrics=metrics)
         with state_lock:
             node.last_command.update(output_values)
+            if pending_latched_holds is not None:
+                node._release_latched_holds = dict(pending_latched_holds)
             if measured_hold:
                 seen_now = node._monotonic()
                 cmd_state = state_group(node, "command")

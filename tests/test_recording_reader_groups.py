@@ -20,7 +20,7 @@ def clear_mode_override(monkeypatch):
 @pytest.mark.parametrize('profile,isolated,expected', [
     ('x1', True, ['small', 'images']), ('x1', False, ['small', 'images']),
     ('x1l', True, ['small', 'images']), ('x1l', False, ['small', 'images']),
-    ('other', True, ['all']), ('', True, ['all']),
+    ('other', True, ['small', 'images']), ('', True, ['all']),
 ])
 def test_profile_readers_keep_rgbd_together(profile, isolated, expected):
     items = [SMALL, COLOR, DEPTH]
@@ -38,8 +38,8 @@ def test_profile_readers_keep_rgbd_together(profile, isolated, expected):
     ('x1', True, '0', ['small', 'images']),
     ('x1l', False, '1', ['small', 'images']),
     ('x1l', True, '0', ['small', 'images']),
-    ('other', False, '1', ['all']),
-    ('other', True, '0', ['all']),
+    ('other', False, '1', ['small', 'images']),
+    ('other', True, '0', ['small', 'images']),
     ('', False, '1', ['all']),
 ])
 def test_reader_mode_uses_same_environment_resolution_as_control_bridge(monkeypatch, profile, configured, override, expected):

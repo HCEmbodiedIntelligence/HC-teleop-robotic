@@ -286,3 +286,75 @@ def test_raw_subscription_skips_deserialization_until_subscriber_present(monkeyp
         executor.shutdown(timeout_sec=1.0)
         node.destroy_node()
         context.try_shutdown()
+
+
+def test_dataset_topics_uses_best_effort_depth_1_subscription_qos():
+    qos_seen = []
+
+    class QosNode(Node):
+        def create_subscription(self, cls, topic, callback, qos):
+            qos_seen.append((topic, qos))
+            return topic, callback
+
+    DatasetTopics(QosNode(), {'joint_groups': {'left_arm': ['Joint1_L', 'Joint2_L']}})
+    assert qos_seen
+    from rclpy.qos import ReliabilityPolicy
+    assert {'/observation/joint_states', '/action/joint_states'} <= {t for t, _ in qos_seen}
+    for topic, qos in qos_seen:
+        assert qos.depth == 1, f"{topic} expected depth=1, got {qos.depth}"
+        assert qos.reliability == ReliabilityPolicy.BEST_EFFORT
+
+
+def test_dataset_topics_shares_single_joint_subscription_with_camera_metadata(monkeypatch):
+    import time
+    from pathlib import Path
+    from middleware.core.media.camera_metadata import load_camera_metadata
+
+    monkeypatch.setenv('HC_RUNTIME_MODE', 'simulation')
+    monkeypatch.setenv('HC_CONTROL_BACKEND', 'v23')
+    monkeypatch.delenv('HC_ROBOT_NAME', raising=False)
+    monkeypatch.delenv('HC_ROBOT_CONFIG_ROOT', raising=False)
+
+    root = Path(__file__).resolve().parents[1]
+    cam_cfg = load_camera_metadata(
+        {'robot_profiles': {'root': str(root / 'adapters/robots'), 'active': 'x1'}},
+        root / 'middleware',
+    )
+
+    subs_by_topic = {}
+
+    class RecordingNode(Node):
+        def create_publisher(self, cls, topic, qos):
+            pub = Publisher()
+            pub.get_subscription_count = lambda: 0
+            return pub
+
+        def create_subscription(self, cls, topic, callback, qos, **kwargs):
+            subs_by_topic.setdefault(topic, []).append((cls, callback, qos))
+            return topic, callback
+
+        def destroy_subscription(self, sub):
+            return True
+
+        def create_timer(self, period, callback):
+            return callback
+
+        def get_clock(self):
+            return SimpleNamespace(
+                now=lambda: SimpleNamespace(to_msg=lambda: Time(sec=100), nanoseconds=100_000_000_000)
+            )
+
+    dt = DatasetTopics(
+        RecordingNode(),
+        {'joint_groups': {'left_arm': ['Joint1_L', 'Joint2_L']}, 'camera_metadata': cam_cfg},
+    )
+    assert len(subs_by_topic['/observation/joint_states']) == 1
+
+    msg = JointState(name=['head_1', 'head_2'], position=[0.2, -0.3])
+    msg.header.stamp.sec = 100
+    dt._on_observation_joints(msg)
+    assert dt.camera_metadata.joints is None
+    ext = dt.camera_metadata.extrinsics(time.monotonic())
+    assert ext is not None
+    assert ext['source'] == 'urdf_joint_states'
+    assert dt.camera_metadata.joints is not None

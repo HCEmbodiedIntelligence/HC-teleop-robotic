@@ -12,7 +12,7 @@ from typing import Any, Callable
 from .motion_grips import MotionGripPublication
 from .servo_recording import ServoJRequest
 from .handover_hold import _HANDOVER_HOLD_SPEC, _HOLD_ATTR_BY_SOURCE
-from ..robot.x1l_action import X1L_ACTION_JOINTS, X1L_WAIST_JOINTS, x1l_action_positions
+from ..robot.action_hold import load_profile_action_schema, resolve_action_positions
 
 
 def _copy_actor_message(message: Any) -> Any:
@@ -51,20 +51,55 @@ class CommandDispatcher:
 
     @staticmethod
     def expected_action_joints(bridge: Any) -> tuple[str, ...]:
-        """返回 command_mux.expected_joints 缓存的固定全量关节顺序（未配置返回空元组）。"""
-        mux_cfg = (getattr(bridge, "config", None) or {}).get("command_mux", {})
+        """Return fixed whole-body joint schema from ``expected_joints`` or active robot profile."""
+        cfg = getattr(bridge, "config", None) or {}
+        mux_cfg = cfg.get("command_mux", {})
         raw = mux_cfg.get("expected_joints")
-        if not raw:
-            return ()
-        raw_tuple = tuple(str(name) for name in raw if str(name))
-        if len(raw_tuple) != len(raw) or len(set(raw_tuple)) != len(raw_tuple):
-            raise ValueError("command_mux.expected_joints must contain unique non-empty names")
-        cached = getattr(bridge, "_expected_action_joints_cache", None)
-        if cached == raw_tuple:
-            return cached
+        profile_dir = cfg.get("active_profile_dir") or cfg.get("legacy_control_profile")
+        legacy_enabled = bool(getattr(bridge, "_legacy_enabled", False))
+        cache_key = (
+            tuple(str(name) for name in raw) if raw else None,
+            str(profile_dir) if profile_dir else "",
+            legacy_enabled,
+        )
+        if getattr(bridge, "_expected_action_joints_cache_key", None) == cache_key:
+            return getattr(bridge, "_expected_action_joints_cache", ())
+        arm_set: frozenset[str] = frozenset()
+        if raw:
+            raw_tuple = tuple(str(name) for name in raw if str(name))
+            if len(raw_tuple) != len(raw) or len(set(raw_tuple)) != len(raw_tuple):
+                raise ValueError("command_mux.expected_joints must contain unique non-empty names")
+            if profile_dir:
+                _, prof_arms, _ = load_profile_action_schema(profile_dir)
+                arm_set = prof_arms
+            if not arm_set:
+                boundary_arms = getattr(getattr(bridge, "_boundary", None), "arms", None)
+                if boundary_arms:
+                    arm_set = frozenset(boundary_arms)
+                else:
+                    arm_set = frozenset(raw_tuple[:14]) if len(raw_tuple) > 14 else frozenset(raw_tuple)
+        elif getattr(bridge, "_public_api", None) is not None and not legacy_enabled:
+            raw_tuple = ()
+        elif profile_dir:
+            schema_joints, prof_arms, arm_layout = load_profile_action_schema(profile_dir)
+            if arm_layout == "single_arm":
+                raw_tuple = ()
+            else:
+                raw_tuple = schema_joints
+                arm_set = prof_arms or frozenset(raw_tuple)
+        else:
+            raw_tuple = ()
+        bridge._expected_action_joints_cache_key = cache_key
         bridge._expected_action_joints_cache = raw_tuple
         bridge._expected_action_joints_set = frozenset(raw_tuple)
+        bridge._expected_arm_joints_set = arm_set
         return raw_tuple
+
+    @staticmethod
+    def expected_arm_joints(bridge: Any) -> frozenset[str]:
+        """Return the set of primary arm joints for the active expected schema."""
+        CommandDispatcher.expected_action_joints(bridge)
+        return getattr(bridge, "_expected_arm_joints_set", frozenset())
 
     @staticmethod
     def observe_joint_state(
@@ -73,7 +108,7 @@ class CommandDispatcher:
         *,
         now_monotonic: float | None = None,
     ) -> bool:
-        """缓存合法反馈。X1L 只用它检查缺轴反馈是否可用。"""
+        """Cache fresh finite joint feedback for release-latched hold validation."""
         try:
             names = tuple(getattr(message, "name", ()))
             positions = getattr(message, "position", ())
@@ -84,8 +119,16 @@ class CommandDispatcher:
                 or not all(names)
             ):
                 return False
-            values = {name: float(val) for name, val in zip(names, positions)}
-            if not all(math.isfinite(val) for val in values.values()):
+            expected = CommandDispatcher.expected_action_joints(bridge)
+            expected_set = frozenset(expected) if expected else None
+            values: dict[str, float] = {}
+            for name, val in zip(names, positions):
+                fval = float(val)
+                if math.isfinite(fval):
+                    values[name] = fval
+                elif math.isinf(fval) or expected_set is None or name in expected_set:
+                    return False
+            if not values:
                 return False
         except (AttributeError, TypeError, ValueError):
             return False
@@ -101,11 +144,22 @@ class CommandDispatcher:
         *,
         expected_joints: tuple[str, ...],
         now_monotonic: float,
+        out_latched_holds: dict[str, float] | None = None,
     ) -> tuple[Any | None, dict[str, float] | None, str | None]:
-        """将 /action/joint_states 规范化为固定全量关节顺序，杜绝碎片或未知关节混入。"""
+        """Normalize /action/joint_states to fixed full-schema order with release-latched hold."""
         if getattr(bridge, "_mux_schema_epoch", None) != bridge._output_epoch:
             bridge._mux_schema_epoch = bridge._output_epoch
             bridge._mux_schema_last_targets = {}
+            bridge._release_latched_holds = {}
+        expected_set = getattr(bridge, "_expected_action_joints_set", None)
+        if expected_set is None or len(expected_set) != len(expected_joints):
+            expected_set = frozenset(expected_joints)
+            bridge._expected_action_joints_set = expected_set
+        model_only = (
+            getattr(getattr(bridge, "_boundary", None), "model_only_joints", frozenset())
+            or frozenset()
+        )
+
         try:
             names = tuple(getattr(message, "name", ()))
             positions = getattr(message, "position", ())
@@ -116,21 +170,29 @@ class CommandDispatcher:
                 or not all(names)
             ):
                 return None, None, "invalid_target"
-            incoming = {name: float(val) for name, val in zip(names, positions)}
-            if not all(math.isfinite(val) for val in incoming.values()):
+            allow_nan_placeholders = expected_set.issubset(names)
+            incoming: dict[str, float] = {}
+            for name, raw_val in zip(names, positions):
+                fval = float(raw_val)
+                if name not in expected_set:
+                    if allow_nan_placeholders and name in model_only and math.isnan(fval):
+                        continue
+                    return None, None, "unexpected_joint_schema"
+                if math.isfinite(fval):
+                    incoming[name] = fval
+                elif allow_nan_placeholders and math.isnan(fval):
+                    # LegacyTopicControl.prepare() pads uncommanded slots with NaN when active.
+                    continue
+                else:
+                    return None, None, "invalid_target"
+            if not incoming:
                 return None, None, "invalid_target"
         except (AttributeError, TypeError, ValueError):
             return None, None, "invalid_target"
 
-        expected_set = getattr(bridge, "_expected_action_joints_set", None)
-        if expected_set is None or len(expected_set) != len(expected_joints):
-            expected_set = frozenset(expected_joints)
-            bridge._expected_action_joints_set = expected_set
-        if not all(name in expected_set for name in names):
-            return None, None, "unexpected_joint_schema"
-
-        x1l = expected_set == X1L_ACTION_JOINTS
-        if x1l and names == expected_joints:
+        if names == expected_joints and len(incoming) == len(expected_joints):
+            if out_latched_holds is not None:
+                out_latched_holds.clear()
             return message, {}, None
         obs_map: dict[str, float] = {}
         obs_entry = getattr(bridge, "_mux_observation_joints", None)
@@ -140,30 +202,20 @@ class CommandDispatcher:
             if isinstance(raw_obs, dict) and 0.0 <= now_monotonic - float(obs_time) <= ready_timeout:
                 obs_map = raw_obs
 
-        resolved: dict[str, float] = {}
-        if x1l:
-            # A released clutch must not keep an old waist target alive on
-            # every arm tick. Do not seed the target cache, even on full frames.
-            ordered = x1l_action_positions(expected_joints, incoming, obs_map)
-            if ordered is None:
-                return None, None, "incomplete_joint_schema"
-        else:
-            last_targets = getattr(bridge, "_mux_schema_last_targets", None) or {}
-            for joint in expected_joints:
-                if joint in incoming:
-                    resolved[joint] = incoming[joint]
-                elif joint in last_targets:
-                    resolved[joint] = float(last_targets[joint])
-                elif joint in obs_map:
-                    val = float(obs_map[joint])
-                    if not math.isfinite(val):
-                        return None, None, "incomplete_joint_schema"
-                    resolved[joint] = val
-                else:
-                    return None, None, "incomplete_joint_schema"
-            if names == expected_joints:
-                return message, resolved, None
-            ordered = [resolved[joint] for joint in expected_joints]
+        # Uncommanded axes latch measured feedback once per release and commit
+        # only after send() succeeds, preventing both stale target overshoot and creep.
+        res = resolve_action_positions(
+            expected_joints,
+            incoming,
+            obs_map,
+            getattr(bridge, "_release_latched_holds", None),
+        )
+        if res is None:
+            return None, None, "incomplete_joint_schema"
+        ordered, next_holds = res
+        if out_latched_holds is not None:
+            out_latched_holds.clear()
+            out_latched_holds.update(next_holds)
 
         normalized = _copy_actor_message(message)
         normalized.name = list(expected_joints)
@@ -172,7 +224,7 @@ class CommandDispatcher:
             normalized.velocity = []
         if hasattr(normalized, "effort"):
             normalized.effort = []
-        return normalized, resolved, None
+        return normalized, {}, None
 
     @staticmethod
     def record_action_publish_gap_locked(
@@ -320,7 +372,7 @@ class CommandDispatcher:
         if isinstance(publish, MotionGripPublication):
             return publish.group, (source, publish.group)
         hand_side = getattr(publish, "hand_side", None)
-        if hand_side in ("left", "right"):
+        if isinstance(hand_side, str) and hand_side:
             channel = hand_side + "_hand"
             return channel, (source, channel)
         if bridge._public_api is not None and not bridge._legacy_enabled and source == "vr" and not bridge.ownership.active:
@@ -329,7 +381,12 @@ class CommandDispatcher:
             return channel, (source, channel)
         if not bridge._legacy_enabled and CommandDispatcher.expected_action_joints(bridge):
             # Keep independent arm/body subsets from blocking each other's timestamps.
-            channel = "arms" if len(names) >= 7 else "other"
+            arm_set = CommandDispatcher.expected_arm_joints(bridge)
+            channel = (
+                "arms"
+                if (any(n in arm_set for n in names) if arm_set else len(names) >= 6)
+                else "other"
+            )
             return channel, (source, channel)
         channel = bridge._command_channel(names)
         return channel, (source, tuple(names)) if bridge._legacy_enabled else source
@@ -598,12 +655,13 @@ class CommandDispatcher:
             else:
                 prepared = bridge._boundary.prepare(message) if bridge._boundary else message
         bridge._command_checkpoint(timing, "prepare")
-        send = publish.send if isinstance(publish, ServoJRequest) else publish
+        raw_send = publish.send if isinstance(publish, ServoJRequest) else publish
+        send = raw_send
         wire_cdr = None
         prepare_publication = getattr(bridge._boundary, "prepare_publication", None)
         if bridge._legacy_enabled and prepared is not None and callable(prepare_publication):
             try:
-                send, wire_cdr = prepare_publication(prepared[0], send)
+                send, wire_cdr = prepare_publication(prepared[0], raw_send)
             except Exception as exc:
                 bridge._boundary.reject("command serialization failed: " + str(exc))
                 prepared = None
@@ -673,8 +731,8 @@ class CommandDispatcher:
                     return False
                 is_whole_body_action = (
                     not motion_hand
-                    and getattr(publish, "hand_side", None) not in ("left", "right")
-                    and channel not in ("left_hand", "right_hand")
+                    and not getattr(publish, "hand_side", None)
+                    and not str(channel).endswith("_hand")
                 )
                 expected_joints = (
                     CommandDispatcher.expected_action_joints(bridge)
@@ -686,26 +744,42 @@ class CommandDispatcher:
                 )
                 normalized_message = candidate_message
                 resolved_targets = None
+                pending_latched_holds: dict[str, float] = {}
+                has_driver_groups = bool(
+                    bridge._legacy_enabled
+                    and bridge._boundary
+                    and getattr(bridge._boundary, "driver_arm_groups", None)
+                )
                 if expected_joints:
-                    # X1L arm-only frames release waist control. An older
-                    # waist frame can be waiting in the actor's other slot.
-                    if (
-                        bridge._expected_action_joints_set == X1L_ACTION_JOINTS
-                        and not X1L_WAIST_JOINTS.isdisjoint(candidate_message.name)
-                        and stamp <= max(
+                    # Arm-only frames release auxiliary/waist control. An older
+                    # auxiliary frame can be waiting in the actor's other slot.
+                    arm_set = CommandDispatcher.expected_arm_joints(bridge)
+                    aux_joints = frozenset(expected_joints) - arm_set
+                    if aux_joints:
+                        try:
+                            has_finite_aux = any(
+                                n in aux_joints and math.isfinite(float(q))
+                                for n, q in zip(
+                                    candidate_message.name, candidate_message.position
+                                )
+                            )
+                        except (AttributeError, TypeError, ValueError):
+                            has_finite_aux = False
+                        if has_finite_aux and stamp <= max(
                             bridge._source_stamps.get((source, "arms"), 0),
                             bridge._source_stamps.get((source, "other"), 0),
-                        )
-                    ):
-                        bridge._mux_rejected += 1
-                        bridge._mux_rejection_reasons[source + ":stale_or_reordered"] += 1
-                        return False
+                        ):
+                            bridge._mux_rejected += 1
+                            bridge._mux_rejection_reasons[source + ":stale_or_reordered"] += 1
+                            return False
+                if expected_joints and not has_driver_groups:
                     normalized_message, resolved_targets, schema_error = (
                         CommandDispatcher.normalize_action_joint_state(
                             bridge,
                             candidate_message,
                             expected_joints=expected_joints,
                             now_monotonic=time.monotonic(),
+                            out_latched_holds=pending_latched_holds,
                         )
                     )
                     if schema_error is not None:
@@ -726,6 +800,20 @@ class CommandDispatcher:
                     bridge._mux_rejected += 1
                     bridge._mux_rejection_reasons[source + ":commit_rejected"] += 1
                     return False
+                if expected_joints and has_driver_groups:
+                    normalized_message, resolved_targets, schema_error = (
+                        CommandDispatcher.normalize_action_joint_state(
+                            bridge,
+                            candidate_message,
+                            expected_joints=expected_joints,
+                            now_monotonic=time.monotonic(),
+                            out_latched_holds=pending_latched_holds,
+                        )
+                    )
+                    if schema_error is not None:
+                        bridge._mux_rejected += 1
+                        bridge._mux_rejection_reasons[source + ":" + schema_error] += 1
+                        return False
                 if bridge._motion_grips is not None and not motion_hand:
                     bridge._motion_grips.note_model_command(prepared[0])
                 bridge._source_stamps[stream] = stamp
@@ -734,10 +822,22 @@ class CommandDispatcher:
                 if normalized_message is not candidate_message and normalized_message is not None:
                     message = normalized_message
                     wire_cdr = None
+                    if bridge._legacy_enabled and callable(prepare_publication):
+                        try:
+                            send, wire_cdr = prepare_publication(message, raw_send)
+                        except Exception as exc:
+                            bridge._boundary.reject("command serialization failed: " + str(exc))
+                            bridge._mux_rejected += 1
+                            bridge._mux_rejection_reasons[source + ":serialization_failed"] += 1
+                            return False
+                    else:
+                        send = raw_send
                 commit_done = bridge._command_instant(timing)
                 send(message)
                 if resolved_targets:
                     bridge._mux_schema_last_targets.update(resolved_targets)
+                if expected_joints:
+                    bridge._release_latched_holds = dict(pending_latched_holds)
                 if grip_intent is not None:
                     bridge._grip_targets.sent(grip_intent)
                 if closes_hold:

@@ -612,7 +612,7 @@ class RobotArmTeleopNode(Node):
                 qos_profile_sensor_data,
             )
         self.head_visualization_pub = self.create_publisher(
-            PoseArray, "/status/head/tracking_poses", command_pub_qos
+            PoseArray, "/status/head/tracking_poses", latest_reliable_qos
         )
         self.status_pub = self.create_publisher(
             String, self.control["status_topic"], 10
@@ -717,6 +717,7 @@ class RobotArmTeleopNode(Node):
             self._vr_hand_callback,
             qos_profile_sensor_data,
         )
+        # O(1) non-blocking service handlers stay serialized on this executor with _control_tick so ArmRuntime stays lock-free.
         self.create_service(Trigger, "/teleop/arm/enable", self._enable_service)
         self.create_service(Trigger, "/teleop/arm/disable", self._disable_service)
         self.create_service(Trigger, "/teleop/arm/home", self._home_service)
@@ -1092,12 +1093,15 @@ class RobotArmTeleopNode(Node):
                 names = self.arms["right"].joint_names + self.arms["left"].joint_names
                 hold_stamp = self.get_clock().now().to_msg()
                 publish_lock = getattr(self, "_command_publish_lock", None) or nullcontext()
+                pending_holds: dict[str, float] | None = None
                 if should_enforce_full_joint_schema(self):
+                    pending_holds = {}
                     with state_lock:
                         hold, _ = build_full_schema_joint_state(
                             self,
                             {name: joint_state_next[name] for name in names},
                             hold_stamp,
+                            out_latched_holds=pending_holds,
                         )
                 else:
                     hold = JointState(
@@ -1110,6 +1114,9 @@ class RobotArmTeleopNode(Node):
                         publish_started_ns = time.monotonic_ns()
                         self.command_pub.publish(hold)
                         record_action_publish_gap(self, publish_started_ns)
+                    if pending_holds is not None:
+                        with state_lock:
+                            self._release_latched_holds = dict(pending_holds)
         if (
             not self.initial_homing_done
             and self.hardware_ready
@@ -1498,11 +1505,15 @@ class RobotArmTeleopNode(Node):
             return
         publish_lock = getattr(self, "_command_publish_lock", None) or nullcontext()
         with publish_lock:
+            pending_holds: dict[str, float] | None = None
             with self._command_state_lock:
                 if not self._measured_hold_due(stamp_ns) or auxiliary != self._hold_auxiliary_targets():
                     return
                 if should_enforce_full_joint_schema(self):
-                    target, published_values = build_full_schema_joint_state(self, values, stamp)
+                    pending_holds = {}
+                    target, published_values = build_full_schema_joint_state(
+                        self, values, stamp, out_latched_holds=pending_holds
+                    )
                     if target is None or published_values is None:
                         return
                 else:
@@ -1517,6 +1528,8 @@ class RobotArmTeleopNode(Node):
                 self._last_arm_output_stamp_ns = stamp_ns
                 self._solver_overtake_pending = False
                 self.last_command.update(published_values)
+                if pending_holds is not None:
+                    self._release_latched_holds = dict(pending_holds)
 
     def _publish_independent_body(self, values: dict[str, float], now: float) -> None:
         # These are new waist/neck targets from this control tick. They retain
@@ -1531,12 +1544,16 @@ class RobotArmTeleopNode(Node):
             return
         publish_lock = getattr(self, "_command_publish_lock", None) or nullcontext()
         with publish_lock:
+            pending_holds: dict[str, float] | None = None
             with self._command_state_lock:
                 if not self._ordinary_vr_arm_output_allowed() or self._hold_sample_fresh(self.joint_state_source_ns):
                     return
                 stamp = self.get_clock().now().to_msg()
                 if should_enforce_full_joint_schema(self):
-                    target, published_values = build_full_schema_joint_state(self, values, stamp)
+                    pending_holds = {}
+                    target, published_values = build_full_schema_joint_state(
+                        self, values, stamp, out_latched_holds=pending_holds
+                    )
                     if target is None or published_values is None:
                         return
                 else:
@@ -1548,6 +1565,8 @@ class RobotArmTeleopNode(Node):
             with self._command_state_lock:
                 record_action_publish_gap(self, publish_started_ns)
                 self.last_command.update(published_values)
+                if pending_holds is not None:
+                    self._release_latched_holds = dict(pending_holds)
 
     def _clutch_value_pressed(self, arm: ArmRuntime) -> bool:
         index = int(self.control["clutch_axis"])

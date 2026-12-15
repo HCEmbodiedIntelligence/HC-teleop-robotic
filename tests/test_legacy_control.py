@@ -424,7 +424,7 @@ def test_observation_is_not_relayed_and_supplied_waist_is_preserved():
     assert tuple(target.name)==b.arm_fields
     values = dict(zip(target.name, target.position))
     assert {n:values[n] for n in b.waist} == {n:b.positions[n] for n in b.waist}
-    assert all(math.isnan(values[n]) for n in ('head_1', 'head_2'))
+    assert all(math.isfinite(q) for q in target.position) and 'head_1' not in values and 'head_2' not in values
     assert 'R_ban' not in values and 'L_ban' not in values
 
 
@@ -727,7 +727,7 @@ def test_normal_vr_reaches_action_topic_without_dagger_session():
     assert len(r.wire) == before + 1
     topic, target = r.wire[-1]
     assert topic == '/action/joint_states'
-    assert set(target.name) == set(b.arms) | b.sim_joints
+    assert tuple(target.name) == b.arm_fields and all(math.isfinite(q) for q in target.position)
     r.bridge.set_command_output_enabled(False)
     assert not r.bridge.forward_live_command('vr', message(values), b.output.publish)
     assert len(r.wire) == before + 1

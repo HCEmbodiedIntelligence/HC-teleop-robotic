@@ -384,6 +384,7 @@ else
     unset FASTRTPS_DEFAULT_PROFILES_FILE FASTDDS_DEFAULT_PROFILES_FILE
     echo "[HC] Fast DDS profile not found; using the middleware default transport." >&2
   fi
+  "/usr/bin/python3" "${PROJECT_ROOT}/tools/diagnostics/dds_kernel_preflight.py" --quiet-ok || true
 fi
 
 # ------------------------------------------------------------------------------

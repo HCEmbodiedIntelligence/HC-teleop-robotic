@@ -1,5 +1,6 @@
 """Single sender/latest slots retain the original safety and ownership gates."""
 import copy
+import math
 import threading
 import time
 from types import SimpleNamespace
@@ -46,7 +47,11 @@ def test_latest_slots_copy_original_and_keep_arms_hands_independent():
     sent = [m for topic,m in rig.wire if topic == '/action/joint_states']
     assert len(sent) == 1
     assert sent[0].header == originals[-1].header
-    assert sent[0].position == originals[-1].position
+    assert sent[0].name == list(boundary.arm_fields)
+    assert all(math.isfinite(q) for q in sent[0].position)
+    n_arms = len(originals[-1].position)
+    assert list(sent[0].position[:n_arms]) == list(originals[-1].position)
+    assert list(sent[0].position[n_arms:]) == [boundary.positions[n] for n in boundary.waist]
     assert len([m for topic,m in rig.wire if topic.startswith('/action/')]) == 3
     assert bridge._actor_counts['coalesced'] == 9
     assert bridge._mux_received['vr'] == 12

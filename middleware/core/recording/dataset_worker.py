@@ -127,7 +127,11 @@ def main():
         qos_observer.start()
         print(json.dumps(dict(state='ready', pid=os.getpid())), flush=True)
         while not stopped.is_set():
-            executor.spin_once(timeout_sec=.1)
+            executor.spin_once(timeout_sec=0.02)
+            for _ in range(32):
+                if getattr(executor, '_cb_iter', None) is None or stopped.is_set():
+                    break
+                executor.spin_once(timeout_sec=0.0)
     except Exception as error:
         print(json.dumps(dict(state='error', error=f'{type(error).__name__}: {error}')), flush=True)
         raise

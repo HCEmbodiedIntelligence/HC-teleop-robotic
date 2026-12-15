@@ -370,27 +370,30 @@ def test_d2_command_dispatcher_fixed_schema_and_epoch_reset(x1l):
     assert bridge._mux_rejection_reasons["vr:incomplete_joint_schema"] == 1
     assert sent == []
 
-    # Fresh feedback gates partial input. On X1L it must never become a target.
+    # Fresh feedback gates partial input. On X1L, uncommanded axes latch measured feedback ONCE (0 NaN).
     obs_msg = _make_joint_msg(expected, [0.5 + i * 0.01 for i in range(18)])
     assert CommandDispatcher.observe_joint_state(bridge, obs_msg)
     assert CommandDispatcher.forward_live_command_body(bridge, "vr", partial_arm, sent.append)
     assert len(sent) == 1
     assert sent[-1].name == expected
     assert sent[-1].position[:14] == pytest.approx([0.1] * 14)
-    if x1l:
-        assert all(math.isnan(q) for q in sent[-1].position[14:])
-    else:
-        assert sent[-1].position[14:] == pytest.approx([0.5 + i * 0.01 for i in range(14, 18)])
+    assert sent[-1].position[14:] == pytest.approx([0.5 + i * 0.01 for i in range(14, 18)])
+    assert all(math.isfinite(q) for q in sent[-1].position)
 
-    # Independent waist commands must not renew the X1L arm command either.
+    # Subsequent obs sag must not creep the latched waist hold when still arm-only;
+    # and independent waist commands must not renew the prior X1L arm target (0.1), instead latching obs.
+    obs_sag = _make_joint_msg(expected, [0.5 + i * 0.01 - 0.02 for i in range(18)])
+    assert CommandDispatcher.observe_joint_state(bridge, obs_sag)
+    partial_arm_next = _make_joint_msg(arm_names, [0.12] * 14, sec=100, nanosec=1_500_000)
+    assert CommandDispatcher.forward_live_command_body(bridge, "vr", partial_arm_next, sent.append)
+    assert sent[-1].position[14:] == pytest.approx([0.5 + i * 0.01 for i in range(14, 18)])
+
     partial_waist = _make_joint_msg(waist_names, [0.9, 0.8, 0.7, 0.6], sec=100, nanosec=2_000_000)
     assert CommandDispatcher.forward_live_command_body(bridge, "vr", partial_waist, sent.append)
-    assert len(sent) == 2
+    assert len(sent) == 3
     assert sent[-1].name == expected
-    if x1l:
-        assert all(math.isnan(q) for q in sent[-1].position[:14])
-    else:
-        assert sent[-1].position[:14] == pytest.approx([0.1] * 14)
+    # All profiles (x1l and arbitrary custom schemas) use release-latched measured hold.
+    assert sent[-1].position[:14] == pytest.approx([0.5 + i * 0.01 - 0.02 for i in range(14)])
     assert sent[-1].position[14:] == pytest.approx([0.9, 0.8, 0.7, 0.6])
 
     # Unknown joint is rejected.
@@ -427,8 +430,10 @@ def test_x1l_release_cannot_renew_waist_in_actor_or_direct_dispatch(source, monk
         for i in range(501):
             now[0] = 100.0 + i / 100.0
             bridge.receive_hardware_ready(True)
+            # Simulate slight waist sag after release (tick 10..499): hold must stay locked at `measured`.
+            obs_waist = measured if i <= 5 else [v - 0.01 for v in measured]
             assert CommandDispatcher.observe_joint_state(
-                bridge, _make_joint_msg(names, [0.0] * 14 + measured)
+                bridge, _make_joint_msg(names, [0.0] * 14 + obs_waist)
             )
             waist = initial if i == 0 else [-0.02] * 4 if i == 500 else []
             pos = [i / 1000.0] * 14 + waist
@@ -440,27 +445,41 @@ def test_x1l_release_cannot_renew_waist_in_actor_or_direct_dispatch(source, monk
             assert len(sent) == i + 1
             assert sent[-1].name == names
             assert sent[-1].position[:14] == pos[:14]
+            assert all(math.isfinite(q) for q in sent[-1].position)
             if waist:
                 assert sent[-1].position[14:] == waist
             else:
-                assert all(math.isnan(q) for q in sent[-1].position[14:])
+                assert sent[-1].position[14:] == pytest.approx(measured)
                 assert len(msg.name) == len(msg.position) == 14
         assert not bridge._mux_schema_last_targets
 
 
-def test_x1l_rejects_invalid_source_values_and_x1_stays_sparse():
-    for profile in ("x1l", "x1"):
-        mux = yaml.safe_load((ROOT / f"adapters/robots/{profile}/middleware.yaml").read_text())["ros"]["command_mux"]
-        bridge = _make_dispatcher_bridge(mux.get("expected_joints"))
-        sent = []
-        for bad in (math.nan, math.inf, -math.inf):
-            msg = _make_joint_msg(["Joint1_R"], [bad])
-            assert not CommandDispatcher.forward_live_command_body(bridge, "vr", msg, sent.append)
-        assert not sent
-        if profile == "x1":
-            msg = _make_joint_msg(["Joint1_R"], [0.12])
-            assert CommandDispatcher.forward_live_command_body(bridge, "vr", msg, sent.append)
-            assert sent == [msg]
+@pytest.mark.parametrize("profile", ["x1l", "x1", "HC_REALMAN"])
+def test_x1l_rejects_invalid_source_values_and_x1_stays_sparse(profile):
+    mux = yaml.safe_load((ROOT / f"adapters/robots/{profile}/middleware.yaml").read_text())["ros"]["command_mux"]
+    bridge = _make_dispatcher_bridge(mux.get("expected_joints"))
+    bridge.config["active_profile_dir"] = str(ROOT / f"adapters/robots/{profile}")
+    expected = CommandDispatcher.expected_action_joints(bridge)
+    assert expected
+    sent = []
+    for bad in (math.nan, math.inf, -math.inf):
+        msg = _make_joint_msg([expected[0]], [bad])
+        assert not CommandDispatcher.forward_live_command_body(bridge, "vr", msg, sent.append)
+    assert not sent
+
+    # Without observation feedback, partial input must be rejected for all profiles.
+    partial = _make_joint_msg([expected[0]], [0.12], sec=100, nanosec=1_000_000)
+    assert not CommandDispatcher.forward_live_command_body(bridge, "vr", partial, sent.append)
+    assert bridge._mux_rejection_reasons["vr:incomplete_joint_schema"] == 1
+
+    # With fresh observation feedback, partial input normalizes to full finite schema (0 NaN).
+    obs_vals = [0.05 * (i + 1) for i in range(len(expected))]
+    assert CommandDispatcher.observe_joint_state(bridge, _make_joint_msg(list(expected), obs_vals))
+    assert CommandDispatcher.forward_live_command_body(bridge, "vr", partial, sent.append)
+    assert len(sent) == 1
+    assert sent[-1].name == list(expected)
+    assert sent[-1].position == pytest.approx([0.12, *obs_vals[1:]])
+    assert all(math.isfinite(q) for q in sent[-1].position)
 
 
 @pytest.mark.parametrize("actor", [False, True])
@@ -488,7 +507,7 @@ def test_x1l_old_independent_waist_cannot_overtake_arm_release(actor):
         assert not bridge.forward_live_command("vr", old_waist, sent.append)
     CommandDispatcher.drain_actor_targets(bridge)
     assert len(sent) == 1
-    assert all(math.isnan(q) for q in sent[-1].position[14:])
+    assert sent[-1].position[14:] == pytest.approx([0.0] * 4)
     fresh_waist = _make_joint_msg(names[14:], [0.12] * 4, nanosec=4_000_000)
     assert bridge.forward_live_command("vr", fresh_waist, sent.append)
     CommandDispatcher.drain_actor_targets(bridge)
@@ -500,35 +519,44 @@ def test_x1l_old_independent_waist_cannot_overtake_arm_release(actor):
     assert len(sent) == 2
 
 
-def test_x1l_waist_regrip_uses_current_feedback_for_the_first_step():
+@pytest.mark.parametrize("profile", ["x1l", "x1"])
+def test_x1l_waist_regrip_uses_current_feedback_for_the_first_step(profile):
     from adapters.core.body_base_controller import engage_body, update_body
 
-    cfg = yaml.safe_load((ROOT / "adapters/robots/x1l/arm_teleop.yaml").read_text())
+    cfg = yaml.safe_load((ROOT / f"adapters/robots/{profile}/arm_teleop.yaml").read_text())
     waist = cfg["body"]["waist_joint_names"]
     pose = (np.zeros(3), np.array([0.0, 0.0, 0.0, 1.0]))
-    measured = np.array([-0.45, 0.90, -0.45, 0.0])
-    stale = [-0.64, 1.28, -0.64, 0.2]
+    measured = np.asarray([float(cfg["robot"]["initial_joints"][n]) for n in waist], dtype=float)
+    stale = measured - 0.15
+    yaw_joint = cfg["body"].get("waist_yaw_joint")
+    yaw_offset = waist.index(yaw_joint) if yaw_joint in waist else None
+    step = cfg["body"]["max_joint_velocity"] / cfg["control"]["rate_hz"]
+    target_sol = measured + step * 5.0
+    if yaw_offset is not None:
+        target_sol[yaw_offset] = measured[yaw_offset]
+    lower = np.asarray(cfg["body"].get("joint_lower") or [-3.14] * len(waist), dtype=float)
+    upper = np.asarray(cfg["body"].get("joint_upper") or [3.14] * len(waist), dtype=float)
     node = SimpleNamespace(
         control=cfg["control"], body_config=cfg["body"],
         controlled_names=list(cfg["robot"]["initial_joints"]),
         joint_state=dict(zip(waist, measured)), last_command=dict(zip(waist, stale)),
         body=SimpleNamespace(
             joint_names=waist, head_pose=pose, target_base=pose, target_link_index=1,
-            torso_index=1, yaw_offset=3, joint_indices=[0, 1, 2, 3],
-            lower=cfg["body"]["joint_lower"], upper=cfg["body"]["joint_upper"],
+            torso_index=1, yaw_offset=yaw_offset, joint_indices=list(range(len(waist))),
+            lower=lower, upper=upper,
         ),
         _root_pose=lambda: pose, _link_pose=lambda *_: pose,
         _relative_pose=lambda *_: pose, _world_pose=lambda *_: pose,
         _update_body_target=lambda: None, _set_group=lambda *_: None,
-        _solve_waist=lambda *_: np.array([-0.35, 0.7, -0.35, 0.0]), get_logger=Mock,
+        _solve_waist=lambda *_: target_sol.copy(), get_logger=Mock,
     )
     engage_body(node)
     command = {}
     update_body(node, command)
-    step = cfg["body"]["max_joint_velocity"] / cfg["control"]["rate_hz"]
-    assert [command[n] for n in waist] == pytest.approx(
-        measured + [step / 2, -step, step / 2, 0.0]
-    )
+    expected_step = np.clip(measured + step, lower, upper)
+    if yaw_offset is not None:
+        expected_step[yaw_offset] = measured[yaw_offset]
+    assert [command[n] for n in waist] == pytest.approx(expected_step)
 
 
 def test_d1_command_dispatcher_gap_diagnostics_and_epoch_reset(monkeypatch, caplog):
@@ -563,6 +591,8 @@ def test_d1_command_dispatcher_gap_diagnostics_and_epoch_reset(monkeypatch, capl
 
 def test_d4_x1l_middleware_yaml_quotas_and_expected_joints():
     cfg = yaml.safe_load((ROOT / "adapters/robots/x1l/middleware.yaml").read_text())
+    arm_cfg = yaml.safe_load((ROOT / "adapters/robots/x1l/arm_teleop.yaml").read_text())
+    assert arm_cfg["grippers"]["publish_max_hz"] == 0.0
     by_topic = {item["topic"]: item for item in cfg["ros"]["subscriptions"]}
     for topic in (
         "/action/right_hand/joint_states",
@@ -648,6 +678,53 @@ def test_d4_update_grippers_rate_limits_to_30hz_and_passes_binary_edge():
     assert right_pub.publish.call_args.args[0].position[-1] == 1.0
 
 
+def test_x1l_update_grippers_publishes_full_rate_when_publish_max_hz_is_zero():
+    pytest.importorskip("sensor_msgs.msg")
+    from builtin_interfaces.msg import Time
+    from adapters.core.teleop_tick_pipeline import update_grippers
+
+    right_pub = Mock()
+    arm = SimpleNamespace(
+        joy=SimpleNamespace(axes=[0.1, 0.0], header=SimpleNamespace(frame_id="")),
+        joy_stamp=1.0,
+        trigger_present=True,
+        grip_target=None,
+    )
+    node = SimpleNamespace(
+        config={
+            "grippers": {
+                "publish_max_hz": 0.0,
+                "trigger_axis": 0,
+                "binary_trigger_threshold": 0.5,
+                "include_sim_joints": False,
+                "right": {
+                    "finger_joint_names": ["f1", "f2"],
+                    "finger_open": [0.0, 0.0],
+                    "finger_closed": [1.0, 1.0],
+                    "binary_state_joint": "gripper_bin",
+                },
+            }
+        },
+        control={"pose_timeout": 0.5, "rate_hz": 100.0},
+        backend="v23",
+        grip_controllers={"right": "right"},
+        arms={"right": arm},
+        motion_grips={},
+        finger_pubs={"right": right_pub},
+        _input_fresh=lambda _a, _now: True,
+        get_clock=lambda: SimpleNamespace(
+            now=lambda: SimpleNamespace(to_msg=lambda: Time(sec=1, nanosec=0))
+        ),
+    )
+
+    for i in range(100):
+        now = 1.0 + i * 0.01
+        arm.joy_stamp = now
+        arm.joy.axes[0] = 0.1 + 0.002 * i
+        update_grippers(node, {}, now)
+    assert right_pub.publish.call_count == 100
+
+
 def test_d1_d2_teleop_pipeline_overtake_no_starve_and_full_schema():
     pytest.importorskip("sensor_msgs.msg")
     from sensor_msgs.msg import JointState
@@ -726,14 +803,14 @@ def test_d1_d2_teleop_pipeline_overtake_no_starve_and_full_schema():
     assert forward_generic_command(node, arm14) == "incomplete_joint_schema"
     assert published == []
 
-    # Direct action output uses the same missing-axis convention as the mux.
+    # Direct action output uses Release-Latched Measured Hold (never stale last_command).
     node.joint_state = {n: 0.33 for n in expected_18}
     node.last_command = {n: 0.42 for n in expected_18[14:]}
     assert forward_generic_command(node, arm14) is None
     assert len(published) == 1
     assert published[-1].name == expected_18
     assert published[-1].position[:14] == pytest.approx([0.2] * 14)
-    assert all(math.isnan(q) for q in published[-1].position[14:])
+    assert published[-1].position[14:] == pytest.approx([0.33] * 4)
     assert all(node.last_command[n] == 0.42 for n in expected_18[14:])
 
     # Simulate hold stamp ahead of recovering solver stamps; overtake bumps _manual_solver_seen ONCE only.
@@ -857,12 +934,13 @@ def test_d2_x1l_arm_teleop_uses_single_vr_source_topic():
     assert x1l_cfg["control"]["command_topic"] == "/control/vr/joint_states"
 
 
-def test_x1l_vr_only_pads_after_the_mux_gate():
+@pytest.mark.parametrize("profile", ["x1", "x1l", "openarmx", "HC_REALMAN"])
+def test_x1l_vr_only_pads_after_the_mux_gate(profile):
     pytest.importorskip("sensor_msgs.msg")
     from adapters.core.teleop_tick_pipeline import should_enforce_full_joint_schema
 
-    cfg = yaml.safe_load((ROOT / "adapters/robots/x1l/arm_teleop.yaml").read_text())
-    node = SimpleNamespace(control=cfg["control"], controlled_names=list(cfg["robot"]["initial_joints"]))
+    cfg = yaml.safe_load((ROOT / f"adapters/robots/{profile}/arm_teleop.yaml").read_text())
+    node = SimpleNamespace(control=dict(cfg["control"]), controlled_names=list(cfg["robot"]["initial_joints"]))
     assert not should_enforce_full_joint_schema(node)
     node.control["fixed_joint_schema"] = True
     assert not should_enforce_full_joint_schema(node)
@@ -964,12 +1042,12 @@ def test_d2_ros_bridge_runner_wires_observation_to_command_mux_18_joints():
     assert len(out_pub.messages) == 2
     assert out_pub.messages[0].name == expected_18
     assert out_pub.messages[0].position[14:] == pytest.approx([0.91, 0.92, 0.93, 0.94])
-    assert all(math.isnan(q) for q in out_pub.messages[0].position[:14])
+    assert out_pub.messages[0].position[:14] == pytest.approx([0.4 + i * 0.01 for i in range(14)])
     assert out_pub.messages[1].name == expected_18
     assert out_pub.messages[1].position[:14] == pytest.approx([0.15] * 14)
-    assert all(math.isnan(q) for q in out_pub.messages[1].position[14:])
+    assert out_pub.messages[1].position[14:] == pytest.approx([0.4 + i * 0.01 for i in range(14, 18)])
 
-    # Keep the exact 18-axis CDR payload, including empty slots, in MCAP.
+    # Keep the exact 18-axis finite CDR payload byte-for-byte identical in MCAP.
     stream = BytesIO()
     writer = Writer(stream)
     writer.start(profile="ros2")
