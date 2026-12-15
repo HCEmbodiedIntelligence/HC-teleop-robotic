@@ -19,6 +19,7 @@ def clear_mode_override(monkeypatch):
 
 @pytest.mark.parametrize('profile,isolated,expected', [
     ('x1', True, ['small', 'images']), ('x1', False, ['small', 'images']),
+    ('x1l', True, ['small', 'images']), ('x1l', False, ['small', 'images']),
     ('other', True, ['all']), ('', True, ['all']),
 ])
 def test_profile_readers_keep_rgbd_together(profile, isolated, expected):
@@ -35,6 +36,8 @@ def test_profile_readers_keep_rgbd_together(profile, isolated, expected):
 @pytest.mark.parametrize('profile,configured,override,expected', [
     ('x1', False, '1', ['small', 'images']),
     ('x1', True, '0', ['small', 'images']),
+    ('x1l', False, '1', ['small', 'images']),
+    ('x1l', True, '0', ['small', 'images']),
     ('other', False, '1', ['all']),
     ('other', True, '0', ['all']),
     ('', False, '1', ['all']),
@@ -47,11 +50,11 @@ def test_reader_mode_uses_same_environment_resolution_as_control_bridge(monkeypa
     receiver = RosRecordingExecutor(config, SimpleNamespace())
     assert [worker['name'] for worker in receiver._workers] == expected
     assert receiver._isolated_readers is (expected != ['all'])
-    assert receiver.status()['priority'] == ('normal' if profile == 'x1' and override == '1' else 'low')
+    assert receiver.status()['priority'] == ('normal' if profile in {'x1', 'x1l'} and override == '1' else 'low')
 
 
 @pytest.mark.parametrize('profile_key', ['legacy_control_profile', 'robot_api_profile'])
-@pytest.mark.parametrize('profile', ['HC_REALMAN', 'openarmx', 'x1'])
+@pytest.mark.parametrize('profile', ['HC_REALMAN', 'openarmx', 'x1', 'x1l'])
 def test_mixed_profile_readers_split_without_changing_priority_or_single_topic_captures(profile_key, profile):
     config = {profile_key: '/profiles/' + profile, 'subscriptions': [SMALL, COLOR]}
     reader = RosRecordingExecutor(config, SimpleNamespace())
@@ -83,7 +86,7 @@ def reader(profile='x1'):
     return result, resources
 
 
-@pytest.mark.parametrize('profile', ['x1', 'HC_REALMAN', 'openarmx'])
+@pytest.mark.parametrize('profile', ['x1', 'x1l', 'HC_REALMAN', 'openarmx'])
 def test_processes_have_independent_wait_sets_and_share_original_ingress_and_stop(profile):
     receiver, resources = reader(profile)
     receiver.start()
@@ -93,7 +96,7 @@ def test_processes_have_independent_wait_sets_and_share_original_ingress_and_sto
     small_args, image_args = [worker['process'].kwargs['args'] for worker in receiver._workers]
     assert small_args[1] == [SMALL] and image_args[1] == [COLOR, DEPTH]
     assert small_args[0]['node_name'] != image_args[0]['node_name']
-    assert all(args[0]['_normal_recording_priority'] is (profile == 'x1') for args in (small_args, image_args))
+    assert all(args[0]['_normal_recording_priority'] is (profile in {'x1', 'x1l'}) for args in (small_args, image_args))
     assert small_args[5] is image_args[5] is receiver._stop_event
     assert small_args[9] is image_args[9] is resources
     assert small_args[6] is not image_args[6]

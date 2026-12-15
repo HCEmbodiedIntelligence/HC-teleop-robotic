@@ -79,7 +79,7 @@ def recording_subscriptions(config: dict[str, Any], *, include_public=True) -> l
 def recording_reader_groups(config, subscriptions):
     """Isolate bulk RGB-D traffic from high-rate joint recording."""
     profile = Path(config.get('legacy_control_profile') or config.get('robot_api_profile') or '').name
-    if profile not in {'x1', 'HC_REALMAN', 'openarmx'}:
+    if profile not in {'x1', 'x1l', 'HC_REALMAN', 'openarmx'}:
         return [('all', subscriptions)]
     images, small = [], []
     for item in subscriptions:
@@ -805,7 +805,10 @@ class RosRecordingExecutor:
         self._process: Any = None
         groups = recording_reader_groups(config, self.subscriptions)
         self._isolated_readers = groups[0][0] != 'all'
-        self._normal_priority = is_x1(config) and isolated_control_process_enabled(config)
+        legacy_profile_name = Path(config.get('legacy_control_profile') or '').name
+        self._normal_priority = (
+            legacy_profile_name in {'x1', 'x1l'} and isolated_control_process_enabled(config)
+        )
         self._workers = []
         for index, (name, items) in enumerate(groups):
             self._workers.append(dict(name=name, subscriptions=items, process=None, status={},

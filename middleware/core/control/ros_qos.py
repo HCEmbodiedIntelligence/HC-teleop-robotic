@@ -36,6 +36,7 @@ def recording_subscription_qos(item: dict[str, Any]):
         'sensor_msgs/msg/JointState', 'geometry_msgs/msg/PoseArray',
         'geometry_msgs/msg/PoseStamped', 'geometry_msgs/msg/TwistStamped',
         'geometry_msgs/msg/WrenchStamped', 'nav_msgs/msg/Odometry',
+        'sensor_msgs/msg/CameraInfo', 'geometry_msgs/msg/TransformStamped',
     }:
         return qos
     # Across a 230 ms scheduling pause a 500 Hz state or a multiplexed

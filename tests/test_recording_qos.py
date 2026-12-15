@@ -3,11 +3,11 @@ import time
 
 import pytest
 import rclpy
-from geometry_msgs.msg import PoseStamped
+from geometry_msgs.msg import PoseStamped, TransformStamped
 from rclpy.context import Context
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.qos import QoSProfile
-from sensor_msgs.msg import JointState
+from sensor_msgs.msg import CameraInfo, JointState
 
 from middleware.core.control.ros_qos import subscription_qos, recording_subscription_qos
 
@@ -18,6 +18,8 @@ from middleware.core.control.ros_qos import subscription_qos, recording_subscrip
     ('/observation/joint_states', 'sensor_msgs/msg/JointState', JointState, 120, .002),
     ('/action/joint_states', 'sensor_msgs/msg/JointState', JointState, 120, .002),
     ('/status/motion/commanded_joint_states', 'sensor_msgs/msg/JointState', JointState, 160, .0015),
+    ('/observation/cameras/head/camera_info', 'sensor_msgs/msg/CameraInfo', CameraInfo, 20, .01),
+    ('/observation/cameras/head/extrinsics', 'geometry_msgs/msg/TransformStamped', TransformStamped, 20, .01),
 ])
 def test_recording_keeps_continuous_source_during_short_callback_pause(topic,kind,cls,count,period):
     context=Context()
@@ -57,3 +59,10 @@ def test_images_and_live_control_keep_their_existing_small_queues():
             assert recording_subscription_qos(item).depth==subscription_qos(item).depth
     assert recording_subscription_qos(dict(topic='/action/ee_poses',type='geometry_msgs/msg/PoseArray')).depth>=64
     assert subscription_qos(dict(topic='/observation/joint_states',type='sensor_msgs/msg/JointState')).depth==5
+    for topic, kind in [
+        ('/observation/cameras/head/camera_info', 'sensor_msgs/msg/CameraInfo'),
+        ('/observation/cameras/head/extrinsics', 'geometry_msgs/msg/TransformStamped'),
+    ]:
+        item = dict(topic=topic, type=kind, qos_reliability='reliable')
+        assert subscription_qos(item).depth == 1
+        assert recording_subscription_qos(item).depth >= 64
