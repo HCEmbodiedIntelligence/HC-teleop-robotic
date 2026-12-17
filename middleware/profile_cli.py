@@ -17,9 +17,10 @@ from middleware.core.robot.robot_api import RobotApiProfile, selected_profile
 
 
 def load_selection(config_path: Path) -> tuple[str, RobotProfileManager]:
+    from middleware.core.host_state import load_host_config_raw
     try:
-        config = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
-    except (OSError, yaml.YAMLError) as exc:
+        config = load_host_config_raw(config_path)
+    except (OSError, ValueError, yaml.YAMLError) as exc:
         raise RobotProfileError(f"unable to read middleware config: {exc}") from exc
     profile_config = config.get("robot_profiles", {})
     if not isinstance(profile_config, dict):

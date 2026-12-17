@@ -25,10 +25,12 @@ def main():
     parser.add_argument('field', choices=['backend', 'domain'])
     parser.add_argument('config')
     args = parser.parse_args()
-    config = yaml.safe_load(Path(args.config).read_text()) or {}
     if args.field == 'backend':
+        config = yaml.safe_load(Path(args.config).read_text()) or {}
         print(backend(config, os.environ.get('HC_CONTROL_BACKEND')))
     else:
+        from middleware.core.host_state import load_host_config_raw
+        config = load_host_config_raw(args.config)
         value = config.get('ros', {}).get('domain_id', 14)
         if type(value) is not int or not 0 <= value <= 232:
             raise ValueError('ROS domain must be an integer from 0 through 232')

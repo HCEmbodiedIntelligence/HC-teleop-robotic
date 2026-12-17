@@ -65,10 +65,9 @@ def main() -> None:
     parser.add_argument("config")
     parser.add_argument("--shell-values", action="store_true")
     args = parser.parse_args()
-    import yaml
+    from middleware.core.host_state import load_host_config_raw
 
-    with open(args.config, encoding="utf-8") as stream:
-        config = yaml.safe_load(stream) or {}
+    config = load_host_config_raw(args.config)
     domain = configure_environment(config.get("ros", {}).get("domain_id", 14))
     if args.shell_values:
         print(domain, os.environ["HC_HARDWARE_DOMAIN_ID"])

@@ -1,3 +1,15 @@
+# ==============================================================================
+# HC Teleop 主机级默认配置模板（受 Git 版本控制，运行期不会被网页自动覆盖）
+#
+# 配置分层说明：
+#   1. 本文件 (middleware/config.yaml)：仓库级默认主机参数模板。
+#   2. 本机运行期覆盖 (runtime/local_state.yaml，已忽略不进 Git)：
+#      在网页切换激活机型 (robot_profiles.active)、ROS Domain ID、仿真开关或上传开关时，
+#      差异项会自动写入 runtime/local_state.yaml，保持本文件 Git 工作树干净。
+#   3. 机型专属配置 (adapters/robots/<active>/middleware.yaml)：
+#      相机推流编码器 (camera.encoder_backend: jetson/x264)、相机槽位、安全联锁与录制话题表
+#      均归属当前激活机型目录下的 middleware.yaml（本文件下方的 camera/safety 留空即可）。
+# ==============================================================================
 server:
   host: 0.0.0.0
   port: 7876

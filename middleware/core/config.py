@@ -1078,9 +1078,10 @@ class ConfigStore:
         return validate_config(validated)
 
     def load(self) -> dict[str, Any]:
-        if self.path.exists():
-            with self.path.open("r", encoding="utf-8") as stream:
-                loaded = yaml.safe_load(stream) or {}
+        from middleware.core.host_state import load_host_config_raw, resolve_local_state_path
+        local_state = resolve_local_state_path(self.path)
+        if self.path.exists() or (local_state is not None and local_state.is_file()):
+            loaded = load_host_config_raw(self.path)
             self.value = self.apply_profile(loaded)
         else:
             self.value = self.apply_profile({})
@@ -1088,6 +1089,7 @@ class ConfigStore:
         return copy.deepcopy(self.value)
 
     def save(self, value: dict[str, Any]) -> dict[str, Any]:
+        from middleware.core.host_state import compute_dict_override_diff, resolve_local_state_path
         validated = self._runtime_selection(value)
         path = self._profile_middleware_path(validated)
         previous_path = self._profile_middleware_path(self.value)
@@ -1104,7 +1106,23 @@ class ConfigStore:
             for section, defaults in ROBOT_MIDDLEWARE_DEFAULTS.items():
                 for key in defaults:
                     host[section].pop(key, None)
-        payloads[self.path] = yaml.safe_dump(host, allow_unicode=True, sort_keys=False).encode("utf-8")
+        local_state = resolve_local_state_path(self.path)
+        if local_state is not None and self.path.is_file():
+            base_raw = yaml.safe_load(self.path.read_text(encoding="utf-8")) or {}
+            base_host = copy.deepcopy(self._runtime_selection(base_raw))
+            if package_exists:
+                for section, defaults in ROBOT_MIDDLEWARE_DEFAULTS.items():
+                    for key in defaults:
+                        base_host[section].pop(key, None)
+            delta = compute_dict_override_diff(base_host, host)
+            header = (
+                "# 本机运行期状态覆盖文件（由网页控制台自动维护，不纳入 Git 跟踪）。\n"
+                "# 仓库默认主机模板见 middleware/config.yaml；机型专属相机/话题配置见 adapters/robots/<active>/middleware.yaml。\n"
+            )
+            body = yaml.safe_dump(delta, allow_unicode=True, sort_keys=False) if delta else "{}\n"
+            payloads[local_state] = (header + body).encode("utf-8")
+        else:
+            payloads[self.path] = yaml.safe_dump(host, allow_unicode=True, sort_keys=False).encode("utf-8")
         _replace_files(payloads)
         self.value = validated
         return copy.deepcopy(validated)
