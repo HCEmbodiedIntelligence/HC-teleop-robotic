@@ -1,0 +1,217 @@
+#!/usr/bin/env python3
+"""Single-source loader for HC 12-core CPU affinity & RT scheduling topology."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import os
+from pathlib import Path
+import subprocess
+
+
+def parse_cpu_list(spec: str) -> set[int]:
+    """Parse a Linux CPU range string like '0,5-6,8-11' into a set of ints."""
+    text = str(spec or "").strip().lower()
+    if not text or text in {"off", "none", "false", "auto"}:
+        return set()
+    cpus: set[int] = set()
+    for part in text.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            a_str, b_str = part.split("-", 1)
+            a, b = int(a_str), int(b_str)
+            if a <= b:
+                cpus.update(range(a, b + 1))
+        else:
+            cpus.add(int(part))
+    return cpus
+
+
+def format_cpu_set(cpus: set[int]) -> str:
+    """Format a set of CPU indices back into compact range notation ('0,8-11')."""
+    if not cpus:
+        return ""
+    ordered = sorted(cpus)
+    ranges: list[str] = []
+    start = prev = ordered[0]
+    for c in ordered[1:]:
+        if c == prev + 1:
+            prev = c
+        else:
+            ranges.append(f"{start}-{prev}" if start != prev else f"{start}")
+            start = prev = c
+    ranges.append(f"{start}-{prev}" if start != prev else f"{start}")
+    return ",".join(ranges)
+
+
+def find_topology_env_file(repo_root: Path | None = None) -> Path | None:
+    """Locate the highest-precedence cpu_topology.env file."""
+    candidates: list[Path] = []
+    explicit = os.environ.get("HC_CPU_TOPOLOGY_FILE", "").strip()
+    if explicit:
+        candidates.append(Path(explicit))
+    candidates.append(Path("/etc/hc-robot/cpu_topology.env"))
+    candidates.append(Path.home() / ".config" / "hc-robot" / "cpu_topology.env")
+    if repo_root is not None:
+        candidates.append(Path(repo_root) / "tools" / "runtime" / "cpu_topology.env")
+    candidates.append(Path(__file__).resolve().with_name("cpu_topology.env"))
+    candidates.append(Path("/home/niic/HC-teleop-robotic/tools/runtime/cpu_topology.env"))
+    for path in candidates:
+        try:
+            if path.is_file():
+                return path
+        except OSError:
+            continue
+    return None
+
+
+def parse_env_file(path: Path | None) -> dict[str, str]:
+    """Parse simple KEY=VALUE lines from cpu_topology.env without shell eval."""
+    values: dict[str, str] = {}
+    if path is None or not path.is_file():
+        return values
+    for raw_line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        # Strip inline comment if outside quotes
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in {'"', "'"}:
+            val = val[1:-1]
+        elif "#" in val:
+            val = val.split("#", 1)[0].strip().strip('"').strip("'")
+        if key:
+            values[key] = val
+    return values
+
+
+def detect_ethercat_master() -> bool:
+    """Return True when X1L's joint_driver_redis (1 kHz ecat_task on CPU 1) is active."""
+    override = os.environ.get("HC_HAS_ETHERCAT_MASTER", "").strip().lower()
+    if override in {"1", "true", "yes", "on"}:
+        return True
+    if override in {"0", "false", "no", "off"}:
+        return False
+    proc = Path("/proc")
+    if proc.is_dir():
+        for entry in proc.iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                cmd = (entry / "cmdline").read_bytes()
+                if b"joint_driver_redis" in cmd:
+                    return True
+            except OSError:
+                continue
+        return False
+    try:
+        res = subprocess.run(
+            ["pgrep", "-f", "[j]oint_driver_redis"],
+            capture_output=True,
+            check=False,
+        )
+        return res.returncode == 0
+    except OSError:
+        return False
+
+
+@dataclass(frozen=True)
+class CpuTopology:
+    source_file: str
+    min_cores: int
+    has_ethercat_master: bool
+    fence_daemon_cpu: int
+    safe_system_cpus: set[int]
+    rt_exclusive_cpus: set[int]
+    ecat_cpu: int | None
+    v23_cpu: int
+    control_cpu: int
+    marvin_rt_cpu: int
+    support_cpus: set[int]
+    dataset_cpus: set[int]
+    media_cpus: set[int]
+    recording_cpus: set[int]
+    system_forbidden_cpus: set[int]
+    v23_nice: int
+    v23_rtprio: int
+    control_nice: int
+    control_rtprio: int
+    marvin_nice: int
+    marvin_rtprio: int
+    camera_nice: int
+    recording_nice: int
+
+
+def load_cpu_topology(
+    repo_root: Path | None = None,
+    *,
+    has_ethercat_master: bool | None = None,
+) -> CpuTopology:
+    """Resolve effective CPU & RT scheduling topology from env + cpu_topology.env."""
+    env_file = find_topology_env_file(repo_root)
+    cfg = parse_env_file(env_file)
+
+    def get_val(key: str, default: str) -> str:
+        env_v = os.environ.get(key, "").strip()
+        if env_v:
+            return env_v
+        return cfg.get(key, default)
+
+    ecat = detect_ethercat_master() if has_ethercat_master is None else bool(has_ethercat_master)
+    min_cores = int(get_val("HC_TOPOLOGY_MIN_CORES", "12"))
+    fence_cpu = int(get_val("HC_FENCE_DAEMON_CPU", "0"))
+    safe_sys = parse_cpu_list(get_val("HC_SAFE_SYSTEM_CPUS", "0,8-11"))
+    v23_cpu = int(get_val("HC_V23_CPU", "2"))
+    control_cpu = int(get_val("HC_CONTROL_CPU", "3"))
+    dataset_cpus = parse_cpu_list(get_val("HC_DATASET_CPUS", "7"))
+    media_cpus = parse_cpu_list(get_val("HC_MEDIA_CPUS", "8-11"))
+    recording_cpus = parse_cpu_list(get_val("HC_RECORDING_CPUS", format_cpu_set(media_cpus) or "8-11"))
+
+    if ecat:
+        ecat_cpu: int | None = int(get_val("HC_X1L_ECAT_CPU", "1"))
+        default_marvin = get_val("HC_X1L_MARVIN_RT_CPU", "4")
+        default_rt_excl = get_val("HC_X1L_RT_EXCLUSIVE_CPUS", "1-4")
+        default_support = get_val("HC_X1L_SUPPORT_CPUS", "5-6")
+    else:
+        ecat_cpu = None
+        default_marvin = get_val("HC_STD_MARVIN_RT_CPU", "1")
+        default_rt_excl = get_val("HC_STD_RT_EXCLUSIVE_CPUS", "1-3")
+        default_support = get_val("HC_STD_SUPPORT_CPUS", "4-6")
+
+    marvin_cpu = int(get_val("HC_MARVIN_RT_CPU", default_marvin))
+    rt_excl = parse_cpu_list(get_val("HC_RT_EXCLUSIVE_CPUS", default_rt_excl))
+    support_raw = os.environ.get("HC_SUPPORT_CPUS", "").strip() or os.environ.get("HC_X1_SUPPORT_CPUS", "").strip()
+    support_cpus = parse_cpu_list(support_raw if support_raw else default_support)
+
+    all_managed = rt_excl | support_cpus | dataset_cpus | media_cpus | safe_sys | {fence_cpu}
+    sys_forbidden = (all_managed - safe_sys)
+
+    return CpuTopology(
+        source_file=str(env_file) if env_file else "<builtin>",
+        min_cores=min_cores,
+        has_ethercat_master=ecat,
+        fence_daemon_cpu=fence_cpu,
+        safe_system_cpus=safe_sys,
+        rt_exclusive_cpus=rt_excl,
+        ecat_cpu=ecat_cpu,
+        v23_cpu=v23_cpu,
+        control_cpu=control_cpu,
+        marvin_rt_cpu=marvin_cpu,
+        support_cpus=support_cpus,
+        dataset_cpus=dataset_cpus,
+        media_cpus=media_cpus,
+        recording_cpus=recording_cpus,
+        system_forbidden_cpus=sys_forbidden,
+        v23_nice=int(get_val("HC_V23_NICE", "-15")),
+        v23_rtprio=int(get_val("HC_V23_RTPRIO", "42")),
+        control_nice=int(get_val("HC_CONTROL_NICE", "-15")),
+        control_rtprio=int(get_val("HC_CONTROL_RTPRIO", "40")),
+        marvin_nice=int(get_val("HC_MARVIN_NICE", "-15")),
+        marvin_rtprio=int(get_val("HC_MARVIN_RTPRIO", "45")),
+        camera_nice=int(get_val("HC_CAMERA_NICE", "-3")),
+        recording_nice=int(get_val("HC_RECORDING_NICE", "0")),
+    )

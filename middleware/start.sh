@@ -75,22 +75,10 @@ log "配置: ${CONFIG_PATH}"
 log "中间件日志目录: ${LOG_DIR}"
 
 MEDIA_TASKSET=()
-if command -v taskset >/dev/null 2>&1 && [[ "$(nproc --all 2>/dev/null || echo 1)" -ge 12 ]]; then
-  if pgrep -f "[j]oint_driver_redis" >/dev/null 2>&1; then
-    DEFAULT_SUPPORT_CPUS="5"
-  else
-    DEFAULT_SUPPORT_CPUS="4-5"
-  fi
-  export HC_DATASET_CPUS="${HC_DATASET_CPUS:-7}"
-  export HC_MEDIA_CPUS="${HC_MEDIA_CPUS:-8-11}"
-  export HC_RECORDING_CPUS="${HC_RECORDING_CPUS:-8-11}"
-  export HC_RECORDING_NICE="${HC_RECORDING_NICE:-0}"
-  export HC_SUPPORT_CPUS="${HC_SUPPORT_CPUS:-${DEFAULT_SUPPORT_CPUS}}"
-  export HC_CONTROL_CPU="${HC_CONTROL_CPU:-3}"
-  export HC_CONTROL_NICE="${HC_CONTROL_NICE:--15}"
-  export HC_CONTROL_RTPRIO="${HC_CONTROL_RTPRIO:-40}"
+hc_load_cpu_topology "${PROJECT_ROOT}"
+if [[ "${HC_TOPOLOGY_ACTIVE:-0}" == "1" ]]; then
   [[ "${HC_MEDIA_CPUS}" != "off" ]] && MEDIA_TASKSET=(taskset -c "${HC_MEDIA_CPUS}")
-  log "启用 12 核分区绑核: WebRTC/录制/中间件->CPU ${HC_MEDIA_CPUS}, 控制支撑->CPU ${HC_SUPPORT_CPUS}, 控制主环->CPU ${HC_CONTROL_CPU}"
+  log "启用 12 核分区绑核 (${HC_CPU_TOPOLOGY_RESOLVED:-builtin}): WebRTC/录制/中间件->CPU ${HC_MEDIA_CPUS}, 控制支撑->CPU ${HC_SUPPORT_CPUS}, 控制主环->CPU ${HC_CONTROL_CPU}"
 fi
 
 if [[ "${START_MONITOR}" == true ]]; then

@@ -1,21 +1,137 @@
 #!/usr/bin/env python3
-"""Fence non-RT system/SSH/VSCode tasks to 0,8-11 and live camera_driver to 7-11."""
+"""Fence non-RT system/SSH/VSCode tasks and camera_driver using unified cpu_topology.env.
+
+Works both inside the HC-teleop-robotic repository and when installed standalone
+at /usr/local/bin/hc-rt-cpu-fence.py (reads /etc/hc-robot/cpu_topology.env,
+~/.config/hc-robot/cpu_topology.env, or HC-teleop-robotic/tools/runtime/cpu_topology.env).
+"""
 from __future__ import annotations
 
+import json
 import os
 import sys
 import time
 from pathlib import Path
 
 PROTECTED_COMMS = {"ecat_task", "humanoid_motion", "control-actor", "hc_tj_marvin_br"}
-RT_EXCLUSIVE_CORES = {1, 2, 3, 4}
-SYSTEM_FORBIDDEN_CORES = {1, 2, 3, 4, 5, 6, 7}
-SAFE_SYSTEM_CORES = {0, 8, 9, 10, 11}
-SAFE_COMMON_CORES = {8, 9, 10, 11}
-CAM_TARGET = {8, 9, 10, 11}
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if (_REPO_ROOT / "tools" / "runtime" / "cpu_topology.py").is_file():
+    if str(_REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(_REPO_ROOT))
 
 
-def sweep_once() -> int:
+def _parse_cpu_list_fallback(spec: str) -> set[int]:
+    cpus: set[int] = set()
+    for part in str(spec or "").strip().split(","):
+        part = part.strip()
+        if not part or part.lower() in {"off", "none", "false", "auto"}:
+            continue
+        if "-" in part:
+            a, b = (int(x) for x in part.split("-", 1))
+            if a <= b:
+                cpus.update(range(a, b + 1))
+        else:
+            cpus.add(int(part))
+    return cpus
+
+
+def _format_cpu_set_fallback(cpus: set[int]) -> str:
+    if not cpus:
+        return ""
+    ordered = sorted(cpus)
+    out: list[str] = []
+    start = prev = ordered[0]
+    for c in ordered[1:]:
+        if c == prev + 1:
+            prev = c
+        else:
+            out.append(f"{start}-{prev}" if start != prev else f"{start}")
+            start = prev = c
+    out.append(f"{start}-{prev}" if start != prev else f"{start}")
+    return ",".join(out)
+
+
+def _resolve_fence_policy() -> dict[str, object]:
+    """Load fence CPU sets from unified cpu_topology.env (with standalone fallback)."""
+    try:
+        from tools.runtime.cpu_topology import format_cpu_set, load_cpu_topology
+        topo = load_cpu_topology()
+        return {
+            "source_file": topo.source_file,
+            "has_ethercat_master": topo.has_ethercat_master,
+            "fence_daemon_cpu": topo.fence_daemon_cpu,
+            "rt_exclusive_cores": set(topo.rt_exclusive_cpus),
+            "support_cores": set(topo.support_cpus),
+            "dataset_cores": set(topo.dataset_cpus),
+            "cam_target": set(topo.media_cpus),
+            "safe_system_cores": set(topo.safe_system_cpus),
+            "system_forbidden_cores": set(topo.system_forbidden_cpus),
+            "fmt": format_cpu_set,
+        }
+    except Exception:
+        pass
+
+    # Standalone fallback when installed at /usr/local/bin/hc-rt-cpu-fence.py as root
+    candidates = [
+        Path(os.environ["HC_CPU_TOPOLOGY_FILE"]) if os.environ.get("HC_CPU_TOPOLOGY_FILE") else None,
+        Path("/etc/hc-robot/cpu_topology.env"),
+        Path("/home/niic/.config/hc-robot/cpu_topology.env"),
+        Path.home() / ".config" / "hc-robot" / "cpu_topology.env",
+        Path("/home/niic/HC-teleop-robotic/tools/runtime/cpu_topology.env"),
+    ]
+    cfg: dict[str, str] = {}
+    src = "<standalone-default>"
+    for cand in candidates:
+        if cand is not None and cand.is_file():
+            src = str(cand)
+            for raw in cand.read_text(encoding="utf-8", errors="replace").splitlines():
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                cfg[k.strip()] = v.strip().strip('"').strip("'")
+            break
+
+    has_ecat = any(
+        b"joint_driver_redis" in (Path("/proc") / e / "cmdline").read_bytes()
+        for e in os.listdir("/proc")
+        if e.isdigit() and (Path("/proc") / e / "cmdline").exists()
+    )
+    rt_excl = _parse_cpu_list_fallback(
+        os.environ.get("HC_RT_EXCLUSIVE_CPUS")
+        or (cfg.get("HC_X1L_RT_EXCLUSIVE_CPUS", "1-4") if has_ecat else cfg.get("HC_STD_RT_EXCLUSIVE_CPUS", "1-3"))
+    )
+    support = _parse_cpu_list_fallback(
+        os.environ.get("HC_SUPPORT_CPUS")
+        or (cfg.get("HC_X1L_SUPPORT_CPUS", "5-6") if has_ecat else cfg.get("HC_STD_SUPPORT_CPUS", "4-6"))
+    )
+    dataset = _parse_cpu_list_fallback(os.environ.get("HC_DATASET_CPUS") or cfg.get("HC_DATASET_CPUS", "7"))
+    media = _parse_cpu_list_fallback(os.environ.get("HC_MEDIA_CPUS") or cfg.get("HC_MEDIA_CPUS", "8-11"))
+    safe_sys = _parse_cpu_list_fallback(os.environ.get("HC_SAFE_SYSTEM_CPUS") or cfg.get("HC_SAFE_SYSTEM_CPUS", "0,8-11"))
+    fence_cpu = int(os.environ.get("HC_FENCE_DAEMON_CPU") or cfg.get("HC_FENCE_DAEMON_CPU", "0"))
+    all_managed = rt_excl | support | dataset | media | safe_sys | {fence_cpu}
+    return {
+        "source_file": src,
+        "has_ethercat_master": has_ecat,
+        "fence_daemon_cpu": fence_cpu,
+        "rt_exclusive_cores": rt_excl,
+        "support_cores": support,
+        "dataset_cores": dataset,
+        "cam_target": media,
+        "safe_system_cores": safe_sys,
+        "system_forbidden_cores": all_managed - safe_sys,
+        "fmt": _format_cpu_set_fallback,
+    }
+
+
+def sweep_once(policy: dict[str, object] | None = None) -> int:
+    pol = policy or _resolve_fence_policy()
+    cam_target: set[int] = pol["cam_target"]  # type: ignore[assignment]
+    safe_system_cores: set[int] = pol["safe_system_cores"]  # type: ignore[assignment]
+    rt_exclusive_cores: set[int] = pol["rt_exclusive_cores"]  # type: ignore[assignment]
+    system_forbidden_cores: set[int] = pol["system_forbidden_cores"]  # type: ignore[assignment]
+
     moved = 0
     for entry in os.listdir("/proc"):
         if not entry.isdigit():
@@ -25,7 +141,6 @@ def sweep_once() -> int:
             pid_aff = set(os.sched_getaffinity(pid))
         except OSError:
             continue
-        # Fast path: strictly within {8..11} is safe for non-camera tasks; camera_driver gets expanded to {7..11} below
         p = Path("/proc") / entry
         try:
             raw_cmd = (p / "cmdline").read_bytes()
@@ -33,9 +148,9 @@ def sweep_once() -> int:
                 continue
             cmdline = raw_cmd.replace(b"\x00", b" ").decode("utf-8", errors="replace")
             is_cam_drv = "camera_driver" in cmdline
-            if is_cam_drv and pid_aff == CAM_TARGET:
+            if is_cam_drv and pid_aff == cam_target:
                 continue
-            if not is_cam_drv and pid_aff <= SAFE_SYSTEM_CORES:
+            if not is_cam_drv and pid_aff <= safe_system_cores:
                 continue
             is_hc = (
                 (not is_cam_drv)
@@ -49,6 +164,7 @@ def sweep_once() -> int:
                         "multiprocessing.spawn",
                         "multiprocessing.resource_tracker",
                         "omnihand_o10_rs485_bridge",
+                        "joint_driver_redis",
                     )
                 )
             )
@@ -59,11 +175,11 @@ def sweep_once() -> int:
             try:
                 cur = set(os.sched_getaffinity(tid))
                 if is_cam_drv:
-                    if cur != CAM_TARGET:
-                        os.sched_setaffinity(tid, CAM_TARGET)
+                    if cur != cam_target:
+                        os.sched_setaffinity(tid, cam_target)
                         moved += 1
                     continue
-                forbidden = RT_EXCLUSIVE_CORES if is_hc else SYSTEM_FORBIDDEN_CORES
+                forbidden = rt_exclusive_cores if is_hc else system_forbidden_cores
                 if not (cur & forbidden):
                     continue
                 comm = (p / "task" / str(tid) / "comm").read_text(encoding="utf-8", errors="replace").strip()
@@ -78,19 +194,75 @@ def sweep_once() -> int:
     return moved
 
 
+def print_status() -> int:
+    pol = _resolve_fence_policy()
+    fmt = pol["fmt"]  # type: ignore[assignment]
+    rt_cores: set[int] = pol["rt_exclusive_cores"]  # type: ignore[assignment]
+    occupants: dict[int, list[str]] = {c: [] for c in sorted(rt_cores)}
+    leaks = 0
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        p = Path("/proc") / entry
+        try:
+            raw_cmd = (p / "cmdline").read_bytes()
+            if not raw_cmd:
+                continue
+            task_dir = p / "task"
+            for t in os.listdir(task_dir):
+                if not t.isdigit():
+                    continue
+                tid = int(t)
+                aff = set(os.sched_getaffinity(tid))
+                overlap = aff & rt_cores
+                if not overlap:
+                    continue
+                comm = (task_dir / t / "comm").read_text(encoding="utf-8", errors="replace").strip()
+                for c in sorted(overlap):
+                    occupants[c].append(f"PID={entry}/TID={tid}({comm})")
+                if comm not in PROTECTED_COMMS:
+                    leaks += 1
+        except OSError:
+            continue
+
+    report = {
+        "topology_source": pol["source_file"],
+        "has_ethercat_master": pol["has_ethercat_master"],
+        "fence_daemon_cpu": pol["fence_daemon_cpu"],
+        "rt_exclusive_cpus": fmt(rt_cores),
+        "support_cpus": fmt(pol["support_cores"]),
+        "dataset_cpus": fmt(pol["dataset_cores"]),
+        "media_cpus": fmt(pol["cam_target"]),
+        "safe_system_cpus": fmt(pol["safe_system_cores"]),
+        "rt_core_occupants": {str(k): v for k, v in occupants.items()},
+        "unprotected_rt_leaks": leaks,
+    }
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 0 if leaks == 0 else 1
+
+
 def main() -> None:
+    pol = _resolve_fence_policy()
     if hasattr(os, "sched_setaffinity"):
         try:
-            os.sched_setaffinity(0, {0})
+            os.sched_setaffinity(0, {int(pol["fence_daemon_cpu"])})  # type: ignore[arg-type]
         except OSError:
             pass
+    if "--status" in sys.argv:
+        raise SystemExit(print_status())
     if "--daemon" in sys.argv:
         while True:
-            sweep_once()
-            time.sleep(0.5)
+            # Re-read topology file every 5s so live edits take effect without daemon restart
+            pol = _resolve_fence_policy()
+            for _ in range(10):
+                sweep_once(pol)
+                time.sleep(0.5)
     else:
-        moved = sweep_once()
-        print(f"[hc-rt-cpu-fence] Fenced {moved} user TIDs out of RT/control/dataset cores")
+        moved = sweep_once(pol)
+        print(
+            f"[hc-rt-cpu-fence] Fenced {moved} user TIDs out of RT/control/dataset cores "
+            f"(source={pol['source_file']})"
+        )
 
 
 if __name__ == "__main__":

@@ -97,3 +97,132 @@ hc_stop_pids() {
     wait "${pid}" 2>/dev/null || true
   done
 }
+
+hc_find_cpu_topology_file() {
+  local root="${1:-}"
+  local cand
+  for cand in \
+    "${HC_CPU_TOPOLOGY_FILE:-}" \
+    "/etc/hc-robot/cpu_topology.env" \
+    "${HOME}/.config/hc-robot/cpu_topology.env" \
+    "${root:+$root/tools/runtime/cpu_topology.env}" \
+    "${root:+$root/../HC-teleop-robotic/tools/runtime/cpu_topology.env}" \
+    "/home/niic/HC-teleop-robotic/tools/runtime/cpu_topology.env"; do
+    if [[ -n "${cand}" && -f "${cand}" ]]; then
+      printf '%s' "${cand}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+hc_load_cpu_topology() {
+  local root="${1:-}"
+  # Preserve any explicit caller overrides passed via environment before sourcing defaults
+  local _ov_support="${HC_SUPPORT_CPUS-__UNSET__}"
+  local _ov_x1_support="${HC_X1_SUPPORT_CPUS-__UNSET__}"
+  local _ov_media="${HC_MEDIA_CPUS-__UNSET__}"
+  local _ov_x1_media="${HC_X1_MEDIA_CPUS-__UNSET__}"
+  local _ov_rec_cpus="${HC_RECORDING_CPUS-__UNSET__}"
+  local _ov_dataset="${HC_DATASET_CPUS-__UNSET__}"
+  local _ov_v23_cpu="${HC_V23_CPU-__UNSET__}"
+  local _ov_ctrl_cpu="${HC_CONTROL_CPU-__UNSET__}"
+  local _ov_marvin_cpu="${HC_MARVIN_RT_CPU-__UNSET__}"
+  local _ov_rt_excl="${HC_RT_EXCLUSIVE_CPUS-__UNSET__}"
+  local _ov_v23_nice="${HC_V23_NICE-__UNSET__}"
+  local _ov_v23_rt="${HC_V23_RTPRIO-__UNSET__}"
+  local _ov_ctrl_nice="${HC_CONTROL_NICE-__UNSET__}"
+  local _ov_ctrl_rt="${HC_CONTROL_RTPRIO-__UNSET__}"
+  local _ov_marvin_nice="${HC_MARVIN_NICE-__UNSET__}"
+  local _ov_marvin_rt="${HC_MARVIN_RTPRIO-__UNSET__}"
+  local _ov_cam_nice="${HC_CAMERA_NICE-__UNSET__}"
+  local _ov_x1_cam_nice="${HC_X1_CAMERA_NICE-__UNSET__}"
+  local _ov_rec_nice="${HC_RECORDING_NICE-__UNSET__}"
+
+  local topo_file=""
+  if topo_file="$(hc_find_cpu_topology_file "${root}")"; then
+    # shellcheck disable=SC1090
+    source "${topo_file}"
+    export HC_CPU_TOPOLOGY_RESOLVED="${topo_file}"
+  fi
+
+  local has_ecat=0
+  if [[ "${HC_HAS_ETHERCAT_MASTER:-auto}" == "1" || "${HC_HAS_ETHERCAT_MASTER:-auto}" == "true" ]]; then
+    has_ecat=1
+  elif [[ "${HC_HAS_ETHERCAT_MASTER:-auto}" == "0" || "${HC_HAS_ETHERCAT_MASTER:-auto}" == "false" ]]; then
+    has_ecat=0
+  elif pgrep -f "[j]oint_driver_redis" >/dev/null 2>&1; then
+    has_ecat=1
+  fi
+
+  local def_marvin def_support def_rt_excl
+  if [[ "${has_ecat}" -eq 1 ]]; then
+    def_marvin="${HC_X1L_MARVIN_RT_CPU:-4}"
+    def_support="${HC_X1L_SUPPORT_CPUS:-5-6}"
+    def_rt_excl="${HC_X1L_RT_EXCLUSIVE_CPUS:-1-4}"
+  else
+    def_marvin="${HC_STD_MARVIN_RT_CPU:-1}"
+    def_support="${HC_STD_SUPPORT_CPUS:-4-6}"
+    def_rt_excl="${HC_STD_RT_EXCLUSIVE_CPUS:-1-3}"
+  fi
+
+  [[ "${_ov_v23_cpu}" != "__UNSET__" ]] && HC_V23_CPU="${_ov_v23_cpu}" || HC_V23_CPU="${HC_V23_CPU:-2}"
+  [[ "${_ov_ctrl_cpu}" != "__UNSET__" ]] && HC_CONTROL_CPU="${_ov_ctrl_cpu}" || HC_CONTROL_CPU="${HC_CONTROL_CPU:-3}"
+  [[ "${_ov_marvin_cpu}" != "__UNSET__" ]] && HC_MARVIN_RT_CPU="${_ov_marvin_cpu}" || HC_MARVIN_RT_CPU="${def_marvin}"
+  [[ "${_ov_rt_excl}" != "__UNSET__" ]] && HC_RT_EXCLUSIVE_CPUS="${_ov_rt_excl}" || HC_RT_EXCLUSIVE_CPUS="${def_rt_excl}"
+
+  if [[ "${_ov_support}" != "__UNSET__" ]]; then
+    HC_SUPPORT_CPUS="${_ov_support}"
+  elif [[ "${_ov_x1_support}" != "__UNSET__" ]]; then
+    HC_SUPPORT_CPUS="${_ov_x1_support}"
+  else
+    HC_SUPPORT_CPUS="${def_support}"
+  fi
+  HC_X1_SUPPORT_CPUS="${_ov_x1_support}"
+  [[ "${HC_X1_SUPPORT_CPUS}" == "__UNSET__" ]] && HC_X1_SUPPORT_CPUS="${HC_SUPPORT_CPUS}"
+
+  if [[ "${_ov_media}" != "__UNSET__" ]]; then
+    HC_MEDIA_CPUS="${_ov_media}"
+  elif [[ "${_ov_x1_media}" != "__UNSET__" ]]; then
+    HC_MEDIA_CPUS="${_ov_x1_media}"
+  else
+    HC_MEDIA_CPUS="${HC_MEDIA_CPUS:-8-11}"
+  fi
+  HC_X1_MEDIA_CPUS="${_ov_x1_media}"
+  [[ "${HC_X1_MEDIA_CPUS}" == "__UNSET__" ]] && HC_X1_MEDIA_CPUS="${HC_MEDIA_CPUS}"
+
+  [[ "${_ov_dataset}" != "__UNSET__" ]] && HC_DATASET_CPUS="${_ov_dataset}" || HC_DATASET_CPUS="${HC_DATASET_CPUS:-7}"
+  [[ "${_ov_rec_cpus}" != "__UNSET__" ]] && HC_RECORDING_CPUS="${_ov_rec_cpus}" || HC_RECORDING_CPUS="${HC_RECORDING_CPUS:-${HC_MEDIA_CPUS}}"
+
+  [[ "${_ov_v23_nice}" != "__UNSET__" ]] && HC_V23_NICE="${_ov_v23_nice}" || HC_V23_NICE="${HC_V23_NICE:--15}"
+  [[ "${_ov_v23_rt}" != "__UNSET__" ]] && HC_V23_RTPRIO="${_ov_v23_rt}" || HC_V23_RTPRIO="${HC_V23_RTPRIO:-42}"
+  [[ "${_ov_ctrl_nice}" != "__UNSET__" ]] && HC_CONTROL_NICE="${_ov_ctrl_nice}" || HC_CONTROL_NICE="${HC_CONTROL_NICE:--15}"
+  [[ "${_ov_ctrl_rt}" != "__UNSET__" ]] && HC_CONTROL_RTPRIO="${_ov_ctrl_rt}" || HC_CONTROL_RTPRIO="${HC_CONTROL_RTPRIO:-40}"
+  [[ "${_ov_marvin_nice}" != "__UNSET__" ]] && HC_MARVIN_NICE="${_ov_marvin_nice}" || HC_MARVIN_NICE="${HC_MARVIN_NICE:--15}"
+  [[ "${_ov_marvin_rt}" != "__UNSET__" ]] && HC_MARVIN_RTPRIO="${_ov_marvin_rt}" || HC_MARVIN_RTPRIO="${HC_MARVIN_RTPRIO:-45}"
+  if [[ "${_ov_cam_nice}" != "__UNSET__" ]]; then
+    HC_CAMERA_NICE="${_ov_cam_nice}"
+  elif [[ "${_ov_x1_cam_nice}" != "__UNSET__" ]]; then
+    HC_CAMERA_NICE="${_ov_x1_cam_nice}"
+  else
+    HC_CAMERA_NICE="${HC_CAMERA_NICE:--3}"
+  fi
+  HC_X1_CAMERA_NICE="${_ov_x1_cam_nice}"
+  [[ "${HC_X1_CAMERA_NICE}" == "__UNSET__" ]] && HC_X1_CAMERA_NICE="${HC_CAMERA_NICE}"
+  [[ "${_ov_rec_nice}" != "__UNSET__" ]] && HC_RECORDING_NICE="${_ov_rec_nice}" || HC_RECORDING_NICE="${HC_RECORDING_NICE:-0}"
+
+  export HC_FENCE_DAEMON_CPU="${HC_FENCE_DAEMON_CPU:-0}"
+  export HC_SAFE_SYSTEM_CPUS="${HC_SAFE_SYSTEM_CPUS:-0,8-11}"
+  export HC_V23_CPU HC_CONTROL_CPU HC_MARVIN_RT_CPU HC_RT_EXCLUSIVE_CPUS
+  export HC_SUPPORT_CPUS HC_X1_SUPPORT_CPUS HC_MEDIA_CPUS HC_X1_MEDIA_CPUS
+  export HC_DATASET_CPUS HC_RECORDING_CPUS
+  export HC_V23_NICE HC_V23_RTPRIO HC_CONTROL_NICE HC_CONTROL_RTPRIO
+  export HC_MARVIN_NICE HC_MARVIN_RTPRIO HC_CAMERA_NICE HC_X1_CAMERA_NICE HC_RECORDING_NICE
+
+  local min_cores="${HC_TOPOLOGY_MIN_CORES:-12}"
+  if command -v taskset >/dev/null 2>&1 && [[ "$(nproc --all 2>/dev/null || echo 1)" -ge "${min_cores}" ]]; then
+    export HC_TOPOLOGY_ACTIVE=1
+  else
+    export HC_TOPOLOGY_ACTIVE=0
+  fi
+}

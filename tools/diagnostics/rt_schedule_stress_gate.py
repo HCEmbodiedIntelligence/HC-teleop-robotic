@@ -72,7 +72,6 @@ MEDIA_KEYWORDS = (
     "image_jpeg_compressor",
     "depth_png_compressor",
     "camera_domain_relay",
-    "camera_calibration_json_bridge",
     "middleware/server.py",
     "session_monitor.py",
     "dataset_worker",
@@ -158,6 +157,8 @@ def classify_thread(cmdline: str, comm: str) -> str:
         return "motion_solver_rt"
     if "arm_controller.py" in cmdline:
         return "python_state_machine"
+    if "camera_calibration_json_bridge" in cmdline:
+        return "aux_sensor_100hz"
     if any(kw in cmdline for kw in MEDIA_KEYWORDS):
         return "media_or_recording"
     return "other"
@@ -271,11 +272,17 @@ def run_topology_audit(*, label: str = "idle") -> dict[str, Any]:
     threads = scan_all_user_threads()
     failures: list[str] = []
 
-    forbidden_media_cpus = {1, 2, 3, 4, 5}
+    from tools.runtime.cpu_topology import load_cpu_topology
+    topo = load_cpu_topology()
+    forbidden_media_cpus = set(topo.rt_exclusive_cpus) | set(topo.support_cpus)
     media_leaks: list[dict[str, Any]] = []
     for t in threads:
         if t["role"] == "media_or_recording":
             overlap = sorted(set(t["affinity"]) & forbidden_media_cpus)
+            if overlap:
+                media_leaks.append({**t, "forbidden_overlap": overlap})
+        elif t["role"] == "aux_sensor_100hz":
+            overlap = sorted(set(t["affinity"]) & set(topo.rt_exclusive_cpus))
             if overlap:
                 media_leaks.append({**t, "forbidden_overlap": overlap})
 

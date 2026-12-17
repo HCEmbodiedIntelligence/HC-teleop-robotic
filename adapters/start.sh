@@ -138,18 +138,11 @@ _wait_for_solver_startup() {
 }
 
 SUPPORT_TASKSET=()
-if command -v taskset >/dev/null 2>&1 && [[ "$(nproc --all 2>/dev/null || echo 1)" -ge 12 ]]; then
-  if pgrep -f "[j]oint_driver_redis" >/dev/null 2>&1; then
-    DEFAULT_SUPPORT_CPUS="5"
-  else
-    DEFAULT_SUPPORT_CPUS="4-5"
-  fi
-  export HC_SUPPORT_CPUS="${HC_SUPPORT_CPUS:-${DEFAULT_SUPPORT_CPUS}}"
-  export HC_V23_CPU="${HC_V23_CPU:-2}"
-  export HC_V23_RTPRIO="${HC_V23_RTPRIO:-42}"
-  export HC_V23_NICE="${HC_V23_NICE:--15}"
+hc_load_cpu_topology "${PROJECT_ROOT}"
+if [[ "${HC_TOPOLOGY_ACTIVE:-0}" == "1" ]]; then
   export RMW_FASTRTPS_PUBLICATION_MODE="${RMW_FASTRTPS_PUBLICATION_MODE:-ASYNCHRONOUS}"
   [[ "${HC_SUPPORT_CPUS}" != "off" ]] && SUPPORT_TASKSET=(taskset -c "${HC_SUPPORT_CPUS}")
+  log "启用 12 核控制绑核 (${HC_CPU_TOPOLOGY_RESOLVED:-builtin}): C++逆解->CPU ${HC_V23_CPU}, 控制支撑->CPU ${HC_SUPPORT_CPUS}"
 fi
 
 SOLVER_NICE_PREFIX=()
@@ -175,14 +168,14 @@ _resolve_teleop_cpu() {
     off|none|false|"")
       return 0 ;;
     auto)
-      if [[ "$(nproc --all 2>/dev/null || echo 1)" -ge 12 ]]; then
-        printf '%s' "${HC_SUPPORT_CPUS:-4-5}"
+      if [[ "${HC_TOPOLOGY_ACTIVE:-0}" == "1" ]]; then
+        printf '%s' "${HC_SUPPORT_CPUS:-5-6}"
       fi
       return 0 ;;
     1|2|3|4)
-      warn "拒绝将 Python 低频状态机节点绑定到实时独占核 CPU ${cpu}，改用支撑核 ${HC_SUPPORT_CPUS:-5}" >&2
-      if [[ "$(nproc --all 2>/dev/null || echo 1)" -ge 12 ]]; then
-        printf '%s' "${HC_SUPPORT_CPUS:-5}"
+      warn "拒绝将 Python 低频状态机节点绑定到实时独占核 CPU ${cpu}，改用支撑核 ${HC_SUPPORT_CPUS:-5-6}" >&2
+      if [[ "${HC_TOPOLOGY_ACTIVE:-0}" == "1" ]]; then
+        printf '%s' "${HC_SUPPORT_CPUS:-5-6}"
       fi
       return 0 ;;
   esac

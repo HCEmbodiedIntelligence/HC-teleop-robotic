@@ -23,15 +23,19 @@ set -euo pipefail
 # ------------------------------------------------------------------------------
 # 解析脚本自身所在目录的绝对路径作为项目根目录，避免受执行时的当前工作目录影响
 PROJECT_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-if command -v taskset >/dev/null 2>&1 && [[ "$(nproc --all 2>/dev/null || echo 1)" -ge 12 ]]; then
-  if [[ "${HC_MEDIA_CPUS:-8-11}" != "off" ]]; then
-    taskset -pc "${HC_MEDIA_CPUS:-8-11}" "$$" >/dev/null 2>&1 || true
-  fi
-fi
 if [[ -f "${PROJECT_ROOT}/tools/runtime/common_env.sh" ]]; then
   source "${PROJECT_ROOT}/tools/runtime/common_env.sh"
   hc_init_runtime_paths "${PROJECT_ROOT}"
+  hc_load_cpu_topology "${PROJECT_ROOT}"
+  if [[ "${HC_TOPOLOGY_ACTIVE:-0}" == "1" && "${HC_MEDIA_CPUS:-off}" != "off" ]]; then
+    taskset -pc "${HC_MEDIA_CPUS}" "$$" >/dev/null 2>&1 || true
+  fi
 else
+  if command -v taskset >/dev/null 2>&1 && [[ "$(nproc --all 2>/dev/null || echo 1)" -ge 12 ]]; then
+    if [[ "${HC_MEDIA_CPUS:-8-11}" != "off" ]]; then
+      taskset -pc "${HC_MEDIA_CPUS:-8-11}" "$$" >/dev/null 2>&1 || true
+    fi
+  fi
   export HC_TELEOP_DEPS_DIR="${HC_TELEOP_DEPS_DIR:-${PROJECT_ROOT}/.deps}"
   export HC_TELEOP_RUNTIME_DIR="${HC_TELEOP_RUNTIME_DIR:-${PROJECT_ROOT}/runtime}"
   export HC_LEROBOT_VENV="${HC_LEROBOT_VENV:-${PROJECT_ROOT}/.venv-lerobot}"

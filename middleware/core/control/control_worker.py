@@ -120,8 +120,16 @@ def _resolve_support_cpus(
                 return parsed
         except ValueError:
             pass
-    if len(online) >= 12 and {4, 5} <= (online - isolated) and target not in {4, 5}:
-        return {4, 5}
+    if len(online) >= 12:
+        try:
+            from tools.runtime.cpu_topology import load_cpu_topology
+            topo_support = (load_cpu_topology().support_cpus & online) - {target}
+            if topo_support:
+                return topo_support
+        except Exception:
+            pass
+        if {5, 6} <= (online - isolated) and target not in {5, 6}:
+            return {5, 6}
     non_isolated = ((online - isolated) & orig) - {target}
     if not non_isolated:
         non_isolated = (online - isolated - {0, target}) or (orig - {target})
