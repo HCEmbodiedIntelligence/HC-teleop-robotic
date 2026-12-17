@@ -23,11 +23,24 @@ find_package(geometry_msgs REQUIRED)
 find_package(std_msgs REQUIRED)
 find_package(tf2_msgs REQUIRED)
 
+# Use the same Pinocchio implementation as Motion, without linking its ROS
+# executables or requiring a colcon install. A standalone build can point at
+# the Motion source tree explicitly.
+set(HC_MOTION_SERVER_SOURCE_DIR
+  "${CMAKE_CURRENT_SOURCE_DIR}/../../../src/humanoid_motion_server"
+  CACHE PATH "Path to the humanoid_motion_server source tree")
+if(NOT EXISTS "${HC_MOTION_SERVER_SOURCE_DIR}/src/pinocchio_ik_core.cpp" OR
+   NOT EXISTS "${HC_MOTION_SERVER_SOURCE_DIR}/include/humanoid_motion_server/pinocchio_ik_core.hpp")
+  message(FATAL_ERROR
+    "Missing Motion IK sources. Initialize src/humanoid_motion_server or set "
+    "-DHC_MOTION_SERVER_SOURCE_DIR=/path/to/humanoid_motion_server")
+endif()
 add_library(v23_ik_core STATIC
-  v23_ik_core.cpp
+  "${HC_MOTION_SERVER_SOURCE_DIR}/src/pinocchio_ik_core.cpp"
 )
 target_include_directories(v23_ik_core PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}
+  "${HC_MOTION_SERVER_SOURCE_DIR}/include"
   ${EIGEN3_INCLUDE_DIR}
 )
 target_link_libraries(v23_ik_core PUBLIC

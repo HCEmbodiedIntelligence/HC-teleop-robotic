@@ -497,3 +497,38 @@ test('universal upload panel: streamlined layout, dynamic categories, smart disp
   // Recording start selection shim stays local-safe
   assert.equal((await w.platformRecordingSelection()).mode, 'local');
 });
+
+test('storage source modules load independently and the synchronous panel stays in sync', async () => {
+  const root = path.resolve(__dirname, '../middleware/core/static');
+  const { generateStorageBundle } = await import('../middleware/core/static/modules/build_app_bundle.mjs');
+  assert.equal(fs.readFileSync(path.join(root, 'storage_panel.js'), 'utf8'), generateStorageBundle());
+  const html = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
+  const panel = html.indexOf('<script src="/static/storage_panel.js');
+  assert.ok(panel >= 0 && panel < html.indexOf('<script type="module" src="/static/modules/main.js'));
+
+  const dom = new JSDOM(html, {url: 'http://panel.invalid/'});
+  const previous = {window: global.window, document: global.document, fetch: global.fetch};
+  const calls = [];
+  try {
+    global.window = dom.window;
+    global.document = dom.window.document;
+    global.fetch = async url => {
+      calls.push(url);
+      const data = url.endsWith('providers') ? {providers: []}
+        : {settings: {enabled: true}, targets: [], jobs: [], counts: {}};
+      return {ok: true, json: async () => data};
+    };
+    await import('../middleware/core/static/modules/storage/main.js');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(calls, ['/api/storage/providers', '/api/storage/status']);
+    assert.equal(document.getElementById('storageEnabled').checked, true);
+    assert.equal(typeof window.storageUploadDatasets, 'function');
+    assert.equal(typeof window.platformUploadBatch, 'function');
+    await window.storageRefresh();
+    assert.equal(calls.length, 3);
+  } finally {
+    dom.window.dispatchEvent(new dom.window.Event('pagehide'));
+    dom.window.close();
+    Object.assign(global, previous);
+  }
+});

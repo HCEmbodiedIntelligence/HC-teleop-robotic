@@ -93,6 +93,58 @@ def pack_i420(frame, width, height, info):
     return bytes(packed)
 
 
+def _nvenc_h264_sink_tail(bit_rate: int) -> str:
+    # profile=0 is NVIDIA's Baseline enum; level is negotiated through caps.
+    # On L4T 36.4, vbv-size is a bit budget (default 4,000,000), not a frame count.
+    return (
+        'nvv4l2h264enc name=encoder profile=0 control-rate=1 '
+        f'bitrate={int(bit_rate)} preset-level=1 insert-sps-pps=true '
+        'iframeinterval=300 idrinterval=300 ! '
+        'video/x-h264,profile=constrained-baseline,level=(string)3.1,stream-format=byte-stream,alignment=au ! '
+        'h264parse config-interval=-1 ! '
+        'video/x-h264,stream-format=byte-stream,alignment=au ! '
+        'appsink name=sink sync=false async=false max-buffers=2 drop=false enable-last-sample=false'
+    )
+
+
+def _configure_nvenc_element(encoder, bit_rate: int) -> None:
+    # Modern JetPack exposes profile=1 for Constrained Baseline; older versions
+    # expose only Baseline (0). Only apply optional low-latency knobs exported
+    # by the installed plugin version.
+    profile = encoder.find_property('profile')
+    enum_values = getattr(getattr(profile, 'enum_class', None), '__enum_values__', {})
+    if 1 in enum_values:
+        encoder.set_property('profile', 1)
+    for name, value in (('num-B-Frames', 0), ('maxperf-enable', True),
+                        ('vbv-size', max(1, int(bit_rate) // 4)), ('poc-type', 2)):
+        if encoder.find_property(name):
+            encoder.set_property(name, value)
+
+
+def _apply_playing_bitrate(gst, encoder, bitrate: int) -> bool:
+    prop = encoder.find_property('bitrate')
+    if not prop or not int(prop.flags) & int(gst.PARAM_MUTABLE_PLAYING):
+        return False
+    target = int(bitrate)
+    encoder.set_property('bitrate', target)
+    if encoder.get_property('bitrate') != target:
+        raise RuntimeError('Jetson encoder rejected bitrate update')
+    return True
+
+
+def _force_idr_frame(gst, gst_video, encoder, frame_count: int) -> None:
+    try:
+        # NVIDIA's action is required on tested L4T 36.4: generic event does not emit IDR.
+        encoder.emit('force-IDR')
+    except TypeError as exc:
+        if 'unknown signal' not in str(exc).lower():
+            raise
+        event = gst_video.video_event_new_downstream_force_key_unit(
+            gst.CLOCK_TIME_NONE, gst.CLOCK_TIME_NONE, gst.CLOCK_TIME_NONE, True, frame_count)
+        if not encoder.get_static_pad('sink').send_event(event):
+            raise RuntimeError('Jetson rejected force-key-unit request')
+
+
 class JetsonH264Codec:
     """Small CodecContext-compatible facade, owned by one RTP encoder.
 
@@ -133,42 +185,18 @@ class JetsonH264Codec:
             self.video_info = self.GstVideo.VideoInfo.new_from_caps(raw_caps)
             if self.video_info is None:
                 raise RuntimeError('GStreamer could not describe the raw I420 layout')
-            # profile=0 is NVIDIA's Baseline enum; level is negotiated through
-            # caps, not the desktop FFmpeg NVENC option. On tested L4T 36.4,
-            # vbv-size is a bit budget (default 4,000,000), not a frame count.
-            # A tiny value such as 7 triggers NVENC BlockSide error 0x4.
             pipeline = (
                 'appsrc name=source is-live=true format=time block=false do-timestamp=false '
                 f'max-bytes={self.video_info.size} '
                 f'caps="video/x-raw,format=I420,width={self.width},height={self.height},framerate={self.fps}/1" ! '
                 'nvvidconv ! video/x-raw(memory:NVMM),format=NV12 ! '
-                'nvv4l2h264enc name=encoder profile=0 control-rate=1 '
-                f'bitrate={self.bit_rate} preset-level=1 insert-sps-pps=true '
-                'iframeinterval=300 idrinterval=300 ! '
-                'video/x-h264,profile=constrained-baseline,level=(string)3.1,stream-format=byte-stream,alignment=au ! '
-                'h264parse config-interval=-1 ! '
-                'video/x-h264,stream-format=byte-stream,alignment=au ! '
-                'appsink name=sink sync=false async=false max-buffers=2 drop=false enable-last-sample=false'
+                + _nvenc_h264_sink_tail(self.bit_rate)
             )
             self.pipeline = self.Gst.parse_launch(pipeline)
             self.source = self.pipeline.get_by_name('source')
             self.encoder = self.pipeline.get_by_name('encoder')
             self.sink = self.pipeline.get_by_name('sink')
-            # Modern JetPack exposes profile=1 for Constrained Baseline. Older
-            # versions expose only Baseline (0); the caps/SPS check must still
-            # prove constraint_set1 so both advertised 42001f and 42e01f offers
-            # can decode this stream. Never silently emit Main/High/unconstrained.
-            profile = self.encoder.find_property('profile')
-            enum_values = getattr(getattr(profile, 'enum_class', None), '__enum_values__', {})
-            if 1 in enum_values:
-                self.encoder.set_property('profile', 1)
-            # These properties differ between JetPack versions. Baseline caps
-            # already exclude B slices; only apply optional low-latency knobs
-            # if this encoder actually exports them.
-            for name, value in (('num-B-Frames', 0), ('maxperf-enable', True),
-                                ('vbv-size', max(1, self.bit_rate // 4)), ('poc-type', 2)):
-                if self.encoder.find_property(name):
-                    self.encoder.set_property(name, value)
+            _configure_nvenc_element(self.encoder, self.bit_rate)
             self.bus = self.pipeline.get_bus()
             result = self.pipeline.set_state(self.Gst.State.PLAYING)
             if result == self.Gst.StateChangeReturn.FAILURE:
@@ -193,12 +221,8 @@ class JetsonH264Codec:
         with self._lock:
             if self.closed:
                 raise RuntimeError('Jetson encoder is closed')
-            prop = self.encoder.find_property('bitrate')
-            if not prop or not int(prop.flags) & int(self.Gst.PARAM_MUTABLE_PLAYING):
+            if not _apply_playing_bitrate(self.Gst, self.encoder, bitrate):
                 return False
-            self.encoder.set_property('bitrate', int(bitrate))
-            if self.encoder.get_property('bitrate') != int(bitrate):
-                raise RuntimeError('Jetson encoder rejected bitrate update')
             self.bit_rate = int(bitrate)
             return True
 
@@ -216,19 +240,7 @@ class JetsonH264Codec:
                         raise RuntimeError(f'Jetson encoder bus error: {detail}; {debug or ""}. {INSTALL_GUIDANCE}')
                 force = getattr(frame.pict_type, 'name', None) == 'I' or int(frame.pict_type) == 1
                 if force and self.frames:
-                    try:
-                        # NVIDIA's action is required on tested L4T 36.4: the
-                        # generic event is accepted but does not produce IDR.
-                        self.encoder.emit('force-IDR')
-                    except TypeError as exc:
-                        # Only older plugins without this action use the
-                        # standard event. Real action/driver failures propagate.
-                        if 'unknown signal' not in str(exc).lower():
-                            raise
-                        event = self.GstVideo.video_event_new_downstream_force_key_unit(
-                            self.Gst.CLOCK_TIME_NONE, self.Gst.CLOCK_TIME_NONE, self.Gst.CLOCK_TIME_NONE, True, self.frames)
-                        if not self.encoder.get_static_pad('sink').send_event(event):
-                            raise RuntimeError('Jetson rejected force-key-unit request')
+                    _force_idr_frame(self.Gst, self.GstVideo, self.encoder, self.frames)
                 raw = pack_i420(frame, self.width, self.height, self.video_info)
                 buffer = self.Gst.Buffer.new_allocate(None, len(raw), None)
                 buffer.fill(0, raw)
@@ -437,27 +449,13 @@ class JetsonJpegH264Codec:
             'appsrc name=source is-live=true format=time block=false do-timestamp=false '
             f'max-bytes={max_bytes} '
             f'caps="image/jpeg,width={int(src_w)},height={int(src_h)},framerate={self.fps}/1" ! '
-            + mid +
-            'nvv4l2h264enc name=encoder profile=0 control-rate=1 '
-            f'bitrate={self.bit_rate} preset-level=1 insert-sps-pps=true '
-            'iframeinterval=300 idrinterval=300 ! '
-            'video/x-h264,profile=constrained-baseline,level=(string)3.1,stream-format=byte-stream,alignment=au ! '
-            'h264parse config-interval=-1 ! '
-            'video/x-h264,stream-format=byte-stream,alignment=au ! '
-            'appsink name=sink sync=false async=false max-buffers=2 drop=false enable-last-sample=false'
+            + mid + _nvenc_h264_sink_tail(self.bit_rate)
         )
         self.pipeline = self.Gst.parse_launch(description)
         self.source = self.pipeline.get_by_name('source')
         self.encoder = self.pipeline.get_by_name('encoder')
         self.sink = self.pipeline.get_by_name('sink')
-        profile = self.encoder.find_property('profile')
-        enum_values = getattr(getattr(profile, 'enum_class', None), '__enum_values__', {})
-        if 1 in enum_values:
-            self.encoder.set_property('profile', 1)
-        for name, value in (('num-B-Frames', 0), ('maxperf-enable', True),
-                            ('vbv-size', max(1, self.bit_rate // 4)), ('poc-type', 2)):
-            if self.encoder.find_property(name):
-                self.encoder.set_property(name, value)
+        _configure_nvenc_element(self.encoder, self.bit_rate)
         self.bus = self.pipeline.get_bus()
         result = self.pipeline.set_state(self.Gst.State.PLAYING)
         if result == self.Gst.StateChangeReturn.FAILURE:
@@ -480,12 +478,8 @@ class JetsonJpegH264Codec:
             if self.encoder is None:
                 self.bit_rate = int(bitrate)
                 return True
-            prop = self.encoder.find_property('bitrate')
-            if not prop or not int(prop.flags) & int(self.Gst.PARAM_MUTABLE_PLAYING):
+            if not _apply_playing_bitrate(self.Gst, self.encoder, bitrate):
                 return False
-            self.encoder.set_property('bitrate', int(bitrate))
-            if self.encoder.get_property('bitrate') != int(bitrate):
-                raise RuntimeError('Jetson encoder rejected bitrate update')
             self.bit_rate = int(bitrate)
             return True
 
@@ -509,16 +503,7 @@ class JetsonJpegH264Codec:
                         raise RuntimeError(f'Jetson JPEG encoder bus error: {detail}; {debug or ""}. {INSTALL_GUIDANCE}')
                 force = bool(force_keyframe)
                 if force and self._pipeline_frames:
-                    try:
-                        self.encoder.emit('force-IDR')
-                    except TypeError as exc:
-                        if 'unknown signal' not in str(exc).lower():
-                            raise
-                        event = self.GstVideo.video_event_new_downstream_force_key_unit(
-                            self.Gst.CLOCK_TIME_NONE, self.Gst.CLOCK_TIME_NONE,
-                            self.Gst.CLOCK_TIME_NONE, True, self.frames)
-                        if not self.encoder.get_static_pad('sink').send_event(event):
-                            raise RuntimeError('Jetson rejected force-key-unit request')
+                    _force_idr_frame(self.Gst, self.GstVideo, self.encoder, self.frames)
                 payload = jpeg_bytes if isinstance(jpeg_bytes, bytes) else bytes(jpeg_bytes)
                 if len(payload) > max(1_048_576, src_w * src_h * 2):
                     raise ValueError('Jetson JPEG frame exceeds appsrc max-bytes budget')

@@ -11,232 +11,25 @@ from collections import deque
 from pathlib import Path
 from typing import Any
 
-from .public_servo import RECORDING_VERSION
+from .recording_ingress import (
+    _STATE_PREROLL_TOPICS,
+    RateGate,
+    StatePreroll,
+    admit_event,
+    idle_monitoring_subscriptions,
+    recording_inputs,
+    recording_reader_groups,
+    recording_subscriptions,
+)
+from .reader_affinity import apply_dataset_affinity
 from .topic_recorder import (
     TopicRecorder,
     _apply_recording_cpu_affinity,
     _lower_recording_priority,
-    _parse_cpu_list,
 )
-from .x1_recording import is_x1
 from .capture_window import SensorPreroll, buffered_sensor
 from ..config import isolated_control_process_enabled
 from ..control.topic_health import evaluate_clock_offset
-
-
-def recording_subscriptions(config: dict[str, Any], *, include_public=True) -> list[dict[str, Any]]:
-    """Select native MCAP channels and the matching public publication evidence."""
-    selected = [
-        dict(item)
-        for item in config.get("subscriptions", [])
-        if item.get("enabled", True) and "record" in item.get("outputs", [])
-    ]
-    # New ordinary native-body captures also retain the exact public grip
-    # feedback and selected targets that the independent live recorder sees.
-    # Explicitly excluded streams stay excluded; a custom single-topic capture
-    # and frozen snapshots keep their original selection.
-    if include_public and (config.get('servo_j_profile') or
-                           config.get('robot_api_profile') and config.get('grip_targets')):
-        from ..robot.robot_api import SERVO_J_COMMANDED_STATE, SERVO_J_HAND_STATE
-        names = {item['topic'] for item in selected}
-        configured = {item['topic'] for item in config.get('subscriptions', [])}
-        if {'/action/joint_states', '/observation/joint_states'} <= names:
-            topics = [SERVO_J_COMMANDED_STATE]
-            if config.get('servo_j_profile'):
-                topics.append(SERVO_J_HAND_STATE)
-            if config.get('grip_targets'):
-                topics.append(config['grip_targets'])
-            if config.get('grip_states'):
-                topics.append(config['grip_states'])
-            for topic in topics:
-                if topic not in configured:
-                    selected.append(dict(topic=topic, type='sensor_msgs/msg/JointState',
-                                         enabled=True, outputs=['record'], max_hz=0., ordinary_public=True))
-                    if topic == config.get('grip_states'):
-                        selected[-1]['public_grip_state'] = True
-                    if topic in (config.get('grip_targets'), config.get('grip_states')):
-                        selected[-1]['qos_reliability'] = 'reliable'
-    servo_topics = config.get('public_servo_recording_topics', {})
-    by_topic = {item['topic']: item for item in selected}
-    if include_public and servo_topics and {'/action/joint_states', '/observation/joint_states'} <= by_topic.keys():
-        configured = {item['topic'] for item in config.get('subscriptions', ())}
-        complete = True
-        for topic, kind in servo_topics.items():
-            item = by_topic.get(topic)
-            if item is None:
-                if topic in configured:  # Explicitly disabled or not an archive output.
-                    complete = False
-                    continue
-                item = dict(topic=topic, type=kind, enabled=True, outputs=['record'])
-                selected.append(item)
-            if item.get('type') != kind:
-                raise ValueError(f'Public Servo recording {topic} requires {kind}')
-            item.update(public_servo=True, ordinary_public=True, qos_reliability='reliable', max_hz=0.)
-        by_topic['/action/joint_states']['public_servo_contract'] = RECORDING_VERSION if complete else 'partial'
-    from .recording_action_labels import action_label_policy, OWNERSHIP_TOPIC
-    if action_label_policy(config) and not any(item['topic'] == OWNERSHIP_TOPIC for item in selected):
-        # Required provenance for derived labels, never an actuator input.
-        selected.append(dict(topic=OWNERSHIP_TOPIC, type='std_msgs/msg/String',
-                             enabled=True, outputs=['record'], max_hz=0.))
-    return selected
-
-
-def recording_reader_groups(config, subscriptions):
-    """Isolate bulk RGB-D, pose/twist, and camera metadata streams into dedicated readers."""
-    profile = str(
-        config.get('legacy_control_profile')
-        or config.get('robot_api_profile')
-        or config.get('active_profile_dir')
-        or ''
-    ).strip()
-    if not profile:
-        return [('all', subscriptions)]
-    images, poses, camera_meta, small = [], [], [], []
-    for item in subscriptions:
-        msg_type = item.get('type')
-        if msg_type in {
-            'sensor_msgs/msg/Image', 'sensor_msgs/msg/CompressedImage',
-            'sensor_msgs/msg/PointCloud2',
-        }:
-            images.append(item)
-        elif msg_type in {
-            'geometry_msgs/msg/PoseStamped', 'geometry_msgs/msg/TwistStamped',
-            'geometry_msgs/msg/PoseArray',
-        }:
-            poses.append(item)
-        elif msg_type in {
-            'sensor_msgs/msg/CameraInfo', 'geometry_msgs/msg/TransformStamped',
-        }:
-            camera_meta.append(item)
-        else:
-            small.append(item)
-    non_images = small + poses + camera_meta
-    if not (images and non_images) and not (is_x1(config) and isolated_control_process_enabled(config)):
-        return [('all', subscriptions)]
-    if not small and non_images:
-        small = non_images
-        poses, camera_meta = [], []
-    return [
-        (name, items)
-        for name, items in [
-            ('small', small),
-            ('poses', poses),
-            ('camera_meta', camera_meta),
-            ('images', images),
-        ]
-        if items
-    ] or [('small', [])]
-
-
-def recording_inputs(topic: str, config: dict[str, Any]) -> tuple[str, ...]:
-    if topic in config.get('public_servo_recording_topics', {}):
-        return ('/internal/recording' + topic,)
-    if is_x1(config) and topic in (
-        '/observation/ee_poses', '/observation/left_arm/ee_pose', '/observation/right_arm/ee_pose'
-    ):
-        return ('/internal/recording' + topic,)
-    # Public messages still arrive during ordinary teleoperation. The X1 v23
-    # ownership path produces separate recording copies during interventions.
-    if config.get("legacy_control_profile") and topic in (
-        "/action/ee_poses", "/control/solver/ee_targets", "/control/solver/joint_targets"
-    ):
-        return topic, "/internal/recording" + topic
-    return (topic,)
-
-
-_IDLE_MONITOR_TOPICS = {
-    # The dashboard needs the solver stage while capture is inactive.
-    "/control/solver/joint_targets",
-    # Camera frames arriving at capture start were exposed tens of ms earlier.
-    # Keep the small state and grip-target streams warm for pre-roll.
-    "/observation/joint_states",
-    "/observation/hands/joint_states",
-    "/status/motion/grip_targets",
-}
-
-_STATE_PREROLL_TOPICS = {
-    "/observation/joint_states", "/observation/hands/joint_states", "/status/motion/grip_targets",
-}
-
-
-class StatePreroll:
-    """Bounded real raw-CDR state history; never interpolate or modify stamps.
-
-    The raw recording process owns this object on its single executor thread.
-    Snapshots may overlap consecutive recordings by design: those are actual
-    samples from the 250 ms immediately preceding each capture.
-    """
-
-    def __init__(self, seconds: float = .25, byte_budget: int = 1_048_576):
-        self.seconds = seconds
-        self.byte_budget = byte_budget
-        self.samples: deque[tuple[float, dict[str, Any]]] = deque()
-        self.buffered_bytes = 0
-
-    def _trim(self, now: float) -> None:
-        while self.samples and (
-            now - self.samples[0][0] > self.seconds
-            or self.buffered_bytes > self.byte_budget
-            or len(self.samples) > 128
-        ):
-            _, old = self.samples.popleft()
-            self.buffered_bytes -= len(old['_raw'])
-
-    def remember(self, now: float, event: dict[str, Any]) -> None:
-        if event['topic'] not in _STATE_PREROLL_TOPICS:
-            return
-        self.samples.append((now, event))
-        self.buffered_bytes += len(event['_raw'])
-        self._trim(now)
-
-    def snapshot(self, now: float) -> list[tuple[float, dict[str, Any]]]:
-        self._trim(now)
-        return list(self.samples)
-
-
-def idle_monitoring_subscriptions(
-    subscriptions: list[dict[str, Any]],
-    *, buffer_sensors: bool = False,
-) -> list[dict[str, Any]]:
-    """Keep the dashboard stage and selected bounded sensor history warm.
-
-    Keeping every small recording topic subscribed while idle used almost one
-    CPU core on X1.  More importantly, their reliable depth-64 queues could
-    back-pressure publishers whenever this low-priority process was delayed.
-    Ordinary source-window recording keeps selected cameras and timestamped
-    evidence warm with bounded raw-byte history across capture boundaries.
-    Snapshot and correction captures retain their configured recording QoS.
-    """
-    return [
-        item
-        for item in subscriptions
-        if str(item.get("topic", "")) in _IDLE_MONITOR_TOPICS
-        or buffer_sensors and buffered_sensor(item)
-    ]
-
-
-class RateGate:
-    """Rate limit without halving a source that jitters around the configured cap."""
-
-    def __init__(self) -> None:
-        self._next_emit: dict[str, float] = {}
-        self._lock = threading.Lock()
-
-    def reset(self) -> None:
-        with self._lock:
-            self._next_emit.clear()
-
-    def allow(self, topic: str, max_hz: float, now: float) -> bool:
-        if max_hz <= 0:
-            return True
-        period = 1.0 / max_hz
-        with self._lock:
-            deadline = self._next_emit.get(topic)
-            tolerance = min(0.002, period * 0.1)
-            if deadline is not None and now + tolerance < deadline:
-                return False
-            self._next_emit[topic] = now + period
-            return True
 
 
 from ..control.control_worker import _offer_latest as _put_latest
@@ -407,25 +200,8 @@ def _raw_recording_process(
     if not normal_priority:
         _lower_recording_priority()
     else:
-        pinned_dataset = False
-        if reader_group in {'small', 'poses', 'camera_meta'} and hasattr(os, "sched_setaffinity"):
-            try:
-                online = _parse_cpu_list(
-                    Path("/sys/devices/system/cpu/online").read_text(encoding="utf-8")
-                )
-                spec = os.environ.get("HC_DATASET_CPUS", "").strip().lower()
-                if spec and spec not in {"auto", "off", "none", "false"}:
-                    target = _parse_cpu_list(spec) & online
-                elif len(online) >= 12 and 7 in online:
-                    target = {7}
-                else:
-                    target = set()
-                if target:
-                    os.sched_setaffinity(0, (target | {8, 9, 10, 11}) & online)
-                    pinned_dataset = True
-            except (OSError, ValueError):
-                pass
-        if not pinned_dataset:
+        shared_reader = reader_group in {"small", "poses", "camera_meta"}
+        if not shared_reader or not apply_dataset_affinity(include_media=True):
             _apply_recording_cpu_affinity()
     # A custom capture may explicitly select a raw program input. Only inferred
     # ordinary Servo items use accepted-command mirrors.
@@ -461,19 +237,12 @@ def _raw_recording_process(
     warm_topics = {item['topic'] for item in idle_subscriptions if sensor_window and buffered_sensor(item)}
     preroll = SensorPreroll(warm_topics) if sensor_window else StatePreroll()
     capture_active = False
+    active_window = None
     max_rates = {str(item['topic']): float(item.get('max_hz', 0.))
                  for item in subscriptions}
 
     def record_event(event, received_at, *, historical=False):
-        if sensor_window and capture_window.enabled():
-            allowed, clock = capture_window.allows(event)
-            if not allowed:
-                counters['outside_capture_window'] += 1
-                return
-            if clock == 'invalid_header':
-                counters['invalid_header_fallbacks'] += 1
-        if not gate.allow(event['topic'], max_rates[event['topic']], received_at):
-            counters['throttled'] += 1
+        if not admit_event(event, received_at, max_rates[event["topic"]], capture_window, gate, counters):
             return
         if enqueue(event):
             counters['recorded'] += 1
@@ -484,11 +253,16 @@ def _raw_recording_process(
             # on rejection. Count the reader outcome without counting it twice.
             counters['rejected'] += 1
 
+    def window_id():
+        return (capture_window.snapshot().get("admission_start_monotonic_ns")
+                if sensor_window else None)
+
     def begin_capture():
-        nonlocal capture_active
+        nonlocal capture_active, active_window
         if capture_active:
             return
         capture_active = True
+        active_window = window_id()
         # Historical receive times also drive configured limits. Applying one
         # current time to the whole batch would incorrectly discard all but one.
         for received_at, event in preroll.snapshot(time.monotonic()):
@@ -691,6 +465,13 @@ def _raw_recording_process(
 
         def activate_subscriptions() -> None:
             nonlocal prepared_until, capture_seen, capture_active, has_capture_subscriptions
+            # A second prepare can arrive while spin_once is pre-filling the
+            # first reader. If the first live callback already flushed this
+            # exact window, acknowledge it without flushing or resetting twice.
+            if (capture_active and accepting_event.is_set()
+                    and active_window is not None and active_window == window_id()):
+                subscriptions_ready_event.set()
+                return
             prepared_until = time.monotonic() + 30.0
             capture_seen = accepting_event.is_set()
             gate.reset()
@@ -737,6 +518,7 @@ def _raw_recording_process(
                     while (
                         not stop_event.is_set()
                         and not accepting_event.is_set()
+                        and not reset_event.is_set()
                         and time.monotonic() < wait_deadline
                         and any(message_counts.get(t, 0) == 0 for t in pending_topics)
                     ):
@@ -746,6 +528,7 @@ def _raw_recording_process(
                     while (
                         not stop_event.is_set()
                         and not accepting_event.is_set()
+                        and not reset_event.is_set()
                         and time.monotonic() < preroll_deadline
                     ):
                         executor.spin_once(timeout_sec=0.01)
@@ -755,8 +538,9 @@ def _raw_recording_process(
                         message_counts[t] = 0
                     for k in counters:
                         counters[k] = 0
-            subscriptions_ready_event.set()
-            publish_status("ready")
+            if not reset_event.is_set():
+                subscriptions_ready_event.set()
+                publish_status("ready")
 
         def deactivate_capture_subscriptions() -> None:
             nonlocal capture_seen, has_capture_subscriptions
@@ -787,6 +571,8 @@ def _raw_recording_process(
             if reset_event.is_set():
                 reset_event.clear()
                 activate_subscriptions()
+                if reset_event.is_set():
+                    continue
             accepting = accepting_event.is_set()
             if accepting:
                 capture_seen = True
@@ -1134,27 +920,17 @@ class RosRecordingExecutor:
         now = time.monotonic()
         with self._lock:
             self._status["received"] += 1
-        if not self._gate.allow(topic, max_hz, now):
-            with self._lock:
-                self._status["throttled"] += 1
-            return
-        if not isinstance(raw_data, bytes):
-            with self._lock:
+            if not isinstance(raw_data, bytes):
                 self._status["serialization_errors"] += 1
-            return
-        event = {
+                return
+            event = {
                 "kind": "ros_message",
                 "topic": topic,
                 "msg_type": msg_type,
                 "_raw": raw_data,
                 "stamp_ns": time.time_ns(),
             }
-        window = getattr(self.recorder, '_capture_window', None)
-        if window is not None and window.enabled():
-            allowed, clock = window.allows(event)
-            if not allowed:
-                with self._lock:
-                    self._status['outside_capture_window'] = self._status.get('outside_capture_window', 0)+1
+            if not admit_event(event, now, max_hz, self._capture_window, self._gate, self._status):
                 return
         accepted = self.recorder.record(event)
         with self._lock:

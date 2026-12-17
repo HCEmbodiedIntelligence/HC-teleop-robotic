@@ -36,7 +36,7 @@ def project(tmp, frame_ids, *, mode='auto', framed_topic=ACTION):
             channels[POSE] = writer.register_channel(POSE, 'cdr', pose)
         for i, frame_id in enumerate(frame_ids):
             ns = 30_000_000_000 + i * 100_000_000
-            axes = list(X1_BODY_JOINTS[:14 if i % 2 else 16])
+            axes = list(X1_BODY_JOINTS[:14] if i % 2 else X1_BODY_JOINTS)
             for topic, channel in channels.items():
                 msg = PoseStamped() if topic == POSE else JointState(
                     name=axes, position=[float(i + j) for j in range(len(axes))])

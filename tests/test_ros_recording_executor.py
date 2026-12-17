@@ -199,6 +199,8 @@ class RosRecordingExecutorTests(unittest.TestCase):
 
         node = Node()
         modules = {
+            'middleware.core.control.qos_event_observer': SimpleNamespace(
+                QosEventObserver=lambda nodes: SimpleNamespace(start=lambda: None, close=lambda: None)),
             'rclpy': SimpleNamespace(init=lambda **kw: None,
                                      create_node=lambda *a, **kw: node),
             'rclpy.context': SimpleNamespace(Context=lambda: SimpleNamespace(
@@ -236,6 +238,7 @@ class RosRecordingExecutorTests(unittest.TestCase):
         snapshots = []
         while not statuses.empty():
             snapshots.append(statuses.get_nowait())
+        self.assertFalse([item["error"] for item in snapshots if item.get("error")])
         self.assertEqual(snapshots[-1]['rejected'], 1)
         state_events = [event for event in recorded if event['topic'] == state]
         def stamp(event):
@@ -330,3 +333,19 @@ class RosRecordingExecutorTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_outside_window_cannot_consume_first_in_window_rate_slot():
+    recorder = FakeRecorder()
+    recorder._capture_window = SimpleNamespace(
+        enabled=lambda: True,
+        allows=lambda event: (event["_raw"] == b"in", "header"),
+        reset=lambda *args: None,
+    )
+    reader = RosRecordingExecutor({"enabled": True, "subscriptions": []}, recorder)
+    with patch.object(recording_module.time, "monotonic", return_value=5.0):
+        for raw in (b"early", b"in", b"in"):
+            reader._handle_message(raw, topic="/camera", msg_type="sensor_msgs/msg/Image", max_hz=30)
+    assert [event["_raw"] for event in recorder.events] == [b"in"]
+    assert reader.status()["outside_capture_window"] == 1
+    assert reader.status()["throttled"] == 1

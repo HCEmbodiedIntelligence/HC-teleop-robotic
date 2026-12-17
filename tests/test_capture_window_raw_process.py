@@ -13,7 +13,7 @@ from middleware.core.recording.capture_window import CaptureWindow, header_stamp
 
 
 @pytest.mark.parametrize(('profile','ordinary','at_publication'), [
-    ('x1', True, True), ('HC_REALMAN', True, False), ('openarmx', True, False),
+    ('x1l', True, True), ('x1', True, True), ('HC_REALMAN', True, False), ('openarmx', True, False),
     ('custom_bimanual', True, False), ('custom_bimanual', True, True),
     ('x1', False, True), ('custom_bimanual', False, False),
 ])
@@ -61,7 +61,7 @@ def test_warm_readers_survive_generation_and_late_rgbd_is_recorded_once(profile,
             clock[0] = 100+n*.01
             if n == 11:
                 idle_action_subscribed.append(action in callbacks)
-            if n in (18, 25, 30):
+            if n in (18, 25, 30) or (ordinary and n == 33):
                 reset.set()
             if n == 31:
                 window.open(round(clock[0]*1e9))
@@ -90,6 +90,8 @@ def test_warm_readers_survive_generation_and_late_rgbd_is_recorded_once(profile,
 
     node = Node()
     modules = {
+        'middleware.core.control.qos_event_observer': SimpleNamespace(
+            QosEventObserver=lambda nodes: SimpleNamespace(start=lambda: None, close=lambda: None)),
         'rclpy': SimpleNamespace(init=lambda **kw:None, create_node=lambda *a,**kw:node),
         'rclpy.context': SimpleNamespace(Context=lambda:SimpleNamespace(try_shutdown=lambda:None)),
         'rclpy.executors': SimpleNamespace(SingleThreadedExecutor=Executor),

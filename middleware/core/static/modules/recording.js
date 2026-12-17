@@ -10,7 +10,7 @@ import {
 import { api, toast } from './api.js';
 import { renderCameraTopicOptions } from './camera.js';
 import { renderStandardTopics } from './config.js';
-import { isLeRobotDataset } from './datasets.js';
+import { isLeRobotDataset } from './dataset_info.js';
 
 export function updateRecordingFormatFields() {
   const format=$('#topicRecordingFormat')?.value;

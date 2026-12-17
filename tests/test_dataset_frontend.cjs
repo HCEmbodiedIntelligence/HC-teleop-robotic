@@ -502,3 +502,17 @@ test('batch edit dialog submits only modified fields to batch-metadata endpoint'
   });
   assert.equal(fields['#datasetBatchEditDialog'].open,false);
 });
+
+test('dataset browser modules and the existing facade expose the same live bindings', async () => {
+  // The concatenated app bundle alone cannot detect a missing ES module import.
+  const datasets = await import('../middleware/core/static/modules/datasets.js');
+  for (const section of ['downloads', 'selection', 'filters', 'info']) {
+    const feature = await import(`../middleware/core/static/modules/dataset_${section}.js`);
+    for (const [name, value] of Object.entries(feature)) {
+      assert.ok(name in datasets, `missing dataset export ${name}`);
+      assert.strictEqual(datasets[name], value, `duplicated dataset binding ${name}`);
+    }
+  }
+  assert.equal(datasets.datasetFormatBadge({format: 'CAPTURE_BUNDLE', has_depth_mkv: true}), 'MCAP＋MP4＋MKV');
+  assert.equal(datasets.filterAndSortDatasets([]).length, 0);
+});

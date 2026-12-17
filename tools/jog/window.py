@@ -1,0 +1,780 @@
+"""Qt event handlers and status rendering. HTTP actions run off the timer thread."""
+from __future__ import annotations
+
+from typing import Any
+import math
+import threading
+import time
+from PyQt5 import QtCore, QtGui, QtWidgets
+from .profiles import (
+    ARM_JOINT_ORDER,
+    FingerJointSpec,
+    LEFT_ARM_JOINTS,
+    RIGHT_ARM_JOINTS,
+    WaistJointSpec,
+    clamp,
+)
+from .chassis import ArmDragStateTracker
+from .discovery import DEFAULT_DISCOVERY_PORT, DiscoveredRobot, discover_robots
+from .session import JogSession
+from .layout import JogPanelLayout
+
+
+class WaistJogWindow(JogPanelLayout):
+    discovery_finished = QtCore.pyqtSignal(object)
+    action_finished = QtCore.pyqtSignal(object)
+
+    def __init__(self, session: JogSession, ros_node) -> None:
+        super().__init__()
+        self.session = session
+        self.ros_node = ros_node
+        self.setWindowTitle(
+            f"HC 全身单关节点动上位机 (双臂/灵巧手/腰部/底盘) — {self.session.profile.display_name} ({self.session.robot_ip}, Domain {self.session.domain_id})"
+        )
+        self.setMinimumSize(1120, 780)
+        self.setFocusPolicy(QtCore.Qt.StrongFocus)
+        self._held_buttons: dict[tuple[str, int], QtWidgets.QPushButton] = {}
+        self._held_hand_buttons: dict[tuple[str, int], QtWidgets.QPushButton] = {}
+        self._held_keys: set[tuple[str, int]] = set()
+        self._key_map: dict[int, tuple[str, int]] = {}
+        self._chassis_buttons: dict[str, QtWidgets.QPushButton] = {}
+        self._held_chassis_keys: dict[int, str] = {}
+        self._chassis_key_map: dict[int, str] = {}
+        self._joint_widgets: dict[str, dict[str, Any]] = {}
+        self._hand_widgets: dict[str, dict[str, Any]] = {}
+        self._waist_tab_index = 2
+        self._chassis_tab_index = 3
+        self._last_tick_s = time.monotonic()
+        self._discovered_robots: list[DiscoveredRobot] = []
+        self._discovering = False
+        self.pending_switch_target: tuple[str, str, int | None, int] | None = None
+
+        self._pending_action: threading.Event | None = None
+        self.action_finished.connect(self._finish_action)
+        self._apply_dark_theme()
+        self._build_ui()
+        self.discovery_finished.connect(self._on_discovery_finished)
+        QtCore.QTimer.singleShot(120, self._refresh_robot_discovery)
+
+        self._timer = QtCore.QTimer(self)
+        self._timer.setInterval(20)  # 50 Hz 控制与界面刷新
+        self._timer.timeout.connect(self._on_tick)
+        self._timer.start()
+
+    def _set_message(self, text: str, error: bool = False) -> None:
+        color = "#FCA5A5" if error else "#A7F3D0"
+        self.lbl_msg.setStyleSheet(
+            f"padding: 8px 10px; border-radius: 6px; background-color: #1F2937; color: {color};"
+        )
+        self.lbl_msg.setText(text)
+
+    def _on_speed_changed(self, value: float) -> None:
+        self.speed_slider.blockSignals(True)
+        self.speed_slider.setValue(int(round(value * 10)))
+        self.speed_slider.blockSignals(False)
+        with self.ros_node.lock:
+            self.session.engine.set_jog_speed_deg_s(value)
+
+    def _on_hand_speed_changed(self, value: float) -> None:
+        self.hand_speed_slider.blockSignals(True)
+        self.hand_speed_slider.setValue(int(round(value * 10)))
+        self.hand_speed_slider.blockSignals(False)
+        with self.ros_node.lock:
+            self.session.hand_engine.set_jog_speed_deg_s(value)
+
+    def _on_chassis_lin_changed(self, value: float) -> None:
+        self.lin_slider.blockSignals(True)
+        self.lin_slider.setValue(int(round(value * 100)))
+        self.lin_slider.blockSignals(False)
+        with self.ros_node.lock:
+            self.session.chassis_engine.set_linear_speed(value)
+
+    def _on_chassis_ang_changed(self, value: float) -> None:
+        self.ang_slider.blockSignals(True)
+        self.ang_slider.setValue(int(round(value * 100)))
+        self.ang_slider.blockSignals(False)
+        with self.ros_node.lock:
+            self.session.chassis_engine.set_angular_speed(value)
+
+    def _on_robot_combo_changed(self, _index: int) -> None:
+        data = self.robot_combo.currentData()
+        is_manual = isinstance(data, dict) and data.get("kind") == "manual"
+        self.manual_ip_edit.setVisible(is_manual)
+
+    def _refresh_robot_discovery(self) -> None:
+        if self._discovering:
+            return
+        self._discovering = True
+        self.btn_rescan_robots.setEnabled(False)
+        self.btn_rescan_robots.setText("扫描中...")
+
+        def _worker() -> None:
+            found = discover_robots(
+                http_port=self.session.args.http_port,
+                discovery_port=getattr(self.session.args, "discovery_port", DEFAULT_DISCOVERY_PORT),
+                extra_ips=[self.session.robot_ip],
+            )
+            self.discovery_finished.emit(found)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_discovery_finished(self, found_obj: object) -> None:
+        self._discovering = False
+        self.btn_rescan_robots.setEnabled(True)
+        self.btn_rescan_robots.setText("🔍 扫描发现")
+        robots: list[DiscoveredRobot] = list(found_obj) if isinstance(found_obj, list) else []
+        self._discovered_robots = robots
+
+        self.robot_combo.blockSignals(True)
+        self.robot_combo.clear()
+        current_added = False
+        selected_idx = 0
+        for r in robots:
+            is_cur = (r.robot_ip == self.session.robot_ip) or (self.session.robot_ip in r.alternate_ips)
+            prefix = "● [当前连接] " if is_cur else ""
+            if is_cur:
+                current_added = True
+                selected_idx = self.robot_combo.count()
+            self.robot_combo.addItem(
+                f"{prefix}{r.summary_label()}",
+                {
+                    "kind": "discovered",
+                    "ip": r.robot_ip,
+                    "profile_id": r.profile_id,
+                    "domain_id": r.domain_id,
+                    "display_name": r.display_name,
+                    "is_current": is_cur,
+                },
+            )
+        if not current_added:
+            selected_idx = 0
+            self.robot_combo.insertItem(
+                0,
+                f"● [当前连接] {self.session.profile.display_name} [{self.session.robot_ip}] (Domain {self.session.domain_id})",
+                {
+                    "kind": "current",
+                    "ip": self.session.robot_ip,
+                    "profile_id": self.session.profile.robot_id,
+                    "domain_id": self.session.domain_id,
+                    "is_current": True,
+                },
+            )
+        self.robot_combo.addItem("➕ 手动输入机器人 IP...", {"kind": "manual"})
+        self.robot_combo.setCurrentIndex(selected_idx)
+        self.robot_combo.blockSignals(False)
+        self._on_robot_combo_changed(selected_idx)
+        self._set_message(f"局域网广播发现完成：共检测到 {len(robots)} 台在线机器人。")
+
+    def _switch_selected_robot(self) -> None:
+        data = self.robot_combo.currentData()
+        if not isinstance(data, dict):
+            return
+        kind = data.get("kind")
+        if kind == "manual":
+            target_ip = self.manual_ip_edit.text().strip()
+            if not target_ip:
+                self._set_message("请先输入要切换的目标机器人 IP 地址！", error=True)
+                return
+            target_pid = ""
+            target_dom = None
+        else:
+            target_ip = str(data.get("ip") or "").strip()
+            target_pid = str(data.get("profile_id") or "").strip()
+            raw_dom = data.get("domain_id")
+            target_dom = int(raw_dom) if isinstance(raw_dom, int) else None
+            if data.get("is_current") and target_ip == self.session.robot_ip:
+                self._set_message(f"当前已连接在 {self.session.profile.display_name} ({self.session.robot_ip}, Domain {self.session.domain_id})。")
+                return
+
+        if not target_ip:
+            return
+        if self._pending_action is not None or self.ros_node.guard.latched:
+            self._set_message("请求未完成或急停已锁定，暂不能切换目标", error=True)
+            return
+        self._stop_all_jogs("正在停止点动并切换机器人")
+        with self.ros_node.lock:
+            any_drag = self.session.drag_tracker.any_drag_enabled()
+        if any_drag:
+            self.ros_node.publish_drag_command(ArmDragStateTracker.build_command_json(both=False))
+        self.pending_switch_target = (target_pid, target_ip, target_dom, int(self.session.args.http_port))
+        self.close()
+
+    def _login_middleware(self) -> None:
+        self._call_http_action("login", "中间件登录成功")
+
+    def _request_resume(self) -> None:
+        answer = QtWidgets.QMessageBox.question(
+            self, "确认恢复输出",
+            f"确定已排除故障并允许 {self.session.profile.display_name} ({self.session.robot_ip}) 恢复硬件输出？",
+            QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No, QtWidgets.QMessageBox.No,
+        )
+        if answer == QtWidgets.QMessageBox.Yes:
+            self._call_http_action("resume", "恢复请求已受理，请等待硬件就绪再申请 AUTO")
+
+    def _call_http_action(self, action: str, ok_text: str) -> None:
+        if self._pending_action is not None:
+            self._set_message("上一请求尚未结束，仍可随时急停", error=True)
+            return
+        if action == "start_model" and self.ros_node.guard.latched:
+            self._set_message("面板处于急停锁定，请先确认安全并单独恢复", error=True)
+            return
+        if action not in ("estop", "login"):
+            self._stop_all_jogs()
+        if action == "disable" and self.session.drag_tracker.any_drag_enabled():
+            self.ros_node.publish_drag_command(ArmDragStateTracker.build_command_json(both=False))
+        token = self.edit_pass.text() if action == "login" else ""
+        self._pending_action = cancelled = threading.Event()
+
+        def work():
+            result = {}
+            error = ""
+            try:
+                if cancelled.is_set():
+                    return
+                if action == "login":
+                    self.session.http_client.login("", token)
+                elif action == "estop":
+                    result = self.session.http_client.emergency_stop()
+                elif action == "resume":
+                    result = self.session.http_client.safety_resume()
+                else:
+                    result = self.session.http_client.intervention_action(action, cancelled)
+                if action != "login" and result.get("accepted") is not True:
+                    error = str(result.get("error") or "请求未被接受")
+            except Exception as exc:
+                error = str(exc)
+            if not cancelled.is_set():
+                self.action_finished.emit((cancelled, action, ok_text, result, error))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _finish_action(self, response) -> None:
+        cancelled, action, ok_text, result, error = response
+        if cancelled is not self._pending_action or cancelled.is_set():
+            return
+        self._pending_action = None
+        if error:
+            prefix = "急停未确认，面板已锁定，请检查现场" if action == "estop" else "操作未完成"
+            self._set_message(f"{prefix}：{error}", error=True)
+            return
+        if action == "resume":
+            with self.ros_node.lock:
+                self.ros_node.guard.resume_accepted()
+        elif action == "login":
+            self.edit_pass.clear()
+        elif action != "estop":
+            self.ros_node.apply_ownership_dict(result.get("ownership") or result)
+        self._set_message(ok_text, error=action == "estop")
+
+    def _toggle_side_drag(self, side: str) -> None:
+        with self.ros_node.lock:
+            cur = self.session.drag_tracker.is_drag_enabled(side)
+        if side == "left":
+            self._set_arm_drag(left=not cur)
+        else:
+            self._set_arm_drag(right=not cur)
+
+    def _set_arm_drag(
+        self,
+        *,
+        left: bool | None = None,
+        right: bool | None = None,
+        both: bool | None = None,
+    ) -> None:
+        self._stop_all_jogs()
+        enabling = any(v is True for v in (left, right, both))
+        with self.ros_node.lock:
+            now = time.monotonic()
+            if enabling and not self.ros_node.guard.refresh(now):
+                self._set_message("请先申请 AUTO，待授权和硬件就绪后再开启拖拽", error=True)
+                return
+            if enabling and not (self.session.drag_tracker.status_online(now) and self.session.engine.arm_feedback_fresh(now)):
+                self._set_message("拖拽状态或双臂反馈已超时", error=True)
+                return
+            cmd_json = ArmDragStateTracker.build_command_json(left=left, right=right, both=both)
+            self.ros_node.publish_drag_command(cmd_json)
+        self._set_message("已发送拖拽切换请求，请以驱动状态为准")
+
+    def _copy_current_arm_angles(self) -> None:
+        with self.ros_node.lock:
+            measured = dict(self.session.engine.measured_rad)
+        missing = [n for n in ARM_JOINT_ORDER if n not in measured]
+        if missing:
+            self._set_message(f"尚未收到完整双臂关节反馈，缺少: {', '.join(missing[:4])}", error=True)
+            return
+        lines = [
+            f"{name}: {measured[name]:+.6f} rad ({math.degrees(measured[name]):+.2f}°)"
+            for name in ARM_JOINT_ORDER
+        ]
+        QtWidgets.QApplication.clipboard().setText("\n".join(lines))
+        r_preview = ", ".join(f"{math.degrees(measured[n]):+.1f}°" for n in RIGHT_ARM_JOINTS)
+        l_preview = ", ".join(f"{math.degrees(measured[n]):+.1f}°" for n in LEFT_ARM_JOINTS)
+        self._set_message(
+            f"已复制当前双臂 14 轴关节角到剪贴板！右臂=[{r_preview}] | 左臂=[{l_preview}]"
+        )
+
+    def _trigger_estop(self) -> None:
+        self._held_keys.clear()
+        self._held_chassis_keys.clear()
+        if self._pending_action is not None:
+            self._pending_action.set()
+            self._pending_action = None
+        with self.ros_node.lock:
+            self.ros_node.guard.stop()
+        failures = []
+        for name, send in (
+            ("DDS", self.ros_node.publish_estop),
+            ("底盘", lambda: self.ros_node.publish_base_command(0.0, 0.0, 0.0)),
+            ("拖拽", lambda: self.ros_node.publish_drag_command(ArmDragStateTracker.build_command_json(both=False))),
+        ):
+            try:
+                send()
+            except Exception:
+                failures.append(name)
+        detail = f"；{'、'.join(failures)}发送失败" if failures else ""
+        self._set_message(f"面板已锁定，急停执行尚未确认{detail}", error=True)
+        self._call_http_action("estop", f"急停请求已受理，面板已锁定，请核实设备状态{detail}")
+
+    def _start_jog(self, joint_name: str, direction: int) -> None:
+        now = time.monotonic()
+        with self.ros_node.lock:
+            if joint_name in LEFT_ARM_JOINTS and self.session.drag_tracker.is_drag_enabled("left"):
+                self._set_message(
+                    "左臂当前处于末端按钮拖拽模式，请先点击「退出左臂拖拽」后再执行单关节点动。",
+                    error=True,
+                )
+                return
+            if joint_name in RIGHT_ARM_JOINTS and self.session.drag_tracker.is_drag_enabled("right"):
+                self._set_message(
+                    "右臂当前处于末端按钮拖拽模式，请先点击「退出右臂拖拽」后再执行单关节点动。",
+                    error=True,
+                )
+                return
+            ok, reason = self.session.engine.press(joint_name, direction, now)
+            label = self.session.engine.all_specs.get(joint_name).label if joint_name in self.session.engine.all_specs else joint_name
+        if ok:
+            arrow = "增大 (+)" if direction > 0 else "减小 (-)"
+            self._set_message(f"正在点动 {joint_name} ({label}) {arrow}（松手即停）...")
+        else:
+            self._set_message(f"未启动点动: {reason}", error=True)
+
+    def _stop_jog(self, joint_name: str) -> None:
+        with self.ros_node.lock:
+            self.session.engine.release(joint_name)
+        self._set_message(f"{joint_name} 已松开立停。")
+
+    def _start_hand_jog(self, joint_name: str, direction: int) -> None:
+        now = time.monotonic()
+        with self.ros_node.lock:
+            ok, reason = self.session.hand_engine.press(joint_name, direction, now)
+            spec = self.session.hand_engine.specs.get(joint_name)
+        if ok:
+            arrow = "增大 (+)" if direction > 0 else "减小 (-)"
+            lbl = spec.label if spec else joint_name
+            self._set_message(f"正在点动灵巧手 {lbl} ({joint_name}) {arrow}（松手即停）...")
+        else:
+            self._set_message(f"未启动手指点动: {reason}", error=True)
+
+    def _stop_hand_jog(self, joint_name: str) -> None:
+        now = time.monotonic()
+        with self.ros_node.lock:
+            self.session.hand_engine.release(joint_name, now)
+            spec = self.session.hand_engine.specs.get(joint_name)
+        lbl = spec.label if spec else joint_name
+        self._set_message(f"灵巧手 {lbl} 已松开立停。")
+
+    def _start_hand_preset(self, side: str, mode: str) -> None:
+        now = time.monotonic()
+        with self.ros_node.lock:
+            if not self.session.hand_engine.side_feedback_fresh(side, now):
+                self._set_message("手部反馈缺失或超时，已取消预设", error=True)
+                return
+            ok, msg = self.session.hand_engine.start_hand_preset(side, mode, now)
+        self._set_message(msg, error=not ok)
+
+    def _start_both_hands_preset(self, mode: str) -> None:
+        now = time.monotonic()
+        with self.ros_node.lock:
+            if not all(self.session.hand_engine.side_feedback_fresh(side, now) for side in ("left", "right")):
+                self._set_message("双手反馈不完整，已取消预设", error=True)
+                return
+            ok_l, msg_l = self.session.hand_engine.start_hand_preset("left", mode, now)
+            ok_r, msg_r = self.session.hand_engine.start_hand_preset("right", mode, now)
+        if ok_l and ok_r:
+            cn_mode = "全张开" if mode == "open" else "全握拳"
+            self._set_message(f"正在慢速执行双手{cn_mode}（按 Space 或「停止预设运动」随时立停）...")
+        else:
+            self._set_message(msg_l if not ok_l else msg_r, error=True)
+
+    def _start_chassis_jog(self, action: str) -> None:
+        with self.ros_node.lock:
+            ok, reason = self.session.chassis_engine.press(action)
+        if ok:
+            self._set_message(f"正在点动底盘 [{action}]（松手即发零速立停）...")
+        else:
+            self._set_message(f"未启动底盘点动: {reason}", error=True)
+
+    def _stop_chassis_jog(self, action: str) -> None:
+        with self.ros_node.lock:
+            self.session.chassis_engine.release(action)
+        self._set_message(f"底盘 [{action}] 已松开立停。")
+
+    def _start_arm_home(self, side: str = "both") -> None:
+        now = time.monotonic()
+        with self.ros_node.lock:
+            if (side in ("both", "left") and self.session.drag_tracker.is_drag_enabled("left")) or (
+                side in ("both", "right") and self.session.drag_tracker.is_drag_enabled("right")
+            ):
+                self._set_message("请先退出对应手臂的拖拽模式，再执行慢速回初始位置。", error=True)
+                return
+            self.session.chassis_engine.release_all()
+            ok, reason = self.session.engine.start_arm_homing(side=side, now_monotonic=now)
+            err_deg = self.session.engine.homing_max_error_deg
+            lbl = self.session.engine.homing_label
+        if ok:
+            self._set_message(
+                f"正在慢速运动到 [{lbl}]，当前最大偏差 {err_deg:.1f}°（按 Space / 停止预设运动 可随时立停）..."
+            )
+        else:
+            self._set_message(f"无法启动手臂回初始位置: {reason}", error=True)
+
+    def _start_home(self, *, include_arms: bool) -> None:
+        now = time.monotonic()
+        with self.ros_node.lock:
+            self.session.chassis_engine.release_all()
+            ok, reason = self.session.engine.start_homing(include_arms=include_arms, now_monotonic=now)
+            err_deg = self.session.engine.homing_max_error_deg
+            lbl = self.session.engine.homing_label
+        if ok:
+            self._set_message(
+                f"正在慢速运动到 [{lbl}]，当前最大偏差 {err_deg:.1f}°（按 Space / 停止预设运动 可随时立停）..."
+            )
+        else:
+            self._set_message(f"无法启动回初始位置: {reason}", error=True)
+
+    def _start_recorded_waist(self) -> None:
+        now = time.monotonic()
+        with self.ros_node.lock:
+            self.session.chassis_engine.release_all()
+            ok, reason = self.session.engine.start_recorded_waist(now_monotonic=now)
+            err_deg = self.session.engine.homing_max_error_deg
+            lbl = self.session.engine.homing_label
+        if ok:
+            self._set_message(
+                f"正在慢速运动到 [{lbl}]，当前最大偏差 {err_deg:.1f}°（按 Space / 停止预设运动 可随时立停）..."
+            )
+        else:
+            self._set_message(f"无法启动运动到记录位: {reason}", error=True)
+
+    def _stop_all_jogs(self, reason: str = "全部关节、灵巧手与底盘已松开立停。") -> None:
+        now = time.monotonic()
+        self._held_keys.clear()
+        self._held_chassis_keys.clear()
+        with self.ros_node.lock:
+            had_active = bool(
+                self.session.engine.active_directions
+                or self.session.engine.homing_active
+                or self.session.hand_engine.active_directions
+                or any(self.session.hand_engine.preset_active_by_side.values())
+                or self.session.chassis_engine.active_actions
+            )
+            self.session.engine.release_all()
+            self.session.hand_engine.release_all(now)
+            self.session.chassis_engine.release_all()
+        # Close/switch can happen before another Qt timer tick.
+        self.ros_node.send_tick(0.02)
+        if had_active:
+            self._set_message(reason)
+
+    def keyPressEvent(self, event: QtGui.QKeyEvent) -> None:
+        if event.isAutoRepeat():
+            return
+        if event.key() in (QtCore.Qt.Key_Space, QtCore.Qt.Key_Escape):
+            self._stop_all_jogs("键盘触发全轴与灵巧手立停。")
+            return
+        cur_tab = self.tabs.currentIndex()
+        if cur_tab == self._waist_tab_index:
+            mapped = self._key_map.get(event.key())
+            if mapped is not None:
+                self._held_keys.add(mapped)
+                self._start_jog(mapped[0], mapped[1])
+                return
+        elif cur_tab == self._chassis_tab_index:
+            c_act = self._chassis_key_map.get(event.key())
+            if c_act is not None:
+                self._held_chassis_keys[event.key()] = c_act
+                self._start_chassis_jog(c_act)
+                return
+        super().keyPressEvent(event)
+
+    def keyReleaseEvent(self, event: QtGui.QKeyEvent) -> None:
+        if event.isAutoRepeat():
+            return
+        mapped = self._key_map.get(event.key())
+        if mapped is not None and mapped in self._held_keys:
+            self._held_keys.discard(mapped)
+            self._stop_jog(mapped[0])
+            return
+        c_act = self._held_chassis_keys.pop(event.key(), None)
+        if c_act is not None:
+            if c_act not in self._held_chassis_keys.values():
+                btn = self._chassis_buttons.get(c_act)
+                if btn is None or not btn.isDown():
+                    self._stop_chassis_jog(c_act)
+            return
+        super().keyReleaseEvent(event)
+
+    def changeEvent(self, event: QtCore.QEvent) -> None:
+        if event.type() == QtCore.QEvent.ActivationChange and not self.isActiveWindow():
+            self._stop_all_jogs("窗口失去焦点，已自动执行全轴松开立停保护。")
+        super().changeEvent(event)
+
+    def closeEvent(self, event: QtGui.QCloseEvent) -> None:
+        self._timer.stop()
+        if self._pending_action is not None:
+            self._pending_action.set()
+        self._stop_all_jogs()
+        with self.ros_node.lock:
+            self.ros_node.guard.closed = True
+            self.ros_node.guard.abort()
+        super().closeEvent(event)
+
+    def _on_tick(self) -> None:
+        now = time.monotonic()
+        dt = now - self._last_tick_s
+        self._last_tick_s = now
+
+        with self.ros_node.lock:
+            active_items = list(self.session.engine.active_directions.items())
+            active_hands = list(self.session.hand_engine.active_directions.items())
+            active_chassis = list(self.session.chassis_engine.active_actions)
+        for jname, direction in active_items:
+            btn = self._held_buttons.get((jname, direction))
+            mouse_down = btn is not None and btn.isDown()
+            key_down = (jname, direction) in self._held_keys
+            if not mouse_down and not key_down:
+                self._stop_jog(jname)
+        for hname, direction in active_hands:
+            hbtn = self._held_hand_buttons.get((hname, direction))
+            if hbtn is None or not hbtn.isDown():
+                self._stop_hand_jog(hname)
+        for c_act in active_chassis:
+            cbtn = self._chassis_buttons.get(c_act)
+            c_mouse_down = cbtn is not None and cbtn.isDown()
+            c_key_down = c_act in self._held_chassis_keys.values()
+            if not c_mouse_down and not c_key_down:
+                self._stop_chassis_jog(c_act)
+
+        self.ros_node.send_tick(dt)
+        with self.ros_node.lock:
+            now = time.monotonic()
+            fresh = self.session.engine.feedback_fresh(now)
+            arm_fresh = self.session.engine.arm_feedback_fresh(now)
+            l_hand_fresh = self.session.hand_engine.side_feedback_fresh("left", now)
+            r_hand_fresh = self.session.hand_engine.side_feedback_fresh("right", now)
+            hw_ready = self.session.engine.hardware_ready
+            auth_state = self.session.engine.ownership_state
+            measured_copy = dict(self.session.engine.measured_rad)
+            targets_copy = dict(self.session.engine.latched_targets_rad)
+            active_copy = dict(self.session.engine.active_directions)
+            hand_measured_copy = dict(self.session.hand_engine.measured_rad)
+            hand_targets_copy = dict(self.session.hand_engine.latched_targets_rad)
+            hand_active_copy = dict(self.session.hand_engine.active_directions)
+            transport = self.ros_node.feedback_transport
+            c_online = self.session.chassis_engine.status_online(now)
+            c_bat = self.session.chassis_engine.battery_pct
+            c_fault = self.session.chassis_engine.chassis_fault
+            c_last = self.session.chassis_engine.last_commanded
+            homing_now = self.session.engine.homing_active
+            homing_lbl = self.session.engine.homing_label
+            homing_err = self.session.engine.homing_max_error_deg
+            homing_done = self.session.engine.homing_just_completed
+            if homing_done:
+                self.session.engine.homing_just_completed = False
+            drag_online = self.session.drag_tracker.status_online(now)
+            drag_sides_copy = {s: dict(self.session.drag_tracker.sides[s]) for s in ("left", "right")}
+            drag_err = self.session.drag_tracker.last_error
+
+        if homing_done:
+            self._set_message(f"已平稳到达 [{homing_lbl}]！")
+        elif homing_now:
+            self._set_message(
+                f"正在慢速运动到 [{homing_lbl}]... 剩余最大偏差 {homing_err:.1f}°（按 Space 或「停止预设运动」随时立停）"
+            )
+        elif drag_err and getattr(self, "_last_shown_drag_err", "") != drag_err:
+            self._last_shown_drag_err = drag_err
+            self._set_message(f"拖拽模式提示: {drag_err}", error=True)
+        elif not drag_err:
+            self._last_shown_drag_err = ""
+
+        for side_key in ("left", "right"):
+            side_cn = "左臂" if side_key == "left" else "右臂"
+            d_info = drag_sides_copy[side_key]
+            d_on = bool(d_info.get("drag_enabled", False))
+            tip_on = bool(d_info.get("tip_button_pressed", False))
+            dbtn = self._drag_toggle_btns.get(side_key)
+            if dbtn is not None:
+                if d_on:
+                    dbtn.setText(f"● 退出{side_cn}拖拽 (已开启)")
+                    dbtn.setStyleSheet(
+                        "background-color: #D97706; border-color: #FBBF24; color: #FFFFFF;"
+                    )
+                else:
+                    dbtn.setText(f"开启{side_cn}拖拽")
+                    dbtn.setStyleSheet("background-color: #0F766E; border-color: #14B8A6;")
+            tbadge = self._tip_badges.get(side_key)
+            if tbadge is not None:
+                if not drag_online:
+                    tbadge.setText("末端按钮: 待连接")
+                    tbadge.setStyleSheet(
+                        "padding: 4px 8px; border-radius: 5px; background-color: #374151; color: #9CA3AF; font-size: 12px; font-weight: bold;"
+                    )
+                elif tip_on and d_on:
+                    tbadge.setText("● 末端按钮: 按下拖动中!")
+                    tbadge.setStyleSheet(
+                        "padding: 4px 8px; border-radius: 5px; background-color: #059669; color: #ECFDF5; font-size: 12px; font-weight: bold;"
+                    )
+                elif tip_on:
+                    tbadge.setText("● 末端按钮: 已按下(未开拖拽)")
+                    tbadge.setStyleSheet(
+                        "padding: 4px 8px; border-radius: 5px; background-color: #78350F; color: #FDE68A; font-size: 12px; font-weight: bold;"
+                    )
+                elif d_on:
+                    tbadge.setText("拖拽待命: 按末端键可拖")
+                    tbadge.setStyleSheet(
+                        "padding: 4px 8px; border-radius: 5px; background-color: #1E3A8A; color: #93C5FD; font-size: 12px; font-weight: bold;"
+                    )
+                else:
+                    tbadge.setText("末端按钮: 未按下")
+                    tbadge.setStyleSheet(
+                        "padding: 4px 8px; border-radius: 5px; background-color: #374151; color: #D1D5DB; font-size: 12px; font-weight: bold;"
+                    )
+
+        vw_cmd, vx_cmd, vy_cmd = c_last
+        self.lbl_chassis_cmd.setText(
+            f"当前底盘速度指令: vx = {vx_cmd:+.2f} m/s  |  vy = {vy_cmd:+.2f} m/s  |  vw = {vw_cmd:+.2f} rad/s"
+        )
+
+        if c_fault:
+            self.lbl_chassis.setText("底盘: 故障 (FAULT)")
+            self.lbl_chassis.setStyleSheet(
+                "padding: 5px 10px; border-radius: 5px; background-color: #7F1D1D; color: #FCA5A5; font-weight: bold;"
+            )
+        elif c_online:
+            bat_txt = f" (电量 {c_bat}%)" if c_bat is not None else ""
+            self.lbl_chassis.setText(f"底盘: 在线{bat_txt}")
+            self.lbl_chassis.setStyleSheet(
+                "padding: 5px 10px; border-radius: 5px; background-color: #065F46; color: #A7F3D0; font-weight: bold;"
+            )
+        else:
+            self.lbl_chassis.setText("底盘: 无状态上报")
+            self.lbl_chassis.setStyleSheet(
+                "padding: 5px 10px; border-radius: 5px; background-color: #374151; color: #D1D5DB; font-weight: bold;"
+            )
+
+        if fresh and arm_fresh:
+            self.lbl_feedback.setText(
+                f"双臂+腰反馈: 在线 [{transport}] ({self.ros_node.feedback_count} 帧)"
+            )
+            self.lbl_feedback.setStyleSheet(
+                "padding: 5px 10px; border-radius: 5px; background-color: #065F46; color: #A7F3D0; font-weight: bold;"
+            )
+        elif fresh or arm_fresh:
+            part = "双臂" if arm_fresh else "腰部"
+            self.lbl_feedback.setText(f"{part}反馈: 在线 [{transport}]")
+            self.lbl_feedback.setStyleSheet(
+                "padding: 5px 10px; border-radius: 5px; background-color: #78350F; color: #FDE68A; font-weight: bold;"
+            )
+        else:
+            self.lbl_feedback.setText("关节反馈: 未连接 / 超时")
+            self.lbl_feedback.setStyleSheet(
+                "padding: 5px 10px; border-radius: 5px; background-color: #7F1D1D; color: #FCA5A5; font-weight: bold;"
+            )
+
+        if l_hand_fresh and r_hand_fresh:
+            self.lbl_hands.setText(f"灵巧手: 双手在线 ({self.ros_node.hand_feedback_count} 帧)")
+            self.lbl_hands.setStyleSheet(
+                "padding: 5px 10px; border-radius: 5px; background-color: #065F46; color: #A7F3D0; font-weight: bold;"
+            )
+        elif l_hand_fresh or r_hand_fresh:
+            h_side = "左手在线" if l_hand_fresh else "右手在线"
+            self.lbl_hands.setText(f"灵巧手: {h_side}")
+            self.lbl_hands.setStyleSheet(
+                "padding: 5px 10px; border-radius: 5px; background-color: #78350F; color: #FDE68A; font-weight: bold;"
+            )
+        else:
+            self.lbl_hands.setText("灵巧手: 无有效反馈，点动已禁用")
+            self.lbl_hands.setStyleSheet(
+                "padding: 5px 10px; border-radius: 5px; background-color: #374151; color: #D1D5DB; font-weight: bold;"
+            )
+
+        if hw_ready:
+            self.lbl_hw.setText("硬件状态: READY")
+            self.lbl_hw.setStyleSheet(
+                "padding: 5px 10px; border-radius: 5px; background-color: #065F46; color: #A7F3D0; font-weight: bold;"
+            )
+        else:
+            self.lbl_hw.setText("硬件状态: NOT READY")
+            self.lbl_hw.setStyleSheet(
+                "padding: 5px 10px; border-radius: 5px; background-color: #78350F; color: #FDE68A; font-weight: bold;"
+            )
+
+        if auth_state == "AUTO":
+            self.lbl_auth.setText("控制权: AUTO (按轴检查反馈)")
+            self.lbl_auth.setStyleSheet(
+                "padding: 5px 10px; border-radius: 5px; background-color: #065F46; color: #A7F3D0; font-weight: bold;"
+            )
+        else:
+            self.lbl_auth.setText(f"控制权: {auth_state} (需切 AUTO)")
+            self.lbl_auth.setStyleSheet(
+                "padding: 5px 10px; border-radius: 5px; background-color: #78350F; color: #FDE68A; font-weight: bold;"
+            )
+
+        for jname, w in self._joint_widgets.items():
+            spec: WaistJointSpec = w["spec"]
+            bar: QtWidgets.QProgressBar = w["bar"]
+            lbl_angles: QtWidgets.QLabel = w["angles"]
+            if jname in measured_copy:
+                m_rad = measured_copy[jname]
+                m_deg = math.degrees(m_rad)
+                t_deg = math.degrees(targets_copy.get(jname, m_rad))
+                ratio = (m_deg - spec.lower_deg) / max(1e-6, spec.upper_deg - spec.lower_deg)
+                bar.setValue(int(round(clamp(ratio, 0.0, 1.0) * 1000)))
+                state_tag = ""
+                if active_copy.get(jname) == 1:
+                    state_tag = " [▲+]"
+                elif active_copy.get(jname) == -1:
+                    state_tag = " [▼-]"
+                bar.setFormat(f"{m_deg:+.2f}°{state_tag}")
+                lbl_angles.setText(
+                    f"实测: {m_deg:+7.2f}° ({m_rad:+.3f} rad) | 目标: {t_deg:+7.2f}°"
+                )
+            else:
+                bar.setFormat("等待数据")
+                lbl_angles.setText("实测: --.--° | 目标: --.--°")
+
+        for hname, w in self._hand_widgets.items():
+            fspec: FingerJointSpec = w["spec"]
+            hbar: QtWidgets.QProgressBar = w["bar"]
+            hlbl: QtWidgets.QLabel = w["angles"]
+            has_m = hname in hand_measured_copy
+            has_t = hname in hand_targets_copy
+            if has_m or has_t:
+                disp_rad = hand_measured_copy[hname] if has_m else hand_targets_copy[hname]
+                disp_deg = math.degrees(disp_rad)
+                t_deg = math.degrees(hand_targets_copy.get(hname, disp_rad))
+                ratio = (disp_deg - fspec.lower_deg) / max(
+                    1e-6, fspec.upper_deg - fspec.lower_deg
+                )
+                hbar.setValue(int(round(clamp(ratio, 0.0, 1.0) * 1000)))
+                state_tag = ""
+                if hand_active_copy.get(hname) == 1:
+                    state_tag = " [▲+]"
+                elif hand_active_copy.get(hname) == -1:
+                    state_tag = " [▼-]"
+                hbar.setFormat(f"{disp_deg:+.1f}°{state_tag}")
+                prefix = "实测" if has_m else "开环"
+                hlbl.setText(f"{prefix}: {disp_deg:+6.1f}° ({disp_rad:+.3f}) | 目标: {t_deg:+6.1f}°")
+            else:
+                hbar.setFormat("待命")
+                hlbl.setText(f"张开默认: {fspec.open_deg:+6.1f}° | 目标: --.-°")
