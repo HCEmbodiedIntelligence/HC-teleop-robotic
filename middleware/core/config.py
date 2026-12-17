@@ -25,8 +25,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "intervention": {
             "legacy_topics": False,
             "automatic_recording": True,
-            "max_arm_velocity_rad_s": 0.25,
+            "first_point_jump_rad": 0.50,
             "max_target_error_rad": 0.30,
+            "max_arm_velocity_rad_s": 0.25,
+            "max_arm_acceleration_rad_s2": 3.0,
             "peer_heartbeat_timeout_sec": 1.0,
         },
         "command_mux": {
@@ -941,10 +943,18 @@ def validate_config(config: dict[str, Any]) -> dict[str, Any]:
     for key in ("legacy_topics", "automatic_recording"):
         if type(intervention[key]) is not bool:
             raise ConfigError("ros.intervention." + key + " must be boolean")
-    for key in ("max_arm_velocity_rad_s", "max_target_error_rad"):
+    intervention.setdefault("first_point_jump_rad", 0.50)
+    intervention.setdefault("max_arm_acceleration_rad_s2", 3.0)
+    for key in (
+        "first_point_jump_rad",
+        "max_target_error_rad",
+        "max_arm_velocity_rad_s",
+        "max_arm_acceleration_rad_s2",
+    ):
         item = intervention[key]
         if type(item) not in (int, float) or not math.isfinite(item) or item <= 0:
             raise ConfigError("ros.intervention." + key + " must be finite and positive")
+        intervention[key] = float(item)
     heartbeat_timeout = intervention.setdefault("peer_heartbeat_timeout_sec", 1.0)
     if (
         type(heartbeat_timeout) not in (int, float)

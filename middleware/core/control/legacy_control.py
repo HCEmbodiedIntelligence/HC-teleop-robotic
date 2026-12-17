@@ -64,9 +64,14 @@ class LegacyTopicControl:
         self.settings = bridge.config.get('intervention', {})
         self.max_age = self.FEEDBACK_MAX_AGE_S
         self.arm_velocity = float(self.settings.get('max_arm_velocity_rad_s', .25))
+        self.arm_acceleration = float(self.settings.get('max_arm_acceleration_rad_s2', 3.0))
         self.max_error = float(self.settings.get('max_target_error_rad', .30))
-        if not all(math.isfinite(x) and x > 0 for x in (self.arm_velocity, self.max_error)):
-            raise ValueError('legacy velocity and target error must be finite and positive')
+        self.first_point_jump = float(self.settings.get('first_point_jump_rad', max(self.max_error, .50)))
+        if not all(
+            math.isfinite(x) and x > 0
+            for x in (self.arm_velocity, self.arm_acceleration, self.max_error, self.first_point_jump)
+        ):
+            raise ValueError('legacy velocity, acceleration, first-point jump and target error must be finite and positive')
         self.arms = tuple(n for side in ('right', 'left') for n in self.teleop['arms'][side]['joint_names'])
         layout = self.teleop['control'].get('arm_command_layout')
         self.driver_arm_groups = ()
@@ -139,7 +144,10 @@ class LegacyTopicControl:
                 self.limits[name] = (lo, hi)
         self.collision = None
         node.get_logger().info('[control-limits] '+str(dict(
-            arm_velocity_rad_s=self.arm_velocity, target_error_rad=self.max_error,
+            arm_velocity_rad_s=self.arm_velocity,
+            arm_acceleration_rad_s2=self.arm_acceleration,
+            first_point_jump_rad=self.first_point_jump,
+            target_error_rad=self.max_error,
             feedback_command_max_age_s=self.max_age,
             hand_velocity_rad_s=self.teleop['grippers']['max_velocity'])))
         if self.teleop['control'].get('collision_avoidance_enabled', True):
@@ -647,7 +655,12 @@ class LegacyTopicControl:
                             elif hand_override or last is not None:
                                 raise ValueError('right gripper seed missing or stale: '+name)
                         previous = self.last_command.get(name, reference) if generation == self.generation else reference
-                        dt = min(.05, max(.001, now-self.command_time.get(name, now-.01))) if generation == self.generation else .01
+                        if generation == self.generation and name in self.last_command_stamp:
+                            wall_dt = now - self.command_time.get(name, now - .01)
+                            stamp_dt = (stamp - self.last_command_stamp[name]) * 1e-9
+                            dt = min(.05, max(.001, wall_dt, stamp_dt))
+                        else:
+                            dt = .01
                         speed = self.arm_velocity if name in self.arms else float(self.teleop['grippers']['max_velocity'])
                         values[name] = min(previous+speed*dt, max(previous-speed*dt, value))
                         if abs(values[name]-value) > 1e-9:

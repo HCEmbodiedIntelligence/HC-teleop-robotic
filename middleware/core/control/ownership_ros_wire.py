@@ -347,6 +347,13 @@ class OwnershipRosWiring:
             )
             sequence = ownership.event_seq
             if state is not None:
+                interv = bridge.config.get("intervention") or {}
+                state["motion_limits"] = dict(
+                    first_point_jump_rad=float(interv.get("first_point_jump_rad", 0.50)),
+                    max_target_error_rad=float(interv.get("max_target_error_rad", 0.30)),
+                    max_arm_velocity_rad_s=float(interv.get("max_arm_velocity_rad_s", 2.0)),
+                    max_arm_acceleration_rad_s2=float(interv.get("max_arm_acceleration_rad_s2", 3.0)),
+                )
                 state["recording_output"] = dict(
                     allowed=bool(
                         bridge._command_output_enabled

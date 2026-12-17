@@ -196,7 +196,7 @@ ros:
   - topic: /observation/cameras/left_wrist/color/compressed
     description: 左腕彩色图（JPEG）
     type: sensor_msgs/msg/CompressedImage
-    enabled: true
+    enabled: false
     outputs:
     - record
     max_hz: 0.0
@@ -205,7 +205,7 @@ ros:
   - topic: /observation/cameras/left_wrist/depth/compressed
     description: 左腕深度图（16UC1 PNG，已配准到彩色图）
     type: sensor_msgs/msg/CompressedImage
-    enabled: true
+    enabled: false
     outputs:
     - record
     max_hz: 0.0
@@ -214,7 +214,7 @@ ros:
   - topic: /observation/cameras/left_wrist/camera_info
     description: 左腕相机内参与畸变矫正参数
     type: sensor_msgs/msg/CameraInfo
-    enabled: true
+    enabled: false
     outputs:
     - record
     max_hz: 0.0
@@ -223,7 +223,7 @@ ros:
   - topic: /observation/cameras/left_wrist/extrinsics
     description: 左腕相机相对 base_link 的动态外参
     type: geometry_msgs/msg/TransformStamped
-    enabled: true
+    enabled: false
     outputs:
     - record
     max_hz: 0.0
@@ -232,7 +232,7 @@ ros:
   - topic: /observation/cameras/right_wrist/color/compressed
     description: 右腕彩色图（JPEG）
     type: sensor_msgs/msg/CompressedImage
-    enabled: true
+    enabled: false
     outputs:
     - record
     max_hz: 0.0
@@ -241,7 +241,7 @@ ros:
   - topic: /observation/cameras/right_wrist/depth/compressed
     description: 右腕深度图（16UC1 PNG，已配准到彩色图）
     type: sensor_msgs/msg/CompressedImage
-    enabled: true
+    enabled: false
     outputs:
     - record
     max_hz: 0.0
@@ -250,7 +250,7 @@ ros:
   - topic: /observation/cameras/right_wrist/camera_info
     description: 右腕相机内参与畸变矫正参数
     type: sensor_msgs/msg/CameraInfo
-    enabled: true
+    enabled: false
     outputs:
     - record
     max_hz: 0.0
@@ -259,7 +259,7 @@ ros:
   - topic: /observation/cameras/right_wrist/extrinsics
     description: 右腕相机相对 base_link 的动态外参
     type: geometry_msgs/msg/TransformStamped
-    enabled: true
+    enabled: false
     outputs:
     - record
     max_hz: 0.0
@@ -610,11 +610,14 @@ ros:
     motion_topic: /control/motion/joint_targets
     motion_permit_topic: /control/motion/permit
     hardware_ready_timeout_sec: 2
+  # 模型控制与 DAgger 运动安全参数唯一配置源（自动经 /status/control/ownership 下发同步至推理机，无需在推理端重复配置）
   intervention:
     legacy_topics: true
     automatic_recording: false
-    max_arm_velocity_rad_s: 1
+    first_point_jump_rad: 0.5
     max_target_error_rad: 0.3
+    max_arm_velocity_rad_s: 2.0
+    max_arm_acceleration_rad_s2: 3.0
     peer_heartbeat_timeout_sec: 1.0
 vr:
   pose_timeout_ms: 600
