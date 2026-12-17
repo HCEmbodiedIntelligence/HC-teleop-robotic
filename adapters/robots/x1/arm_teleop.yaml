@@ -357,8 +357,10 @@ control:
   # 默认使用 ControllerV23；Motion 可通过 HC_CONTROL_BACKEND 显式启用。
   backend: v23
   legacy_intervention: true
+  cpp_full_body_output: true
+  low_rate_python_hz: 50.0
   enabled_on_start: true
-  home_on_start: true
+  home_on_start: false
   rate_hz: 100.0
   # VR 输入、关节反馈、内部命令、求解器复位和状态监控话题。
   vr_data_topic: /vrdata
