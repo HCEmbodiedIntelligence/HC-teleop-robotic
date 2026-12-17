@@ -157,6 +157,20 @@ class UrdfArmKinematics:
                 name for name, kind, _, _, _ in chain if kind != "fixed"
             )
 
+        self._cpp_kin = None
+        try:
+            from adapters.core._pinocchio_cpp import load_v23_ik_cpp
+
+            cpp_mod = load_v23_ik_cpp()
+            if cpp_mod is not None and hasattr(cpp_mod, "PinocchioArmKinematics"):
+                self._cpp_kin = cpp_mod.PinocchioArmKinematics(
+                    str(Path(urdf_path).resolve()),
+                    self.base_link,
+                    {str(s): str(e) for s, e in arm_ee_links.items()},
+                )
+        except Exception:
+            self._cpp_kin = None
+
     def _evaluate_fast(
         self,
         side: str,
@@ -248,6 +262,8 @@ class UrdfArmKinematics:
     def fk(
         self, side: str, positions: dict[str, float]
     ) -> tuple[tuple[float, float, float], tuple[float, float, float, float]] | None:
+        if self._cpp_kin is not None:
+            return self._cpp_kin.fk(side, positions)
         evaluated = self._evaluate_fast(side, positions, collect_jacobian=False)
         if evaluated is None:
             return None
@@ -262,6 +278,8 @@ class UrdfArmKinematics:
         tuple[tuple[float, float, float], tuple[float, float, float, float]],
         tuple[tuple[float, float, float], tuple[float, float, float]],
     ] | None:
+        if self._cpp_kin is not None:
+            return self._cpp_kin.fk_and_twist(side, positions, velocities)
         evaluated = self._evaluate_fast(side, positions, collect_jacobian=True)
         if evaluated is None:
             return None

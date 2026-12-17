@@ -234,6 +234,31 @@ class RosBridgeRunner:
             bridge._timed_callback("ownership_permit", publish_motion_permit),
             callback_group=bridge._ownership_callback_group,
         )
+
+        def reset_rt_metrics_cb(msg: Any) -> None:
+            if not bool(getattr(msg, "data", False)):
+                return
+            with bridge._callback_timing_lock:
+                bridge._callback_timings.clear()
+                bridge._command_stage_timings.clear()
+                bridge._slow_callbacks.clear()
+                bridge._slow_command_stages.clear()
+            bridge._action_gap_over_50ms_total = 0
+            bridge._action_gap_max_ms = 0.0
+            actor_counts = getattr(bridge, "_actor_counts", None)
+            if isinstance(actor_counts, dict) and "action_gap_over_50ms" in actor_counts:
+                actor_counts["action_gap_over_50ms"] = 0
+
+        self.subscriptions.append(
+            self.control_node.create_subscription(
+                Bool,
+                "/control/solver/reset_rt_metrics",
+                reset_rt_metrics_cb,
+                QoSProfile(depth=4, reliability=ReliabilityPolicy.RELIABLE),
+                callback_group=bridge._ownership_callback_group,
+            )
+        )
+        self.subscription_names.append("/control/solver/reset_rt_metrics")
         if bridge._legacy_enabled:
             from .legacy_control import LegacyTopicControl
 

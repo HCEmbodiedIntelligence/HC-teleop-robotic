@@ -1,20 +1,33 @@
-"""PyBullet forward kinematics, model synchronization, and waist IK."""
+"""C++ Pinocchio forward kinematics, model synchronization, and waist IK (with mock-test compatibility)."""
 
 from __future__ import annotations
 
 from typing import Any
 
 import numpy as np
-try:
-    import pybullet as bullet
-except ModuleNotFoundError:
-    bullet = None
 
-from .arm_teleop_math import orientation_error
+from .arm_teleop_math import (
+    orientation_error,
+    quaternion_inverse,
+    quaternion_multiply,
+    quaternion_to_matrix,
+)
+
+
+def _get_bullet():
+    import pybullet as bullet
+
+    return bullet
 
 
 def reset_model_joint_states(node: Any) -> None:
-    """Synchronize the same selected scalar joints in one PyBullet call."""
+    """Synchronize selected scalar joints into the C++ Pinocchio model (or PyBullet mock)."""
+    kin = getattr(node, "_pinocchio_kinematics", None)
+    if kin is not None:
+        if node.joint_state:
+            kin.set_joint_positions_dict(node.joint_state)
+        return
+
     selected = []
     for name, value in node.joint_state.items():
         index = node.joint_by_name.get(name)
@@ -22,6 +35,7 @@ def reset_model_joint_states(node: Any) -> None:
             selected.append((index, value))
     if not selected:
         return
+    bullet = _get_bullet()
     bulk = getattr(bullet, "resetJointStatesMultiDof", None)
     if callable(bulk) and getattr(node, "_model_sync_bulk_supported", True) is not False:
         try:
@@ -34,9 +48,6 @@ def reset_model_joint_states(node: Any) -> None:
             )
             return
         except (TypeError, NotImplementedError, bullet.error):
-            # Older/custom PyBullet builds may expose an unsupported batch API.
-            # Reapply the entire original selection, then retain the scalar
-            # path so an unsupported call never repeats on every control tick.
             node._model_sync_bulk_supported = False
     for index, value in selected:
         bullet.resetJointState(
@@ -49,7 +60,16 @@ def reset_named_joints(
     names: list[str] | tuple[str, ...] | Any,
     values_by_name: dict[str, float],
 ) -> None:
-    """Reset a named set of joints in the PyBullet model to scalar values."""
+    """Reset a named set of joints to scalar values."""
+    kin = getattr(node, "_pinocchio_kinematics", None)
+    if kin is not None:
+        for name in names:
+            index = node.joint_by_name.get(name)
+            if index is not None:
+                kin.set_joint_by_index(int(index), float(values_by_name[name]))
+        return
+
+    bullet = _get_bullet()
     for name in names:
         index = node.joint_by_name.get(name)
         if index is not None:
@@ -62,6 +82,15 @@ def reset_named_joints(
 
 
 def set_group(node: Any, indices: list[int], values: np.ndarray) -> None:
+    kin = getattr(node, "_pinocchio_kinematics", None)
+    if kin is not None:
+        kin.set_joints_by_indices(
+            [int(i) for i in indices],
+            [float(v) for v in values],
+        )
+        return
+
+    bullet = _get_bullet()
     bulk = getattr(bullet, "resetJointStatesMultiDof", None)
     if (
         indices
@@ -89,6 +118,15 @@ def set_group(node: Any, indices: list[int], values: np.ndarray) -> None:
 
 
 def root_pose(node: Any) -> tuple[np.ndarray, np.ndarray]:
+    kin = getattr(node, "_pinocchio_kinematics", None)
+    if kin is not None:
+        position, orientation = kin.root_com_pose()
+        return (
+            np.array(position, dtype=float, copy=True),
+            np.array(orientation, dtype=float, copy=True),
+        )
+
+    bullet = _get_bullet()
     position, orientation = bullet.getBasePositionAndOrientation(
         node.robot_id, physicsClientId=node.physics_client
     )
@@ -96,16 +134,22 @@ def root_pose(node: Any) -> tuple[np.ndarray, np.ndarray]:
 
 
 def link_pose(node: Any, index: int) -> tuple[np.ndarray, np.ndarray]:
+    kin = getattr(node, "_pinocchio_kinematics", None)
+    if kin is not None:
+        position, orientation = kin.link_pose(int(index))
+        return (
+            np.array(position, dtype=float, copy=True),
+            np.array(orientation, dtype=float, copy=True),
+        )
+
+    bullet = _get_bullet()
     if index == -1:
-        # PyBullet's base pose is the inertial frame; task frames refer to
-        # the URDF root link, which may have a nonzero inertial offset.
         position, orientation = node._root_pose()
         dynamics = bullet.getDynamicsInfo(
             node.robot_id, -1, physicsClientId=node.physics_client
         )
-        inverse = bullet.invertTransform(dynamics[3], dynamics[4])
-        link = bullet.multiplyTransforms(position, orientation, *inverse)
-        return np.asarray(link[0], dtype=float), np.asarray(link[1], dtype=float)
+        inv_pos, inv_ori = _invert_transform(dynamics[3], dynamics[4])
+        return world_pose((np.asarray(position, dtype=float), np.asarray(orientation, dtype=float)), (inv_pos, inv_ori))
     state = bullet.getLinkState(
         node.robot_id,
         index,
@@ -115,24 +159,39 @@ def link_pose(node: Any, index: int) -> tuple[np.ndarray, np.ndarray]:
     return np.asarray(state[4], dtype=float), np.asarray(state[5], dtype=float)
 
 
+def _invert_transform(
+    position: Any, orientation: Any
+) -> tuple[np.ndarray, np.ndarray]:
+    inv_ori = quaternion_inverse(orientation)
+    rot_inv = quaternion_to_matrix(inv_ori)
+    inv_pos = -(rot_inv @ np.asarray(position, dtype=float))
+    return np.asarray(inv_pos, dtype=float), np.asarray(inv_ori, dtype=float)
+
+
 def relative_pose(
     parent: tuple[np.ndarray, np.ndarray],
     child: tuple[np.ndarray, np.ndarray],
 ) -> tuple[np.ndarray, np.ndarray]:
-    inverse = bullet.invertTransform(parent[0], parent[1])
-    result = bullet.multiplyTransforms(inverse[0], inverse[1], child[0], child[1])
-    return np.asarray(result[0]), np.asarray(result[1])
+    inv_pos, inv_ori = _invert_transform(parent[0], parent[1])
+    return world_pose((inv_pos, inv_ori), child)
 
 
 def world_pose(
     parent: tuple[np.ndarray, np.ndarray],
     local: tuple[np.ndarray, np.ndarray],
 ) -> tuple[np.ndarray, np.ndarray]:
-    result = bullet.multiplyTransforms(parent[0], parent[1], local[0], local[1])
-    return np.asarray(result[0]), np.asarray(result[1])
+    rot_p = quaternion_to_matrix(parent[1])
+    pos = np.asarray(parent[0], dtype=float) + rot_p @ np.asarray(local[0], dtype=float)
+    ori = quaternion_multiply(parent[1], local[1])
+    return np.asarray(pos, dtype=float), np.asarray(ori, dtype=float)
 
 
 def all_dof_positions(node: Any) -> list[float]:
+    kin = getattr(node, "_pinocchio_kinematics", None)
+    if kin is not None:
+        return [float(v) for v in kin.all_dof_positions()]
+
+    bullet = _get_bullet()
     bulk_get = getattr(bullet, "getJointStates", None)
     if callable(bulk_get) and node.dof_joint_indices:
         try:
@@ -159,6 +218,18 @@ def jacobian(
     link_index: int,
     dof_positions: list[float] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
+    kin = getattr(node, "_pinocchio_kinematics", None)
+    if kin is not None:
+        opt_pos = (
+            [float(v) for v in dof_positions] if dof_positions is not None else None
+        )
+        lin, ang = kin.jacobian(int(link_index), opt_pos)
+        return (
+            np.array(lin, dtype=float, copy=True),
+            np.array(ang, dtype=float, copy=True),
+        )
+
+    bullet = _get_bullet()
     positions = node._all_dof_positions() if dof_positions is None else dof_positions
     value = bullet.calculateJacobian(
         node.robot_id,
@@ -172,6 +243,22 @@ def jacobian(
     return np.asarray(value[0], dtype=float), np.asarray(value[1], dtype=float)
 
 
+def _has_monkeypatched_kinematics_hooks(node: Any) -> bool:
+    inst_dict = getattr(node, "__dict__", None)
+    if not isinstance(inst_dict, dict):
+        return False
+    return any(
+        hook in inst_dict
+        for hook in (
+            "_all_dof_positions",
+            "_jacobian",
+            "_link_pose",
+            "_set_group",
+            "_root_pose",
+        )
+    )
+
+
 def solve_waist(
     node: Any,
     target_position: np.ndarray,
@@ -179,27 +266,13 @@ def solve_waist(
     seed: np.ndarray,
 ) -> np.ndarray:
     body = node.body
-    q = np.clip(np.asarray(seed, dtype=float), body.lower, body.upper)
+    kin = getattr(node, "_pinocchio_kinematics", None)
     yaw_offset = getattr(body, "yaw_offset", None)
-    pitch_offsets = [i for i in range(len(q)) if i != yaw_offset]
-    pitch_dofs = [body.dof_indices[i] for i in pitch_offsets]
-    lower = np.asarray(body.lower)[pitch_offsets]
-    upper = np.asarray(body.upper)[pitch_offsets]
+    pitch_offsets = [i for i in range(len(seed)) if i != yaw_offset]
     q_home = np.array(
         [node.initial_joints.get(body.joint_names[i], 0.0) for i in pitch_offsets],
         dtype=float,
     )
-    pitch_axis = np.asarray(node.body_config["pitch_axis_world"], dtype=float)
-    pitch_axis /= np.linalg.norm(pitch_axis)
-    damping = float(node.body_config["ik_damping"])
-    posture_gain = float(node.body_config.get("ik_posture_gain", 0.5))
-    # PyBullet Jacobians are expressed in the base frame; FK errors below
-    # are world-frame quantities. Rotate both linear and angular rows.
-    base_rotation = np.asarray(
-        bullet.getMatrixFromQuaternion(node._root_pose()[1]), dtype=float
-    ).reshape(3, 3)
-    fwd_axis = base_rotation[:, 0]
-    up_axis = np.array([0.0, 0.0, 1.0])
     ik_mode = str(
         node.body_config.get(
             "ik_mode",
@@ -211,6 +284,42 @@ def solve_waist(
         if body.target_link_index is not None
         else body.torso_index
     )
+
+    if kin is not None and not _has_monkeypatched_kinematics_hooks(node):
+        res = kin.solve_waist(
+            [int(i) for i in body.joint_indices],
+            int(yaw_offset) if yaw_offset is not None else None,
+            np.asarray(body.lower, dtype=float),
+            np.asarray(body.upper, dtype=float),
+            q_home,
+            np.asarray(node.body_config["pitch_axis_world"], dtype=float),
+            float(node.body_config["ik_damping"]),
+            float(node.body_config.get("ik_posture_gain", 0.5)),
+            ik_mode,
+            float(node.body_config.get("ik_forward_weight", 0.5)),
+            int(node.body_config["ik_iterations"]),
+            float(node.body_config["ik_max_update"]),
+            int(link_index),
+            np.asarray(target_position, dtype=float),
+            np.asarray(target_orientation, dtype=float),
+            np.asarray(seed, dtype=float),
+        )
+        body.forward_error = float(res.forward_error)
+        body.lift_error = float(res.lift_error)
+        body.pitch_error = float(res.pitch_error)
+        return np.array(res.q, dtype=float, copy=True)
+
+    q = np.clip(np.asarray(seed, dtype=float), body.lower, body.upper)
+    pitch_dofs = [body.dof_indices[i] for i in pitch_offsets]
+    lower = np.asarray(body.lower)[pitch_offsets]
+    upper = np.asarray(body.upper)[pitch_offsets]
+    pitch_axis = np.asarray(node.body_config["pitch_axis_world"], dtype=float)
+    pitch_axis /= np.linalg.norm(pitch_axis)
+    damping = float(node.body_config["ik_damping"])
+    posture_gain = float(node.body_config.get("ik_posture_gain", 0.5))
+    base_rotation = quaternion_to_matrix(node._root_pose()[1])
+    fwd_axis = base_rotation[:, 0]
+    up_axis = np.array([0.0, 0.0, 1.0])
 
     all_dofs_fn = getattr(node, "_all_dof_positions", None)
     dof_positions = list(all_dofs_fn()) if callable(all_dofs_fn) else None
@@ -323,4 +432,3 @@ def solve_waist(
     body.lift_error = abs(float(target_position[2] - position[2]))
     body.pitch_error = abs(float(pitch_axis @ final_rot_delta))
     return q
-

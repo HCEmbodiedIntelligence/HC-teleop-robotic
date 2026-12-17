@@ -71,6 +71,11 @@ if [[ "${USE_V23_CPP}" != "0" && ( -x "${MOTION_CPP_BIN}" || -x "${V23_CPP_BIN}"
     echo "controller environment ready (C++17 Pinocchio): binary=${CONTROLLER_COMMAND[0]}, reconstructed_v23=cpp"
     exit 0
   fi
+  if [[ -x "${MOTION_CPP_BIN}" ]]; then
+    # humanoid_motion_control_node internally fences FastDDS threads to HC_SUPPORT_CPUS (4-5)
+    # and pins ONLY its single-threaded real-time executor TID to HC_V23_CPU (CPU 2).
+    exec "${CONTROLLER_COMMAND[@]}"
+  fi
   V23_CPU="$(_resolve_v23_cpu)"
   if [[ -n "${V23_CPU}" ]]; then
     exec taskset -c "${V23_CPU}" "${CONTROLLER_COMMAND[@]}"

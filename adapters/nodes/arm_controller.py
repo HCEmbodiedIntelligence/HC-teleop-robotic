@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 import threading
 from pathlib import Path
+import yaml
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
@@ -34,7 +36,10 @@ def main() -> None:
         help="override control.backend from YAML",
     )
     args, ros_args = parser.parse_known_args()
-    from adapters.core.arm_teleop_node import RobotArmTeleopNode
+    from adapters.core.arm_teleop_node import (
+        RobotArmTeleopNode,
+        is_cpp_full_body_mode_enabled,
+    )
     from middleware.core.control.ros_executor import create_single_threaded_executor
 
     if hasattr(sys, "setswitchinterval"):
@@ -42,6 +47,14 @@ def main() -> None:
             sys.setswitchinterval(0.001)
         except ValueError:
             pass
+    cpp_full_body_mode = False
+    try:
+        with Path(args.config).expanduser().resolve().open(encoding="utf-8") as stream:
+            raw_cfg = yaml.safe_load(stream) or {}
+        cpp_full_body_mode = is_cpp_full_body_mode_enabled(raw_cfg, backend=args.backend)
+    except Exception:
+        cpp_full_body_mode = False
+
     rclpy.init(args=ros_args)
     node = None
     command_node = None
@@ -52,26 +65,29 @@ def main() -> None:
     command_thread = None
     aux_thread = None
     try:
-        command_node = rclpy.create_node(
-            "hc_robot_vr_teleop_cmd",
-            enable_rosout=False,
-            start_parameter_services=False,
-        )
-        aux_node = rclpy.create_node(
-            "hc_robot_vr_teleop_aux",
-            enable_rosout=False,
-            start_parameter_services=False,
-        )
+        if not cpp_full_body_mode:
+            command_node = rclpy.create_node(
+                "hc_robot_vr_teleop_cmd",
+                enable_rosout=False,
+                start_parameter_services=False,
+            )
+            aux_node = rclpy.create_node(
+                "hc_robot_vr_teleop_aux",
+                enable_rosout=False,
+                start_parameter_services=False,
+            )
         node = RobotArmTeleopNode(
             args.config,
             backend=args.backend,
             command_node=command_node,
             aux_node=aux_node,
         )
-        command_executor = create_single_threaded_executor()
-        command_executor.add_node(command_node)
-        aux_executor = create_single_threaded_executor()
-        aux_executor.add_node(aux_node)
+        if command_node is not None:
+            command_executor = create_single_threaded_executor()
+            command_executor.add_node(command_node)
+        if aux_node is not None:
+            aux_executor = create_single_threaded_executor()
+            aux_executor.add_node(aux_node)
         executor = create_single_threaded_executor()
         executor.add_node(node)
         import gc
@@ -80,18 +96,20 @@ def main() -> None:
         if hasattr(gc, "freeze"):
             gc.freeze()
         gc.set_threshold(50000, 20, 20)
-        command_thread = threading.Thread(
-            target=command_executor.spin,
-            name="arm-command-executor",
-            daemon=True,
-        )
-        command_thread.start()
-        aux_thread = threading.Thread(
-            target=aux_executor.spin,
-            name="arm-aux-executor",
-            daemon=True,
-        )
-        aux_thread.start()
+        if command_executor is not None:
+            command_thread = threading.Thread(
+                target=command_executor.spin,
+                name="arm-command-executor",
+                daemon=True,
+            )
+            command_thread.start()
+        if aux_executor is not None:
+            aux_thread = threading.Thread(
+                target=aux_executor.spin,
+                name="arm-aux-executor",
+                daemon=True,
+            )
+            aux_thread.start()
         executor.spin()
     except (KeyboardInterrupt, ExternalShutdownException, RCLError):
         pass

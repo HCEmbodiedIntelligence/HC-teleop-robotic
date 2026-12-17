@@ -330,6 +330,8 @@ def _publish_or_block_base(
 
 
 def engage_arm(node: Any, arm: ArmRuntime) -> None:
+    if getattr(node, "cpp_full_body_active", False):
+        node._sync_model()
     arm.reference_axis_mapping = None
     if node.control.get("arm_reference_frame", "fixed") == "base_at_clutch":
         if (
@@ -541,7 +543,13 @@ def update_grippers(node: Any, command: dict[str, float], now: float) -> None:
                 if binary_state_joint and binary_val is not None:
                     finger.name.append(str(binary_state_joint))
                     finger.position.append(binary_val)
-                node.finger_pubs[side].publish(finger)
+                if getattr(node, "cpp_full_body_active", False) and getattr(
+                    node, "low_rate_hands_pub", None
+                ) is not None:
+                    finger.header.frame_id = f"{side}#{proof}"
+                    node.low_rate_hands_pub.publish(finger)
+                else:
+                    node.finger_pubs[side].publish(finger)
             continue
         if isinstance(smoothed_map, dict):
             with hand_lock:
@@ -605,7 +613,13 @@ def update_grippers(node: Any, command: dict[str, float], now: float) -> None:
             if binary_state_joint and binary_val is not None:
                 finger.name.append(str(binary_state_joint))
                 finger.position.append(binary_val)
-            node.finger_pubs[side].publish(finger)
+            if getattr(node, "cpp_full_body_active", False) and getattr(
+                node, "low_rate_hands_pub", None
+            ) is not None:
+                finger.header.frame_id = f"{side}#{proof}"
+                node.low_rate_hands_pub.publish(finger)
+            else:
+                node.finger_pubs[side].publish(finger)
 
 
 def command_seed(node: Any) -> dict[str, float] | None:
@@ -982,6 +996,8 @@ def generic_control_tick(
                           discard_pending_hold=not node.enabled or node.homing)
         node.homing = False
         node.base_zero_pending = False
+        if getattr(node, "cpp_full_body_active", False):
+            node._sync_cpp_low_rate_state()
         node._publish_status(now, feedback_fresh)
         return
 
@@ -998,9 +1014,16 @@ def generic_control_tick(
         node._update_homing(command)
         command.update(node.generic_aux_command)
         if not node._collision_command_allowed(command, now):
+            if getattr(node, "cpp_full_body_active", False):
+                node._sync_cpp_low_rate_state()
             node._publish_status(now, feedback_fresh)
             return
-        publish_homing_command(node, command, fallback_to_last=True)
+        if getattr(node, "cpp_full_body_active", False):
+            with _lock_for(node, "_command_state_lock"):
+                node.last_command.update(command)
+            node._sync_cpp_low_rate_state(aux_targets=command, force=True)
+        else:
+            publish_homing_command(node, command, fallback_to_last=True)
         node._publish_target_poses()
         if getattr(node, "_aux_hand_timer", None) is None:
             node._publish_generic_grippers(now)
@@ -1020,6 +1043,8 @@ def generic_control_tick(
     if body_requested:
         with model_lock:
             if not node.body.active:
+                if getattr(node, "cpp_full_body_active", False):
+                    node._sync_model()
                 node._engage_body()
             node._update_body(body_command)
         with state_lock:
@@ -1085,11 +1110,13 @@ def generic_control_tick(
 
     if node.backend == "motion":
         node._publish_motion_aux()
+    elif getattr(node, "cpp_full_body_active", False):
+        node._sync_cpp_low_rate_state(aux_targets=body_command | neck_command)
     elif node.backend == "v23" and (body_command or neck_command):
         node._publish_independent_body(body_command | neck_command, now)
 
     # Always publish all three finite tasks. The copied solver otherwise sees
-    # an uninitialised target at startup and CasADi can produce NaN.
+    # an uninitialised target at startup and CasADi/C++ clutch resume waits for fresh ee_targets.
     node._publish_target_poses()
     node._publish_status(now, feedback_fresh)
 
@@ -1141,9 +1168,18 @@ def _publisher_has_subscribers(publisher: Any) -> bool:
 def _should_sync_and_publish_actual(
     node: Any, intervention: Any = _UNSET
 ) -> bool:
-    """Skip idle 100 Hz PyBullet sync/FK during non-VR intervention if unobserved."""
+    """Skip idle 100 Hz PyBullet sync/FK during non-VR intervention or C++ full-body mode if unobserved."""
     if intervention is _UNSET:
         intervention = getattr(node, "intervention", None)
+    if getattr(node, "cpp_full_body_active", False) and not (
+        intervention and getattr(intervention, "granted", False)
+    ):
+        if any(arm.active for arm in node.arms.values()) or node.body.active or node.homing:
+            return True
+        return any(
+            _publisher_has_subscribers(getattr(node, attr, None))
+            for attr in ("actual_pub", "record_actual_pub", "head_visualization_pub")
+        )
     if not (intervention and getattr(intervention, "active", False)):
         return True
     if getattr(intervention, "granted", False):
@@ -1204,7 +1240,7 @@ def control_tick_body(
             node.base_zero_pending = False
         node._publish_status(now, feedback_fresh)
         return
-    if node.backend == "v23":
+    if node.backend == "v23" and not getattr(node, "cpp_full_body_active", False):
         with _lock_for(node, "_command_state_lock"):
             has_pending_hold = node.idle_holds.pending is not None
         if has_pending_hold:

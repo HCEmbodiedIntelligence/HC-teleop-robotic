@@ -74,18 +74,37 @@ log "mode=${HC_RUNTIME_MODE} ROS_DOMAIN_ID=${ROS_DOMAIN_ID} hardware_domain=${HC
 log "配置: ${CONFIG_PATH}"
 log "中间件日志目录: ${LOG_DIR}"
 
+MEDIA_TASKSET=()
+if command -v taskset >/dev/null 2>&1 && [[ "$(nproc --all 2>/dev/null || echo 1)" -ge 12 ]]; then
+  if pgrep -f "[j]oint_driver_redis" >/dev/null 2>&1; then
+    DEFAULT_SUPPORT_CPUS="5"
+  else
+    DEFAULT_SUPPORT_CPUS="4-5"
+  fi
+  export HC_DATASET_CPUS="${HC_DATASET_CPUS:-7}"
+  export HC_MEDIA_CPUS="${HC_MEDIA_CPUS:-8-11}"
+  export HC_RECORDING_CPUS="${HC_RECORDING_CPUS:-8-11}"
+  export HC_RECORDING_NICE="${HC_RECORDING_NICE:-0}"
+  export HC_SUPPORT_CPUS="${HC_SUPPORT_CPUS:-${DEFAULT_SUPPORT_CPUS}}"
+  export HC_CONTROL_CPU="${HC_CONTROL_CPU:-3}"
+  export HC_CONTROL_NICE="${HC_CONTROL_NICE:--15}"
+  export HC_CONTROL_RTPRIO="${HC_CONTROL_RTPRIO:-40}"
+  [[ "${HC_MEDIA_CPUS}" != "off" ]] && MEDIA_TASKSET=(taskset -c "${HC_MEDIA_CPUS}")
+  log "启用 12 核分区绑核: WebRTC/录制/中间件->CPU ${HC_MEDIA_CPUS}, 控制支撑->CPU ${HC_SUPPORT_CPUS}, 控制主环->CPU ${HC_CONTROL_CPU}"
+fi
+
 if [[ "${START_MONITOR}" == true ]]; then
   MONITOR_SCRIPT="${PROJECT_ROOT}/middleware/session_monitor.py"
   if [[ -f "${MONITOR_SCRIPT}" ]]; then
     log "启动遥操作事件记录器..."
-    setsid /usr/bin/python3 "${PROJECT_ROOT}/tools/runtime/process_supervisor.py" --parent "$$" -- /usr/bin/python3 -u "${MONITOR_SCRIPT}" \
+    setsid "${MEDIA_TASKSET[@]}" /usr/bin/python3 "${PROJECT_ROOT}/tools/runtime/process_supervisor.py" --parent "$$" -- /usr/bin/python3 -u "${MONITOR_SCRIPT}" \
       --log-file "${LOG_DIR}/teleop_operations.log" > "${LOG_DIR}/monitor.log" 2>&1 &
     PIDS+=("$!")
   fi
 fi
 
 log "启动前端、系统配置、ZIP 导入与 MCAP 录制服务..."
-setsid /usr/bin/python3 "${PROJECT_ROOT}/tools/runtime/process_supervisor.py" --parent "$$" -- /usr/bin/python3 -u "${PROJECT_ROOT}/middleware/server.py" \
+setsid "${MEDIA_TASKSET[@]}" /usr/bin/python3 "${PROJECT_ROOT}/tools/runtime/process_supervisor.py" --parent "$$" -- /usr/bin/python3 -u "${PROJECT_ROOT}/middleware/server.py" \
   --config "${CONFIG_PATH}" "${SERVER_ARGS[@]}" > >(tee "${LOG_DIR}/middleware.log") 2>&1 &
 SERVER_PID="$!"
 PIDS+=("${SERVER_PID}")

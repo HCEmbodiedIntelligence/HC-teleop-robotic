@@ -51,7 +51,7 @@ camera:
   height: 400
   fps: 30
   codec: H264
-  encoder_backend: x264
+  encoder_backend: jetson
   dscp: null
   fec:
     enabled: false

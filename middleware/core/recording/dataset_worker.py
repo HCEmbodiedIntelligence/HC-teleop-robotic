@@ -97,6 +97,43 @@ def main():
     from ..control.qos_event_observer import QosEventObserver
     from ..control.ros_executor import create_single_threaded_executor
     request = json.loads(sys.stdin.readline())
+    if hasattr(os, 'sched_setaffinity'):
+        try:
+            online_raw = Path('/sys/devices/system/cpu/online').read_text(encoding='utf-8').strip()
+            online = set()
+            for part in online_raw.split(','):
+                part = part.strip()
+                if not part:
+                    continue
+                if '-' in part:
+                    a, b = (int(x) for x in part.split('-', 1))
+                    online.update(range(a, b + 1))
+                else:
+                    online.add(int(part))
+            spec = os.environ.get('HC_DATASET_CPUS', '').strip().lower()
+            target = set()
+            if spec and spec not in {'auto', 'off', 'none', 'false'}:
+                for part in spec.split(','):
+                    part = part.strip()
+                    if not part:
+                        continue
+                    if '-' in part:
+                        a, b = (int(x) for x in part.split('-', 1))
+                        target.update(range(a, b + 1))
+                    else:
+                        target.add(int(part))
+                target &= online
+            elif len(online) >= 12 and 7 in online:
+                target = {7}
+            if target:
+                os.sched_setaffinity(0, target)
+        except OSError:
+            pass
+    if hasattr(os, 'setpriority') and hasattr(os, 'PRIO_PROCESS'):
+        try:
+            os.setpriority(os.PRIO_PROCESS, 0, -3)
+        except OSError:
+            pass
     domain = int(request['domain_id'])
     os.environ['ROS_DOMAIN_ID'] = str(domain)
     stopped = threading.Event()
@@ -132,7 +169,7 @@ def main():
         gc.collect()
         if hasattr(gc, 'freeze'):
             gc.freeze()
-        gc.set_threshold(50000, 20, 20)
+        gc.set_threshold(200000, 100, 100)
         print(json.dumps(dict(state='ready', pid=os.getpid())), flush=True)
         while not stopped.is_set():
             before = projection.callbacks_handled

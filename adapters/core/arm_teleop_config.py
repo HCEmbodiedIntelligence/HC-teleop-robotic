@@ -10,7 +10,6 @@ import time
 from typing import Any
 
 import numpy as np
-import pybullet as bullet
 
 from .teleop_state import ArmRuntime, BodyRuntime
 
@@ -320,13 +319,22 @@ def joint_group(
         indices = [node.joint_by_name[name] for name in names]
     except KeyError as exc:
         raise ValueError(f"joint not found in URDF: {exc}") from exc
+    bounds_map = getattr(node, "joint_bounds_by_index", None)
     lower, upper = [], []
-    for index in indices:
-        info = bullet.getJointInfo(
-            node.robot_id, index, physicsClientId=node.physics_client
-        )
-        lower.append(float(info[8]))
-        upper.append(float(info[9]))
+    if bounds_map is not None:
+        for index in indices:
+            lo, hi = bounds_map[index]
+            lower.append(float(lo))
+            upper.append(float(hi))
+    else:
+        import pybullet as bullet
+
+        for index in indices:
+            info = bullet.getJointInfo(
+                node.robot_id, index, physicsClientId=node.physics_client
+            )
+            lower.append(float(info[8]))
+            upper.append(float(info[9]))
     return (
         indices,
         [node.dof_by_joint[index] for index in indices],

@@ -184,7 +184,14 @@ class SimulationService:
         process = await asyncio.create_subprocess_exec(
             '/usr/bin/python3', str(supervisor), '--parent', str(os.getpid()),
             '--grace', '8', '--', '/bin/bash', '-c',
-            'source /opt/ros/humble/setup.bash; exec "$@"', 'hc-simulation', *command,
+            'source /opt/ros/humble/setup.bash; '
+            'if [ -n "${HC_MOTION_INSTALL:-}" ] && [ -f "${HC_MOTION_INSTALL}/setup.bash" ]; then '
+            'source "${HC_MOTION_INSTALL}/setup.bash"; '
+            'elif [ -f "runtime/motion/install/setup.bash" ]; then '
+            'source "runtime/motion/install/setup.bash"; '
+            'elif [ -f "install_motion/setup.bash" ]; then '
+            'source "install_motion/setup.bash"; '
+            'fi; exec "$@"', 'hc-simulation', *command,
             cwd=self.project, env=env, start_new_session=True,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
             limit=1024 * 1024,
@@ -252,10 +259,17 @@ class SimulationService:
                    # The gateway and both children share the isolated simulation domain.
                    ROS_DOMAIN_ID=str(domain_id), ROS_LOCALHOST_ONLY='1', HC_RUNTIME_MODE='simulation', PYTHONUNBUFFERED='1',
                    PYTHONPATH=f'{self.project}:{self.project / ".deps"}:' + env.get('PYTHONPATH', ''))
-        command = ['/usr/bin/python3', str(self.project / 'simulation/general_sim_robot_control_node_ros2.py'),
-                   '--profile', str(profile)]
+        from adapters.core._pinocchio_cpp import find_pinocchio_sim_binary
+        sim_bin = find_pinocchio_sim_binary(self.project)
+        if sim_bin is not None:
+            command = [str(sim_bin), '--profile', str(profile)]
+            sim_label = 'Pinocchio'
+        else:
+            command = ['/usr/bin/python3', str(self.project / 'simulation/general_sim_robot_control_node_ros2.py'),
+                       '--profile', str(profile)]
+            sim_label = 'PyBullet'
         # Browser display is independent from physics: every Dashboard simulator
-        # runs DIRECT, and produces frames only while a viewer is subscribed.
+        # runs headless and produces frames only while a viewer is subscribed.
         command += ['--headless', '--viewer-demand-file', str(self.demand_file),
                     '--viewer-frame-sock', str(self.frame_sock_path)]
         if options['debug_joints']:
@@ -264,7 +278,7 @@ class SimulationService:
         for topic, public_topic in {'joint_states': '/observation/joint_states', 'joint_cmd': '/action/joint_states', 'target_ee_poses': '/action/ee_poses', 'target_base_move': '/action/base/command', 'hardware_ready': '/status/hardware/ready', 'target_finger_joints': '/action/hands/joint_targets', 'target_gripper_status': '/action/hands/gripper_status', 'target_joint_from_vr': '/control/solver/target_joint_from_vr'}.items():
             command += ['-r', f'/io_teleop/{topic}:={public_topic}']
         try:
-            await self._spawn('PyBullet', command, env)
+            await self._spawn(sim_label, command, env)
             if options['with_control']:
                 await self._spawn('控制', [str(self.project / 'adapters/start.sh'),
                                          '--config', str(self.store.path.resolve()),

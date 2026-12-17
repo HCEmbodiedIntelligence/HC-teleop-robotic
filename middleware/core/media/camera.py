@@ -66,6 +66,10 @@ class CameraService:
         self._decode_thread: threading.Thread | None = None
         self._decode_event = threading.Event()
         self._encoded_latest: bytes | None = None
+        self._latest_jpeg_frame: bytes | None = None
+        self._latest_frame_is_jpeg = False
+        self._hw_jpeg_disabled = False
+        self._hw_jpeg_supported: bool | None = None
         self._passthrough_jpeg_data: Any = None
         self._passthrough_jpeg_arrival_ns = 0
         self._passthrough_jpeg_seq = 0
@@ -89,6 +93,7 @@ class CameraService:
             "capture_fps": 0.0,
             "decoded_fps": 0.0,
             "jpeg_decode_ms": 0.0,
+            "jpeg_decode_backend": "opencv",
             "webrtc_send_fps": 0.0,
             "webrtc_frames_sent": 0,
             "webrtc_frames_skipped": 0,
@@ -174,6 +179,30 @@ class CameraService:
                 if not self._pcs and not self._frame_waiters and (
                     is_jpeg or time.monotonic() >= self._jpeg_consumer_until
                 ):
+                    return
+                if is_jpeg and self._can_use_hw_jpeg_passthrough():
+                    jpeg_payload = (
+                        msg.data if isinstance(msg.data, bytes) else bytes(msg.data)
+                    )
+                    waiters = []
+                    accepted = False
+                    with self._lock:
+                        if not self._hw_jpeg_disabled and arrival_ns >= self._frame_arrival_ns:
+                            self._latest_jpeg_frame = jpeg_payload
+                            self._latest_frame_is_jpeg = True
+                            self._frame_sequence += 1
+                            self._frame_arrival_ns = arrival_ns
+                            self._frame_capture_ns = capture_ns
+                            self._last_decoded_at = time.monotonic()
+                            self._status["jpeg_decode_ms"] = None
+                            self._status["jpeg_decode_backend"] = "nvjpegdec"
+                            waiters = list(self._frame_waiters)
+                            accepted = True
+                    if accepted:
+                        self._metrics.record("decode")
+                        for loop, event in waiters:
+                            if not loop.is_closed():
+                                loop.call_soon_threadsafe(event.set)
                     return
                 with self._lock:
                     if self._encoded_latest is not None:
@@ -265,6 +294,9 @@ class CameraService:
             waiters = list(self._frame_waiters)
             self._frame_waiters.clear()
             self._latest = None
+            self._latest_jpeg_frame = None
+            self._latest_frame_is_jpeg = False
+            self._hw_jpeg_disabled = False
             self._passthrough_jpeg_data = None
             self._passthrough_jpeg_arrival_ns = 0
             self._passthrough_jpeg_seq = 0
@@ -339,10 +371,73 @@ class CameraService:
         self._accept_frame(image, str(self.config.get("topic", "manual")),
                            arrival_ns=time.monotonic_ns())
 
-    def latest(self) -> Any:
+    def _can_use_hw_jpeg_passthrough(self) -> bool:
+        if self._hw_jpeg_disabled:
+            return False
+        if str(self.config.get("codec", "H264")).upper() != "H264":
+            return False
+        if str(self.config.get("encoder_backend", "x264")).lower() not in ("jetson", "auto"):
+            return False
+        if self._hw_jpeg_supported is None:
+            try:
+                from .jetson_h264 import jetson_jpeg_pipeline_available
+
+                self._hw_jpeg_supported = bool(jetson_jpeg_pipeline_available())
+            except Exception:
+                self._hw_jpeg_supported = False
+        return bool(self._hw_jpeg_supported)
+
+    def _disable_hw_jpeg_passthrough(self, consumed_arrival_ns: int = 0) -> None:
+        wake_decode = False
         with self._lock:
-            if self._latest is not None:
+            self._hw_jpeg_disabled = True
+            if self._latest_frame_is_jpeg:
+                self._latest = None
+            self._latest_frame_is_jpeg = False
+            self._status["jpeg_decode_backend"] = "opencv"
+            # The encoder is finishing the triggering JPEG. Keep any newer arrival.
+            if (self._passthrough_jpeg_data is not None
+                    and self._passthrough_jpeg_arrival_ns > consumed_arrival_ns
+                    and self._encoded_latest is None):
+                self._encoded_latest = (
+                    self._passthrough_jpeg_data
+                    if isinstance(self._passthrough_jpeg_data, bytes)
+                    else bytes(self._passthrough_jpeg_data)
+                )
+                self._encoded_arrival_ns = self._passthrough_jpeg_arrival_ns
+                self._encoded_capture_ns = self._frame_capture_ns or self._passthrough_jpeg_arrival_ns
+                wake_decode = True
+        if wake_decode:
+            self._decode_event.set()
+
+    def latest(self) -> Any:
+        raw_jpeg = None
+        jpeg_arrival = 0
+        with self._lock:
+            if (
+                self._latest is not None
+                and not self._latest_frame_is_jpeg
+                and self._frame_arrival_ns >= self._passthrough_jpeg_arrival_ns
+            ):
                 return self._latest
+            if self._passthrough_jpeg_data is not None:
+                raw_jpeg = (
+                    self._passthrough_jpeg_data
+                    if isinstance(self._passthrough_jpeg_data, bytes)
+                    else bytes(self._passthrough_jpeg_data)
+                )
+                jpeg_arrival = self._passthrough_jpeg_arrival_ns
+            elif self._latest is not None:
+                return self._latest
+        if raw_jpeg is not None and cv2 is not None and np is not None:
+            buf = np.frombuffer(raw_jpeg, dtype=np.uint8)
+            decoded = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+            decoded = self._normalize_frame(decoded)
+            if decoded is not None:
+                with self._lock:
+                    if self._latest is None or jpeg_arrival >= self._frame_arrival_ns:
+                        self._latest = decoded
+                return decoded
         return self._generate_placeholder()
 
     def latest_jpeg(self, quality: int = 80) -> bytes | None:
@@ -495,6 +590,7 @@ class CameraService:
             if arrival_ns < self._frame_arrival_ns:
                 return  # A late decoder must not overwrite a newer frame.
             self._latest = frame
+            self._latest_frame_is_jpeg = False
             self._frame_sequence += 1
             self._frame_arrival_ns = arrival_ns
             self._frame_capture_ns = capture_ns
@@ -510,6 +606,7 @@ class CameraService:
         with self._lock:
             self._last_decoded_at = time.monotonic()
             self._status["jpeg_decode_ms"] = round(float(decode_ms), 2)
+            self._status["jpeg_decode_backend"] = "opencv"
 
     def _normalize_frame(self, frame: Any) -> Any:
         """Make ROS frames match the configured WebRTC encoder dimensions."""
@@ -549,6 +646,8 @@ class CameraService:
             self._status["webrtc_send_fps"] = 0.0
             self._status["webrtc_frames_sent"] = 0
             self._status["webrtc_frames_skipped"] = 0
+            self._status["jpeg_fallback_reason"] = None
+            self._status["jpeg_decode_failed_frames"] = 0
             self._status["decode_frames_overwritten"] = 0
             self._status["webrtc_feedback_received"] = False
             self._status["webrtc_frame_age_ms"] = 0.0
@@ -612,7 +711,10 @@ class CameraService:
                     )
                     changes["encoder_backend_requested"] = getattr(encoder, "requested_backend", None)
                     changes["encoder_backend_actual"] = getattr(encoder, "actual_backend", "software-vp8" if "Vp8" in encoder_name else None)
+                    changes["jpeg_decode_backend"] = "nvjpegdec" if getattr(encoder, "hardware_jpeg_decode", False) else "opencv"
                     changes["encoder_fallback_reason"] = getattr(encoder, "fallback_reason", "VP8 uses software encoding; Jetson/NVENC applies to H264." if "Vp8" in encoder_name and self.config.get("encoder_backend", "x264") != "x264" else None)
+                    changes["jpeg_fallback_reason"] = getattr(encoder, "jpeg_fallback_reason", None)
+                    changes["jpeg_decode_failed_frames"] = getattr(encoder, "jpeg_decode_failed_frames", 0)
                     changes["encoder_configured_bitrate"] = getattr(encoder, "configured_bitrate", None)
                     changes["encoder_reconfigurations"] = getattr(encoder, "reconfigurations", 0)
                     changes["encoder_dynamic_bitrate_updates"] = getattr(encoder, "dynamic_bitrate_updates", 0)
@@ -774,10 +876,14 @@ class CameraService:
                         sequence = camera._frame_sequence
                         arrival_ns = camera._frame_arrival_ns
                         capture_ns = camera._frame_capture_ns
-                        image = camera._latest
+                        is_jpeg_frame = (
+                            camera._latest_frame_is_jpeg and not camera._hw_jpeg_disabled
+                        )
+                        jpeg_payload = camera._latest_jpeg_frame if is_jpeg_frame else None
+                        image = None if is_jpeg_frame else camera._latest
                     now_ns = time.monotonic_ns()
                     max_age_ns = int(max(1, float(camera.config.get("max_frame_age_ms", 250))) * 1_000_000)
-                    if (image is None or sequence == self._sequence
+                    if ((image is None and jpeg_payload is None) or sequence == self._sequence
                             or now_ns - arrival_ns > max_age_ns):
                         # Publication after clear() leaves the event set. An old
                         # frame is never repeated while the source is stalled.
@@ -791,14 +897,33 @@ class CameraService:
                         self._clock_origin_ns = now_ns
                     pts = max(self._pts + 1, (now_ns - self._clock_origin_ns) * 90000 // 1_000_000_000)
                     self._pts = pts
-                    h, w = image.shape[:2]
-                    if self._dimensions is None:
-                        self._dimensions = (w, h)
-                    elif self._dimensions != (w, h):
-                        image = cv2.resize(image, self._dimensions)
-                    frame = av.VideoFrame.from_ndarray(np.ascontiguousarray(image), format="bgr24")
-                    frame.pts = pts
-                    frame.time_base = Fraction(1, 90000)
+                    if jpeg_payload is not None:
+                        from .jetson_h264 import attach_jpeg_frame
+
+                        target_w = max(2, int(camera.config.get("width", 640) or 640))
+                        target_h = max(2, int(camera.config.get("height", 400) or 400))
+                        target_w -= target_w % 2
+                        target_h -= target_h % 2
+                        self._dimensions = (target_w, target_h)
+                        frame = av.VideoFrame(2, 2, "yuv420p")
+                        frame.pts = pts
+                        frame.time_base = Fraction(1, 90000)
+                        attach_jpeg_frame(
+                            frame,
+                            jpeg_payload,
+                            target_w,
+                            target_h,
+                            on_fallback=lambda ts=arrival_ns: camera._disable_hw_jpeg_passthrough(ts),
+                        )
+                    else:
+                        h, w = image.shape[:2]
+                        if self._dimensions is None:
+                            self._dimensions = (w, h)
+                        elif self._dimensions != (w, h):
+                            image = cv2.resize(image, self._dimensions)
+                        frame = av.VideoFrame.from_ndarray(np.ascontiguousarray(image), format="bgr24")
+                        frame.pts = pts
+                        frame.time_base = Fraction(1, 90000)
                     source_age_ms = (time.time_ns() - capture_ns) / 1_000_000
                     with camera._lock:
                         camera._status["webrtc_frames_skipped"] += skipped
@@ -952,6 +1077,8 @@ class CameraService:
             instrument_sender(pc, sender, track, self._metrics)
             answer = await pc.createAnswer()
             await pc.setLocalDescription(answer)
+            if "H264" not in (pc.localDescription.sdp or "").upper():
+                self._disable_hw_jpeg_passthrough()
             from .media_qos import mark_media_transport
             self._set_status(media_qos=mark_media_transport(sender, self.config.get("dscp")))
             local_candidates = sum(

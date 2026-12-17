@@ -63,6 +63,24 @@ def _serve(connection, stop):
     if os.name == 'posix':
         os.setsid()
         os.nice(10)
+        if hasattr(os, 'sched_setaffinity'):
+            try:
+                from pathlib import Path
+                from .mcap_writer_worker import _parse_cpu_list
+                online = _parse_cpu_list(
+                    Path('/sys/devices/system/cpu/online').read_text(encoding='utf-8')
+                )
+                spec = os.environ.get('HC_TRANSCODE_CPUS', '').strip().lower()
+                if spec and spec not in {'auto', 'off', 'none', 'false'}:
+                    target = _parse_cpu_list(spec) & online
+                elif len(online) >= 12 and 11 in online:
+                    target = {11}
+                else:
+                    target = set()
+                if target:
+                    os.sched_setaffinity(0, target)
+            except (OSError, ValueError):
+                pass
     os.environ.update(background_environment())
     threading.Thread(target=_exit_with_parent, name='parent-watch', daemon=True).start()
     try:

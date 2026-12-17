@@ -6,7 +6,6 @@ from contextlib import nullcontext
 import math
 from typing import Any
 
-import pybullet as bullet
 from std_msgs.msg import Bool
 
 from .collision_safety import (
@@ -20,13 +19,19 @@ from .teleop_state import get_state_field, set_state_field
 
 
 def initialize_collision_safety(node: Any) -> None:
-    collision_links = {
-        index
-        for index in set(node.parent_by_link) | {-1}
-        if bullet.getCollisionShapeData(
-            node.robot_id, index, physicsClientId=node.physics_client
-        )
-    }
+    urdf_collision_links = getattr(node, "urdf_collision_links", None)
+    if urdf_collision_links is not None:
+        collision_links = set(urdf_collision_links)
+    else:
+        import pybullet as bullet
+
+        collision_links = {
+            index
+            for index in set(node.parent_by_link) | {-1}
+            if bullet.getCollisionShapeData(
+                node.robot_id, index, physicsClientId=node.physics_client
+            )
+        }
     right_root = node.generic_task_base_indices["right"]
     left_root = node.generic_task_base_indices["left"]
     _, _, node.collision_pairs = build_protected_pairs(
@@ -63,6 +68,8 @@ def initialize_collision_safety(node: Any) -> None:
             if clearance < node.collision_min_distance:
                 adjusted += 1
     else:
+        import pybullet as bullet
+
         node.collision_clearances, adjusted = calibrate_pybullet_clearances(
             bullet,
             node.robot_id,
@@ -101,6 +108,8 @@ def collision_for_command(
         if base_state:
             return cpp_guard.evaluate_overlay(base_state, command)
         return cpp_guard.evaluate(command)
+    import pybullet as bullet
+
     previous: list[tuple[int, float]] = []
     updated: set[int] = set()
     with (getattr(node, "_model_lock", None) or nullcontext()):

@@ -23,6 +23,11 @@ set -euo pipefail
 # ------------------------------------------------------------------------------
 # 解析脚本自身所在目录的绝对路径作为项目根目录，避免受执行时的当前工作目录影响
 PROJECT_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+if command -v taskset >/dev/null 2>&1 && [[ "$(nproc --all 2>/dev/null || echo 1)" -ge 12 ]]; then
+  if [[ "${HC_MEDIA_CPUS:-8-11}" != "off" ]]; then
+    taskset -pc "${HC_MEDIA_CPUS:-8-11}" "$$" >/dev/null 2>&1 || true
+  fi
+fi
 if [[ -f "${PROJECT_ROOT}/tools/runtime/common_env.sh" ]]; then
   source "${PROJECT_ROOT}/tools/runtime/common_env.sh"
   hc_init_runtime_paths "${PROJECT_ROOT}"
@@ -343,6 +348,13 @@ if [[ "${MODE}" == teleop ]]; then
   fi
 fi
 
+if [[ -f "${PROJECT_ROOT}/tools/runtime/motion_paths.sh" ]]; then
+  source "${PROJECT_ROOT}/tools/runtime/motion_paths.sh"
+fi
+if declare -F hc_source_motion_setup >/dev/null 2>&1; then
+  hc_source_motion_setup "${HC_MOTION_INSTALL:-${PROJECT_ROOT}/runtime/motion/install}"
+fi
+
 # Select the isolated actuator boundary before launching any ROS process.
 unset HC_PLATFORM_RIGHT_GRIPPER_ONLY
 if [[ "${MODE}" == teleop && -n "${HC_TELEOP_DEVICE_CONFIG:-}" ]]; then
@@ -429,19 +441,12 @@ MIDDLEWARE_ARGS=(
 # 10. sim 仿真模式专属依赖检查与 ROS 2 话题重映射准备
 # ------------------------------------------------------------------------------
 SIM_ENTRY=""
+SIM_CMD=()
 SIM_ARGS=()
 SIM_ROS_ARGS=()
 if [[ "${MODE}" == sim ]]; then
-  # 内置通用 PyBullet ROS 2 仿真控制节点入口
+  # 保留 Python 仿真入口路径作为未编译 C++ 二进制时的回退
   SIM_ENTRY="${PROJECT_ROOT}/simulation/general_sim_robot_control_node_ros2.py"
-
-  # 校验 PyBullet 依赖是否已通过 install.sh 安装到项目本地 .deps 目录
-  [[ -d "${HC_TELEOP_DEPS_DIR}/pybullet-3.2.6.dist-info" ]] || {
-    echo "Simulation dependencies not found. Run ${PROJECT_ROOT}/install.sh first." >&2
-    exit 2
-  }
-  # 校验仿真脚本与当前机器人 Profile 的仿真配置文件是否存在
-  [[ -f "${SIM_ENTRY}" ]] || { echo "Bundled simulator not found: ${SIM_ENTRY}" >&2; exit 2; }
   [[ -f "${PROFILE_DIR}/arm_teleop.yaml" || -f "${PROFILE_DIR}/vr_configs.yml" ]] || {
     echo "Active profile has no simulation config: ${PROFILE_DIR}/arm_teleop.yaml or vr_configs.yml" >&2
     exit 2
@@ -462,9 +467,22 @@ if [[ "${MODE}" == sim ]]; then
     -r /io_teleop/target_joint_from_vr:=/control/solver/target_joint_from_vr  # VR 逆解目标关节角
     -r /io_teleop/target_finger_joints:=/action/hands/joint_targets     # 灵巧手手指目标关节角
     -r /io_teleop/target_ee_poses:=/action/ee_poses                     # 末端执行器目标位姿
+    -r /io_teleop/target_base_move:=/action/base/command                # 底盘移动控制指令
     -r /io_teleop/target_gripper_status:=/action/hands/gripper_status   # 夹爪开合状态指令
     -r /io_teleop/hardware_ready:=/status/hardware/ready                # 仿真/硬件就绪状态反馈
   )
+
+  # 优先使用原生 C++ Pinocchio 仿真节点（hc_pinocchio_sim_node），零 Python/PyBullet 依赖
+  if [[ -n "${HC_PINOCCHIO_SIM_BIN:-}" && -x "${HC_PINOCCHIO_SIM_BIN}" ]]; then
+    SIM_CMD=("${HC_PINOCCHIO_SIM_BIN}" "${SIM_ARGS[@]}" "${SIM_ROS_ARGS[@]}")
+  else
+    [[ -d "${HC_TELEOP_DEPS_DIR}/pybullet-3.2.6.dist-info" ]] || {
+      echo "C++ Pinocchio simulator not built (${HC_PINOCCHIO_SIM_BIN:-hc_pinocchio_sim_node}) and PyBullet fallback not found. Run ${PROJECT_ROOT}/bootstrap_colcon.sh build first." >&2
+      exit 2
+    }
+    [[ -f "${SIM_ENTRY}" ]] || { echo "Bundled simulator not found: ${SIM_ENTRY}" >&2; exit 2; }
+    SIM_CMD=(/usr/bin/python3 "${SIM_ENTRY}" "${SIM_ARGS[@]}" "${SIM_ROS_ARGS[@]}")
+  fi
 fi
 
 # ------------------------------------------------------------------------------
@@ -556,9 +574,9 @@ setsid /usr/bin/python3 "${PROJECT_ROOT}/tools/runtime/process_supervisor.py" --
 CONTROL_PID=$!
 fi
 
-# (3) 仿真模式专属：拉起 PyBullet 仿真器节点，以及可选的 CSV 遥操作诊断记录器
+# (3) 仿真模式专属：拉起 C++ Pinocchio 仿真器节点，以及可选的 CSV 遥操作诊断记录器
 if [[ "${MODE}" == sim ]]; then
-  setsid /usr/bin/python3 "${PROJECT_ROOT}/tools/runtime/process_supervisor.py" --parent "$$" -- /usr/bin/python3 "${SIM_ENTRY}" "${SIM_ARGS[@]}" "${SIM_ROS_ARGS[@]}" &
+  setsid /usr/bin/python3 "${PROJECT_ROOT}/tools/runtime/process_supervisor.py" --parent "$$" -- "${SIM_CMD[@]}" &
   SIM_PID=$!
   if [[ "${DIAGNOSTICS}" == true && -f "${PROJECT_ROOT}/tools/diagnostics/teleop_diagnostics.py" ]]; then
     # 默认输出至 ${LOG_DIR}/teleop_diagnostics.csv（可由 TELEOP_LOG_PATH 覆盖），

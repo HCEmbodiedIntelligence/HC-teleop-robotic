@@ -13,3 +13,8 @@ if [[ -x "${HC_MOTION_INSTALL}/humanoid_motion_server/lib/humanoid_motion_server
 else
   export HC_MOTION_CPP_BIN="${HC_MOTION_CPP_BIN:-${HC_MOTION_INSTALL}/lib/humanoid_motion_server/humanoid_motion_control_node}"
 fi
+if [[ -x "${HC_MOTION_INSTALL}/humanoid_motion_server/lib/humanoid_motion_server/hc_pinocchio_sim_node" ]]; then
+  export HC_PINOCCHIO_SIM_BIN="${HC_PINOCCHIO_SIM_BIN:-${HC_MOTION_INSTALL}/humanoid_motion_server/lib/humanoid_motion_server/hc_pinocchio_sim_node}"
+else
+  export HC_PINOCCHIO_SIM_BIN="${HC_PINOCCHIO_SIM_BIN:-${HC_MOTION_INSTALL}/lib/humanoid_motion_server/hc_pinocchio_sim_node}"
+fi

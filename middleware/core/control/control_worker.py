@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import copy
+import ctypes
+import gc
 import os
 import queue
 import select
@@ -104,13 +106,82 @@ def _parse_cpu_list(text: str) -> set[int]:
     return cpus
 
 
-def _pin_control_actor_cpu() -> tuple[set[int] | None, set[int] | None]:
+def _resolve_support_cpus(
+    online: set[int],
+    isolated: set[int],
+    orig: set[int],
+    target: int,
+) -> set[int]:
+    spec = os.environ.get("HC_SUPPORT_CPUS", "").strip().lower()
+    if spec and spec not in {"off", "none", "false", "auto"}:
+        try:
+            parsed = (_parse_cpu_list(spec) & online) - {target}
+            if parsed:
+                return parsed
+        except ValueError:
+            pass
+    if len(online) >= 12 and {4, 5} <= (online - isolated) and target not in {4, 5}:
+        return {4, 5}
+    non_isolated = ((online - isolated) & orig) - {target}
+    if not non_isolated:
+        non_isolated = (online - isolated - {0, target}) or (orig - {target})
+    if target not in orig and not non_isolated:
+        non_isolated = non_isolated | orig
+    return non_isolated
+
+
+def _set_linux_thread_name(name: bytes) -> None:
+    try:
+        ctypes.CDLL("libc.so.6").prctl(15, name[:15], 0, 0, 0)
+    except Exception:
+        pass
+
+
+def _fence_control_worker_aux_threads(
+    actor_tid: int,
+    support_cpus: set[int] | None,
+) -> int:
+    """Move all non-actor threads (except media-fenced recorder threads) onto support_cpus."""
+    if not support_cpus or not hasattr(os, "sched_setaffinity"):
+        return 0
+    moved = 0
+    try:
+        entries = os.listdir("/proc/self/task")
+    except OSError:
+        return 0
+    media_cpus = {c for c in range(6, 64)}
+    for name in entries:
+        try:
+            tid = int(name)
+        except ValueError:
+            continue
+        if tid <= 0 or tid == actor_tid:
+            continue
+        try:
+            cur = os.sched_getaffinity(tid)
+            if cur != support_cpus:
+                os.sched_setaffinity(tid, support_cpus)
+                moved += 1
+            # Ensure non-actor helper/FastDDS/QueueFeeder threads never run under SCHED_FIFO.
+            if (
+                hasattr(os, "sched_getscheduler")
+                and hasattr(os, "sched_setscheduler")
+                and hasattr(os, "SCHED_OTHER")
+            ):
+                if os.sched_getscheduler(tid) != os.SCHED_OTHER:
+                    os.sched_setscheduler(tid, os.SCHED_OTHER, os.sched_param(0))
+        except OSError:
+            continue
+    return moved
+
+
+def _pin_control_actor_cpu() -> tuple[set[int] | None, set[int] | None, int | None]:
     """可用时将控制 Actor 主循环绑定到隔离核或高编号专用核，并让辅助线程远离该核。"""
     if not hasattr(os, "sched_getaffinity") or not hasattr(os, "sched_setaffinity"):
-        return None, None
+        return None, None, None
     choice = os.environ.get("HC_CONTROL_CPU", "auto").strip().lower()
     if choice in {"off", "none", "false", ""}:
-        return None, None
+        return None, None, None
     try:
         orig = os.sched_getaffinity(0)
         with open("/sys/devices/system/cpu/online", encoding="utf-8") as f:
@@ -118,7 +189,7 @@ def _pin_control_actor_cpu() -> tuple[set[int] | None, set[int] | None]:
         with open("/sys/devices/system/cpu/isolated", encoding="utf-8") as f:
             isolated = _parse_cpu_list(f.read())
     except OSError:
-        return None, None
+        return None, None, None
     if choice == "auto":
         isolated_online = isolated & online
         if 3 in isolated_online:
@@ -128,27 +199,44 @@ def _pin_control_actor_cpu() -> tuple[set[int] | None, set[int] | None]:
         else:
             available = orig & online
             if len(available) < 4:
-                return None, None
+                return None, None, None
             target = max(available)
     else:
         try:
             target = int(choice)
         except ValueError:
-            return None, None
+            return None, None, None
         if target not in online:
-            return None, None
-    if target not in orig and target not in isolated:
-        return None, None
-    non_isolated = ((online - isolated) & orig) - {target}
-    if not non_isolated:
-        non_isolated = orig - {target}
-    if target not in orig:
-        non_isolated = non_isolated | orig
+            return None, None, None
+    if target not in orig and target not in isolated and len(online) < 12:
+        return None, None, None
+    non_isolated = _resolve_support_cpus(online, isolated, orig, target)
     try:
-        os.sched_setaffinity(0, {target})
+        if non_isolated:
+            os.sched_setaffinity(0, non_isolated)
     except OSError:
-        return None, None
-    return orig, (non_isolated or None)
+        pass
+    return orig, (non_isolated or None), target
+
+
+def _elevate_control_rtprio() -> bool:
+    """尽力提升控制 Actor 主线程为 SCHED_FIFO 实时调度策略。"""
+    if not hasattr(os, "sched_setscheduler") or not hasattr(os, "SCHED_FIFO"):
+        return False
+    choice = os.environ.get("HC_CONTROL_RTPRIO", "40").strip().lower()
+    if choice in {"off", "none", "false", "", "0"}:
+        return False
+    try:
+        prio = int(choice)
+    except ValueError:
+        return False
+    if not 1 <= prio <= 90:
+        return False
+    try:
+        os.sched_setscheduler(0, os.SCHED_FIFO, os.sched_param(prio))
+        return True
+    except OSError:
+        return False
 
 
 def _elevate_control_priority() -> int | None:
@@ -159,7 +247,7 @@ def _elevate_control_priority() -> int | None:
         or not hasattr(os, "PRIO_PROCESS")
     ):
         return None
-    choice = os.environ.get("HC_CONTROL_NICE", "-10").strip().lower()
+    choice = os.environ.get("HC_CONTROL_NICE", "-15").strip().lower()
     if choice in {"off", "none", "false", ""}:
         return None
     try:
@@ -233,6 +321,8 @@ class ControlWorkerHost:
         self.last_ownership_active: bool | None = None
         self.child_selected = True
         self.non_isolated_cpus: set[int] | None = None
+        self._actor_os_tid: int = 0
+        self._seen_task_count: int = 0
 
         core_config = copy.deepcopy(config)
         # Keep recording discovery available while isolating the control node from camera payloads.
@@ -442,6 +532,16 @@ class ControlWorkerHost:
         if force or time.monotonic() - self.last_snapshot >= 0.15:
             _offer_latest(self.channels["status"], self.snapshot())
             self.last_snapshot = time.monotonic()
+            if self._actor_os_tid > 0 and self.non_isolated_cpus:
+                try:
+                    tcount = len(os.listdir("/proc/self/task"))
+                except OSError:
+                    tcount = 0
+                if tcount != self._seen_task_count:
+                    self._seen_task_count = tcount
+                    _fence_control_worker_aux_threads(
+                        self._actor_os_tid, self.non_isolated_cpus
+                    )
 
     def guarded(self, operation: Any, expected: Any) -> Any:
         # 录制准备可能等待父进程钩子，不可跨越该等待持有父进程紧急锁；执行后再复核共享栅栏。
@@ -822,21 +922,36 @@ class ControlWorkerHost:
             except ValueError:
                 pass
         orig_nice = _elevate_control_priority()
-        orig_affinity, self.non_isolated_cpus = _pin_control_actor_cpu()
+        orig_affinity, self.non_isolated_cpus, actor_target_cpu = _pin_control_actor_cpu()
+        gc_was_enabled = gc.isenabled()
         if (
-            orig_affinity is not None
+            actor_target_cpu is not None
             and hasattr(os, "sched_getaffinity")
             and hasattr(os, "sched_setaffinity")
         ):
-            try:
-                actor_cpus = os.sched_getaffinity(0)
-            except OSError:
-                actor_cpus = None
-            if actor_cpus:
-                setup_cpus = self.non_isolated_cpus or orig_affinity
-                self.bridge._actor_setup_affinity = lambda pin_actor: os.sched_setaffinity(
-                    0, actor_cpus if pin_actor else setup_cpus
-                )
+            actor_cpus = {actor_target_cpu}
+            setup_cpus = self.non_isolated_cpus or orig_affinity or actor_cpus
+
+            def _apply_actor_affinity(pin_actor: bool) -> None:
+                if pin_actor:
+                    self._actor_os_tid = (
+                        os.gettid() if hasattr(os, "gettid") else os.getpid()
+                    )
+                    _set_linux_thread_name(b"control-actor")
+                    _fence_control_worker_aux_threads(
+                        self._actor_os_tid, self.non_isolated_cpus
+                    )
+                    os.sched_setaffinity(0, actor_cpus)
+                    _elevate_control_rtprio()
+                    gc.collect()
+                    if hasattr(gc, "freeze"):
+                        gc.freeze()
+                    if os.environ.get("HC_CONTROL_DISABLE_GC", "1").strip() != "0":
+                        gc.disable()
+                else:
+                    os.sched_setaffinity(0, setup_cpus)
+
+            self.bridge._actor_setup_affinity = _apply_actor_affinity
         try:
             self.bridge._run()
         except BaseException as exc:
@@ -845,6 +960,8 @@ class ControlWorkerHost:
                 dict(state="error", error=type(exc).__name__ + ": " + str(exc)),
             )
         finally:
+            if gc_was_enabled and not gc.isenabled():
+                gc.enable()
             if prev_switch_interval is not None and hasattr(sys, "setswitchinterval"):
                 try:
                     sys.setswitchinterval(prev_switch_interval)
@@ -899,6 +1016,18 @@ def run_control_worker(
     parent_liveness_cls: Any,
 ) -> None:
     """运行隔离控制子进程宿主循环。"""
+    os.environ.setdefault("RMW_FASTRTPS_PUBLICATION_MODE", "ASYNCHRONOUS")
+    if hasattr(os, "sched_setaffinity"):
+        try:
+            with open("/sys/devices/system/cpu/online", encoding="utf-8") as f:
+                online = _parse_cpu_list(f.read())
+            with open("/sys/devices/system/cpu/isolated", encoding="utf-8") as f:
+                isolated = _parse_cpu_list(f.read())
+            support = _resolve_support_cpus(online, isolated, os.sched_getaffinity(0), 3)
+            if support:
+                os.sched_setaffinity(0, support)
+        except OSError:
+            pass
     ControlWorkerHost(
         config,
         channels,

@@ -49,6 +49,7 @@ mkdir -p "${LOG_DIR}"
 
 hc_configure_rmw
 hc_source_ros_humble "${PROJECT_ROOT}" 0
+hc_source_motion_setup "${HC_MOTION_INSTALL}"
 export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-$(PYTHONPATH="${PROJECT_ROOT}" /usr/bin/python3 -m adapters.core.runtime_config domain "${MIDDLEWARE_CONFIG}")}"
 hc_setup_pythonpath "${PROJECT_ROOT}"
 export HC_MIDDLEWARE_CONFIG="${MIDDLEWARE_CONFIG}"
@@ -78,8 +79,8 @@ REQUIRED=("${ARM_CONFIG}")
 for required in "${REQUIRED[@]}"; do
   if [[ ! -f "${required}" ]]; then err "缺少机器人配置或程序: ${required}"; exit 2; fi
 done
-if ! /usr/bin/python3 -c 'import numpy, pybullet, rclpy, yaml' 2>/dev/null; then
-  err "系统 Python 缺少遥操作运行依赖（numpy/pybullet/rclpy/yaml）"
+if ! /usr/bin/python3 -c 'import numpy, rclpy, yaml' 2>/dev/null; then
+  err "系统 Python 缺少遥操作运行依赖（numpy/rclpy/yaml）"
   err "请运行 ${PROJECT_ROOT}/install.sh"
   exit 2
 fi
@@ -93,6 +94,9 @@ if [[ "${CONTROL_BACKEND}" == motion ]]; then
 elif [[ "${CONTROL_BACKEND}" != v23 ]]; then
   err "HC_CONTROL_BACKEND 必须是 motion 或 v23"; exit 2
 elif [[ "${HC_V23_CPP:-1}" != "0" && ( -x "${MOTION_CPP_BIN}" || -x "${V23_CPP_BIN}" ) ]]; then
+  if [[ -x "${MOTION_CPP_BIN}" ]]; then
+    export HC_CPP_FULL_BODY_OUTPUT="${HC_CPP_FULL_BODY_OUTPUT:-1}"
+  fi
   "${PROJECT_ROOT}/run_generic_controller.sh" --check
   CONTROLLER_COMMAND=("${PROJECT_ROOT}/run_generic_controller.sh" v23)
 elif [[ -x "${CONTROLLER_PREFIX}/bin/python" ]]; then
@@ -133,8 +137,27 @@ _wait_for_solver_startup() {
   kill -0 "${solver_pid}" 2>/dev/null
 }
 
+SUPPORT_TASKSET=()
+if command -v taskset >/dev/null 2>&1 && [[ "$(nproc --all 2>/dev/null || echo 1)" -ge 12 ]]; then
+  if pgrep -f "[j]oint_driver_redis" >/dev/null 2>&1; then
+    DEFAULT_SUPPORT_CPUS="5"
+  else
+    DEFAULT_SUPPORT_CPUS="4-5"
+  fi
+  export HC_SUPPORT_CPUS="${HC_SUPPORT_CPUS:-${DEFAULT_SUPPORT_CPUS}}"
+  export HC_V23_CPU="${HC_V23_CPU:-2}"
+  export HC_V23_RTPRIO="${HC_V23_RTPRIO:-42}"
+  export HC_V23_NICE="${HC_V23_NICE:--15}"
+  export RMW_FASTRTPS_PUBLICATION_MODE="${RMW_FASTRTPS_PUBLICATION_MODE:-ASYNCHRONOUS}"
+  [[ "${HC_SUPPORT_CPUS}" != "off" ]] && SUPPORT_TASKSET=(taskset -c "${HC_SUPPORT_CPUS}")
+fi
+
+SOLVER_NICE_PREFIX=()
+if nice -n "${HC_V23_NICE:--15}" true >/dev/null 2>&1; then
+  SOLVER_NICE_PREFIX=(nice -n "${HC_V23_NICE:--15}")
+fi
 SOLVER_LOG="${LOG_DIR}/${CONTROL_BACKEND}_solver.log"
-setsid /usr/bin/python3 "${PROJECT_ROOT}/tools/runtime/process_supervisor.py" --parent "$$" -- "${CONTROLLER_COMMAND[@]}" \
+setsid "${SUPPORT_TASKSET[@]}" "${SOLVER_NICE_PREFIX[@]}" /usr/bin/python3 "${PROJECT_ROOT}/tools/runtime/process_supervisor.py" --parent "$$" -- "${CONTROLLER_COMMAND[@]}" \
   >"${SOLVER_LOG}" 2>&1 &
 SOLVER_PID="$!"
 PIDS+=("${SOLVER_PID}")
@@ -147,12 +170,20 @@ if [[ "${CONTROL_BACKEND}" == motion ]]; then
 fi
 
 _resolve_teleop_cpu() {
-  local cpu="${HC_TELEOP_CPU-off}"
+  local cpu="${HC_TELEOP_CPU-auto}"
   case "${cpu,,}" in
-    off|none|false|auto|"")
+    off|none|false|"")
       return 0 ;;
-    1)
-      warn "拒绝将 VR 遥操作控制节点绑定到 CPU 1（被 EtherCAT 实时任务 ecat_task 独占），改用默认非隔离核" >&2
+    auto)
+      if [[ "$(nproc --all 2>/dev/null || echo 1)" -ge 12 ]]; then
+        printf '%s' "${HC_SUPPORT_CPUS:-4-5}"
+      fi
+      return 0 ;;
+    1|2|3|4)
+      warn "拒绝将 Python 低频状态机节点绑定到实时独占核 CPU ${cpu}，改用支撑核 ${HC_SUPPORT_CPUS:-5}" >&2
+      if [[ "$(nproc --all 2>/dev/null || echo 1)" -ge 12 ]]; then
+        printf '%s' "${HC_SUPPORT_CPUS:-5}"
+      fi
       return 0 ;;
   esac
   printf '%s' "${cpu}"

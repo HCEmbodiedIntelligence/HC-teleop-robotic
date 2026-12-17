@@ -23,6 +23,10 @@ robot:
     YGJ_Joint: -0.45
     QG_Joint: 0.0
 
+camera_metadata:
+  enabled: false
+  hardware_publishes: true
+
 arms:
   right:
     base_link: base_link
@@ -225,6 +229,8 @@ grippers:
 control:
   backend: v23
   legacy_intervention: true
+  cpp_full_body_output: true
+  low_rate_python_hz: 50.0
   enabled_on_start: true
   rate_hz: 100.0
   vr_data_topic: /vrdata
@@ -247,11 +253,11 @@ control:
   # 松开右 Grip 时冻结 v23 逆解积分器，重新按下时以最新实测关节角（含新腰部姿态）复位积分器后再放行，根除动腰后接管双臂跳变。
   clutch_reset_on_release: true
   home_gesture_axis: 2
-  home_gesture_threshold: 0.70
+  home_gesture_threshold: 0.85
   home_gesture_release_threshold: 0.25
-  # 松开双 Grip 且双摇杆回中后，同时向外拨动双摇杆即可触发回零。
+  # 松开双 Grip 且双摇杆回中后，同时向外拨动双摇杆并保持 0.5s 触发回零（防止按 X/Y 录制键时拇指擦碰摇杆误触发）。
   home_gesture_requires_grips_released: true
-  home_gesture_hold_seconds: 0.0
+  home_gesture_hold_seconds: 0.5
   home_joint_velocity: 0.8
   home_joint_acceleration: 1.6
   home_tolerance: 0.05

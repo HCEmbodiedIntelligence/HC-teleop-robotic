@@ -7,10 +7,6 @@ from typing import Any
 
 import numpy as np
 try:
-    import pybullet as bullet
-except ModuleNotFoundError:
-    bullet = None
-try:
     from std_msgs.msg import Float64MultiArray
 except ModuleNotFoundError:
     from dataclasses import dataclass, field
@@ -32,10 +28,12 @@ from .arm_teleop_math import (
     project_displacement_to_heading_frame,
     quaternion_from_axis_angle,
     quaternion_multiply,
+    quaternion_to_matrix,
     relative_target,
     rotate_velocity_to_base_frame,
     stabilize_pose,
 )
+from .pybullet_kinematics import reset_named_joints
 
 
 def yaw_from_quaternion(quaternion: np.ndarray) -> float:
@@ -284,9 +282,7 @@ def update_body_target(node: Any) -> None:
     if "forward_axis_world" in node.body_config:
         forward_axis = np.asarray(node.body_config["forward_axis_world"], dtype=float)
     else:
-        base_rotation = np.asarray(
-            bullet.getMatrixFromQuaternion(root_pose[1]), dtype=float
-        ).reshape(3, 3)
+        base_rotation = quaternion_to_matrix(root_pose[1])
         forward_axis = base_rotation[:, 0]
     norm = float(np.linalg.norm(forward_axis))
     if norm > 1e-6:
@@ -353,9 +349,7 @@ def camera_heading_yaw(node: Any) -> float:
         cam_world = node._link_pose(cam_idx)
         root_world = node._root_pose()
         cam_in_base = node._relative_pose(root_world, cam_world)
-        rot = np.asarray(
-            bullet.getMatrixFromQuaternion(cam_in_base[1]), dtype=float
-        ).reshape(3, 3)
+        rot = quaternion_to_matrix(cam_in_base[1])
         # Optical forward axis of camera_head is [0, 0, 1] in camera frame
         opt_forward = rot @ np.array([0.0, 0.0, 1.0], dtype=float)
         if opt_forward[0] ** 2 + opt_forward[1] ** 2 >= 1e-4:
@@ -430,14 +424,8 @@ def update_neck_joints(node: Any, command: dict[str, float], now: float) -> None
         cmd_val = prev_val + step
         command[name] = cmd_val
         node.last_command[name] = cmd_val
-        joint_idx = node.joint_by_name.get(name)
-        if joint_idx is not None:
-            bullet.resetJointState(
-                node.robot_id,
-                joint_idx,
-                cmd_val,
-                physicsClientId=node.physics_client,
-            )
+        if name in node.joint_by_name:
+            reset_named_joints(node, (name,), {name: cmd_val})
 
 
 def left_stick_active(node: Any) -> bool:

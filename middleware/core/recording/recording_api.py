@@ -211,6 +211,15 @@ def register_recording_routes(
             recording_topics, _checked, issues = check_recording_topics(
                 subs, runtime.topic_health(), detailed=False
             )
+            if issues and runtime.recording_ros is not None and any(
+                item.get("kind") in {"low_rate", "no_data"} for item in issues
+            ):
+                settle_deadline = asyncio.get_running_loop().time() + 1.8
+                while issues and asyncio.get_running_loop().time() < settle_deadline:
+                    await asyncio.sleep(0.25)
+                    recording_topics, _checked, issues = check_recording_topics(
+                        subs, runtime.topic_health(), detailed=False
+                    )
             if not recording_topics:
                 return web.json_response(
                     {

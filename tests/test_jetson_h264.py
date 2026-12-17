@@ -10,7 +10,15 @@ from unittest.mock import patch
 import av
 import numpy as np
 
-from middleware.core.media.jetson_h264 import JetsonH264Codec, validate_access_unit, jetson_platform
+from middleware.core.media.jetson_h264 import (
+    JetsonH264Codec,
+    JetsonJpegH264Codec,
+    attach_jpeg_frame,
+    jetson_jpeg_pipeline_available,
+    jetson_platform,
+    parse_jpeg_sof,
+    validate_access_unit,
+)
 from middleware.core.media.fast_h264 import FastH264Encoder, encoder_backend
 
 
@@ -269,6 +277,176 @@ class JetsonH264Tests(unittest.TestCase):
         self.assertEqual(encoder.actual_backend, 'x264')
         self.assertEqual(self.pipeline.states[-1], 'null')
 
+    def test_parse_jpeg_sof_detects_dimensions_and_subsampling(self):
+        # Minimal valid SOF0 4:2:0 (64x48) and 4:2:2 (128x96) headers
+        sof_420 = (
+            b'\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00'
+            b'\xff\xc0\x00\x11\x08\x00\x30\x00\x40\x03\x01\x22\x00\x02\x11\x01\x03\x11\x01'
+            b'\xff\xda\x00\x08\x01\x01\x00\x00?\x00\xff\xd9'
+        )
+        sof_422 = (
+            b'\xff\xd8\xff\xc0\x00\x11\x08\x00\x60\x00\x80\x03\x01\x21\x00\x02\x11\x01\x03\x11\x01\xff\xd9'
+        )
+        sof_prog = (
+            b'\xff\xd8\xff\xc2\x00\x11\x08\x00\x30\x00\x40\x03\x01\x22\x00\x02\x11\x01\x03\x11\x01\xff\xd9'
+        )
+        self.assertEqual(parse_jpeg_sof(sof_420), (64, 48, '420'))
+        self.assertEqual(parse_jpeg_sof(sof_422), (128, 96, '3c_21_11_11'))
+        self.assertEqual(parse_jpeg_sof(sof_prog), (64, 48, 'progressive'))
+        self.assertIsNone(parse_jpeg_sof(b'not-a-jpeg'))
+
+    def test_jetson_jpeg_codec_uses_direct_nvmm_or_nvvidconv_as_needed(self):
+        self.assertTrue(jetson_jpeg_pipeline_available())
+        codec = JetsonJpegH264Codec(64, 48, 1_000_000)
+        self.addCleanup(codec.close)
+        jpg_420_exact = (
+            b'\xff\xd8\xff\xc0\x00\x11\x08\x00\x30\x00\x40\x03\x01\x22\x00\x02\x11\x01\x03\x11\x01\xff\xd9'
+        )
+        self.assertEqual(codec.encode_jpeg(jpg_420_exact, pts_ns=33_333_333), [IDR])
+        self.assertIn('nvjpegdec ! video/x-raw(memory:NVMM) ! nvv4l2h264enc', self.descriptions[-1])
+        self.assertNotIn('nvvidconv', self.descriptions[-1])
+        self.assertEqual(codec.encode_jpeg(jpg_420_exact, pts_ns=66_666_666), [DELTA])
+        self.assertEqual(codec.encode_jpeg(jpg_420_exact, pts_ns=99_999_999, force_keyframe=True), [IDR])
+        self.assertEqual(self.pipeline.native_force_calls, 1)
+
+        # Mismatched resolution triggers automatic NVMM nvvidconv scaling rebuild
+        self.pipeline.first = True
+        jpg_scaled = (
+            b'\xff\xd8\xff\xc0\x00\x11\x08\x00\x60\x00\x80\x03\x01\x22\x00\x02\x11\x01\x03\x11\x01\xff\xd9'
+        )
+        self.assertEqual(codec.encode_jpeg(jpg_scaled, pts_ns=133_333_333), [IDR])
+        self.assertIn('nvjpegdec ! nvvidconv ! video/x-raw(memory:NVMM),format=NV12,width=64,height=48', self.descriptions[-1])
+
+    def test_damaged_jpeg_does_not_end_the_sender_or_latch_software_decode(self):
+        import cv2
+        from unittest.mock import Mock
+
+        ok, data = cv2.imencode(".jpg", np.zeros((48, 64, 3), dtype=np.uint8))
+        self.assertTrue(ok)
+        good = data.tobytes()
+        # A newly opened pipeline starts with an IDR.
+        self.gst.parse_launch = lambda description: Pipeline()
+        fallback = Mock()
+        token = encoder_backend.set("jetson")
+        try:
+            encoder = FastH264Encoder()
+        finally:
+            encoder_backend.reset(token)
+        self.addCleanup(encoder.close)
+        sizes = []
+        for index, payload in enumerate((good, good[:12], good)):
+            carrier = video_frame(index, width=2, height=2)
+            attach_jpeg_frame(carrier, payload, 64, 48, on_fallback=fallback)
+            packets, _ = encoder.encode(carrier)
+            sizes.append(bool(packets))
+        self.assertEqual(sizes, [True, False, True])
+        self.assertEqual(encoder.jpeg_decode_failed_frames, 1)
+        self.assertTrue(encoder.hardware_jpeg_decode)
+        fallback.assert_not_called()
+
+    def test_fallback_queues_only_newer_camera_frames(self):
+        import asyncio
+        import cv2
+        from unittest.mock import Mock
+        from middleware.core.media.camera import CameraService
+
+        async def check(newer):
+            camera = CameraService({"enabled": True, "encoder_backend": "jetson",
+                                    "width": 64, "height": 48, "fps": 30})
+            # No decode worker here. Inspect its input slot before it can run.
+            track = camera._create_video_track()
+            token = encoder_backend.set("jetson")
+            encoder = FastH264Encoder()
+            encoder_backend.reset(token)
+            notify = Mock(wraps=camera._disable_hw_jpeg_passthrough)
+            camera._disable_hw_jpeg_passthrough = notify
+
+            def feed(value):
+                ok, jpg = cv2.imencode(".jpg", np.full((48, 64, 3), value, np.uint8))
+                self.assertTrue(ok)
+                camera.handle_ros_message("/observation/cameras/head/color/compressed",
+                                          NS(format="jpeg", data=jpg.tobytes()))
+                return jpg.tobytes()
+
+            try:
+                feed(40)
+                frame = await asyncio.wait_for(track.recv(), 1)
+                expected = feed(180) if newer else None
+                self.pipeline.timeout = True
+                packets, _ = encoder.encode(frame)
+                self.assertTrue(packets)
+                notify.assert_called_once()
+                self.assertEqual(camera._encoded_latest, expected)
+                self.assertEqual(camera._decode_event.is_set(), newer)
+                self.assertTrue(camera._hw_jpeg_disabled)
+                self.assertTrue(encoder.jpeg_fallback_reason)
+            finally:
+                encoder.close()
+                track.stop()
+                await camera.stop()
+
+        for newer in (False, True):
+            with self.subTest(newer=newer):
+                asyncio.run(check(newer))
+
+    def test_camera_hw_jpeg_passthrough_skips_cpu_imdecode_and_falls_back_cleanly(self):
+        import asyncio
+        import cv2
+        from middleware.core.media.camera import CameraService
+
+        camera = CameraService({'enabled': True, 'width': 64, 'height': 48, 'fps': 30, 'encoder_backend': 'jetson'})
+        camera.start()
+        self.addCleanup(lambda: asyncio.run(camera.stop()))
+        ok, enc = cv2.imencode('.jpg', np.full((48, 64, 3), 80, dtype=np.uint8))
+        self.assertTrue(ok)
+        raw_jpeg = enc.tobytes()
+
+        async def run_flow():
+            track = camera._create_video_track()
+            try:
+                with patch('middleware.core.media.camera.cv2.imdecode', side_effect=AssertionError('CPU imdecode must be bypassed')):
+                    camera.handle_ros_message(
+                        '/observation/cameras/head/color/compressed',
+                        NS(format='jpeg', data=raw_jpeg, header=NS(stamp=NS(sec=1, nanosec=0))),
+                    )
+                    carrier = await asyncio.wait_for(track.recv(), 0.5)
+                    self.assertEqual((carrier.width, carrier.height), (2, 2))
+                    self.assertEqual(camera.status()['jpeg_decode_backend'], 'nvjpegdec')
+
+                    token = encoder_backend.set('jetson')
+                    try:
+                        encoder = FastH264Encoder()
+                    finally:
+                        encoder_backend.reset(token)
+                    self.addCleanup(encoder.close)
+                    nalus = list(encoder._encode_frame(carrier, False))
+                    self.assertTrue(nalus)
+                    self.assertEqual(encoder.actual_backend, 'jetson')
+                    self.assertTrue(encoder.hardware_jpeg_decode)
+
+                # On-demand BGR snapshot via latest() still works seamlessly
+                snap = camera.latest()
+                self.assertEqual(snap.shape, (48, 64, 3))
+
+                # Mid-stream hardware JPEG failure falls back without dropping the frame
+                await asyncio.sleep(0.04)
+                camera.handle_ros_message(
+                    '/observation/cameras/head/color/compressed',
+                    NS(format='jpeg', data=raw_jpeg, header=NS(stamp=NS(sec=1, nanosec=40_000_000))),
+                )
+                carrier2 = await asyncio.wait_for(track.recv(), 0.5)
+                self.pipeline.timeout = True
+                nalus2 = list(encoder._encode_frame(carrier2, False))
+                self.assertTrue(nalus2)
+                self.assertEqual(encoder.actual_backend, 'x264')
+                self.assertFalse(encoder.hardware_jpeg_decode)
+                self.assertTrue(camera._hw_jpeg_disabled)
+                self.assertEqual(camera.status()['jpeg_decode_backend'], 'opencv')
+            finally:
+                track.stop()
+
+        asyncio.run(run_flow())
+
 
 @unittest.skipUnless(os.environ.get('HC_TEST_JETSON_ENCODER') == '1', 'requires actual Jetson hardware and JetPack')
 class RealJetsonTests(unittest.TestCase):
@@ -287,6 +465,26 @@ class RealJetsonTests(unittest.TestCase):
                 frames.extend(decoder.decode(av.Packet(data)))
             frames.extend(decoder.decode(None))
             self.assertEqual(len(frames), 3)
+            self.assertTrue(all((f.width, f.height) == (640, 400) for f in frames))
+        finally:
+            codec.close()
+
+    def test_hardware_jpeg_decode_and_encode_real_pipeline(self):
+        import cv2
+
+        ok, enc = cv2.imencode('.jpg', np.full((400, 640, 3), 120, dtype=np.uint8))
+        self.assertTrue(ok)
+        jpg = enc.tobytes()
+        codec = JetsonJpegH264Codec(640, 400, 1_500_000)
+        decoder = av.CodecContext.create('h264', 'r')
+        frames = []
+        try:
+            for index in range(4):
+                pts_ns = (index + 1) * 1_000_000_000 // 30
+                data = b''.join(codec.encode_jpeg(jpg, pts_ns=pts_ns, force_keyframe=(index == 2)))
+                frames.extend(decoder.decode(av.Packet(data)))
+            frames.extend(decoder.decode(None))
+            self.assertEqual(len(frames), 4)
             self.assertTrue(all((f.width, f.height) == (640, 400) for f in frames))
         finally:
             codec.close()

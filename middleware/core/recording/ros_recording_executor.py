@@ -12,7 +12,12 @@ from pathlib import Path
 from typing import Any
 
 from .public_servo import RECORDING_VERSION
-from .topic_recorder import TopicRecorder, _apply_recording_cpu_affinity, _lower_recording_priority
+from .topic_recorder import (
+    TopicRecorder,
+    _apply_recording_cpu_affinity,
+    _lower_recording_priority,
+    _parse_cpu_list,
+)
 from .x1_recording import is_x1
 from .capture_window import SensorPreroll, buffered_sensor
 from ..config import isolated_control_process_enabled
@@ -398,10 +403,30 @@ def _raw_recording_process(
 ) -> None:
     """Receive serialized ROS messages without deserializing them."""
     normal_priority = bool(config.get('_normal_recording_priority', False))
+    reader_group = str(config.get('_recording_reader_group', 'all'))
     if not normal_priority:
         _lower_recording_priority()
     else:
-        _apply_recording_cpu_affinity()
+        pinned_dataset = False
+        if reader_group in {'small', 'poses', 'camera_meta'} and hasattr(os, "sched_setaffinity"):
+            try:
+                online = _parse_cpu_list(
+                    Path("/sys/devices/system/cpu/online").read_text(encoding="utf-8")
+                )
+                spec = os.environ.get("HC_DATASET_CPUS", "").strip().lower()
+                if spec and spec not in {"auto", "off", "none", "false"}:
+                    target = _parse_cpu_list(spec) & online
+                elif len(online) >= 12 and 7 in online:
+                    target = {7}
+                else:
+                    target = set()
+                if target:
+                    os.sched_setaffinity(0, (target | {8, 9, 10, 11}) & online)
+                    pinned_dataset = True
+            except (OSError, ValueError):
+                pass
+        if not pinned_dataset:
+            _apply_recording_cpu_affinity()
     # A custom capture may explicitly select a raw program input. Only inferred
     # ordinary Servo items use accepted-command mirrors.
     config = {**config, 'public_servo_recording_topics': {

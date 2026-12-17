@@ -7,6 +7,8 @@ unchanged; the worker serializes only the legacy message-snapshot fallback.
 """
 from collections import deque
 from dataclasses import dataclass
+import ctypes
+import os
 import threading
 import time
 
@@ -245,34 +247,80 @@ class PublicationCapture:
             raise RuntimeError('published action recorder thread did not stop')
         self._frame_log.close()
 
+    def _pin_recorder_thread(self):
+        try:
+            ctypes.CDLL('libc.so.6').prctl(15, b'ctrl-pub-tap', 0, 0, 0)
+        except Exception:
+            pass
+        if not hasattr(os, 'sched_setaffinity'):
+            return
+        try:
+            with open('/sys/devices/system/cpu/online', encoding='utf-8') as f:
+                online_raw = f.read().strip()
+            online = set()
+            for part in online_raw.split(','):
+                part = part.strip()
+                if not part:
+                    continue
+                if '-' in part:
+                    a, b = (int(x) for x in part.split('-', 1))
+                    online.update(range(a, b + 1))
+                else:
+                    online.add(int(part))
+            # Keep in-process publication tap thread on HC_SUPPORT_CPUS (not overloaded media
+            # cores 6-11) so it can never be preempted by FFmpeg/camera workers while holding
+            # control_worker's CPython GIL.
+            spec = (os.environ.get('HC_SUPPORT_CPUS') or '').strip().lower()
+            target = set()
+            if spec and spec not in {'auto', 'off', 'none', 'false'}:
+                for part in spec.split(','):
+                    part = part.strip()
+                    if not part:
+                        continue
+                    if '-' in part:
+                        a, b = (int(x) for x in part.split('-', 1))
+                        target.update(range(a, b + 1))
+                    else:
+                        target.add(int(part))
+                target &= online
+            elif len(online) >= 12:
+                target = {5} if 5 in online else {4, 5} & online
+            if target:
+                os.sched_setaffinity(0, target)
+        except OSError:
+            pass
+
     def _run(self):
+        self._pin_recorder_thread()
         while True:
             with self._condition:
                 while not self._queue and not self._closed:
                     self._condition.wait()
                 if self._closed and not self._queue:
                     return
-                generation, snapshot = self._queue.popleft()
-            error = None
-            raw, accepted = None, False
-            try:
-                raw = self.serializer(snapshot)
-                accepted = self.record_event(dict(kind='ros_message', topic=self.TOPIC,
-                        msg_type=self.TYPE, record_only=True, _raw=raw,
-                        _driver_wire_copy=isinstance(snapshot, SerializedSnapshot),
-                        stamp_ns=snapshot.publication_ns))
-                if not accepted:
-                    raise RuntimeError('published action rejected by recorder ingress')
-            except Exception as exc:
-                error = str(exc)
-            self._frame_log.offer(self.TOPIC, self.TOPIC, self.TYPE, raw,
-                snapshot.publication_ns, time.monotonic_ns(), active=True,
-                generation=generation, accepted=bool(accepted))
-            with self._condition:
-                if error is None:
-                    self._enqueued += 1
-                else:
-                    self._failed += 1
-                    self._last_error = error
-                self._pending[generation] -= 1
-                self._condition.notify_all()
+                batch = list(self._queue)
+                self._queue.clear()
+            for generation, snapshot in batch:
+                error = None
+                raw, accepted = None, False
+                try:
+                    raw = self.serializer(snapshot)
+                    accepted = self.record_event(dict(kind='ros_message', topic=self.TOPIC,
+                            msg_type=self.TYPE, record_only=True, _raw=raw,
+                            _driver_wire_copy=isinstance(snapshot, SerializedSnapshot),
+                            stamp_ns=snapshot.publication_ns))
+                    if not accepted:
+                        raise RuntimeError('published action rejected by recorder ingress')
+                except Exception as exc:
+                    error = str(exc)
+                self._frame_log.offer(self.TOPIC, self.TOPIC, self.TYPE, raw,
+                    snapshot.publication_ns, time.monotonic_ns(), active=True,
+                    generation=generation, accepted=bool(accepted))
+                with self._condition:
+                    if error is None:
+                        self._enqueued += 1
+                    else:
+                        self._failed += 1
+                        self._last_error = error
+                    self._pending[generation] -= 1
+                    self._condition.notify_all()
