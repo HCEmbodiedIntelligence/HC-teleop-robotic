@@ -90,7 +90,13 @@ def _resolve_fence_policy() -> dict[str, object]:
                 if not line or line.startswith("#") or "=" not in line:
                     continue
                 k, v = line.split("=", 1)
-                cfg[k.strip()] = v.strip().strip('"').strip("'")
+                v = v.strip()
+                if v and v[0] in {'"', "'"}:
+                    end_q = v.find(v[0], 1)
+                    v = v[1:end_q].strip() if end_q > 0 else v.split("#", 1)[0].strip().strip('"').strip("'")
+                elif "#" in v:
+                    v = v.split("#", 1)[0].strip()
+                cfg[k.strip()] = v
             break
 
     has_ecat = any(

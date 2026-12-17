@@ -67,6 +67,21 @@ def find_topology_env_file(repo_root: Path | None = None) -> Path | None:
     return None
 
 
+def strip_env_value(raw_val: str) -> str:
+    """Extract value from KEY=VALUE, stripping quotes and trailing # comments."""
+    val = raw_val.strip()
+    if not val:
+        return ""
+    if val[0] in {'"', "'"}:
+        q = val[0]
+        end = val.find(q, 1)
+        if end > 0:
+            return val[1:end].strip()
+    if "#" in val:
+        val = val.split("#", 1)[0].strip()
+    return val.strip('"').strip("'").strip()
+
+
 def parse_env_file(path: Path | None) -> dict[str, str]:
     """Parse simple KEY=VALUE lines from cpu_topology.env without shell eval."""
     values: dict[str, str] = {}
@@ -78,14 +93,8 @@ def parse_env_file(path: Path | None) -> dict[str, str]:
             continue
         key, val = line.split("=", 1)
         key = key.strip()
-        val = val.strip()
-        # Strip inline comment if outside quotes
-        if len(val) >= 2 and val[0] == val[-1] and val[0] in {'"', "'"}:
-            val = val[1:-1]
-        elif "#" in val:
-            val = val.split("#", 1)[0].strip().strip('"').strip("'")
         if key:
-            values[key] = val
+            values[key] = strip_env_value(val)
     return values
 
 

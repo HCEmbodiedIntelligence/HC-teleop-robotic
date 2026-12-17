@@ -107,3 +107,29 @@ def test_single_file_topology_propagates_to_shell_python_and_fence(tmp_path: Pat
     env["HC_SUPPORT_CPUS"] = "6"
     out_ov = subprocess.check_output(["bash", "-c", shell_cmd], env=env, text=True)
     assert json.loads(out_ov)["HC_SUPPORT_CPUS"] == "6"
+
+
+def test_standalone_fence_script_parses_inline_comments(tmp_path: Path) -> None:
+    import shutil
+    standalone = tmp_path / "hc-rt-cpu-fence.py"
+    shutil.copy2(REPO_ROOT / "tools/diagnostics/hc_rt_cpu_fence.py", standalone)
+    env = os.environ.copy()
+    env["HC_CPU_TOPOLOGY_FILE"] = str(REPO_ROOT / "tools/runtime/cpu_topology.env")
+    env["HC_HAS_ETHERCAT_MASTER"] = "1"
+    out = subprocess.check_output(
+        [
+            "/usr/bin/python3",
+            "-c",
+            (
+                "import importlib.util, json; "
+                f"spec = importlib.util.spec_from_file_location('fence', '{standalone}'); "
+                "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod); "
+                "pol = mod._resolve_fence_policy(); "
+                "print(json.dumps({'rt': sorted(pol['rt_exclusive_cores']), 'sup': sorted(pol['support_cores']), 'ds': sorted(pol['dataset_cores'])}))"
+            ),
+        ],
+        env=env,
+        text=True,
+    )
+    assert json.loads(out) == {"rt": [1, 2, 3, 4], "sup": [5, 6], "ds": [7]}
+
