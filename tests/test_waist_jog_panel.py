@@ -460,6 +460,94 @@ def test_arm_drag_state_tracker_parses_tip_button_and_builds_commands():
     assert not tracker.is_tip_pressed("right")
 
 
+def test_vr_style_discovery_reply_parsing_and_profile_resolution():
+    from tools.waist_jog_panel import (
+        ensure_robot_profile,
+        parse_args,
+        parse_pico_discovery_reply,
+        resolve_profile_id_from_status,
+    )
+
+    free = parse_pico_discovery_reply(b"PICO_RECEIVER_V1|5005")
+    assert free == {"pose_port": 5005, "vr_busy": False, "vr_peer_ip": ""}
+
+    busy = parse_pico_discovery_reply(b"PICO_RECEIVER_BUSY|5005|192.168.10.100\n")
+    assert busy == {"pose_port": 5005, "vr_busy": True, "vr_peer_ip": "192.168.10.100"}
+    assert parse_pico_discovery_reply(b"RANDOM_GARBAGE") is None
+
+    assert resolve_profile_id_from_status(
+        {"runtime_profile": {"profile_id": "x1l", "profile_display_name": "X1L"}}
+    ) == "x1l"
+    assert resolve_profile_id_from_status(
+        {"runtime_profile": {"profile_id": "x1", "robot_name": "hc_tj"}}
+    ) == "x1"
+    dyn = ensure_robot_profile("openarmx", "OpenArmX")
+    assert dyn.robot_id == "openarmx"
+
+    # CLI defaults to empty robot/robot_ip so automatic LAN discovery triggers
+    parsed = parse_args([])
+    assert parsed.robot == ""
+    assert parsed.robot_ip == ""
+    assert parsed.discovery_port == 5006
+
+
+def test_multi_nic_discovery_deduplication_prefers_wired_ethernet():
+    from tools.waist_jog_panel import DiscoveredRobot, deduplicate_discovered_robots
+
+    x1l_wifi = DiscoveredRobot(
+        robot_ip="192.168.10.126",
+        profile_id="x1l",
+        display_name="X1L",
+        domain_id=0,
+        is_wired=False,
+        local_iface="wlp3s0",
+        hardware_ready=True,
+        instance_id="inst_x1l_01",
+        latency_ms=8.5,
+    )
+    x1l_wired = DiscoveredRobot(
+        robot_ip="192.168.8.10",
+        profile_id="x1l",
+        display_name="X1L",
+        domain_id=0,
+        is_wired=True,
+        local_iface="enp4s0",
+        hardware_ready=True,
+        instance_id="inst_x1l_01",
+        latency_ms=1.2,
+    )
+    x1_wifi = DiscoveredRobot(
+        robot_ip="192.168.10.142",
+        profile_id="x1",
+        display_name="X1",
+        domain_id=13,
+        is_wired=False,
+        local_iface="wlp3s0",
+        hardware_ready=False,
+        instance_id="inst_x1_02",
+        latency_ms=9.1,
+    )
+    x1_wired = DiscoveredRobot(
+        robot_ip="192.168.8.7",
+        profile_id="x1",
+        display_name="X1",
+        domain_id=13,
+        is_wired=True,
+        local_iface="enp4s0",
+        hardware_ready=False,
+        instance_id="inst_x1_02",
+        latency_ms=1.5,
+    )
+
+    merged = deduplicate_discovered_robots([x1l_wifi, x1_wifi, x1l_wired, x1_wired])
+    assert len(merged) == 2
+    assert merged[0].robot_ip == "192.168.8.10"
+    assert merged[0].alternate_ips == ["192.168.10.126"]
+    assert merged[1].robot_ip == "192.168.8.7"
+    assert merged[1].alternate_ips == ["192.168.10.142"]
+
+
+
 
 
 

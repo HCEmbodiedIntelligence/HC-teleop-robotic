@@ -1647,6 +1647,12 @@ def probe_robot_endpoint(
     clean_ip = str(ip or "").strip()
     if not clean_ip:
         return None
+    if udp_hint is None:
+        try:
+            with socket.create_connection((clean_ip, int(http_port)), timeout=min(0.28, timeout)):
+                pass
+        except OSError:
+            return None
     client = MiddlewareHttpClient(clean_ip, http_port)
     t0 = time.monotonic()
     try:
