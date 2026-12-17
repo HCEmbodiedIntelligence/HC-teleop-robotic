@@ -148,9 +148,10 @@ def sweep_once(policy: dict[str, object] | None = None) -> int:
                 continue
             cmdline = raw_cmd.replace(b"\x00", b" ").decode("utf-8", errors="replace")
             is_cam_drv = "camera_driver" in cmdline
-            if is_cam_drv and pid_aff == cam_target:
+            tids = [int(t) for t in os.listdir(p / "task") if t.isdigit()]
+            if is_cam_drv and len(tids) == 1 and pid_aff == cam_target:
                 continue
-            if not is_cam_drv and pid_aff <= safe_system_cores:
+            if not is_cam_drv and len(tids) == 1 and pid_aff <= safe_system_cores:
                 continue
             is_hc = (
                 (not is_cam_drv)
@@ -168,7 +169,6 @@ def sweep_once(policy: dict[str, object] | None = None) -> int:
                     )
                 )
             )
-            tids = [int(t) for t in os.listdir(p / "task") if t.isdigit()]
         except OSError:
             continue
         for tid in tids:
