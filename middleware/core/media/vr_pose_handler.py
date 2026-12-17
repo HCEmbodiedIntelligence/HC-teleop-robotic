@@ -5,6 +5,7 @@ import json
 import time
 from typing import Any
 
+from ..control.safety_controller import SafetyController
 from ..protocol import encode_vrhand_payload, envelope
 
 
@@ -18,6 +19,26 @@ class VrPoseHandler:
         self.last_a_held = False
         self.last_both_sticks_held = False
         self.last_replay_status_sent_at = 0.0
+        self.last_denied_notice_sent_at = 0.0
+
+    def _send_denied_notice(self, denied_reason: str, *, force: bool = False) -> None:
+        vr = getattr(self._runtime, "vr", None)
+        if vr is None:
+            return
+        now = time.monotonic()
+        if not force and (now - self.last_denied_notice_sent_at) < 0.25:
+            return
+        vr.send_event(
+            envelope(
+                "safety_stop",
+                "middleware",
+                {
+                    "reason": denied_reason,
+                    "control_locked": True,
+                },
+            )
+        )
+        self.last_denied_notice_sent_at = now
 
     def handle(self, packet: Any, pose_dict: dict[str, Any] | None = None) -> None:
         left_input = getattr(packet, "left_input", None)
@@ -27,16 +48,30 @@ class VrPoseHandler:
         right_held = int(getattr(right_input, "held_mask", 0))
         right_pressed = int(getattr(right_input, "pressed_mask", 0))
         input_mode = pose_dict.get("input_mode") if isinstance(pose_dict, dict) else None
+        denied_reason = SafetyController.runtime_vr_denied_reason(self._runtime)
 
-        self._handle_safety_button(right_held, right_pressed, input_mode=input_mode)
+        self._handle_safety_button(
+            right_held,
+            right_pressed,
+            input_mode=input_mode,
+            denied_reason=denied_reason,
+        )
         self._handle_mark_gesture(left_held, left_pressed, right_held, right_pressed)
         self._sync_replay_status()
         if left_input is not None:
             self._handle_recording_buttons(left_held, left_pressed)
+        if denied_reason:
+            self._send_denied_notice(denied_reason)
+            return
         self._publish_pose(packet, pose_dict)
 
     def _handle_safety_button(
-        self, right_held: int, right_pressed: int, *, input_mode: str | None = None
+        self,
+        right_held: int,
+        right_pressed: int,
+        *,
+        input_mode: str | None = None,
+        denied_reason: str | None = None,
     ) -> None:
         # 手势跟踪激活与软急停解除严格分离：裸手出现绝不自动合成虚拟 A 恢复，必须由手柄物理按键/显式 UI 确认。
         if input_mode == "hand":
@@ -47,6 +82,10 @@ class VrPoseHandler:
         a_held = bool(right_held & 1)
         a_down = bool(right_pressed & 1) or (a_held and not self.last_a_held)
         self.last_a_held = a_held
+
+        if a_down and denied_reason:
+            self._send_denied_notice(denied_reason, force=True)
+            return
 
         ros = self._runtime.ros
         intervention_active = bool(
@@ -128,6 +167,10 @@ class VrPoseHandler:
         )
 
     def handle_hand(self, hand_snapshot: dict[str, Any]) -> None:
+        denied_reason = SafetyController.runtime_vr_denied_reason(self._runtime)
+        if denied_reason:
+            self._send_denied_notice(denied_reason)
+            return
         ros = self._runtime.ros
         if ros is None or not self._runtime.config["vr"].get("publish_to_ros", True):
             return

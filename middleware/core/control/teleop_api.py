@@ -9,6 +9,7 @@ from aiohttp import web
 
 from ..config import ConfigStore
 from ..protocol import envelope
+from .safety_controller import SafetyController
 
 
 def register_teleop_routes(
@@ -111,6 +112,7 @@ def register_teleop_routes(
             envelope("control_source", "middleware", {"source": source}),
             ["websocket"],
         )
+        SafetyController.send_snapshot(runtime, source_override=source)
         return web.json_response(
             {"accepted": accepted, "source": source},
             status=202 if accepted else 429,

@@ -4,20 +4,20 @@ robot:
   base_position: [0.0, 0.0, 0.0]
   base_orientation: [0.0, 0.0, 0.0, 1.0]
   initial_joints:
-    Joint1_R: -2.081572
-    Joint2_R: -0.524584
-    Joint3_R: 1.754392
-    Joint4_R: -1.935930
-    Joint5_R: -0.261666
-    Joint6_R: 0.184824
-    Joint7_R: 0.002703
-    Joint1_L: 2.081814
-    Joint2_L: -0.524416
-    Joint3_L: -1.754554
-    Joint4_L: -1.935924
-    Joint5_L: 0.261667
-    Joint6_L: 0.184824
-    Joint7_L: -0.002703
+    Joint1_R: -1.074573
+    Joint2_R: -0.364084
+    Joint3_R: 1.290048
+    Joint4_R: -2.183085
+    Joint5_R: -0.562646
+    Joint6_R: -0.203907
+    Joint7_R: 0.322579
+    Joint1_L: 1.074573
+    Joint2_L: -0.364084
+    Joint3_L: -1.290048
+    Joint4_L: -2.183085
+    Joint5_L: 0.562646
+    Joint6_L: -0.203907
+    Joint7_L: -0.322579
     JGJ_Joint: -0.45
     QGJ_Joint: 0.90
     YGJ_Joint: -0.45
@@ -60,8 +60,9 @@ body:
   target_position_deadband: 0.01
   target_orientation_deadband: 0.03
   target_filter_alpha: 0.45
-  joint_lower: [-0.75, 0.45, -0.85, -0.610865]
-  joint_upper: [-0.15, 1.50, -0.08, 0.610865]
+  # 与 x1l.urdf 腰部关节限位对齐 (JGJ_Joint, QGJ_Joint, YGJ_Joint, QG_Joint)
+  joint_lower: [-1.1344, -0.7854, -1.9023, -1.7452]
+  joint_upper: [0.6632, 2.4084, 1.1693, 3.3159]
   # 与实机腰部驱动 25.0 deg/s (0.436 rad/s) 硬件限速对齐，并限制最大超前跟踪误差，避免松开左离合瞬间目标回跳。
   max_joint_velocity: 0.44
   max_tracking_error: 0.06

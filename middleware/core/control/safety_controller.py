@@ -10,6 +10,14 @@ from typing import Any
 
 from ..protocol import envelope
 
+_CONTROL_SOURCE_LABELS: dict[str, str] = {
+    "motion": "程序",
+    "program": "程序",
+    "model": "程序",
+    "auto": "程序",
+    "exoskeleton": "外骨骼",
+}
+
 
 class SafetyController:
     """集中管理安全停机/恢复状态机，避免运行时组合根混入复杂安全细节。"""
@@ -18,13 +26,110 @@ class SafetyController:
         self._runtime = runtime
 
     @staticmethod
-    def send_snapshot(runtime: Any) -> None:
+    def vr_control_denied_reason(
+        status: dict[str, Any] | None,
+        config: dict[str, Any] | None = None,
+        *,
+        source_override: str | None = None,
+    ) -> str | None:
+        """若当前控制权不在 VR（且未开启 DAgger 人工接管），返回头显端禁止控制提示文案。"""
+        ownership = status.get("ownership") if isinstance(status, dict) else None
+        ownership_state = (
+            str(ownership.get("state") or "").strip().upper()
+            if isinstance(ownership, dict)
+            else ""
+        )
+        if ownership_state and ownership_state != "OFF":
+            dagger_flag = ownership.get("dagger_enabled") if isinstance(ownership, dict) else None
+            if dagger_flag is True:
+                return None
+            if dagger_flag is False:
+                if ownership_state in {"FAULT", "ESTOP"}:
+                    raw_reason = str(ownership.get("reason") or "").strip()
+                    if raw_reason:
+                        return f"无法控制在程序控制类型下（{raw_reason}）"
+                return "无法控制在程序控制类型下"
+            return None
+
+        if source_override is not None:
+            source = str(source_override).strip().lower()
+        else:
+            mux = status.get("command_mux") if isinstance(status, dict) else None
+            raw_source = mux.get("source") if isinstance(mux, dict) else None
+            if not raw_source and isinstance(config, dict):
+                raw_source = config.get("ros", {}).get("command_mux", {}).get("source")
+            source = str(raw_source or "vr").strip().lower()
+
+        if source and source != "vr":
+            label = _CONTROL_SOURCE_LABELS.get(source, source)
+            return f"无法控制在{label}控制类型下"
+        return None
+
+    @staticmethod
+    def runtime_vr_denied_reason(
+        runtime: Any, *, source_override: str | None = None
+    ) -> str | None:
+        """高频路径轻量读取当前非 VR 控制锁原因，避免每帧调用完整 ros.status()。"""
+        ros = getattr(runtime, "ros", None)
+        config = getattr(runtime, "config", None)
+        status: dict[str, Any] = {}
+        if ros is not None:
+            client = getattr(ros, "_client", None)
+            if client is not None and callable(getattr(client, "snapshot", None)):
+                snap = client.snapshot()
+                if isinstance(snap, dict):
+                    status = snap
+            else:
+                own_obj = getattr(ros, "ownership", None)
+                if callable(getattr(own_obj, "snapshot", None)):
+                    status["ownership"] = own_obj.snapshot()
+                elif isinstance(own_obj, dict):
+                    status["ownership"] = own_obj
+                elif (
+                    own_obj is not None
+                    and getattr(own_obj, "active", False) is True
+                    and hasattr(own_obj, "dagger_enabled")
+                ):
+                    status["ownership"] = {
+                        "state": getattr(own_obj, "state", "AUTO"),
+                        "dagger_enabled": bool(getattr(own_obj, "dagger_enabled")),
+                        "reason": getattr(own_obj, "reason", ""),
+                    }
+                cmd_src = getattr(ros, "_command_source", None)
+                if isinstance(cmd_src, str) and cmd_src:
+                    status["command_mux"] = {"source": cmd_src}
+                elif "ownership" not in status and callable(getattr(ros, "status", None)):
+                    st = ros.status()
+                    if isinstance(st, dict):
+                        status = st
+        return SafetyController.vr_control_denied_reason(
+            status, config, source_override=source_override
+        )
+
+    @staticmethod
+    def send_snapshot(runtime: Any, *, source_override: str | None = None) -> None:
         """修复丢失的 UDP 安全事件或头显重连状态，不改变执行器使能状态。"""
         if runtime.ros is None or runtime.vr is None:
             return
         status = runtime.ros.status()
         if status.get("state") != "running":
             return  # 未知状态绝不能清除头显急停锁存。
+        denied_reason = SafetyController.vr_control_denied_reason(
+            status, getattr(runtime, "config", None), source_override=source_override
+        )
+        if denied_reason:
+            runtime.vr.send_event(
+                envelope(
+                    "safety_stop",
+                    "middleware",
+                    {
+                        "reason": denied_reason,
+                        "control_locked": True,
+                        "state_snapshot": True,
+                    },
+                )
+            )
+            return
         enabled = status.get("command_mux", {}).get("output_enabled")
         if not isinstance(enabled, bool):
             return
@@ -198,6 +303,9 @@ class SafetyController:
                 replay = player.status() if player else {}
                 if replay.get("requires_reset") or replay.get("is_active"):
                     return False, "replay owns control"
+                denied_vr = SafetyController.runtime_vr_denied_reason(runtime)
+                if denied_vr:
+                    return False, denied_vr
                 runtime._vr_release_receipt = None
                 runtime._operator_button_claim = (authorized, receipt[0], receipt[1], True)
             try:
@@ -236,6 +344,18 @@ class SafetyController:
                 "control configuration is not ready; resume rejected", force=True
             )
             return False
+        if str(reason or "").startswith("VR "):
+            denied_vr = SafetyController.runtime_vr_denied_reason(runtime)
+            if denied_vr:
+                if getattr(runtime, "vr", None) is not None:
+                    runtime.vr.send_event(
+                        envelope(
+                            "safety_stop",
+                            "middleware",
+                            {"reason": denied_vr, "control_locked": True},
+                        )
+                    )
+                return False
         isolated = getattr(runtime.ros, "isolated_control_process", False) is True
         safety_generation = getattr(runtime, "_safety_event_generation", 0)
         resumed_fence = None
@@ -282,10 +402,24 @@ class SafetyController:
             runtime._safety_reason = ""
             if runtime.player is not None:
                 runtime.player.acknowledge_reset()
+            denied_vr = SafetyController.runtime_vr_denied_reason(runtime)
+            outputs = ["websocket"] if denied_vr else ["websocket", "udp"]
             runtime.emit(
                 envelope("safety_resume", "middleware", {"reason": reason}),
-                ["websocket", "udp"],
+                outputs,
             )
+            if denied_vr and getattr(runtime, "vr", None) is not None:
+                runtime.vr.send_event(
+                    envelope(
+                        "safety_stop",
+                        "middleware",
+                        {
+                            "reason": denied_vr,
+                            "control_locked": True,
+                            "state_snapshot": True,
+                        },
+                    )
+                )
 
         if isolated:
             # 较慢的 RPC 响应不得覆盖在其传输期间新到达的急停原因与 UI 事件。

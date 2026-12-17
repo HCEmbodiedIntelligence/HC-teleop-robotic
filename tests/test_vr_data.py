@@ -223,6 +223,81 @@ class VrDataTests(unittest.TestCase):
             self.assertEqual(len(vrhand_msg["hands"]["left"]["joint_positions"]), 78)
             self.assertNotIn("joints", vrhand_msg["hands"]["left"])
 
+    def test_non_vr_control_modes_reject_a_button_and_drop_vr_pose_and_hand(self):
+        from middleware.core.app import MiddlewareRuntime
+
+        pose = Pose((0.1, 1.0, 0.3), (0.0, 0.0, 0.0, 1.0))
+        packet_a = PosePacket(
+            protocol_version=2,
+            sequence=1,
+            vr_timestamp=10.0,
+            flags=7,
+            head=pose,
+            left=pose,
+            right=pose,
+            right_input=ControllerInput(held_mask=1, pressed_mask=1, grip=0.9),
+        )
+        hand_snapshot = {
+            "protocol": "PICH",
+            "protocol_version": 1,
+            "hands": {"left": None, "right": None},
+        }
+
+        cases = [
+            (
+                SimpleNamespace(
+                    ownership=SimpleNamespace(active=False),
+                    _command_source="exoskeleton",
+                    publish=Mock(),
+                ),
+                "无法控制在外骨骼控制类型下",
+            ),
+            (
+                SimpleNamespace(
+                    ownership=SimpleNamespace(active=False),
+                    _command_source="motion",
+                    publish=Mock(),
+                ),
+                "无法控制在程序控制类型下",
+            ),
+            (
+                SimpleNamespace(
+                    ownership=SimpleNamespace(
+                        active=True,
+                        snapshot=lambda: {
+                            "state": "AUTO",
+                            "dagger_enabled": False,
+                            "reason": "explicit start",
+                        },
+                    ),
+                    _command_source="vr",
+                    publish=Mock(),
+                ),
+                "无法控制在程序控制类型下",
+            ),
+        ]
+
+        for ros_mock, expected_reason in cases:
+            with tempfile.TemporaryDirectory() as directory:
+                runtime = MiddlewareRuntime(validate_config({}), Path(directory))
+                runtime.ros = ros_mock
+                runtime.vr = Mock()
+                runtime._on_safety_resume = Mock()
+
+                ctrl_frame = dict(
+                    packet_a.as_dict(), hc_received_ns=457_000_000, input_mode="controller"
+                )
+                runtime._on_pose(packet_a, ctrl_frame)
+                runtime._on_hand(hand_snapshot)
+
+                runtime._on_safety_resume.assert_not_called()
+                ros_mock.publish.assert_not_called()
+                self.assertGreaterEqual(runtime.vr.send_event.call_count, 1)
+                sent = runtime.vr.send_event.call_args.args[0]
+                self.assertEqual(sent["kind"], "safety_stop")
+                self.assertEqual(sent["payload"]["reason"], expected_reason)
+                self.assertTrue(sent["payload"]["control_locked"])
+
 
 if __name__ == "__main__":
     unittest.main()

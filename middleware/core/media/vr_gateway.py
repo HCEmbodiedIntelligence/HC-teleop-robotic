@@ -22,6 +22,7 @@ from ..protocol import (
 )
 
 _MAX_PEER_PACKET_INFO = 64
+PANEL_DISCOVERY_REQUEST = b"HC_PANEL_DISCOVER_V1"
 
 
 class VrGateway:
@@ -53,6 +54,7 @@ class VrGateway:
         self.exclusive_mode: bool = bool(config.get("exclusive_mode", True))
         self.lease_timeout_s: float = float(config.get("lease_timeout_s", 3.0))
         self._active_peer: tuple[str, int] | None = None
+        self._last_known_peer_ip: str | None = None
         self._lease_expires_at: float = 0.0
         self._outbound: socket.socket | None = None
         self._peer_packet_info: dict[str, bytes] = {}
@@ -170,6 +172,9 @@ class VrGateway:
                 current = self.status().get("peer")
                 host = current[0] if current else ""
         if not host:
+            with self._lock:
+                host = self._last_known_peer_ip or ""
+        if not host:
             return False
         try:
             payload = encode_json_packet(event)
@@ -226,6 +231,9 @@ class VrGateway:
             return False
         if acquired_log is not None:
             print(acquired_log, flush=True)
+        if sender[0] != "127.0.0.2":
+            with self._lock:
+                self._last_known_peer_ip = sender[0]
         if new_active_peer is not None:
             self._set_status(active_peer=new_active_peer)
         return True
@@ -276,7 +284,7 @@ class VrGateway:
         hand_assembler: HandFrameAssembler,
     ) -> bool:
         cmd = packet.strip()
-        if cmd == DISCOVERY_REQUEST:
+        if cmd in (DISCOVERY_REQUEST, PANEL_DISCOVERY_REQUEST):
             now = time.monotonic()
             with self._lease_lock:
                 active_peer = self._active_peer
@@ -291,6 +299,10 @@ class VrGateway:
                 busy_resp = f"PICO_RECEIVER_BUSY|{pose_port}|{owner_ip}".encode("ascii")
                 reply_packet(discovery_socket, busy_resp, sender, packet_info)
             else:
+                if cmd == DISCOVERY_REQUEST and sender[0] != "127.0.0.2":
+                    with self._lock:
+                        if self._last_known_peer_ip is None:
+                            self._last_known_peer_ip = sender[0]
                 reply_packet(discovery_socket, discovery_response, sender, packet_info)
             return False
         if cmd == RELEASE_REQUEST:

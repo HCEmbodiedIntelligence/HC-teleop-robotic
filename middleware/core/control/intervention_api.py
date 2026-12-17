@@ -137,6 +137,8 @@ def register_intervention_routes(app, runtime):
                     pending_capture = None
             except (ValueError, RuntimeError, OSError) as exc:
                 raise web.HTTPConflict(text=str(exc)) from exc
+            if callable(getattr(runtime, '_send_safety_snapshot', None)):
+                runtime._send_safety_snapshot()
             return web.json_response(dict(accepted=True, **snapshot()), status=202)
 
     app.router.add_get('/api/control/ownership', status)
