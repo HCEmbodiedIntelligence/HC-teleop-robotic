@@ -48,6 +48,15 @@ class WaistJogWindow(JogPanelLayout):
         self._discovered_robots: list[DiscoveredRobot] = []
         self._discovering = False
         self.pending_switch_target: tuple[str, str, int | None, int] | None = None
+        self._widget_style_cache: dict[Any, tuple[str, str]] = {}
+        self._last_active_motion: tuple[bool, bool, bool, bool, bool, bool] = (
+            False,
+            False,
+            False,
+            False,
+            False,
+            False,
+        )
 
         self._pending_action: threading.Event | None = None
         self.action_finished.connect(self._finish_action)
@@ -61,12 +70,50 @@ class WaistJogWindow(JogPanelLayout):
         self._timer.timeout.connect(self._on_tick)
         self._timer.start()
 
+    def _update_styled_widget(self, widget: Any, text: str, style: str) -> None:
+        prev = self._widget_style_cache.get(widget)
+        if prev is None or prev[1] != style:
+            widget.setStyleSheet(style)
+        if prev is None or prev[0] != text:
+            widget.setText(text)
+        if prev != (text, style):
+            self._widget_style_cache[widget] = (text, style)
+
     def _set_message(self, text: str, error: bool = False) -> None:
         color = "#FCA5A5" if error else "#A7F3D0"
-        self.lbl_msg.setStyleSheet(
+        style = (
             f"padding: 8px 10px; border-radius: 6px; background-color: #1F2937; color: {color};"
         )
-        self.lbl_msg.setText(text)
+        self._update_styled_widget(self.lbl_msg, text, style)
+
+    def _snapshot_motion_locked(self) -> tuple[bool, bool, bool, bool, bool, bool]:
+        eng = self.session.engine
+        hend = self.session.hand_engine
+        cend = self.session.chassis_engine
+        body_active = bool(eng.homing_active or eng.active_directions)
+        arm_active = bool(
+            (eng.homing_active and any(n in eng.arm_specs for n in eng.homing_joint_order))
+            or any(n in eng.arm_specs for n in eng.active_directions)
+        )
+        l_hand = bool(
+            hend.preset_active_by_side.get("left", False)
+            or any(
+                hend.specs[n].side == "left"
+                for n in hend.active_directions
+                if n in hend.specs
+            )
+        )
+        r_hand = bool(
+            hend.preset_active_by_side.get("right", False)
+            or any(
+                hend.specs[n].side == "right"
+                for n in hend.active_directions
+                if n in hend.specs
+            )
+        )
+        hand_preset = any(hend.preset_active_by_side.values())
+        any_active = body_active or l_hand or r_hand or bool(cend.active_actions)
+        return (any_active, body_active, arm_active, l_hand, r_hand, hand_preset)
 
     def _on_speed_changed(self, value: float) -> None:
         self.speed_slider.blockSignals(True)
@@ -321,6 +368,7 @@ class WaistJogWindow(JogPanelLayout):
             self._pending_action = None
         with self.ros_node.lock:
             self.ros_node.guard.stop()
+            self._last_active_motion = self._snapshot_motion_locked()
         failures = []
         for name, send in (
             ("DDS", self.ros_node.publish_estop),
@@ -351,6 +399,7 @@ class WaistJogWindow(JogPanelLayout):
                 )
                 return
             ok, reason = self.session.engine.press(joint_name, direction, now)
+            self._last_active_motion = self._snapshot_motion_locked()
             label = self.session.engine.all_specs.get(joint_name).label if joint_name in self.session.engine.all_specs else joint_name
         if ok:
             arrow = "增大 (+)" if direction > 0 else "减小 (-)"
@@ -360,13 +409,16 @@ class WaistJogWindow(JogPanelLayout):
 
     def _stop_jog(self, joint_name: str) -> None:
         with self.ros_node.lock:
-            self.session.engine.release(joint_name)
-        self._set_message(f"{joint_name} 已松开立停。")
+            was_active = self.session.engine.release(joint_name)
+            self._last_active_motion = self._snapshot_motion_locked()
+        if was_active:
+            self._set_message(f"{joint_name} 已松开立停。")
 
     def _start_hand_jog(self, joint_name: str, direction: int) -> None:
         now = time.monotonic()
         with self.ros_node.lock:
             ok, reason = self.session.hand_engine.press(joint_name, direction, now)
+            self._last_active_motion = self._snapshot_motion_locked()
             spec = self.session.hand_engine.specs.get(joint_name)
         if ok:
             arrow = "增大 (+)" if direction > 0 else "减小 (-)"
@@ -378,10 +430,12 @@ class WaistJogWindow(JogPanelLayout):
     def _stop_hand_jog(self, joint_name: str) -> None:
         now = time.monotonic()
         with self.ros_node.lock:
-            self.session.hand_engine.release(joint_name, now)
+            was_active = self.session.hand_engine.release(joint_name, now)
+            self._last_active_motion = self._snapshot_motion_locked()
             spec = self.session.hand_engine.specs.get(joint_name)
-        lbl = spec.label if spec else joint_name
-        self._set_message(f"灵巧手 {lbl} 已松开立停。")
+        if was_active:
+            lbl = spec.label if spec else joint_name
+            self._set_message(f"灵巧手 {lbl} 已松开立停。")
 
     def _start_hand_preset(self, side: str, mode: str) -> None:
         now = time.monotonic()
@@ -390,6 +444,7 @@ class WaistJogWindow(JogPanelLayout):
                 self._set_message("手部反馈缺失或超时，已取消预设", error=True)
                 return
             ok, msg = self.session.hand_engine.start_hand_preset(side, mode, now)
+            self._last_active_motion = self._snapshot_motion_locked()
         self._set_message(msg, error=not ok)
 
     def _start_both_hands_preset(self, mode: str) -> None:
@@ -400,6 +455,7 @@ class WaistJogWindow(JogPanelLayout):
                 return
             ok_l, msg_l = self.session.hand_engine.start_hand_preset("left", mode, now)
             ok_r, msg_r = self.session.hand_engine.start_hand_preset("right", mode, now)
+            self._last_active_motion = self._snapshot_motion_locked()
         if ok_l and ok_r:
             cn_mode = "全张开" if mode == "open" else "全握拳"
             self._set_message(f"正在慢速执行双手{cn_mode}（按 Space 或「停止预设运动」随时立停）...")
@@ -409,6 +465,7 @@ class WaistJogWindow(JogPanelLayout):
     def _start_chassis_jog(self, action: str) -> None:
         with self.ros_node.lock:
             ok, reason = self.session.chassis_engine.press(action)
+            self._last_active_motion = self._snapshot_motion_locked()
         if ok:
             self._set_message(f"正在点动底盘 [{action}]（松手即发零速立停）...")
         else:
@@ -416,8 +473,10 @@ class WaistJogWindow(JogPanelLayout):
 
     def _stop_chassis_jog(self, action: str) -> None:
         with self.ros_node.lock:
-            self.session.chassis_engine.release(action)
-        self._set_message(f"底盘 [{action}] 已松开立停。")
+            was_active = self.session.chassis_engine.release(action)
+            self._last_active_motion = self._snapshot_motion_locked()
+        if was_active:
+            self._set_message(f"底盘 [{action}] 已松开立停。")
 
     def _start_arm_home(self, side: str = "both") -> None:
         now = time.monotonic()
@@ -429,6 +488,7 @@ class WaistJogWindow(JogPanelLayout):
                 return
             self.session.chassis_engine.release_all()
             ok, reason = self.session.engine.start_arm_homing(side=side, now_monotonic=now)
+            self._last_active_motion = self._snapshot_motion_locked()
             err_deg = self.session.engine.homing_max_error_deg
             lbl = self.session.engine.homing_label
         if ok:
@@ -441,8 +501,12 @@ class WaistJogWindow(JogPanelLayout):
     def _start_home(self, *, include_arms: bool) -> None:
         now = time.monotonic()
         with self.ros_node.lock:
+            if include_arms and self.session.drag_tracker.any_drag_enabled():
+                self._set_message("请先退出手臂拖拽模式，再执行全身回初始位置。", error=True)
+                return
             self.session.chassis_engine.release_all()
             ok, reason = self.session.engine.start_homing(include_arms=include_arms, now_monotonic=now)
+            self._last_active_motion = self._snapshot_motion_locked()
             err_deg = self.session.engine.homing_max_error_deg
             lbl = self.session.engine.homing_label
         if ok:
@@ -457,6 +521,7 @@ class WaistJogWindow(JogPanelLayout):
         with self.ros_node.lock:
             self.session.chassis_engine.release_all()
             ok, reason = self.session.engine.start_recorded_waist(now_monotonic=now)
+            self._last_active_motion = self._snapshot_motion_locked()
             err_deg = self.session.engine.homing_max_error_deg
             lbl = self.session.engine.homing_label
         if ok:
@@ -465,6 +530,26 @@ class WaistJogWindow(JogPanelLayout):
             )
         else:
             self._set_message(f"无法启动运动到记录位: {reason}", error=True)
+
+    def _on_tab_changed(self) -> None:
+        now = time.monotonic()
+        self._held_keys.clear()
+        self._held_chassis_keys.clear()
+        with self.ros_node.lock:
+            had_manual = bool(
+                self.session.engine.active_directions
+                or self.session.hand_engine.active_directions
+                or self.session.chassis_engine.active_actions
+            )
+            for jname in list(self.session.engine.active_directions):
+                self.session.engine.release(jname)
+            for hname in list(self.session.hand_engine.active_directions):
+                self.session.hand_engine.release(hname, now)
+            self.session.chassis_engine.release_all()
+            self._last_active_motion = self._snapshot_motion_locked()
+        if had_manual:
+            self.ros_node.send_tick(0.02)
+            self._set_message("切换控制页，已自动松开当前活动点动。")
 
     def _stop_all_jogs(self, reason: str = "全部关节、灵巧手与底盘已松开立停。") -> None:
         now = time.monotonic()
@@ -481,6 +566,7 @@ class WaistJogWindow(JogPanelLayout):
             self.session.engine.release_all()
             self.session.hand_engine.release_all(now)
             self.session.chassis_engine.release_all()
+            self._last_active_motion = self._snapshot_motion_locked()
         # Close/switch can happen before another Qt timer tick.
         self.ros_node.send_tick(0.02)
         if had_active:
@@ -565,13 +651,26 @@ class WaistJogWindow(JogPanelLayout):
             if not c_mouse_down and not c_key_down:
                 self._stop_chassis_jog(c_act)
 
+        with self.ros_node.lock:
+            pre = self._snapshot_motion_locked()
+            prev = self._last_active_motion
+            had_any = prev[0] or pre[0]
+            had_body = prev[1] or pre[1]
+            had_arm = prev[2] or pre[2]
+            had_l_hand = prev[3] or pre[3]
+            had_r_hand = prev[4] or pre[4]
+            had_hand_preset = prev[5] or pre[5]
+
         self.ros_node.send_tick(dt)
         with self.ros_node.lock:
             now = time.monotonic()
+            post = self._snapshot_motion_locked()
+            self._last_active_motion = post
             fresh = self.session.engine.feedback_fresh(now)
             arm_fresh = self.session.engine.arm_feedback_fresh(now)
             l_hand_fresh = self.session.hand_engine.side_feedback_fresh("left", now)
             r_hand_fresh = self.session.hand_engine.side_feedback_fresh("right", now)
+            can_output = self.session.engine.can_output_commands()
             hw_ready = self.session.engine.hardware_ready
             auth_state = self.session.engine.ownership_state
             measured_copy = dict(self.session.engine.measured_rad)
@@ -595,11 +694,30 @@ class WaistJogWindow(JogPanelLayout):
             drag_sides_copy = {s: dict(self.session.drag_tracker.sides[s]) for s in ("left", "right")}
             drag_err = self.session.drag_tracker.last_error
 
+        aborted = (
+            had_any
+            and not post[0]
+            and not homing_done
+            and (
+                not had_hand_preset
+                or not can_output
+                or (had_body and not fresh)
+                or (had_arm and not arm_fresh)
+                or (had_l_hand and not l_hand_fresh)
+                or (had_r_hand and not r_hand_fresh)
+            )
+        )
+
         if homing_done:
             self._set_message(f"已平稳到达 [{homing_lbl}]！")
         elif homing_now:
             self._set_message(
                 f"正在慢速运动到 [{homing_lbl}]... 剩余最大偏差 {homing_err:.1f}°（按 Space 或「停止预设运动」随时立停）"
+            )
+        elif aborted:
+            self._set_message(
+                f"运动已中止：控制权 {auth_state}，硬件 {'READY' if hw_ready else 'NOT READY'}，请确认状态后重试。",
+                error=True,
             )
         elif drag_err and getattr(self, "_last_shown_drag_err", "") != drag_err:
             self._last_shown_drag_err = drag_err
@@ -615,119 +733,139 @@ class WaistJogWindow(JogPanelLayout):
             dbtn = self._drag_toggle_btns.get(side_key)
             if dbtn is not None:
                 if d_on:
-                    dbtn.setText(f"● 退出{side_cn}拖拽 (已开启)")
-                    dbtn.setStyleSheet(
-                        "background-color: #D97706; border-color: #FBBF24; color: #FFFFFF;"
+                    self._update_styled_widget(
+                        dbtn,
+                        f"● 退出{side_cn}拖拽 (已开启)",
+                        "background-color: #D97706; border-color: #FBBF24; color: #FFFFFF;",
                     )
                 else:
-                    dbtn.setText(f"开启{side_cn}拖拽")
-                    dbtn.setStyleSheet("background-color: #0F766E; border-color: #14B8A6;")
+                    self._update_styled_widget(
+                        dbtn,
+                        f"开启{side_cn}拖拽",
+                        "background-color: #0F766E; border-color: #14B8A6;",
+                    )
             tbadge = self._tip_badges.get(side_key)
             if tbadge is not None:
                 if not drag_online:
-                    tbadge.setText("末端按钮: 待连接")
-                    tbadge.setStyleSheet(
-                        "padding: 4px 8px; border-radius: 5px; background-color: #374151; color: #9CA3AF; font-size: 12px; font-weight: bold;"
+                    self._update_styled_widget(
+                        tbadge,
+                        "末端按钮: 待连接",
+                        "padding: 4px 8px; border-radius: 5px; background-color: #374151; color: #9CA3AF; font-size: 12px; font-weight: bold;",
                     )
                 elif tip_on and d_on:
-                    tbadge.setText("● 末端按钮: 按下拖动中!")
-                    tbadge.setStyleSheet(
-                        "padding: 4px 8px; border-radius: 5px; background-color: #059669; color: #ECFDF5; font-size: 12px; font-weight: bold;"
+                    self._update_styled_widget(
+                        tbadge,
+                        "● 末端按钮: 按下拖动中!",
+                        "padding: 4px 8px; border-radius: 5px; background-color: #059669; color: #ECFDF5; font-size: 12px; font-weight: bold;",
                     )
                 elif tip_on:
-                    tbadge.setText("● 末端按钮: 已按下(未开拖拽)")
-                    tbadge.setStyleSheet(
-                        "padding: 4px 8px; border-radius: 5px; background-color: #78350F; color: #FDE68A; font-size: 12px; font-weight: bold;"
+                    self._update_styled_widget(
+                        tbadge,
+                        "● 末端按钮: 已按下(未开拖拽)",
+                        "padding: 4px 8px; border-radius: 5px; background-color: #78350F; color: #FDE68A; font-size: 12px; font-weight: bold;",
                     )
                 elif d_on:
-                    tbadge.setText("拖拽待命: 按末端键可拖")
-                    tbadge.setStyleSheet(
-                        "padding: 4px 8px; border-radius: 5px; background-color: #1E3A8A; color: #93C5FD; font-size: 12px; font-weight: bold;"
+                    self._update_styled_widget(
+                        tbadge,
+                        "拖拽待命: 按末端键可拖",
+                        "padding: 4px 8px; border-radius: 5px; background-color: #1E3A8A; color: #93C5FD; font-size: 12px; font-weight: bold;",
                     )
                 else:
-                    tbadge.setText("末端按钮: 未按下")
-                    tbadge.setStyleSheet(
-                        "padding: 4px 8px; border-radius: 5px; background-color: #374151; color: #D1D5DB; font-size: 12px; font-weight: bold;"
+                    self._update_styled_widget(
+                        tbadge,
+                        "末端按钮: 未按下",
+                        "padding: 4px 8px; border-radius: 5px; background-color: #374151; color: #D1D5DB; font-size: 12px; font-weight: bold;",
                     )
 
         vw_cmd, vx_cmd, vy_cmd = c_last
-        self.lbl_chassis_cmd.setText(
-            f"当前底盘速度指令: vx = {vx_cmd:+.2f} m/s  |  vy = {vy_cmd:+.2f} m/s  |  vw = {vw_cmd:+.2f} rad/s"
-        )
+        cmd_txt = f"当前底盘速度指令: vx = {vx_cmd:+.2f} m/s  |  vy = {vy_cmd:+.2f} m/s  |  vw = {vw_cmd:+.2f} rad/s"
+        if self.lbl_chassis_cmd.text() != cmd_txt:
+            self.lbl_chassis_cmd.setText(cmd_txt)
 
         if c_fault:
-            self.lbl_chassis.setText("底盘: 故障 (FAULT)")
-            self.lbl_chassis.setStyleSheet(
-                "padding: 5px 10px; border-radius: 5px; background-color: #7F1D1D; color: #FCA5A5; font-weight: bold;"
+            self._update_styled_widget(
+                self.lbl_chassis,
+                "底盘: 故障 (FAULT)",
+                "padding: 5px 10px; border-radius: 5px; background-color: #7F1D1D; color: #FCA5A5; font-weight: bold;",
             )
         elif c_online:
             bat_txt = f" (电量 {c_bat}%)" if c_bat is not None else ""
-            self.lbl_chassis.setText(f"底盘: 在线{bat_txt}")
-            self.lbl_chassis.setStyleSheet(
-                "padding: 5px 10px; border-radius: 5px; background-color: #065F46; color: #A7F3D0; font-weight: bold;"
+            self._update_styled_widget(
+                self.lbl_chassis,
+                f"底盘: 在线{bat_txt}",
+                "padding: 5px 10px; border-radius: 5px; background-color: #065F46; color: #A7F3D0; font-weight: bold;",
             )
         else:
-            self.lbl_chassis.setText("底盘: 无状态上报")
-            self.lbl_chassis.setStyleSheet(
-                "padding: 5px 10px; border-radius: 5px; background-color: #374151; color: #D1D5DB; font-weight: bold;"
+            self._update_styled_widget(
+                self.lbl_chassis,
+                "底盘: 无状态上报",
+                "padding: 5px 10px; border-radius: 5px; background-color: #374151; color: #D1D5DB; font-weight: bold;",
             )
 
         if fresh and arm_fresh:
-            self.lbl_feedback.setText(
-                f"双臂+腰反馈: 在线 [{transport}] ({self.ros_node.feedback_count} 帧)"
-            )
-            self.lbl_feedback.setStyleSheet(
-                "padding: 5px 10px; border-radius: 5px; background-color: #065F46; color: #A7F3D0; font-weight: bold;"
+            self._update_styled_widget(
+                self.lbl_feedback,
+                f"双臂+腰反馈: 在线 [{transport}] ({self.ros_node.feedback_count} 帧)",
+                "padding: 5px 10px; border-radius: 5px; background-color: #065F46; color: #A7F3D0; font-weight: bold;",
             )
         elif fresh or arm_fresh:
             part = "双臂" if arm_fresh else "腰部"
-            self.lbl_feedback.setText(f"{part}反馈: 在线 [{transport}]")
-            self.lbl_feedback.setStyleSheet(
-                "padding: 5px 10px; border-radius: 5px; background-color: #78350F; color: #FDE68A; font-weight: bold;"
+            self._update_styled_widget(
+                self.lbl_feedback,
+                f"{part}反馈: 在线 [{transport}]",
+                "padding: 5px 10px; border-radius: 5px; background-color: #78350F; color: #FDE68A; font-weight: bold;",
             )
         else:
-            self.lbl_feedback.setText("关节反馈: 未连接 / 超时")
-            self.lbl_feedback.setStyleSheet(
-                "padding: 5px 10px; border-radius: 5px; background-color: #7F1D1D; color: #FCA5A5; font-weight: bold;"
+            self._update_styled_widget(
+                self.lbl_feedback,
+                "关节反馈: 未连接 / 超时",
+                "padding: 5px 10px; border-radius: 5px; background-color: #7F1D1D; color: #FCA5A5; font-weight: bold;",
             )
 
         if l_hand_fresh and r_hand_fresh:
-            self.lbl_hands.setText(f"灵巧手: 双手在线 ({self.ros_node.hand_feedback_count} 帧)")
-            self.lbl_hands.setStyleSheet(
-                "padding: 5px 10px; border-radius: 5px; background-color: #065F46; color: #A7F3D0; font-weight: bold;"
+            self._update_styled_widget(
+                self.lbl_hands,
+                f"灵巧手: 双手在线 ({self.ros_node.hand_feedback_count} 帧)",
+                "padding: 5px 10px; border-radius: 5px; background-color: #065F46; color: #A7F3D0; font-weight: bold;",
             )
         elif l_hand_fresh or r_hand_fresh:
             h_side = "左手在线" if l_hand_fresh else "右手在线"
-            self.lbl_hands.setText(f"灵巧手: {h_side}")
-            self.lbl_hands.setStyleSheet(
-                "padding: 5px 10px; border-radius: 5px; background-color: #78350F; color: #FDE68A; font-weight: bold;"
+            self._update_styled_widget(
+                self.lbl_hands,
+                f"灵巧手: {h_side}",
+                "padding: 5px 10px; border-radius: 5px; background-color: #78350F; color: #FDE68A; font-weight: bold;",
             )
         else:
-            self.lbl_hands.setText("灵巧手: 无有效反馈，点动已禁用")
-            self.lbl_hands.setStyleSheet(
-                "padding: 5px 10px; border-radius: 5px; background-color: #374151; color: #D1D5DB; font-weight: bold;"
+            self._update_styled_widget(
+                self.lbl_hands,
+                "灵巧手: 无有效反馈，点动已禁用",
+                "padding: 5px 10px; border-radius: 5px; background-color: #374151; color: #D1D5DB; font-weight: bold;",
             )
 
         if hw_ready:
-            self.lbl_hw.setText("硬件状态: READY")
-            self.lbl_hw.setStyleSheet(
-                "padding: 5px 10px; border-radius: 5px; background-color: #065F46; color: #A7F3D0; font-weight: bold;"
+            self._update_styled_widget(
+                self.lbl_hw,
+                "硬件状态: READY",
+                "padding: 5px 10px; border-radius: 5px; background-color: #065F46; color: #A7F3D0; font-weight: bold;",
             )
         else:
-            self.lbl_hw.setText("硬件状态: NOT READY")
-            self.lbl_hw.setStyleSheet(
-                "padding: 5px 10px; border-radius: 5px; background-color: #78350F; color: #FDE68A; font-weight: bold;"
+            self._update_styled_widget(
+                self.lbl_hw,
+                "硬件状态: NOT READY",
+                "padding: 5px 10px; border-radius: 5px; background-color: #78350F; color: #FDE68A; font-weight: bold;",
             )
 
         if auth_state == "AUTO":
-            self.lbl_auth.setText("控制权: AUTO (按轴检查反馈)")
-            self.lbl_auth.setStyleSheet(
-                "padding: 5px 10px; border-radius: 5px; background-color: #065F46; color: #A7F3D0; font-weight: bold;"
+            self._update_styled_widget(
+                self.lbl_auth,
+                "控制权: AUTO (按轴检查反馈)",
+                "padding: 5px 10px; border-radius: 5px; background-color: #065F46; color: #A7F3D0; font-weight: bold;",
             )
         else:
-            self.lbl_auth.setText(f"控制权: {auth_state} (需切 AUTO)")
-            self.lbl_auth.setStyleSheet(
-                "padding: 5px 10px; border-radius: 5px; background-color: #78350F; color: #FDE68A; font-weight: bold;"
+            self._update_styled_widget(
+                self.lbl_auth,
+                f"控制权: {auth_state} (需切 AUTO)",
+                "padding: 5px 10px; border-radius: 5px; background-color: #78350F; color: #FDE68A; font-weight: bold;",
             )
 
         for jname, w in self._joint_widgets.items():

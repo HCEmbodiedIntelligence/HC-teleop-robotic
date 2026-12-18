@@ -167,11 +167,11 @@ class HandJogEngine:
         self.stop_burst_by_side[side] = 0
         return True, "手指点动中"
 
-    def release(self, joint_name: str, now_monotonic: float) -> None:
+    def release(self, joint_name: str, now_monotonic: float) -> bool:
         spec = self.specs.get(joint_name)
         was_active = self.active_directions.pop(joint_name, None) is not None
         if spec is None:
-            return
+            return was_active
         side = spec.side
         if self.side_feedback_fresh(side, now_monotonic) and joint_name in self.measured_rad:
             self.latched_targets_rad[joint_name] = clamp(
@@ -180,6 +180,7 @@ class HandJogEngine:
         side_still_active = any(self.specs[n].side == side for n in self.active_directions)
         if was_active and not side_still_active:
             self.stop_burst_by_side[side] = self.STOP_BURST_FRAMES
+        return was_active
 
     def release_all(self, now_monotonic: float | None = None) -> None:
         now = time.monotonic() if now_monotonic is None else float(now_monotonic)

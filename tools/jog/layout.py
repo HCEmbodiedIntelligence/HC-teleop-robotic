@@ -406,9 +406,7 @@ class JogPanelLayout(QtWidgets.QWidget):
 
         # 主控制区：4 标签页（双臂 14 轴 / 灵巧手 20 轴 / 腰部 / 底盘）
         self.tabs = QtWidgets.QTabWidget()
-        self.tabs.currentChanged.connect(
-            lambda _: self._stop_all_jogs("切换控制页，已自动松开当前活动点动。")
-        )
+        self.tabs.currentChanged.connect(lambda _: self._on_tab_changed())
 
         self._build_arms_tab()
         self._build_hands_tab()

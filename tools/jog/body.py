@@ -269,7 +269,7 @@ class WaistJogEngine:
         self.stop_burst_remaining = 0
         return True, "点动中"
 
-    def release(self, joint_name: str) -> None:
+    def release(self, joint_name: str) -> bool:
         """松开单个关节点动键：立即将该轴目标对齐当前实测角，消除超前跟随余量。"""
         was_active = self.active_directions.pop(joint_name, None) is not None
         if joint_name in self.measured_rad and joint_name in self.all_specs:
@@ -279,6 +279,7 @@ class WaistJogEngine:
             if joint_name in self.arm_specs:
                 self._stop_joint_names = self.full_body_order
             self.stop_burst_remaining = self.STOP_BURST_FRAMES
+        return was_active
 
     def release_all(self) -> None:
         """松开全部关节或中断回零（如空格急刹、窗口失焦）：所有轴立即对齐实测角并发送立停帧。"""

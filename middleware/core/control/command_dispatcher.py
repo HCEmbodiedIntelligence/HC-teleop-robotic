@@ -1170,10 +1170,12 @@ class CommandDispatcher:
     def publish_hardware_enable_locked(
         bridge: Any, node: Any, publishers: dict[tuple[str, str], Any], enabled: bool
     ) -> None:
+        enabled = bool(enabled)
         if enabled and bridge._actor_output_blocked():
             return
         now = time.monotonic()
-        if bridge._hardware_enable_sent_epoch == bridge._output_epoch and (
+        sent_state = (bridge._output_epoch, enabled)
+        if bridge._hardware_enable_sent_epoch == sent_state and (
             enabled
             or now - getattr(bridge, "_hardware_enable_last_sent", float("-inf")) < 0.1
         ):
@@ -1187,7 +1189,7 @@ class CommandDispatcher:
         )
         publisher = bridge._publisher(node, publishers, topic, "std_msgs/msg/Bool", Bool)
         publisher.publish(Bool(data=enabled))
-        bridge._hardware_enable_sent_epoch = bridge._output_epoch
+        bridge._hardware_enable_sent_epoch = sent_state
         bridge._hardware_enable_last_sent = now
 
     @staticmethod

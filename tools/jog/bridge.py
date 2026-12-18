@@ -79,6 +79,12 @@ class WaistJogRosBridge(Node):
             self._on_drag_status,
             10,
         )
+        hw_ready_qos = QoSProfile(
+            history=HistoryPolicy.KEEP_LAST,
+            depth=10,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.VOLATILE,
+        )
         self.create_subscription(
             String,
             "/status/control/ownership",
@@ -89,7 +95,7 @@ class WaistJogRosBridge(Node):
             Bool,
             "/status/hardware/ready",
             self._on_hw_ready,
-            latched_qos,
+            hw_ready_qos,
         )
 
     def ingest_feedback_sample(
@@ -147,9 +153,7 @@ class WaistJogRosBridge(Node):
             self.session.chassis_engine.update_status_json(msg.data, now_mono)
 
     def _on_drag_status(self, msg: String) -> None:
-        now_mono = time.monotonic()
-        with self.lock:
-            self.session.drag_tracker.update_status_json(msg.data, now_mono)
+        self.ingest_drag_status_raw(msg.data)
 
     def publish_drag_command(self, cmd_json: str) -> None:
         msg = String()
@@ -161,14 +165,21 @@ class WaistJogRosBridge(Node):
         with self.lock:
             self.session.chassis_engine.update_status_json(raw_json, now_mono)
 
+    def ingest_drag_status_raw(self, raw_json: str) -> None:
+        with self.lock:
+            self.session.drag_tracker.update_status_json(raw_json, time.monotonic())
+
     def apply_ownership_dict(self, data: dict[str, Any]) -> None:
         with self.lock:
             if self.guard.ownership(data, time.monotonic()):
                 self.session.clock_anchor.observe_robot_stamp(data["published_stamp_ns"])
 
-    def _on_hw_ready(self, msg: Bool) -> None:
+    def ingest_hardware_ready(self, ready: bool) -> None:
         with self.lock:
-            self.guard.hardware(bool(msg.data), time.monotonic())
+            self.guard.hardware(bool(ready), time.monotonic())
+
+    def _on_hw_ready(self, msg: Bool) -> None:
+        self.ingest_hardware_ready(bool(msg.data))
 
     def send_tick(self, dt: float) -> None:
         # The stop callback and generation changes use this same lock.

@@ -163,11 +163,12 @@ class ChassisJogEngine:
         self.stop_burst_remaining = 0
         return True, "底盘点动中"
 
-    def release(self, action: str) -> None:
+    def release(self, action: str) -> bool:
         was_present = action in self.active_actions
         self.active_actions.discard(action)
         if was_present and not self.active_actions:
             self.stop_burst_remaining = self.STOP_BURST_FRAMES
+        return was_present
 
     def release_all(self) -> None:
         had_active = bool(self.active_actions)

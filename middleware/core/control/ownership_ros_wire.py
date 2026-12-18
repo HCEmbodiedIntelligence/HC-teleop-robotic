@@ -218,6 +218,7 @@ class OwnershipRosWiring:
                     )
                 bridge._source_cutoff = ownership.cutoff_ns * 1e-9
                 bridge._command_output_enabled = True
+                bridge._publish_hardware_enable_locked(self.node, self.publishers, True)
         bridge._tick_handover_holds()
 
     def on_ack(self, msg: Any) -> None:
