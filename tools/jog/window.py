@@ -236,6 +236,17 @@ class WaistJogWindow(JogPanelLayout):
         return bool(fn()) if callable(fn) else True
 
     def _dds_missing_message(self, prefix: str = "未启动点动") -> str:
+        if getattr(self.ros_node, "is_ws_transport", False):
+            if not getattr(self.ros_node, "ws_connected", False):
+                return (
+                    f"{prefix}：WebSocket 控制通道尚未连上机器人 ({self.session.robot_ip}:{self.session.args.http_port})，"
+                    "请稍候重连或检查网络。"
+                )
+            if not getattr(self.ros_node, "remote_supports_ws_control", True):
+                return (
+                    f"{prefix}：目标机器人 ({self.session.robot_ip}) 运行中的中间件版本较旧，尚未开启免 ROS WebSocket 控制，"
+                    "请在机器人端重启一次 ./run.sh teleop。"
+                )
         return (
             f"{prefix}：DDS 控制链路未连上机器人（当前 IP: {self.session.robot_ip} "
             "仅收到网页预览反馈，无法下发控制）。请在顶部「在线机器人」切换为有线网卡 IP（如 192.168.8.10）重新连接。"

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter, deque
+import json
 import logging
 import math
 import queue
@@ -362,6 +363,117 @@ class RosBridge:
         if self._is_final_joint_command(topic):
             return False
         return self._enqueue("publish", (topic, msg_type, data))
+
+    def submit_jog_command(self, payload: dict[str, Any]) -> bool:
+        """Accept structured jog control commands from authenticated /ws clients."""
+        if not isinstance(payload, dict):
+            return False
+        op = str(payload.get("op") or "").strip()
+
+        def _verify_auto_session_locked() -> bool:
+            if (
+                not self._command_output_enabled
+                or not self.ownership.active
+                or self.ownership.state != "AUTO"
+            ):
+                return False
+            req_sid = str(payload.get("session_id") or "").strip()
+            if req_sid and req_sid != str(self.ownership.session_id or ""):
+                return False
+            if payload.get("epoch") is not None:
+                try:
+                    if int(payload["epoch"]) != int(self.ownership.epoch):
+                        return False
+                except (TypeError, ValueError):
+                    return False
+            return True
+
+        if op == "base_stop":
+            return self._enqueue(
+                "publish",
+                ("/action/base/command", "std_msgs/msg/Float64MultiArray", {"data": [0.0, 0.0, 0.0]}),
+            )
+        if op == "clear_arms":
+            cmd_json = payload.get("cmd_json")
+            if not isinstance(cmd_json, str) or not cmd_json.strip():
+                return False
+            return self._enqueue(
+                "publish",
+                ("/control/arms/clear_errors", "std_msgs/msg/String", {"data": cmd_json}),
+            )
+        if op == "drag":
+            cmd_json = payload.get("cmd_json")
+            if not isinstance(cmd_json, str) or not cmd_json.strip():
+                return False
+            try:
+                parsed = json.loads(cmd_json)
+            except ValueError:
+                return False
+            if not isinstance(parsed, dict):
+                return False
+            enabling = any(bool(v) for v in parsed.values())
+            if enabling:
+                with self._lock:
+                    if not _verify_auto_session_locked():
+                        return False
+            return self._enqueue(
+                "publish",
+                ("/control/arms/drag", "std_msgs/msg/String", {"data": cmd_json}),
+            )
+        if op == "base":
+            raw_vel = payload.get("data")
+            if not isinstance(raw_vel, (list, tuple)) or len(raw_vel) != 3:
+                return False
+            try:
+                vels = [float(x) for x in raw_vel]
+            except (TypeError, ValueError):
+                return False
+            if not all(math.isfinite(x) for x in vels):
+                return False
+            if any(abs(v) > 1e-6 for v in vels):
+                with self._lock:
+                    if not _verify_auto_session_locked():
+                        return False
+            return self._enqueue(
+                "publish",
+                ("/action/base/command", "std_msgs/msg/Float64MultiArray", {"data": vels}),
+            )
+        if op in ("joints", "hand"):
+            if not self._legacy_enabled or self._boundary is None:
+                return False
+            names = payload.get("names")
+            positions = payload.get("positions")
+            if (
+                not isinstance(names, (list, tuple))
+                or not isinstance(positions, (list, tuple))
+                or not names
+                or len(names) != len(positions)
+            ):
+                return False
+            clean_names = [str(n) for n in names]
+            if not all(clean_names):
+                return False
+            try:
+                clean_pos = [float(p) for p in positions]
+            except (TypeError, ValueError):
+                return False
+            if not all(math.isfinite(p) for p in clean_pos):
+                return False
+            side = str(payload.get("side") or "").strip()
+            if op == "hand" and side not in ("left", "right"):
+                return False
+            with self._lock:
+                if not _verify_auto_session_locked():
+                    return False
+            from sensor_msgs.msg import JointState
+
+            stamp_ns = int(self._boundary.clock_now_ns())
+            msg = JointState(name=clean_names, position=clean_pos)
+            msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(stamp_ns, 1_000_000_000)
+            msg.header.frame_id = "waist_jog_panel"
+            self._boundary.program(msg, "arms" if op == "joints" else side)
+            return True
+        return False
 
     def request_manual_home(self) -> bool:
         with self._lock:

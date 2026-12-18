@@ -5,11 +5,21 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 import math
+import sys
 import xml.etree.ElementTree as ET
 import yaml
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
+RESOURCE_ROOT = Path(getattr(sys, "_MEIPASS", PROJECT_ROOT))
+
+
+def resolve_resource_path(relpath: str) -> Path:
+    """Resolve bundled PyInstaller assets first, falling back to repo root."""
+    candidate = RESOURCE_ROOT / relpath
+    if candidate.exists():
+        return candidate
+    return PROJECT_ROOT / relpath
 
 
 @dataclass(frozen=True)
@@ -163,7 +173,7 @@ def _finger_label_for_name(joint_name: str, side: str) -> str:
 def _load_hand_specs(teleop_relpath: str) -> dict[str, tuple[FingerJointSpec, ...]]:
     """直接从 arm_teleop.yaml 读取左右灵巧手 10 轴定义与限位（与 LegacyTopicControl 完全对齐）。"""
     result: dict[str, tuple[FingerJointSpec, ...]] = {"left": (), "right": ()}
-    path = PROJECT_ROOT / teleop_relpath
+    path = resolve_resource_path(teleop_relpath)
     if not path.is_file():
         return result
     try:
@@ -212,7 +222,7 @@ def _load_hand_specs(teleop_relpath: str) -> dict[str, tuple[FingerJointSpec, ..
 def _load_home_joints(teleop_relpath: str, fallback: dict[str, float]) -> dict[str, float]:
     """直接从 arm_teleop.yaml 读取 initial_joints（单一事实源）。"""
     homes = dict(fallback)
-    path = PROJECT_ROOT / teleop_relpath
+    path = resolve_resource_path(teleop_relpath)
     if not path.is_file():
         return homes
     try:
@@ -230,7 +240,7 @@ def _load_home_joints(teleop_relpath: str, fallback: dict[str, float]) -> dict[s
 def _load_urdf_limits(urdf_relpath: str, fallback: dict[str, tuple[float, float]]) -> dict[str, tuple[float, float]]:
     """直接从机型 URDF 读取关节上下限（单一事实源），保证与中间件 LegacyTopicControl 精度完全一致。"""
     limits = dict(fallback)
-    urdf_path = PROJECT_ROOT / urdf_relpath
+    urdf_path = resolve_resource_path(urdf_relpath)
     if not urdf_path.is_file():
         return limits
     try:
@@ -375,7 +385,7 @@ def ensure_robot_profile(profile_key: str, display_name: str = "") -> RobotWaist
     if low in ("x1", "hc_tj", "hc_tj_x1", "x1_real", "hc_x1"):
         return ROBOT_WAIST_PROFILES["x1"]
 
-    robots_root = PROJECT_ROOT / "adapters" / "robots"
+    robots_root = resolve_resource_path("adapters/robots")
     if raw and robots_root.is_dir():
         matched_dir = next(
             (d for d in robots_root.iterdir() if d.is_dir() and d.name.lower() == low),
@@ -384,7 +394,7 @@ def ensure_robot_profile(profile_key: str, display_name: str = "") -> RobotWaist
         if matched_dir is not None and (matched_dir / "arm_teleop.yaml").is_file():
             teleop_rel = f"adapters/robots/{matched_dir.name}/arm_teleop.yaml"
             try:
-                cfg = yaml.safe_load((PROJECT_ROOT / teleop_rel).read_text(encoding="utf-8")) or {}
+                cfg = yaml.safe_load(resolve_resource_path(teleop_rel).read_text(encoding="utf-8")) or {}
             except Exception:
                 cfg = {}
             urdf_sub = str((cfg.get("robot") or {}).get("urdf_path") or "")

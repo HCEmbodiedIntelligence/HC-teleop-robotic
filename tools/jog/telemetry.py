@@ -21,7 +21,8 @@ def ws_telemetry_worker(session_info: JogSession, ros_node, bg_stop: threading.E
     robot_ip = session_info.robot_ip
     http_client = session_info.http_client
     args = session_info.args
-    if robot_ip in ("127.0.0.1", "localhost"):
+    is_ws_mode = bool(getattr(ros_node, "is_ws_transport", False))
+    if robot_ip in ("127.0.0.1", "localhost") and not is_ws_mode:
         return
 
     async def _poll_ownership() -> None:
@@ -82,104 +83,164 @@ def ws_telemetry_worker(session_info: JogSession, ros_node, bg_stop: threading.E
                                 timeout=2.5,
                             ) as ws:
                                 connected = True
-                                while not bg_stop.is_set():
-                                    try:
-                                        msg = await asyncio.wait_for(ws.receive(), timeout=0.25)
-                                    except asyncio.TimeoutError:
-                                        continue
-                                    if msg.type in (
-                                        aiohttp.WSMsgType.CLOSED,
-                                        aiohttp.WSMsgType.ERROR,
-                                    ):
-                                        break
-                                    if msg.type != aiohttp.WSMsgType.TEXT:
-                                        continue
-                                    try:
-                                        pkt = json.loads(msg.data)
-                                    except ValueError:
-                                        continue
-                                    if not isinstance(pkt, dict):
-                                        continue
-                                    topic = pkt.get("topic")
-                                    payload = pkt.get("payload")
-                                    if pkt.get("kind") == "ros_message" and isinstance(
-                                        payload, dict
-                                    ):
-                                        if topic in (
-                                            "/observation/joint_states",
-                                            "/observation/waist/joint_states",
+                                set_conn = getattr(ros_node, "set_ws_connected", None)
+                                if callable(set_conn):
+                                    set_conn(True)
+                                sender_task: asyncio.Task[None] | None = None
+                                if is_ws_mode:
+                                    loop = asyncio.get_running_loop()
+                                    out_event = asyncio.Event()
+
+                                    def _wake() -> None:
+                                        with suppress(RuntimeError):
+                                            loop.call_soon_threadsafe(out_event.set)
+
+                                    async def _send_outbound() -> None:
+                                        while not bg_stop.is_set():
+                                            cmds = ros_node.drain_outbound_commands()
+                                            if not cmds:
+                                                out_event.clear()
+                                                cmds = ros_node.drain_outbound_commands()
+                                                if not cmds:
+                                                    try:
+                                                        await asyncio.wait_for(
+                                                            out_event.wait(), timeout=0.2
+                                                        )
+                                                    except asyncio.TimeoutError:
+                                                        pass
+                                                    continue
+                                            for cmd in cmds:
+                                                await ws.send_json(
+                                                    {"kind": "jog_command", "payload": cmd}
+                                                )
+
+                                    ros_node.set_ws_wakeup(_wake)
+                                    sender_task = asyncio.create_task(_send_outbound())
+
+                                try:
+                                    while not bg_stop.is_set():
+                                        if sender_task is not None and sender_task.done():
+                                            break
+                                        try:
+                                            msg = await asyncio.wait_for(ws.receive(), timeout=0.25)
+                                        except asyncio.TimeoutError:
+                                            continue
+                                        if msg.type in (
+                                            aiohttp.WSMsgType.CLOSED,
+                                            aiohttp.WSMsgType.ERROR,
                                         ):
-                                            names = payload.get("name") or []
-                                            pos = payload.get("position") or []
-                                            if len(names) == len(pos) and names:
-                                                hdr = payload.get("header") or {}
-                                                st = hdr.get("stamp") or {}
-                                                stamp_ns = (
-                                                    int(st.get("sec") or 0) * 1_000_000_000
-                                                    + int(st.get("nanosec") or 0)
-                                                )
-                                                ros_node.ingest_feedback_sample(
-                                                    sample_positions(names, pos), stamp_ns, "WS"
-                                                )
-                                        elif topic == "/observation/hands/joint_states":
-                                            names = payload.get("name") or []
-                                            pos = payload.get("position") or []
-                                            if len(names) == len(pos) and names:
-                                                hdr = payload.get("header") or {}
-                                                st = hdr.get("stamp") or {}
-                                                stamp_ns = (
-                                                    int(st.get("sec") or 0) * 1_000_000_000
-                                                    + int(st.get("nanosec") or 0)
-                                                )
-                                                ros_node.ingest_hand_feedback_sample(
-                                                    sample_positions(names, pos), stamp_ns
-                                                )
-                                        elif topic == "/status/base" and isinstance(
-                                            payload.get("data"), str
+                                            break
+                                        if msg.type != aiohttp.WSMsgType.TEXT:
+                                            continue
+                                        try:
+                                            pkt = json.loads(msg.data)
+                                        except ValueError:
+                                            continue
+                                        if not isinstance(pkt, dict):
+                                            continue
+                                        topic = pkt.get("topic")
+                                        payload = pkt.get("payload")
+                                        if pkt.get("kind") in ("connected", "status") and isinstance(
+                                            payload, dict
                                         ):
-                                            ros_node.ingest_base_status_raw(payload["data"])
-                                        elif topic == "/status/arms/drag" and isinstance(
-                                            payload.get("data"), str
+                                            if "jog_ws_control" in payload:
+                                                set_sup = getattr(
+                                                    ros_node,
+                                                    "set_remote_ws_control_supported",
+                                                    None,
+                                                )
+                                                if callable(set_sup):
+                                                    set_sup(bool(payload["jog_ws_control"]))
+                                        if pkt.get("kind") == "ros_message" and isinstance(
+                                            payload, dict
                                         ):
-                                            ingest_drag = getattr(
-                                                ros_node, "ingest_drag_status_raw", None
+                                            if topic in (
+                                                "/observation/joint_states",
+                                                "/observation/waist/joint_states",
+                                            ):
+                                                names = payload.get("name") or []
+                                                pos = payload.get("position") or []
+                                                if len(names) == len(pos) and names:
+                                                    hdr = payload.get("header") or {}
+                                                    st = hdr.get("stamp") or {}
+                                                    stamp_ns = (
+                                                        int(st.get("sec") or 0) * 1_000_000_000
+                                                        + int(st.get("nanosec") or 0)
+                                                    )
+                                                    ros_node.ingest_feedback_sample(
+                                                        sample_positions(names, pos), stamp_ns, "WS"
+                                                    )
+                                            elif topic == "/observation/hands/joint_states":
+                                                names = payload.get("name") or []
+                                                pos = payload.get("position") or []
+                                                if len(names) == len(pos) and names:
+                                                    hdr = payload.get("header") or {}
+                                                    st = hdr.get("stamp") or {}
+                                                    stamp_ns = (
+                                                        int(st.get("sec") or 0) * 1_000_000_000
+                                                        + int(st.get("nanosec") or 0)
+                                                    )
+                                                    ros_node.ingest_hand_feedback_sample(
+                                                        sample_positions(names, pos), stamp_ns
+                                                    )
+                                            elif topic == "/status/base" and isinstance(
+                                                payload.get("data"), str
+                                            ):
+                                                ros_node.ingest_base_status_raw(payload["data"])
+                                            elif topic == "/status/arms/drag" and isinstance(
+                                                payload.get("data"), str
+                                            ):
+                                                ingest_drag = getattr(
+                                                    ros_node, "ingest_drag_status_raw", None
+                                                )
+                                                if callable(ingest_drag):
+                                                    ingest_drag(payload["data"])
+                                            elif topic == "/status/hardware/ready" and isinstance(
+                                                payload.get("data"), bool
+                                            ):
+                                                ingest_fn = getattr(
+                                                    ros_node, "ingest_hardware_ready", None
+                                                )
+                                                if callable(ingest_fn):
+                                                    ingest_fn(payload["data"])
+                                                else:
+                                                    on_hw = getattr(ros_node, "_on_hw_ready", None)
+                                                    if callable(on_hw):
+                                                        on_hw(SimpleNamespace(data=payload["data"]))
+                                            elif topic == "/status/control/ownership" and isinstance(
+                                                payload.get("data"), str
+                                            ):
+                                                try:
+                                                    own_data = json.loads(payload["data"])
+                                                except ValueError:
+                                                    own_data = None
+                                                if isinstance(own_data, dict):
+                                                    ros_node.apply_ownership_dict(own_data)
+                                        elif pkt.get("kind") == "control_ownership" and isinstance(
+                                            payload, dict
+                                        ):
+                                            ros_node.apply_ownership_dict(payload)
+                                        elif pkt.get("kind") in ("safety_stop", "safety_resume"):
+                                            ingest_safety = getattr(
+                                                ros_node, "ingest_safety_state", None
                                             )
-                                            if callable(ingest_drag):
-                                                ingest_drag(payload["data"])
-                                        elif topic == "/status/hardware/ready" and isinstance(
-                                            payload.get("data"), bool
-                                        ):
-                                            ingest_fn = getattr(
-                                                ros_node, "ingest_hardware_ready", None
-                                            )
-                                            if callable(ingest_fn):
-                                                ingest_fn(payload["data"])
-                                            else:
-                                                on_hw = getattr(ros_node, "_on_hw_ready", None)
-                                                if callable(on_hw):
-                                                    on_hw(SimpleNamespace(data=payload["data"]))
-                                        elif topic == "/status/control/ownership" and isinstance(
-                                            payload.get("data"), str
-                                        ):
-                                            try:
-                                                own_data = json.loads(payload["data"])
-                                            except ValueError:
-                                                own_data = None
-                                            if isinstance(own_data, dict):
-                                                ros_node.apply_ownership_dict(own_data)
-                                    elif pkt.get("kind") == "control_ownership" and isinstance(
-                                        payload, dict
-                                    ):
-                                        ros_node.apply_ownership_dict(payload)
-                                    elif pkt.get("kind") in ("safety_stop", "safety_resume"):
-                                        ingest_safety = getattr(ros_node, "ingest_safety_state", None)
-                                        if callable(ingest_safety):
-                                            reason = (
-                                                str(payload.get("reason") or "")
-                                                if isinstance(payload, dict)
-                                                else ""
-                                            )
-                                            ingest_safety(pkt.get("kind") == "safety_stop", reason)
+                                            if callable(ingest_safety):
+                                                reason = (
+                                                    str(payload.get("reason") or "")
+                                                    if isinstance(payload, dict)
+                                                    else ""
+                                                )
+                                                ingest_safety(pkt.get("kind") == "safety_stop", reason)
+                                finally:
+                                    set_wake = getattr(ros_node, "set_ws_wakeup", None)
+                                    if callable(set_wake):
+                                        set_wake(None)
+                                    if sender_task is not None:
+                                        sender_task.cancel()
+                                        with suppress(Exception):
+                                            await sender_task
+                                    if callable(set_conn):
+                                        set_conn(False)
                         break
                     except Exception:
                         continue

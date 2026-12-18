@@ -1,0 +1,104 @@
+name: Release HC Jog Panel
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "jog-v*"
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux-x86_64:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - name: Install system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y squashfs-tools libegl1 libxkbcommon-x11-0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-shape0 libxcb-xinerama0
+      - name: Install Python packaging dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pyinstaller PyQt5 aiohttp PyYAML psutil
+      - name: Build x86_64 AppImage
+        run: python tools/packaging/build_jog_panel.py --output-dir dist
+      - name: Smoke-test x86_64 AppImage
+        run: |
+          QT_QPA_PLATFORM=offscreen ./dist/HC-JogPanel-x86_64.AppImage --appimage-extract-and-run --help
+          ls -lh dist/HC-JogPanel-x86_64.AppImage
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HC-JogPanel-x86_64
+          path: dist/HC-JogPanel-x86_64.AppImage
+
+  build-linux-aarch64:
+    runs-on: ubuntu-22.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - name: Install system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y squashfs-tools libegl1 libxkbcommon-x11-0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-shape0 libxcb-xinerama0
+      - name: Install Python packaging dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pyinstaller PyQt5 aiohttp PyYAML psutil
+      - name: Build aarch64 AppImage
+        run: python tools/packaging/build_jog_panel.py --output-dir dist
+      - name: Smoke-test aarch64 AppImage
+        run: |
+          QT_QPA_PLATFORM=offscreen ./dist/HC-JogPanel-aarch64.AppImage --appimage-extract-and-run --help
+          ls -lh dist/HC-JogPanel-aarch64.AppImage
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HC-JogPanel-aarch64
+          path: dist/HC-JogPanel-aarch64.AppImage
+
+  build-windows-x64:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install Python packaging dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pyinstaller PyQt5 aiohttp PyYAML psutil
+      - name: Build Windows x64 executable
+        run: python tools/packaging/build_jog_panel.py --output-dir dist
+      - name: Smoke-test Windows executable
+        shell: pwsh
+        run: |
+          .\dist\HC-JogPanel-win64.exe --help
+          Get-Item dist\HC-JogPanel-win64.exe | Select-Object Name, Length
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HC-JogPanel-win64
+          path: dist/HC-JogPanel-win64.exe
+
+  publish-release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs:
+      - build-linux-x86_64
+      - build-linux-aarch64
+      - build-windows-x64
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-artifacts/*

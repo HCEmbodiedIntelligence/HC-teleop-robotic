@@ -362,6 +362,16 @@ class IsolatedRosBridge:
             return self._client.submit_replay_raw(topic, msg_type, raw_data)
         return self._telemetry.publish_raw(topic, msg_type, raw_data)
 
+    def submit_jog_command(self, payload: dict[str, Any], *, expected_fence: Any = None) -> bool:
+        is_brake = isinstance(payload, dict) and payload.get("op") == "base_stop"
+        fence = None if is_brake else (expected_fence or self.authorization_fence())
+        try:
+            return bool(
+                self._client.call("submit_jog_command", payload, expected_fence=fence)
+            )
+        except (ValueError, RuntimeError):
+            return False
+
     _SIMPLE_FORWARD_OPS = frozenset(
         {
             "replay_alignment_status",

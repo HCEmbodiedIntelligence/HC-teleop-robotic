@@ -55,3 +55,7 @@ log_motion/
 *.so
 adapters/v23/cpp/build/
 adapters/core/cpp/build/
+
+# Standalone jog panel build artifacts
+/dist/
+/build_jog_panel/

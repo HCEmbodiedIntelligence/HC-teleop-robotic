@@ -16,6 +16,7 @@ _BRIDGE_METHODS = {
     "publish",
     "publish_raw",
     "publish_replay_servo",
+    "submit_jog_command",
     "request_manual_home",
     "request_replay_home",
     "begin_replay",
@@ -732,7 +733,15 @@ class ControlWorkerHost:
             }
             or (op == "set_command_output_enabled" and args[0])
         )
-        data_request = op in {"publish", "publish_raw", "publish_replay_servo"}
+        is_jog_brake = (
+            op == "submit_jog_command"
+            and bool(args)
+            and isinstance(args[0], dict)
+            and args[0].get("op") == "base_stop"
+        )
+        data_request = op in {"publish", "publish_raw", "publish_replay_servo"} or (
+            op == "submit_jog_command" and not is_jog_brake
+        )
         if positive or data_request:
             return self.guarded(lambda: getattr(self.bridge, op)(*args, **kwargs), expected)
         return getattr(self.bridge, op)(*args, **kwargs)

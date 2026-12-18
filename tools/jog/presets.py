@@ -5,6 +5,7 @@ import json
 import math
 import os
 from pathlib import Path
+import sys
 import tempfile
 import time
 from typing import Any
@@ -17,6 +18,9 @@ def default_waist_presets_path() -> Path:
     env_path = str(os.environ.get("HC_WAIST_PRESETS_PATH") or "").strip()
     if env_path:
         return Path(env_path)
+    if sys.platform == "win32":
+        appdata = Path(os.environ.get("APPDATA") or (Path.home() / "AppData" / "Roaming"))
+        return appdata / "HCTeleop" / "waist_presets.json"
     return Path.home() / ".config" / "hc_teleop" / "waist_presets.json"
 
 

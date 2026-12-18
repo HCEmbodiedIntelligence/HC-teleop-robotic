@@ -6,9 +6,11 @@ from pathlib import Path
 
 import yaml
 
+from .profiles import resolve_resource_path
+
 
 def hardware_timeout(profile) -> float:
-    path = Path(__file__).resolve().parents[2] / profile.teleop_relpath
+    path = resolve_resource_path(profile.teleop_relpath)
     cfg = path.with_name("middleware.yaml")
     if not cfg.is_file():
         return 0.5

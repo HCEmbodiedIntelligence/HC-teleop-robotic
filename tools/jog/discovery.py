@@ -5,9 +5,11 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+import ipaddress
 import os
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 from .profiles import (
@@ -28,24 +30,25 @@ def detect_route_interface(peer_ip: str) -> tuple[str | None, str, bool]:
 
     local_ip: str | None = None
     iface = ""
-    try:
-        out = subprocess.check_output(
-            ["ip", "-4", "route", "get", clean_ip],
-            stderr=subprocess.DEVNULL,
-            text=True,
-            timeout=0.5,
-        )
-        tokens = out.split()
-        if "dev" in tokens:
-            idx = tokens.index("dev")
-            if idx + 1 < len(tokens):
-                iface = tokens[idx + 1]
-        if "src" in tokens:
-            idx = tokens.index("src")
-            if idx + 1 < len(tokens):
-                local_ip = tokens[idx + 1]
-    except Exception:
-        pass
+    if sys.platform.startswith("linux"):
+        try:
+            out = subprocess.check_output(
+                ["ip", "-4", "route", "get", clean_ip],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=0.5,
+            )
+            tokens = out.split()
+            if "dev" in tokens:
+                idx = tokens.index("dev")
+                if idx + 1 < len(tokens):
+                    iface = tokens[idx + 1]
+            if "src" in tokens:
+                idx = tokens.index("src")
+                if idx + 1 < len(tokens):
+                    local_ip = tokens[idx + 1]
+        except Exception:
+            pass
 
     if not local_ip:
         try:
@@ -57,13 +60,33 @@ def detect_route_interface(peer_ip: str) -> tuple[str | None, str, bool]:
         except OSError:
             pass
 
+    if local_ip and not iface:
+        try:
+            import psutil
+
+            for if_name, addrs in psutil.net_if_addrs().items():
+                for addr in addrs:
+                    if addr.family == socket.AF_INET and addr.address == local_ip:
+                        iface = str(if_name)
+                        break
+                if iface:
+                    break
+        except Exception:
+            pass
+
     if iface:
         sys_net = Path("/sys/class/net") / iface
-        is_wireless = (
-            (sys_net / "wireless").exists()
-            or (sys_net / "phy80211").exists()
-            or iface.startswith(("wl", "wlan", "wifi"))
-        )
+        if sys.platform.startswith("linux") and sys_net.exists():
+            is_wireless = (
+                (sys_net / "wireless").exists()
+                or (sys_net / "phy80211").exists()
+                or iface.lower().startswith(("wl", "wlan", "wifi"))
+            )
+        else:
+            low_if = iface.lower()
+            is_wireless = low_if.startswith("wl") or any(
+                tok in low_if for tok in ("wi-fi", "wifi", "wlan", "wireless", "无线", "airport")
+            )
         is_wired = not is_wireless
     else:
         is_wired = False
@@ -181,6 +204,7 @@ class DiscoveredRobot:
     instance_id: str = ""
     alternate_ips: list[str] = field(default_factory=list)
     latency_ms: float = 0.0
+    jog_ws_control: bool = False
 
     @property
     def nic_badge(self) -> str:
@@ -274,19 +298,41 @@ def deduplicate_discovered_robots(candidates: list[DiscoveredRobot]) -> list[Dis
 def enumerate_broadcast_targets() -> list[str]:
     """枚举本机所有活跃 IPv4 网段的广播地址，用于像 VR 头显一样跨子网发现全部在线机器人。"""
     targets: set[str] = {"255.255.255.255", "127.0.0.1"}
+    if sys.platform.startswith("linux"):
+        try:
+            out = subprocess.check_output(
+                ["ip", "-4", "-o", "addr", "show"],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=0.5,
+            )
+            for line in out.splitlines():
+                parts = line.split()
+                if "brd" in parts:
+                    idx = parts.index("brd")
+                    if idx + 1 < len(parts):
+                        targets.add(parts[idx + 1])
+        except Exception:
+            pass
     try:
-        out = subprocess.check_output(
-            ["ip", "-4", "-o", "addr", "show"],
-            stderr=subprocess.DEVNULL,
-            text=True,
-            timeout=0.5,
-        )
-        for line in out.splitlines():
-            parts = line.split()
-            if "brd" in parts:
-                idx = parts.index("brd")
-                if idx + 1 < len(parts):
-                    targets.add(parts[idx + 1])
+        import psutil
+
+        for addrs in psutil.net_if_addrs().values():
+            for addr in addrs:
+                if addr.family != socket.AF_INET:
+                    continue
+                ip_str = str(addr.address or "")
+                mask_str = str(addr.netmask or "")
+                if not ip_str or ip_str.startswith(("127.", "169.254.")):
+                    continue
+                if addr.broadcast:
+                    targets.add(str(addr.broadcast))
+                if mask_str:
+                    try:
+                        iface = ipaddress.IPv4Interface(f"{ip_str}/{mask_str}")
+                        targets.add(str(iface.network.broadcast_address))
+                    except ValueError:
+                        pass
     except Exception:
         pass
     return sorted(targets)
@@ -373,6 +419,7 @@ def probe_robot_endpoint(
         vr_peer_ip=vr_peer,
         instance_id=inst_id,
         latency_ms=latency_ms,
+        jog_ws_control=bool(status.get("jog_ws_control", False)),
     )
 
 

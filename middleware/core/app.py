@@ -578,6 +578,7 @@ class MiddlewareRuntime:
         return {
             "status": "ok",
             "version": 1,
+            "jog_ws_control": True,
             "runtime_profile": self.session_profile_metadata,
             "control_runtime": (
                 self.control_runtime.status()
@@ -1076,6 +1077,23 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
         await ws.prepare(request)
         runtime.websockets.add(ws)
         await ws.send_json(envelope("connected", "middleware", runtime.status()))
+        jog_base_moving = False
+        jog_last_base_mono = 0.0
+
+        async def _jog_watchdog() -> None:
+            nonlocal jog_base_moving
+            try:
+                while True:
+                    await asyncio.sleep(0.08)
+                    if jog_base_moving and (time.monotonic() - jog_last_base_mono) > 0.28:
+                        jog_base_moving = False
+                        submit_fn = getattr(runtime.ros, "submit_jog_command", None) if runtime.ros else None
+                        if callable(submit_fn):
+                            await asyncio.to_thread(submit_fn, {"op": "base_stop"})
+            except asyncio.CancelledError:
+                return
+
+        jog_watchdog_task = asyncio.create_task(_jog_watchdog())
         try:
             async for message in ws:
                 if message.type == WSMsgType.TEXT:
@@ -1099,6 +1117,49 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
                                 "data": {"registered": ws in simulation.viewers},
                             }
                         )
+                    elif data.get("kind") == "jog_command":
+                        payload = data.get("payload")
+                        want_ack = bool(data.get("want_ack"))
+                        if not isinstance(payload, dict):
+                            if want_ack:
+                                await ws.send_json({"kind": "jog_ack", "accepted": False})
+                            continue
+                        op = str(payload.get("op") or "").strip()
+                        if op == "estop":
+                            jog_base_moving = False
+                            runtime._on_safety_event("waist_jog_panel_ws_estop")
+                            if want_ack:
+                                await ws.send_json({"kind": "jog_ack", "accepted": True})
+                        else:
+                            if op == "base":
+                                raw_d = payload.get("data")
+                                try:
+                                    is_nz = (
+                                        isinstance(raw_d, (list, tuple))
+                                        and len(raw_d) == 3
+                                        and any(abs(float(x)) > 1e-6 for x in raw_d)
+                                    )
+                                except (TypeError, ValueError):
+                                    is_nz = False
+                                jog_base_moving = bool(is_nz)
+                                if jog_base_moving:
+                                    jog_last_base_mono = time.monotonic()
+                            elif op == "base_stop":
+                                jog_base_moving = False
+                            submit_fn = (
+                                getattr(runtime.ros, "submit_jog_command", None)
+                                if runtime.ros
+                                else None
+                            )
+                            accepted = (
+                                bool(await asyncio.to_thread(submit_fn, payload))
+                                if callable(submit_fn)
+                                else False
+                            )
+                            if not accepted and op == "base":
+                                jog_base_moving = False
+                            if want_ack:
+                                await ws.send_json({"kind": "jog_ack", "accepted": accepted})
                     elif data.get("kind") == "ros_publish":
                         security = get_security_config()
                         if not security["ws_ros_publish_enabled"]:
@@ -1148,6 +1209,19 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
                 elif message.type == WSMsgType.ERROR:
                     break
         finally:
+            jog_watchdog_task.cancel()
+            try:
+                await jog_watchdog_task
+            except asyncio.CancelledError:
+                pass
+            if jog_base_moving:
+                jog_base_moving = False
+                submit_fn = getattr(runtime.ros, "submit_jog_command", None) if runtime.ros else None
+                if callable(submit_fn):
+                    try:
+                        await asyncio.to_thread(submit_fn, {"op": "base_stop"})
+                    except Exception:
+                        pass
             runtime.websockets.discard(ws)
             simulation.set_viewer(ws, False)
         return ws
