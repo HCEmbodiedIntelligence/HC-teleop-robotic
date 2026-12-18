@@ -207,3 +207,118 @@ def test_ws_only_without_dds_warns_and_blocks_jog(app):
     assert "有线" in win.lbl_msg.text()
     assert not win.session.engine.active_directions
     win.close()
+
+
+def test_discovery_dialog_switches_to_x1_even_when_cli_passed_x1l(app, monkeypatch):
+    from tools.jog.discovery import DiscoveredRobot
+    import tools.jog.dialog as dialog_mod
+
+    dialog = RobotDiscoveryDialog(parse_args(["--robot", "x1l"]))
+    assert dialog.combo_manual_robot.currentData() == ""
+
+    x1 = DiscoveredRobot(
+        robot_ip="192.168.8.7",
+        profile_id="x1",
+        raw_profile_id="x1",
+        display_name="X1",
+        domain_id=13,
+        is_wired=True,
+        hardware_ready=False,
+        safety_stop_active=True,
+    )
+    dialog._on_scan_done([x1])
+    dialog.table.selectRow(0)
+    dialog.accept_selected()
+    assert dialog.selected_robot is x1
+
+    dialog2 = RobotDiscoveryDialog(parse_args(["--robot", "x1l"]))
+    dialog2.edit_manual_ip.setText("192.168.8.7")
+    monkeypatch.setattr(dialog_mod, "probe_robot_endpoint", lambda ip, http_port=7876, timeout=1.2: x1)
+    dialog2.accept_manual()
+    assert dialog2.selected_robot is x1
+    dialog.close()
+    dialog2.close()
+
+
+def test_arm_fault_badges_and_clear_error_action(app, monkeypatch):
+    import json
+
+    win = make_window("x1")
+    win.ros_node.dds_control_connected = lambda: True
+    published_clears: list[str] = []
+    win.ros_node.publish_clear_arm_errors = published_clears.append
+    win.session.http_client.safety_resume.return_value = {"accepted": True}
+    now = time.monotonic()
+
+    fault_payload = {
+        "supported": True,
+        "robot_connected": True,
+        "hw_control_mode": "impedance",
+        "any_fault": True,
+        "clear_seq": 0,
+        "clear_ok": True,
+        "clear_message": "",
+        "left": {
+            "control_enabled": False,
+            "drag_enabled": False,
+            "cur_state": 0,
+            "state_label": "下伺服",
+            "err_code": 0,
+            "err_label": "",
+            "has_error": False,
+            "mode_ok": True,
+        },
+        "right": {
+            "control_enabled": True,
+            "drag_enabled": False,
+            "cur_state": 100,
+            "state_label": "故障报错",
+            "err_code": 2,
+            "err_label": "伺服故障 (ERR=2)",
+            "has_error": True,
+            "mode_ok": False,
+        },
+    }
+    win.session.drag_tracker.update_status_json(json.dumps(fault_payload), now)
+    win._on_tick()
+    assert "伺服故障 (ERR=2)" in win.lbl_arms_diag.text()
+    assert "立即清错并恢复" in win.btn_clear_arms.text()
+    assert "伺服故障 (ERR=2)" in win.lbl_arms_fault_banner.text()
+    assert "只读: 下伺服" in win._arm_diag_badges["left"].text()
+    assert "报错: 伺服故障 (ERR=2)" in win._arm_diag_badges["right"].text()
+    assert "机械臂报错" in win.lbl_guide.text()
+
+    monkeypatch.setattr(QtWidgets.QMessageBox, "question", lambda *a, **kw: QtWidgets.QMessageBox.Yes)
+
+    def fake_publish(raw: str) -> None:
+        published_clears.append(raw)
+        recovered = dict(fault_payload)
+        recovered["any_fault"] = False
+        recovered["clear_seq"] = 1
+        recovered["clear_ok"] = True
+        recovered["clear_message"] = "机械臂错误已清除并恢复就绪模式"
+        recovered["right"] = {
+            **fault_payload["right"],
+            "cur_state": 3,
+            "state_label": "关节阻抗",
+            "err_code": 0,
+            "err_label": "",
+            "has_error": False,
+            "mode_ok": True,
+        }
+        win.session.drag_tracker.update_status_json(json.dumps(recovered), time.monotonic())
+
+    win.ros_node.publish_clear_arm_errors = fake_publish
+    win._request_clear_arm_errors("right")
+    until = time.monotonic() + 2.0
+    while win._pending_action and time.monotonic() < until:
+        app.processEvents()
+        time.sleep(0.01)
+
+    assert published_clears == ['{"side":"right"}']
+    assert "已清除并恢复" in win.lbl_msg.text()
+    win.ros_node.guard.hardware(True, time.monotonic())
+    win._on_tick()
+    assert "正常" in win.lbl_arms_diag.text()
+    assert "正常: 关节阻抗" in win._arm_diag_badges["right"].text()
+    win.close()

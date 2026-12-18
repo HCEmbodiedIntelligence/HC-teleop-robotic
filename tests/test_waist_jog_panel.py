@@ -621,6 +621,40 @@ def test_multi_nic_discovery_deduplication_prefers_wired_ethernet():
     assert merged[1].alternate_ips == ["192.168.10.142"]
 
 
+def test_arm_drag_tracker_parses_servo_error_codes_and_builds_clear_json():
+    import json
+
+    tracker = ArmDragStateTracker()
+    payload = {
+        "supported": True,
+        "robot_connected": True,
+        "hw_control_mode": "impedance",
+        "any_fault": True,
+        "clear_seq": 2,
+        "clear_ok": False,
+        "clear_message": "物理急停触发",
+        "left": {"control_enabled": False, "cur_state": 0, "state_label": "下伺服", "err_code": 0, "has_error": False, "mode_ok": True},
+        "right": {
+            "control_enabled": True,
+            "cur_state": 100,
+            "state_label": "故障报错",
+            "err_code": 13,
+            "err_label": "物理急停触发 (ERR=13) [J1=0x3210]",
+            "has_error": True,
+            "mode_ok": False,
+            "servo_errs": [0x3210, 0, 0, 0, 0, 0, 0],
+        },
+    }
+    assert tracker.update_status_json(json.dumps(payload), 100.0)
+    assert tracker.has_arm_fault(100.1) is True
+    assert "右臂: 物理急停触发 (ERR=13) [J1=0x3210]" in tracker.fault_summary(100.1)
+    assert tracker.clear_seq == 2
+    assert tracker.clear_ok is False
+    assert ArmDragStateTracker.build_clear_errors_json("left") == '{"side":"left"}'
+    assert ArmDragStateTracker.build_clear_errors_json("bad") == '{"side":"both"}'
+
+
+
 
 
 

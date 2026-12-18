@@ -127,10 +127,6 @@ class RobotDiscoveryDialog(QtWidgets.QDialog):
         self.combo_manual_robot.addItem("自动探测 (/api/status)", "")
         for pid, prof in sorted(ROBOT_WAIST_PROFILES.items()):
             self.combo_manual_robot.addItem(f"{prof.display_name} ({pid})", pid)
-        if self.args.robot and self.args.robot in ROBOT_WAIST_PROFILES:
-            idx = self.combo_manual_robot.findData(self.args.robot)
-            if idx >= 0:
-                self.combo_manual_robot.setCurrentIndex(idx)
         manual_row.addWidget(self.combo_manual_robot, stretch=1)
 
         btn_manual = QtWidgets.QPushButton("连接手动 IP")
@@ -232,7 +228,10 @@ class RobotDiscoveryDialog(QtWidgets.QDialog):
         forced_pid = str(self.combo_manual_robot.currentData() or "").strip()
         probed = probe_robot_endpoint(ip, http_port=self.args.http_port, timeout=1.2)
         try:
-            prof, _ = resolve_target(forced_pid or self.args.robot, self.args.domain_id, probed)
+            if probed is not None:
+                prof, _ = resolve_target(forced_pid, None, probed)
+            else:
+                prof, _ = resolve_target(forced_pid or self.args.robot, self.args.domain_id, None)
         except ValueError as exc:
             self.lbl_status.setText(str(exc))
             return

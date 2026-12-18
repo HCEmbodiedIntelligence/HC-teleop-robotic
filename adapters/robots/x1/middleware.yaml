@@ -274,6 +274,14 @@ ros:
     - websocket
     max_hz: 0.0
     event_max_hz: 10.0
+  - topic: /status/arms/drag
+    description: 双臂控制模式、报错与拖拽状态
+    type: std_msgs/msg/String
+    enabled: true
+    outputs:
+    - websocket
+    max_hz: 20.0
+    event_max_hz: 10.0
   - topic: /status/hardware/ready
     description: 硬件就绪信号，供控制器判断是否允许下发命令
     type: std_msgs/msg/Bool

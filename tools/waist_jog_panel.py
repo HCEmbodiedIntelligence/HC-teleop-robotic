@@ -114,12 +114,14 @@ def run_gui(args: argparse.Namespace) -> int:
     if explicit_robot == "auto":
         explicit_robot = ""
 
+    from_dialog = False
     try:
         if not explicit_ip and not args.no_discover:
             selected_discovery = _select_robot_via_discovery_dialog(app, args)
             if selected_discovery is None:
                 return 0
             robot_ip = selected_discovery.robot_ip
+            from_dialog = True
         else:
             if not explicit_ip:
                 explicit_robot = explicit_robot or "x1l"
@@ -130,7 +132,11 @@ def run_gui(args: argparse.Namespace) -> int:
         domain = args.domain_id
         if selected_discovery is None and domain is None:
             domain = http_client.detect_remote_domain_id()
-        profile, domain_id = resolve_target(explicit_robot, domain, selected_discovery)
+        profile, domain_id = resolve_target(
+            "" if from_dialog else explicit_robot,
+            None if from_dialog else domain,
+            selected_discovery,
+        )
     except ValueError as exc:
         QtWidgets.QMessageBox.warning(None, "连接已取消", str(exc))
         return 2

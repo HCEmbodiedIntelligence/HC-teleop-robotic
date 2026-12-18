@@ -276,12 +276,14 @@ class JogPanelLayout(QtWidgets.QWidget):
 
         badges_row = QtWidgets.QHBoxLayout()
         self.lbl_feedback = QtWidgets.QLabel("关节反馈: 等待连接...")
+        self.lbl_arms_diag = QtWidgets.QLabel("机械臂: 检测中...")
         self.lbl_hands = QtWidgets.QLabel("灵巧手: 等待状态...")
         self.lbl_chassis = QtWidgets.QLabel("底盘: 等待状态...")
         self.lbl_hw = QtWidgets.QLabel("硬件输出: 检测中...")
         self.lbl_auth = QtWidgets.QLabel("控制模式: 检测中...")
         for lbl in (
             self.lbl_feedback,
+            self.lbl_arms_diag,
             self.lbl_hands,
             self.lbl_chassis,
             self.lbl_hw,
@@ -346,7 +348,12 @@ class JogPanelLayout(QtWidgets.QWidget):
         self.btn_estop.setStyleSheet("background-color: #DC2626; border-color: #EF4444; color: white;")
         self.btn_estop.clicked.connect(self._trigger_estop)
 
-        for b in (self.btn_resume, self.btn_auto, self.btn_hold, self.btn_vr, self.btn_estop):
+        self.btn_clear_arms = QtWidgets.QPushButton("🔧 机械臂清错")
+        self.btn_clear_arms.setToolTip("清除 Marvin 机械臂伺服或控制报错并重新恢复控制模式（需先旋出实体急停）")
+        self.btn_clear_arms.setStyleSheet("background-color: #374151; border-color: #6B7280; color: #F9FAFB;")
+        self.btn_clear_arms.clicked.connect(lambda: self._request_clear_arm_errors("both"))
+
+        for b in (self.btn_resume, self.btn_auto, self.btn_hold, self.btn_vr, self.btn_clear_arms, self.btn_estop):
             b.setFocusPolicy(QtCore.Qt.NoFocus)
             b.setMinimumHeight(36)
             ctrl_row.addWidget(b)
@@ -474,10 +481,18 @@ class JogPanelLayout(QtWidgets.QWidget):
         drag_row.addStretch(1)
         arms_tab_v.addWidget(drag_bar)
 
+        self.lbl_arms_fault_banner = QtWidgets.QLabel("机械臂控制器状态: 等待连接...")
+        self.lbl_arms_fault_banner.setWordWrap(True)
+        self.lbl_arms_fault_banner.setStyleSheet(
+            "padding: 6px 10px; border-radius: 6px; background-color: #111827; border: 1px solid #374151; color: #D1D5DB; font-weight: bold;"
+        )
+        arms_tab_v.addWidget(self.lbl_arms_fault_banner)
+
         arms_outer = QtWidgets.QHBoxLayout()
         arms_outer.setSpacing(12)
         self._drag_toggle_btns: dict[str, QtWidgets.QPushButton] = {}
         self._tip_badges: dict[str, QtWidgets.QLabel] = {}
+        self._arm_diag_badges: dict[str, QtWidgets.QLabel] = {}
 
         for side_key, title, joint_list in (
             ("left", "左臂 7 轴单关节点动 (Joint1_L ~ Joint7_L)", LEFT_ARM_JOINTS),
@@ -507,6 +522,19 @@ class JogPanelLayout(QtWidgets.QWidget):
             )
             hdr_row.addWidget(lbl_tip)
             self._tip_badges[side_key] = lbl_tip
+
+            lbl_diag = QtWidgets.QLabel("状态: 等待驱动")
+            lbl_diag.setStyleSheet(
+                "padding: 4px 8px; border-radius: 5px; background-color: #374151; color: #D1D5DB; font-size: 12px; font-weight: bold;"
+            )
+            hdr_row.addWidget(lbl_diag)
+            self._arm_diag_badges[side_key] = lbl_diag
+
+            btn_side_clear = QtWidgets.QPushButton(f"{side_cn}清错")
+            btn_side_clear.setFocusPolicy(QtCore.Qt.NoFocus)
+            btn_side_clear.setStyleSheet("background-color: #7C2D12; border-color: #EA580C; color: #FFFFFF;")
+            btn_side_clear.clicked.connect(lambda _=False, s=side_key: self._request_clear_arm_errors(s))
+            hdr_row.addWidget(btn_side_clear)
 
             hdr_row.addStretch(1)
             col_layout.addLayout(hdr_row)

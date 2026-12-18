@@ -55,6 +55,7 @@ class WaistJogRosBridge(Node):
         )
         self.base_pub = self.create_publisher(Float64MultiArray, "/action/base/command", 10)
         self.drag_pub = self.create_publisher(String, "/control/arms/drag", 10)
+        self.clear_arms_pub = self.create_publisher(String, "/control/arms/clear_errors", 10)
         self.estop_pub = self.create_publisher(Bool, "/control/emergency_stop", 10)
 
         self.create_subscription(
@@ -180,6 +181,11 @@ class WaistJogRosBridge(Node):
         msg = String()
         msg.data = cmd_json
         self.drag_pub.publish(msg)
+
+    def publish_clear_arm_errors(self, cmd_json: str) -> None:
+        msg = String()
+        msg.data = cmd_json
+        self.clear_arms_pub.publish(msg)
 
     def ingest_base_status_raw(self, raw_json: str) -> None:
         now_mono = time.monotonic()

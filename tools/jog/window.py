@@ -388,7 +388,7 @@ class WaistJogWindow(JogPanelLayout):
             else:
                 self._set_message(f"操作未完成：{error}", error=True)
             return
-        if action == "resume":
+        if action in ("resume", "clear_arms"):
             with self.ros_node.lock:
                 self.ros_node.guard.resume_accepted()
             ingest_safety = getattr(self.ros_node, "ingest_safety_state", None)
@@ -399,6 +399,76 @@ class WaistJogWindow(JogPanelLayout):
         elif action != "estop":
             self.ros_node.apply_ownership_dict(result.get("ownership") or result)
         self._set_message(ok_text, error=action == "estop")
+
+    def _request_clear_arm_errors(self, side: str = "both") -> None:
+        if self._pending_action is not None:
+            self._set_message("上一请求尚未结束，请稍候再执行清错", error=True)
+            return
+        if not self._dds_control_connected():
+            self._set_message(self._dds_missing_message("无法执行机械臂清错"), error=True)
+            return
+        pub_fn = getattr(self.ros_node, "publish_clear_arm_errors", None)
+        if not callable(pub_fn):
+            self._set_message("当前连接未启用机械臂清错发布接口", error=True)
+            return
+        label = {"left": "左臂", "right": "右臂", "both": "双臂"}.get(side, "双臂")
+        answer = QtWidgets.QMessageBox.question(
+            self,
+            f"确认执行{label}清错",
+            f"请确认 {self.session.profile.display_name} ({self.session.robot_ip}) 周围安全且实体急停按钮已旋出松开。\n"
+            f"确定向{label}发送清错并恢复就绪模式吗？",
+            QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
+            QtWidgets.QMessageBox.No,
+        )
+        if answer != QtWidgets.QMessageBox.Yes:
+            return
+
+        self._stop_all_jogs()
+        with self.ros_node.lock:
+            prev_seq = int(self.session.drag_tracker.clear_seq)
+        payload_json = ArmDragStateTracker.build_clear_errors_json(side)
+        self._pending_action = cancelled = threading.Event()
+        self._set_message(f"正在向{label}发送清错并恢复指令，请稍候...")
+
+        def work() -> None:
+            error = ""
+            ok_msg = f"{label}清错完成！请在上方确认「硬件输出: 已允许 ✓」后操作。"
+            try:
+                pub_fn(payload_json)
+                deadline = time.monotonic() + 3.0
+                got_reply = False
+                while not cancelled.is_set() and time.monotonic() < deadline:
+                    with self.ros_node.lock:
+                        cur_seq = int(self.session.drag_tracker.clear_seq)
+                        clear_ok = bool(self.session.drag_tracker.clear_ok)
+                        clear_msg = str(self.session.drag_tracker.clear_message or "")
+                    if cur_seq > prev_seq:
+                        got_reply = True
+                        if not clear_ok:
+                            error = clear_msg or f"{label}清错失败，请检查实体急停"
+                        elif clear_msg:
+                            ok_msg = f"{clear_msg}，已自动同步尝试解除安全锁。"
+                        break
+                    time.sleep(0.05)
+                if not got_reply and not cancelled.is_set():
+                    error = "未收到机械臂驱动清错回执，请确认机器人端 HC_X1 已更新并运行"
+                elif not error and not cancelled.is_set():
+                    with self.ros_node.lock:
+                        need_resume = bool(
+                            self.ros_node.guard.latched
+                            or getattr(self.ros_node, "safety_stop_active", None) is not False
+                            or not self.session.engine.hardware_ready
+                        )
+                    if need_resume:
+                        res = self.session.http_client.safety_resume()
+                        if res.get("accepted") is not True:
+                            ok_msg = f"{ok_msg}（请再点击「① 解除安全锁」）"
+            except Exception as exc:
+                error = str(exc)
+            if not cancelled.is_set():
+                self.action_finished.emit((cancelled, "clear_arms", ok_msg, {}, error))
+
+        threading.Thread(target=work, daemon=True).start()
 
     def _toggle_side_drag(self, side: str) -> None:
         with self.ros_node.lock:
@@ -813,6 +883,11 @@ class WaistJogWindow(JogPanelLayout):
             drag_online = self.session.drag_tracker.status_online(now)
             drag_sides_copy = {s: dict(self.session.drag_tracker.sides[s]) for s in ("left", "right")}
             drag_err = self.session.drag_tracker.last_error
+            arm_fault = self.session.drag_tracker.has_arm_fault(now)
+            arm_fault_txt = self.session.drag_tracker.fault_summary(now)
+            arm_side_diags = {
+                s: self.session.drag_tracker.side_diag_badge(s, now) for s in ("left", "right")
+            }
 
         aborted = (
             had_any
@@ -899,6 +974,68 @@ class WaistJogWindow(JogPanelLayout):
                         "末端按钮: 未按下",
                         "padding: 4px 8px; border-radius: 5px; background-color: #374151; color: #D1D5DB; font-size: 12px; font-weight: bold;",
                     )
+            dbadge = self._arm_diag_badges.get(side_key)
+            if dbadge is not None:
+                d_txt, d_lvl = arm_side_diags[side_key]
+                d_styles = {
+                    "ok": "padding: 4px 8px; border-radius: 5px; background-color: #065F46; color: #A7F3D0; font-size: 12px; font-weight: bold;",
+                    "readonly": "padding: 4px 8px; border-radius: 5px; background-color: #1E3A8A; color: #BFDBFE; font-size: 12px; font-weight: bold;",
+                    "fault": "padding: 4px 8px; border-radius: 5px; background-color: #7F1D1D; color: #FCA5A5; font-size: 12px; font-weight: bold;",
+                    "idle": "padding: 4px 8px; border-radius: 5px; background-color: #374151; color: #9CA3AF; font-size: 12px; font-weight: bold;",
+                }
+                self._update_styled_widget(dbadge, d_txt, d_styles.get(d_lvl, d_styles["idle"]))
+
+        if not drag_online:
+            self._update_styled_widget(
+                self.lbl_arms_diag,
+                "机械臂: 状态待机",
+                "padding: 5px 10px; border-radius: 5px; background-color: #374151; color: #D1D5DB; font-weight: bold;",
+            )
+            self._update_styled_widget(
+                self.btn_clear_arms,
+                "🔧 机械臂清错",
+                "background-color: #374151; border-color: #6B7280; color: #F9FAFB;",
+            )
+            self._update_styled_widget(
+                self.lbl_arms_fault_banner,
+                "机械臂控制器状态: 暂未收到 /status/arms/drag 详细诊断",
+                "padding: 6px 10px; border-radius: 6px; background-color: #111827; border: 1px solid #374151; color: #9CA3AF; font-weight: bold;",
+            )
+        elif arm_fault:
+            short_fault = arm_fault_txt or "控制器存在报错"
+            self._update_styled_widget(
+                self.lbl_arms_diag,
+                f"机械臂: {short_fault}",
+                "padding: 5px 10px; border-radius: 5px; background-color: #7F1D1D; color: #FCA5A5; font-weight: bold;",
+            )
+            self._update_styled_widget(
+                self.btn_clear_arms,
+                "🔧 立即清错并恢复",
+                "background-color: #B91C1C; border-color: #F87171; color: #FFFFFF;",
+            )
+            self._update_styled_widget(
+                self.lbl_arms_fault_banner,
+                f"⚠️ 机械臂报错诊断：{short_fault}（确认实体急停松开后，可点上方「🔧 立即清错并恢复」或单侧「清错」）",
+                "padding: 6px 10px; border-radius: 6px; background-color: #7F1D1D; border: 1px solid #F87171; color: #FEE2E2; font-weight: bold;",
+            )
+        else:
+            l_txt = arm_side_diags["left"][0].replace("正常: ", "").replace("只读: ", "只读/")
+            r_txt = arm_side_diags["right"][0].replace("正常: ", "").replace("只读: ", "只读/")
+            self._update_styled_widget(
+                self.lbl_arms_diag,
+                "机械臂: 正常 ✓",
+                "padding: 5px 10px; border-radius: 5px; background-color: #065F46; color: #A7F3D0; font-weight: bold;",
+            )
+            self._update_styled_widget(
+                self.btn_clear_arms,
+                "🔧 机械臂清错",
+                "background-color: #374151; border-color: #6B7280; color: #F9FAFB;",
+            )
+            self._update_styled_widget(
+                self.lbl_arms_fault_banner,
+                f"机械臂控制器状态正常 ✓：左臂[{l_txt}] | 右臂[{r_txt}]",
+                "padding: 6px 10px; border-radius: 6px; background-color: #064E3B; border: 1px solid #10B981; color: #A7F3D0; font-weight: bold;",
+            )
 
         vw_cmd, vx_cmd, vy_cmd = c_last
         cmd_txt = f"当前底盘速度指令: vx = {vx_cmd:+.2f} m/s  |  vy = {vy_cmd:+.2f} m/s  |  vw = {vw_cmd:+.2f} rad/s"
@@ -1014,6 +1151,9 @@ class WaistJogWindow(JogPanelLayout):
                 f"⚠️ 控制链路未通（DDS 未连上机器人，当前 IP: {self.session.robot_ip}）："
                 "仅收到网页预览反馈，按按钮机器人不会动！请在顶部「在线机器人」切换为有线 IP（如 192.168.8.10）后点击「切换机器人」。"
             )
+            guide_style = "padding: 7px 12px; border-radius: 6px; background-color: #7F1D1D; color: #FCA5A5; font-weight: bold;"
+        elif arm_fault:
+            guide_txt = f"⚠️ 机械臂报错：{arm_fault_txt or '驱动未就绪'}。请确认实体急停松开后，点击下方「🔧 立即清错并恢复」。"
             guide_style = "padding: 7px 12px; border-radius: 6px; background-color: #7F1D1D; color: #FCA5A5; font-weight: bold;"
         elif not hw_ready:
             if safety_locked is True:

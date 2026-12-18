@@ -9,14 +9,20 @@ from .profiles import clamp
 
 
 class ArmDragStateTracker:
-    """Marvin 双臂末端物理按钮 (m_TipDI) 与零力拖拽模式 (/status/arms/drag) 状态跟踪器。"""
+    """Marvin 双臂末端物理按钮 (m_TipDI)、报错诊断与零力拖拽模式 (/status/arms/drag) 状态跟踪器。"""
 
     STATUS_TIMEOUT_S = 1.5
 
     def __init__(self) -> None:
         self.last_status_monotonic: float = -math.inf
         self.supported: bool = True
+        self.robot_connected: bool = True
+        self.hw_control_mode: str = "impedance"
+        self.any_fault: bool = False
         self.last_error: str = ""
+        self.clear_seq: int = 0
+        self.clear_ok: bool = True
+        self.clear_message: str = ""
         self.sides: dict[str, dict[str, Any]] = {
             "left": {
                 "control_enabled": True,
@@ -24,6 +30,14 @@ class ArmDragStateTracker:
                 "sdk_drag_type": 0,
                 "tip_button_pressed": False,
                 "stationary": True,
+                "cur_state": -1,
+                "state_label": "未连接",
+                "err_code": 0,
+                "err_label": "",
+                "imp_type": 0,
+                "has_error": False,
+                "mode_ok": True,
+                "servo_errs": [0] * 7,
             },
             "right": {
                 "control_enabled": True,
@@ -31,6 +45,14 @@ class ArmDragStateTracker:
                 "sdk_drag_type": 0,
                 "tip_button_pressed": False,
                 "stationary": True,
+                "cur_state": -1,
+                "state_label": "未连接",
+                "err_code": 0,
+                "err_label": "",
+                "imp_type": 0,
+                "has_error": False,
+                "mode_ok": True,
+                "servo_errs": [0] * 7,
             },
         }
 
@@ -43,21 +65,96 @@ class ArmDragStateTracker:
             return False
         self.last_status_monotonic = float(now_monotonic)
         self.supported = bool(data.get("supported", True))
+        self.robot_connected = bool(data.get("robot_connected", True))
+        self.hw_control_mode = str(data.get("hw_control_mode") or "impedance")
+        self.any_fault = bool(data.get("any_fault", False))
         self.last_error = str(data.get("last_error") or "")
+        self.clear_seq = int(data.get("clear_seq", self.clear_seq) or 0)
+        self.clear_ok = bool(data.get("clear_ok", True))
+        self.clear_message = str(data.get("clear_message") or "")
         for side in ("left", "right"):
             sub = data.get(side)
             if isinstance(sub, dict):
+                raw_servo = sub.get("servo_errs")
+                servo_list = (
+                    [int(x or 0) for x in raw_servo[:7]]
+                    if isinstance(raw_servo, list)
+                    else [0] * 7
+                )
                 self.sides[side] = {
                     "control_enabled": bool(sub.get("control_enabled", True)),
                     "drag_enabled": bool(sub.get("drag_enabled", False)),
                     "sdk_drag_type": int(sub.get("sdk_drag_type", 0) or 0),
                     "tip_button_pressed": bool(sub.get("tip_button_pressed", False)),
                     "stationary": bool(sub.get("stationary", True)),
+                    "cur_state": int(sub.get("cur_state", -1) if sub.get("cur_state") is not None else -1),
+                    "state_label": str(sub.get("state_label") or ""),
+                    "err_code": int(sub.get("err_code", 0) or 0),
+                    "err_label": str(sub.get("err_label") or ""),
+                    "imp_type": int(sub.get("imp_type", 0) or 0),
+                    "has_error": bool(sub.get("has_error", False)),
+                    "mode_ok": bool(sub.get("mode_ok", True)),
+                    "servo_errs": servo_list,
                 }
         return True
 
     def status_online(self, now_monotonic: float) -> bool:
         return (now_monotonic - self.last_status_monotonic) <= self.STATUS_TIMEOUT_S
+
+    def has_arm_fault(self, now_monotonic: float) -> bool:
+        if not self.status_online(now_monotonic):
+            return False
+        return bool(
+            self.any_fault
+            or not self.robot_connected
+            or any(
+                bool(self.sides[s].get("has_error", False))
+                or (
+                    bool(self.sides[s].get("control_enabled", True))
+                    and not bool(self.sides[s].get("mode_ok", True))
+                )
+                for s in ("left", "right")
+            )
+        )
+
+    def fault_summary(self, now_monotonic: float) -> str:
+        if not self.status_online(now_monotonic):
+            return ""
+        if not self.robot_connected:
+            return "Marvin 控制器未连接"
+        parts: list[str] = []
+        for s, label in (("left", "左臂"), ("right", "右臂")):
+            sub = self.sides[s]
+            err_code = int(sub.get("err_code", 0) or 0)
+            err_label = str(sub.get("err_label") or "").strip()
+            has_err = bool(sub.get("has_error", False))
+            ctrl_on = bool(sub.get("control_enabled", True))
+            mode_ok = bool(sub.get("mode_ok", True))
+            st_lbl = str(sub.get("state_label") or f"State={sub.get('cur_state', -1)}")
+            if has_err:
+                parts.append(f"{label}: {err_label or f'报错 ERR={err_code}'}")
+            elif ctrl_on and not mode_ok:
+                parts.append(f"{label}: 模式异常({st_lbl})")
+        return " | ".join(parts)
+
+    def side_diag_badge(self, side: str, now_monotonic: float) -> tuple[str, str]:
+        if not self.status_online(now_monotonic):
+            return "状态: 等待驱动", "idle"
+        sub = self.sides.get(side, {})
+        ctrl_on = bool(sub.get("control_enabled", True))
+        has_err = bool(sub.get("has_error", False))
+        mode_ok = bool(sub.get("mode_ok", True))
+        st_lbl = str(sub.get("state_label") or "未知")
+        err_lbl = str(sub.get("err_label") or "").strip()
+        if not self.robot_connected or int(sub.get("cur_state", -1)) < 0:
+            return "未连接", "fault"
+        if has_err:
+            return f"报错: {err_lbl or st_lbl}", "fault"
+        if not ctrl_on:
+            return f"只读: {st_lbl}", "readonly"
+        if not mode_ok:
+            return f"模式未就绪: {st_lbl}", "fault"
+        return f"正常: {st_lbl}", "ok"
 
     def is_drag_enabled(self, side: str) -> bool:
         return bool(self.sides.get(side, {}).get("drag_enabled", False))
@@ -67,6 +164,11 @@ class ArmDragStateTracker:
 
     def is_tip_pressed(self, side: str) -> bool:
         return bool(self.sides.get(side, {}).get("tip_button_pressed", False))
+
+    @staticmethod
+    def build_clear_errors_json(side: str = "both") -> str:
+        clean = side if side in ("both", "left", "right") else "both"
+        return json.dumps({"side": clean}, ensure_ascii=False, separators=(",", ":"))
 
     @staticmethod
     def build_command_json(
