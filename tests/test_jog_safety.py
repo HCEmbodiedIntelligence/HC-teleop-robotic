@@ -192,3 +192,158 @@ def test_disable_does_not_resume_output():
                              _request=lambda verb, path, payload: calls.append(path) or {})
     MiddlewareHttpClient.intervention_action(client, "disable")
     assert calls == ["/api/control/intervention/disable"]
+
+
+def test_ws_telemetry_keeps_preset_and_held_jog_alive_past_half_second():
+    import asyncio
+    import json
+    import threading
+    import time as time_mod
+    from tools.jog import telemetry as telemetry_mod
+    from tools.jog.session import JogSession
+    from tools.waist_jog_panel import parse_args
+
+    profile = ROBOT_WAIST_PROFILES["x1l"]
+    stamp_counter = [1_000_000_000]
+
+    def get_ownership():
+        stamp_counter[0] += 150_000_000
+        return grant(stamp_counter[0])
+
+    http_client = SimpleNamespace(
+        scheme="http",
+        _scheme="http",
+        ssl_context=None,
+        cookie_header=lambda: "",
+        get_ownership=get_ownership,
+    )
+    args = parse_args(["--robot", "x1l", "--robot-ip", "192.168.8.10"])
+    session = JogSession(args, profile, "192.168.8.10", 0, http_client, "robot")
+    guard = PanelInterlock(session.engine, session.hand_engine, session.chassis_engine, "robot")
+    lock = threading.RLock()
+    emitted = []
+
+    class FakeBridge:
+        def __init__(self):
+            self.lock = lock
+            self.guard = guard
+
+        def apply_ownership_dict(self, data):
+            with self.lock:
+                self.guard.ownership(data, time_mod.monotonic())
+
+        def ingest_hardware_ready(self, ready):
+            with self.lock:
+                self.guard.hardware(bool(ready), time_mod.monotonic())
+
+        def ingest_feedback_sample(self, positions, stamp_ns, transport):
+            with self.lock:
+                session.engine.update_feedback(positions, time_mod.monotonic(), stamp_ns)
+
+        def ingest_hand_feedback_sample(self, positions, stamp_ns):
+            with self.lock:
+                session.hand_engine.update_feedback(positions, time_mod.monotonic(), stamp_ns)
+
+        def ingest_base_status_raw(self, raw):
+            with self.lock:
+                session.chassis_engine.update_status_json(raw, time_mod.monotonic())
+
+        def send_tick(self, dt):
+            with self.lock:
+                now = time_mod.monotonic()
+                self.guard.refresh(now)
+                cmd = session.engine.step(dt, now)
+                if cmd is not None:
+                    emitted.append(cmd)
+
+    class FakeWs:
+        def __init__(self, bg_stop):
+            self._bg_stop = bg_stop
+            self._seq = 0
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def receive(self):
+            await asyncio.sleep(0.05)
+            if self._bg_stop.is_set():
+                return SimpleNamespace(type=telemetry_mod.aiohttp.WSMsgType.CLOSED, data="")
+            self._seq += 1
+            if self._seq % 2 == 1:
+                pkt = {
+                    "kind": "ros_message",
+                    "topic": "/status/hardware/ready",
+                    "payload": {"data": True},
+                }
+            else:
+                sec, nsec = divmod(2_000_000_000 + self._seq * 50_000_000, 1_000_000_000)
+                joints = list(session.engine.full_body_order)
+                vals = [session.profile.home_joints_rad[n] for n in joints]
+                pkt = {
+                    "kind": "ros_message",
+                    "topic": "/observation/joint_states",
+                    "payload": {
+                        "header": {"stamp": {"sec": sec, "nanosec": nsec}},
+                        "name": joints,
+                        "position": vals,
+                    },
+                }
+            return SimpleNamespace(type=telemetry_mod.aiohttp.WSMsgType.TEXT, data=json.dumps(pkt))
+
+    class FakeClientSession:
+        def __init__(self, bg_stop):
+            self._bg_stop = bg_stop
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        def ws_connect(self, *a, **kw):
+            return FakeWs(self._bg_stop)
+
+    bridge = FakeBridge()
+    bg_stop = threading.Event()
+    with patch.object(telemetry_mod.aiohttp, "ClientSession", lambda: FakeClientSession(bg_stop)):
+        worker = threading.Thread(
+            target=telemetry_mod.ws_telemetry_worker,
+            args=(session, bridge, bg_stop),
+            daemon=True,
+        )
+        worker.start()
+        try:
+            bridge.ingest_hardware_ready(True)
+            deadline = time_mod.monotonic() + 1.0
+            while time_mod.monotonic() < deadline:
+                with bridge.lock:
+                    now = time_mod.monotonic()
+                    if bridge.guard.refresh(now) and session.engine.feedback_fresh(now):
+                        break
+                time_mod.sleep(0.02)
+
+            with bridge.lock:
+                ok, reason = session.engine.start_recorded_waist(now_monotonic=time_mod.monotonic())
+            assert ok, reason
+
+            for _ in range(40):  # 0.8s > 0.5s lease
+                time_mod.sleep(0.02)
+                bridge.send_tick(0.02)
+            assert session.engine.homing_active, "preset aborted prematurely under WS/HTTP telemetry"
+            assert len(emitted) >= 35
+
+            with bridge.lock:
+                ok, reason = session.engine.press("JGJ_Joint", 1, time_mod.monotonic())
+            assert ok, reason
+            emitted.clear()
+            for _ in range(40):  # 0.8s > 0.5s lease
+                time_mod.sleep(0.02)
+                bridge.send_tick(0.02)
+            assert session.engine.active_directions == {"JGJ_Joint": 1}, "held jog aborted prematurely"
+            assert len(emitted) >= 35
+        finally:
+            bg_stop.set()
+            worker.join(timeout=1.0)

@@ -65,3 +65,59 @@ def test_estop_is_latched_and_never_claims_device_stopped_after_timeout(app):
     win._call_http_action("start_model", "")
     win.session.http_client.intervention_action.assert_not_called()
     win.close()
+
+
+def test_failed_jog_release_keeps_error_and_tab_switch_preserves_preset(app):
+    win = make_window("x1l")
+    win._start_jog("JGJ_Joint", 1)
+    assert "未启动点动" in win.lbl_msg.text()
+    win._stop_jog("JGJ_Joint")
+    assert "未启动点动" in win.lbl_msg.text()
+
+    now = time.monotonic()
+    win.ros_node.guard.hardware(True, now)
+    win.ros_node.guard.ownership(
+        dict(
+            state="AUTO",
+            phase="grant",
+            source="motion",
+            session_id="s1",
+            epoch=1,
+            published_stamp_ns=100,
+            controller_instance_id="robot",
+        ),
+        now,
+    )
+    fb = {n: 0.0 for n in win.session.engine.full_body_order}
+    win.session.engine.update_feedback(fb, now, 100)
+
+    win._start_home(include_arms=True)
+    assert win.session.engine.homing_active
+    win.tabs.setCurrentIndex(win._waist_tab_index)
+    assert win.session.engine.homing_active, "tab switch cancelled active preset motion"
+
+    def real_tick(dt):
+        t = time.monotonic()
+        win.ros_node.guard.refresh(t)
+        win.session.engine.step(dt, t)
+
+    win.ros_node.send_tick.side_effect = real_tick
+    win._on_tick()
+    assert "正在慢速运动到" in win.lbl_msg.text()
+
+    win.ros_node.guard.ownership(
+        dict(
+            state="HOLD",
+            phase="revoke",
+            source="motion",
+            session_id="s1",
+            epoch=2,
+            published_stamp_ns=200,
+            controller_instance_id="robot",
+        ),
+        time.monotonic(),
+    )
+    win._on_tick()
+    assert not win.session.engine.homing_active
+    assert "正在慢速运动到" not in win.lbl_msg.text()
+    win.close()

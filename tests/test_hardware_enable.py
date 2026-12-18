@@ -118,3 +118,60 @@ def test_stop_is_reasserted_after_discovery_but_enable_is_never_repeated():
 def test_config_cannot_alias_vr_or_stop_to_hardware_enable(topic):
     with pytest.raises(ConfigError, match='hardware_enable_topic'):
         validate_config({'ros': {'command_mux': {'hardware_enable_topic': topic}}})
+
+
+def test_disable_then_start_model_reenables_hardware_output():
+    import time
+    from std_msgs.msg import Header
+    from middleware.core.control.ownership_ros_wire import setup_ownership_ros
+
+    bridge, wire = bridge_for('vr'), Wire()
+    wire.node.get_clock.return_value.now.side_effect = lambda: SimpleNamespace(
+        nanoseconds=time.time_ns(), to_msg=lambda: Header().stamp
+    )
+    bridge._ownership_callback_group = None
+    bridge._command_callback_group = None
+    bridge._telemetry_callback_group = None
+    permit_pub = SimpleNamespace(publish=Mock())
+    output_pub = SimpleNamespace(publish=Mock())
+    subscriptions = []
+    wiring = setup_ownership_ros(bridge, wire.node, wire.publishers, permit_pub, output_pub, subscriptions)
+    bridge._handover_control_ready_locked = lambda: True
+
+    bridge.receive_hardware_ready(True)
+    bridge.set_command_output_enabled(True)
+    wire.drain(bridge)
+    assert wire.values() == [True]
+
+    peers = tuple(sorted(bridge.ownership.required_peers))
+    for peer in peers:
+        bridge.ownership.peer(peer, f'{peer}-1')
+
+    def complete_grant():
+        for phase in ('revoke', 'grant'):
+            token = bridge.ownership.token
+            for peer in peers:
+                bridge.ownership.acknowledge(token, phase, peer, f'{peer}-1', True, '')
+            wiring.tick()
+
+    bridge.ownership.start_model(control_ready=True, recording_ready=False)
+    complete_grant()
+    assert bridge.ownership.state == 'AUTO'
+
+    bridge.ownership.disable()
+    wiring.tick()
+    wire.drain(bridge)
+    assert bridge.ownership.state == 'OFF'
+    assert wire.values()[-1] is False
+
+    for peer in peers:
+        bridge.ownership.peer(peer, f'{peer}-1')
+    bridge.ownership.start_model(control_ready=True, recording_ready=False)
+    complete_grant()
+    wire.drain(bridge)
+    assert bridge.ownership.state == 'AUTO'
+    assert wire.values()[-1] is True
+    count_after_grant = len(wire.values())
+    wiring.tick()
+    wire.drain(bridge)
+    assert len(wire.values()) == count_after_grant
