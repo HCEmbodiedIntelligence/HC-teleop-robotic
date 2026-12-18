@@ -113,3 +113,17 @@ def sample_positions(names, positions) -> dict:
             or not all(isinstance(n, str) and n for n in names) or len(set(names)) != len(names)):
         return {}
     return dict(zip(names, positions))
+
+
+def describe_ownership_block(state: str) -> str:
+    """Translate raw ownership interlock state into a clear Chinese next-step prompt."""
+    s = str(state or "UNKNOWN").upper()
+    if s in {"NOT_READY", "ESTOP", "FAULT"}:
+        return "当前处于安全锁定或硬件未就绪状态，请先点击「① 解除安全锁」，再点击「② 开启面板控制 (AUTO)」"
+    if s in {"OFF", "HOLD"}:
+        return "当前尚未开启面板控制，请先点击上方「② 开启面板控制 (AUTO)」"
+    if s in {"UNKNOWN", "STALE"}:
+        return "尚未收到机器人控制状态，请等待连接就绪后点击「② 开启面板控制 (AUTO)」"
+    if s == "BLOCKED":
+        return "当前控制授权未生效，请先点击「① 解除安全锁」再点击「② 开启面板控制 (AUTO)」"
+    return f"当前控制状态为 {s}，请先点击上方「② 开启面板控制 (AUTO)」"

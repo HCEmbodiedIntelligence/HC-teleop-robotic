@@ -25,6 +25,7 @@ def ws_telemetry_worker(session_info: JogSession, ros_node, bg_stop: threading.E
         return
 
     async def _poll_ownership() -> None:
+        last_safety_poll = 0.0
         while not bg_stop.is_set():
             t0 = time.monotonic()
             try:
@@ -32,6 +33,19 @@ def ws_telemetry_worker(session_info: JogSession, ros_node, bg_stop: threading.E
                 ros_node.apply_ownership_dict(snap)
             except Exception:
                 pass
+            safety_fn = getattr(http_client, "get_safety_snapshot", None)
+            ingest_safety = getattr(ros_node, "ingest_safety_state", None)
+            if callable(safety_fn) and callable(ingest_safety):
+                cur_safety = getattr(ros_node, "safety_stop_active", None)
+                hw_ready = bool(session_info.engine.hardware_ready)
+                if (cur_safety is None or not hw_ready) and (t0 - last_safety_poll >= 1.5):
+                    last_safety_poll = t0
+                    try:
+                        s_snap = await asyncio.to_thread(safety_fn)
+                        if isinstance(s_snap, dict) and s_snap.get("safety_stop_active") is not None:
+                            ingest_safety(bool(s_snap["safety_stop_active"]))
+                    except Exception:
+                        pass
             deadline = t0 + OWNERSHIP_POLL_INTERVAL_S
             while not bg_stop.is_set():
                 rem = deadline - time.monotonic()
@@ -157,6 +171,15 @@ def ws_telemetry_worker(session_info: JogSession, ros_node, bg_stop: threading.E
                                         payload, dict
                                     ):
                                         ros_node.apply_ownership_dict(payload)
+                                    elif pkt.get("kind") in ("safety_stop", "safety_resume"):
+                                        ingest_safety = getattr(ros_node, "ingest_safety_state", None)
+                                        if callable(ingest_safety):
+                                            reason = (
+                                                str(payload.get("reason") or "")
+                                                if isinstance(payload, dict)
+                                                else ""
+                                            )
+                                            ingest_safety(pkt.get("kind") == "safety_stop", reason)
                         break
                     except Exception:
                         continue

@@ -37,6 +37,8 @@ class WaistJogRosBridge(Node):
         self.feedback_count = 0
         self.hand_feedback_count = 0
         self.feedback_transport = ""
+        self.safety_stop_active: bool | None = None
+        self.safety_stop_reason: str = ""
 
         latched_qos = QoSProfile(
             history=HistoryPolicy.KEEP_LAST,
@@ -97,6 +99,18 @@ class WaistJogRosBridge(Node):
             self._on_hw_ready,
             hw_ready_qos,
         )
+        self.create_subscription(
+            JointState,
+            "/action/left_hand/joint_states",
+            lambda msg: self._on_hand_action("left", msg),
+            10,
+        )
+        self.create_subscription(
+            JointState,
+            "/action/right_hand/joint_states",
+            lambda msg: self._on_hand_action("right", msg),
+            10,
+        )
 
     def ingest_feedback_sample(
         self,
@@ -140,6 +154,13 @@ class WaistJogRosBridge(Node):
         stamp_ns = int(msg.header.stamp.sec) * 1_000_000_000 + int(msg.header.stamp.nanosec)
         self.ingest_hand_feedback_sample(positions, stamp_ns)
 
+    def _on_hand_action(self, side: str, msg: JointState) -> None:
+        positions = sample_positions(msg.name, msg.position)
+        if not positions:
+            return
+        with self.lock:
+            self.session.hand_engine.observe_external_command(side, positions)
+
     def _on_ownership(self, msg: String) -> None:
         try:
             data = json.loads(msg.data)
@@ -178,8 +199,20 @@ class WaistJogRosBridge(Node):
         with self.lock:
             self.guard.hardware(bool(ready), time.monotonic())
 
+    def ingest_safety_state(self, active: bool | None, reason: str = "") -> None:
+        with self.lock:
+            self.safety_stop_active = active
+            if reason or active is False:
+                self.safety_stop_reason = str(reason or "")
+
     def _on_hw_ready(self, msg: Bool) -> None:
         self.ingest_hardware_ready(bool(msg.data))
+
+    def dds_control_connected(self) -> bool:
+        try:
+            return int(self.cmd_pub.get_subscription_count()) > 0
+        except Exception:
+            return False
 
     def send_tick(self, dt: float) -> None:
         # The stop callback and generation changes use this same lock.

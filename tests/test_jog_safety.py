@@ -347,3 +347,98 @@ def test_ws_telemetry_keeps_preset_and_held_jog_alive_past_half_second():
         finally:
             bg_stop.set()
             worker.join(timeout=1.0)
+
+
+def test_format_middleware_error_hides_raw_http_codes_and_explains_next_steps():
+    from tools.jog.client import format_middleware_error
+
+    msg_401 = format_middleware_error(401, "Unauthorized")
+    assert "401" not in msg_401 and "密码" in msg_401
+
+    msg_403 = format_middleware_error(403, "Forbidden")
+    assert "403" not in msg_403 and "拒绝" in msg_403
+
+    msg_lock = format_middleware_error(
+        409,
+        "feedback or control participants are not ready",
+        safety={"safety_stop_active": True, "hardware_ready": False, "missing_peers": []},
+    )
+    assert "409" not in msg_lock
+    assert "安全锁定" in msg_lock and "解除安全锁" in msg_lock
+
+    msg_peers = format_middleware_error(
+        409,
+        "feedback or control participants are not ready",
+        safety={"safety_stop_active": False, "hardware_ready": False, "missing_peers": ["solver"]},
+    )
+    assert "409" not in msg_peers and "solver" in msg_peers
+
+    msg_hw = format_middleware_error(
+        409,
+        "feedback or control participants are not ready",
+        safety={"safety_stop_active": False, "hardware_ready": False, "missing_peers": []},
+    )
+    assert "409" not in msg_hw and "硬件驱动" in msg_hw
+
+    msg_jitter = format_middleware_error(409, "feedback or control participants are not ready")
+    assert "409" not in msg_jitter and "静止" in msg_jitter
+
+    msg_503 = format_middleware_error(503, "control service is required")
+    assert "503" not in msg_503 and "尚未启动" in msg_503
+
+
+def test_intervention_action_short_circuits_when_safety_locked_and_never_resumes():
+    from tools.jog.client import MiddlewareHttpError
+
+    calls = []
+
+    def fake_request(verb, path, payload=None, timeout=2.5):
+        calls.append(path)
+        raise MiddlewareHttpError(
+            409,
+            "feedback or control participants are not ready",
+            "placeholder",
+        )
+
+    client = SimpleNamespace(
+        get_ownership=lambda: {"state": "OFF", "session_id": "", "epoch": 0},
+        get_safety_snapshot=lambda: {
+            "safety_stop_active": True,
+            "hardware_ready": False,
+            "missing_peers": [],
+        },
+        _request=fake_request,
+    )
+    with pytest.raises(RuntimeError) as exc_info:
+        MiddlewareHttpClient.intervention_action(client, "start_model")
+    assert len(calls) == 1
+    assert not any(p.endswith(("/resume", "/recover")) for p in calls)
+    assert "解除安全锁" in str(exc_info.value)
+
+
+def test_discovered_robot_badges_distinguish_safety_lock_vs_driver_not_ready():
+    locked = DiscoveredRobot("192.168.8.10", hardware_ready=False, safety_stop_active=True, ownership_state="OFF")
+    assert locked.hw_badge == "安全锁定(待解除)"
+    assert locked.control_badge == "待机(VR模式)"
+
+    driver_down = DiscoveredRobot("192.168.8.10", hardware_ready=False, safety_stop_active=False, ownership_state="AUTO")
+    assert driver_down.hw_badge == "驱动未就绪"
+    assert driver_down.control_badge == "面板控制中(AUTO)"
+
+    ready = DiscoveredRobot("192.168.8.10", hardware_ready=True, safety_stop_active=False)
+    assert ready.hw_badge == "可控制"
+
+
+def test_middleware_http_client_bypasses_system_proxy(monkeypatch):
+    import urllib.request
+
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:7890")
+    monkeypatch.setenv("https_proxy", "http://127.0.0.1:7890")
+    client = MiddlewareHttpClient("192.168.8.10", 7876)
+    active_proxies = [
+        h for h in client._opener.handlers
+        if isinstance(h, urllib.request.ProxyHandler) and h.proxies
+    ]
+    assert active_proxies == []
+    assert [type(h) for h in client._opener.handle_open["http"]] == [urllib.request.HTTPHandler]
+    assert [type(h) for h in client._opener.handle_open["https"]] == [urllib.request.HTTPSHandler]

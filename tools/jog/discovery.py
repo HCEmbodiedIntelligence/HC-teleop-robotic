@@ -173,6 +173,7 @@ class DiscoveredRobot:
     is_wired: bool = True
     local_iface: str = ""
     hardware_ready: bool | None = None
+    safety_stop_active: bool | None = None
     ownership_state: str = "OFF"
     control_source: str = "vr"
     vr_busy: bool = False
@@ -192,17 +193,28 @@ class DiscoveredRobot:
     @property
     def hw_badge(self) -> str:
         if self.hardware_ready is True:
-            return "硬件就绪"
+            return "可控制"
         if self.hardware_ready is False:
-            return "硬件未就绪"
+            if self.safety_stop_active is True:
+                return "安全锁定(待解除)"
+            return "驱动未就绪"
         return "状态未知"
 
     @property
     def control_badge(self) -> str:
+        state_map = {
+            "AUTO": "面板控制中(AUTO)",
+            "HOLD": "已暂停(HOLD)",
+            "ESTOP": "急停锁定",
+            "FAULT": "故障保护",
+            "RETURNING": "切换控制中",
+            "TAKEOVER": "VR手动接管",
+            "MANUAL": "VR手动接管",
+        }
         if self.ownership_state and self.ownership_state != "OFF":
-            return f"程序接管({self.ownership_state})"
-        src_map = {"vr": "VR模式", "motion": "程序模式", "exoskeleton": "外骨骼"}
-        base = src_map.get(self.control_source, self.control_source or "VR模式")
+            return state_map.get(self.ownership_state, f"控制状态({self.ownership_state})")
+        src_map = {"vr": "待机(VR模式)", "motion": "程序模式", "exoskeleton": "外骨骼"}
+        base = src_map.get(self.control_source, self.control_source or "待机(VR模式)")
         if self.vr_peer_ip:
             return f"{base}·头显({self.vr_peer_ip})"
         return base
@@ -340,6 +352,8 @@ def probe_robot_endpoint(
     vr_busy = bool(vr_info.get("is_locked") or (udp_hint or {}).get("vr_busy") or vr_peer)
     inst_id = str(own.get("controller_instance_id") or "").strip()
     hw_ready = mux.get("hardware_ready") if isinstance(mux.get("hardware_ready"), bool) else None
+    raw_safety = status.get("safety_stop_active")
+    safety_stop_active = raw_safety if isinstance(raw_safety, bool) else None
 
     return DiscoveredRobot(
         robot_ip=clean_ip,
@@ -352,6 +366,7 @@ def probe_robot_endpoint(
         is_wired=is_wired,
         local_iface=iface,
         hardware_ready=hw_ready,
+        safety_stop_active=safety_stop_active,
         ownership_state=str(own.get("state") or "OFF").upper(),
         control_source=str(mux.get("source") or "vr").lower(),
         vr_busy=vr_busy,
@@ -410,7 +425,7 @@ def discover_robots(
 
     with ThreadPoolExecutor(max_workers=min(8, len(candidate_ips))) as pool:
         futures = [
-            pool.submit(probe_robot_endpoint, ip, http_port, udp_found.get(ip))
+            pool.submit(probe_robot_endpoint, ip, http_port, udp_found.get(ip), 1.0)
             for ip in candidate_ips
         ]
         for fut in futures:

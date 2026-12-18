@@ -416,7 +416,8 @@ def test_hand_jog_engine_single_finger_and_presets():
         if other != "R_index_pip_joint":
             assert r_map[other] == pytest.approx(fb_hands[other])
 
-    # Release -> snaps to measured and emits stop burst, then empty dict
+    # Release -> holds commanded target and emits stop burst, then empty dict
+    expected_held = r_map["R_index_pip_joint"]
     lagged_hands = dict(fb_hands)
     lagged_hands["R_index_pip_joint"] = fb_hands["R_index_pip_joint"] + math.radians(0.25)
     hand.update_feedback(lagged_hands, now_monotonic=70.04)
@@ -424,9 +425,7 @@ def test_hand_jog_engine_single_finger_and_presets():
     for idx in range(hand.STOP_BURST_FRAMES):
         b_cmds = hand.step(0.02, now_monotonic=70.06 + idx * 0.02)
         assert set(b_cmds.keys()) == {"right"}
-        assert dict(zip(*b_cmds["right"]))["R_index_pip_joint"] == pytest.approx(
-            lagged_hands["R_index_pip_joint"]
-        )
+        assert dict(zip(*b_cmds["right"]))["R_index_pip_joint"] == pytest.approx(expected_held)
     assert hand.step(0.02, now_monotonic=70.30) == {}
 
     # Preset close on left hand steps smoothly toward finger_closed
@@ -437,6 +436,81 @@ def test_hand_jog_engine_single_finger_and_presets():
     assert set(p_cmds.keys()) == {"left"}
     l_map = dict(zip(*p_cmds["left"]))
     assert l_map["L_index_pip_joint"] > fb_hands["L_index_pip_joint"]
+
+
+def test_hand_single_finger_jog_isolates_axis_despite_feedback_space_mismatch():
+    hand = HandJogEngine("adapters/robots/x1l/arm_teleop.yaml")
+    hand.set_jog_speed_deg_s(30.0)
+    hand.update_ownership("AUTO")
+
+    # Actual OmniHand O10 solver feedback values differ from command-space motor mapping ranges
+    mismatched_fb = {
+        "L_thumb_roll_joint": 0.0286,   # outside command range [-1.121, -0.4]
+        "L_thumb_abad_joint": 1.6309,
+        "L_thumb_mcp_joint": -0.6939,
+        "L_index_abad_joint": 0.0109,   # outside command range [0.05, 0.13]
+        "L_index_pip_joint": 0.4772,    # ~27 deg even when commanded at 1.096 rad (~63 deg)
+        "L_middle_pip_joint": 0.4946,
+        "L_ring_abad_joint": -0.0840,
+        "L_ring_pip_joint": 0.5839,
+        "L_pinky_abad_joint": -0.1865,  # outside command range [-0.13, 0.05]
+        "L_pinky_pip_joint": 0.5839,
+    }
+    t = 10.0
+    assert hand.update_feedback(mismatched_fb, now_monotonic=t)
+
+    # 1) Closed preset finishes completely in command space regardless of feedback mismatch
+    ok, _ = hand.start_hand_preset("left", "closed", now_monotonic=t)
+    assert ok
+    for _ in range(300):
+        t += 0.02
+        hand.update_feedback(mismatched_fb, now_monotonic=t)
+        hand.step(0.02, now_monotonic=t)
+        if not hand.preset_active_by_side["left"]:
+            break
+    assert not hand.preset_active_by_side["left"]
+    for name in hand.joint_order_by_side["left"]:
+        assert hand.last_commanded_rad[name] == pytest.approx(hand.specs[name].closed_rad)
+
+    # 2) Jogging L_thumb_roll_joint moves ONLY L_thumb_roll_joint continuously, leaving all 9 others fixed
+    t += 0.02
+    hand.update_feedback(mismatched_fb, now_monotonic=t)
+    ok, _ = hand.press("L_thumb_roll_joint", -1, now_monotonic=t)
+    assert ok
+    prev_roll = hand.specs["L_thumb_roll_joint"].closed_rad
+    for _ in range(20):
+        t += 0.02
+        hand.update_feedback(mismatched_fb, now_monotonic=t)
+        cmds = hand.step(0.02, now_monotonic=t)
+        assert set(cmds.keys()) == {"left"}
+        out = dict(zip(*cmds["left"]))
+        assert out["L_thumb_roll_joint"] < prev_roll
+        prev_roll = out["L_thumb_roll_joint"]
+        for other in hand.joint_order_by_side["left"]:
+            if other != "L_thumb_roll_joint":
+                assert out[other] == pytest.approx(hand.specs[other].closed_rad)
+    assert prev_roll < -0.60  # moved past -0.46475 continuously without stalling at -0.4
+
+    # 3) Releasing holds the new commanded position (never snaps back to -0.4 or +0.0286)
+    hand.release("L_thumb_roll_joint", now_monotonic=t)
+    for _ in range(hand.STOP_BURST_FRAMES):
+        t += 0.02
+        hand.update_feedback(mismatched_fb, now_monotonic=t)
+        cmds = hand.step(0.02, now_monotonic=t)
+        assert dict(zip(*cmds["left"]))["L_thumb_roll_joint"] == pytest.approx(prev_roll)
+
+    # 4) Observing an external /action/left_hand/joint_states message seeds idle hand targets
+    hand2 = HandJogEngine("adapters/robots/x1l/arm_teleop.yaml")
+    hand2.update_ownership("AUTO")
+    hand2.update_feedback(mismatched_fb, now_monotonic=t)
+    ext = {name: hand2.specs[name].closed_rad for name in hand2.joint_order_by_side["left"]}
+    hand2.observe_external_command("left", ext)
+    ok, _ = hand2.press("L_index_pip_joint", +1, now_monotonic=t)
+    assert ok
+    cmds2 = hand2.step(0.02, now_monotonic=t + 0.02)
+    out2 = dict(zip(*cmds2["left"]))
+    assert out2["L_middle_pip_joint"] == pytest.approx(hand2.specs["L_middle_pip_joint"].closed_rad)
+    assert out2["L_index_pip_joint"] > hand2.specs["L_index_pip_joint"].closed_rad
 
 
 def test_arm_drag_state_tracker_parses_tip_button_and_builds_commands():

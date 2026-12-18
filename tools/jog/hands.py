@@ -5,6 +5,7 @@ import math
 import time
 from .profiles import FingerJointSpec, _load_hand_specs, clamp
 from .feedback import JointFeedback
+from .safety import describe_ownership_block
 
 
 class HandJogEngine:
@@ -36,6 +37,7 @@ class HandJogEngine:
         self.feedback = JointFeedback(self.specs, self.FEEDBACK_TIMEOUT_S)
         self.measured_rad = self.feedback.values
         self.latched_targets_rad: dict[str, float] = {}
+        self.last_commanded_rad: dict[str, float] = {}
         self.active_directions: dict[str, int] = {}
         self.stop_burst_by_side: dict[str, int] = {"left": 0, "right": 0}
 
@@ -76,23 +78,35 @@ class HandJogEngine:
             "right", now_monotonic
         )
 
-    def _seed_side(self, side: str, now_monotonic: float, *, force_from_measured: bool = False) -> None:
-        fresh = self.side_feedback_fresh(side, now_monotonic)
+    def observe_external_command(self, side: str, positions_by_name: dict[str, float]) -> None:
+        """Record command-space targets from /action/*_hand/joint_states when this side is idle."""
+        if side not in ("left", "right") or not positions_by_name:
+            return
+        if (
+            self.preset_active_by_side.get(side, False)
+            or self.stop_burst_by_side.get(side, 0) > 0
+            or any(self.specs[n].side == side for n in self.active_directions)
+        ):
+            return
         for name in self.joint_order_by_side.get(side, ()):
-            spec = self.specs[name]
-            if fresh and (force_from_measured or name not in self.latched_targets_rad):
-                self.latched_targets_rad[name] = clamp(
-                    self.measured_rad[name], spec.lower_rad, spec.upper_rad
-                )
-            elif name not in self.latched_targets_rad:
-                base = self.measured_rad.get(name, spec.open_rad)
+            val = positions_by_name.get(name)
+            if isinstance(val, (int, float)) and math.isfinite(float(val)):
+                spec = self.specs[name]
+                self.last_commanded_rad[name] = clamp(float(val), spec.lower_rad, spec.upper_rad)
+
+    def _seed_side(self, side: str, now_monotonic: float, *, force_from_measured: bool = False) -> None:
+        del now_monotonic, force_from_measured
+        for name in self.joint_order_by_side.get(side, ()):
+            if name not in self.latched_targets_rad:
+                spec = self.specs[name]
+                base = self.last_commanded_rad.get(name, spec.open_rad)
                 self.latched_targets_rad[name] = clamp(base, spec.lower_rad, spec.upper_rad)
 
     def ready_to_jog(self, side: str) -> tuple[bool, str]:
         if not self.joint_order_by_side.get(side):
             return False, f"当前机型未配置 {side} 灵巧手关节"
         if not self.can_output_commands():
-            return False, f"当前控制权状态为 {self.ownership_state}，请先开启「程序控制 (AUTO)」"
+            return False, describe_ownership_block(self.ownership_state)
         return True, "就绪"
 
     def start_hand_preset(
@@ -108,10 +122,7 @@ class HandJogEngine:
         for name in list(self.active_directions):
             if self.specs[name].side == side:
                 self.active_directions.pop(name, None)
-        if self.side_feedback_fresh(side, now_monotonic):
-            self._seed_side(side, now_monotonic, force_from_measured=True)
-        else:
-            self._abort_side(side)
+        self._seed_side(side, now_monotonic)
         for spec in self.hand_specs_by_side[side]:
             self.preset_goals_rad[spec.name] = (
                 spec.open_rad if mode == "open" else spec.closed_rad
@@ -124,15 +135,10 @@ class HandJogEngine:
         return True, f"正在慢速执行 {cn_side}{cn_mode}"
 
     def stop_hand_preset(self, side: str, now_monotonic: float) -> bool:
+        del now_monotonic
         if not self.preset_active_by_side.get(side, False):
             return False
         self.preset_active_by_side[side] = False
-        if self.side_feedback_fresh(side, now_monotonic):
-            for name in self.joint_order_by_side[side]:
-                spec = self.specs[name]
-                self.latched_targets_rad[name] = clamp(
-                    self.measured_rad[name], spec.lower_rad, spec.upper_rad
-                )
         self.stop_burst_by_side[side] = self.STOP_BURST_FRAMES
         return True
 
@@ -153,30 +159,18 @@ class HandJogEngine:
         if not self.side_feedback_fresh(side, now_monotonic):
             self._abort_side(side)
             return False, "灵巧手反馈缺失或超时"
-        side_active = any(self.specs[n].side == side for n in self.active_directions)
-        self._seed_side(
-            side,
-            now_monotonic,
-            force_from_measured=(not side_active and self.stop_burst_by_side[side] == 0),
-        )
-        if self.side_feedback_fresh(side, now_monotonic):
-            self.latched_targets_rad[joint_name] = clamp(
-                self.measured_rad[joint_name], spec.lower_rad, spec.upper_rad
-            )
+        self._seed_side(side, now_monotonic)
         self.active_directions[joint_name] = direction
         self.stop_burst_by_side[side] = 0
         return True, "手指点动中"
 
     def release(self, joint_name: str, now_monotonic: float) -> bool:
+        del now_monotonic
         spec = self.specs.get(joint_name)
         was_active = self.active_directions.pop(joint_name, None) is not None
         if spec is None:
             return was_active
         side = spec.side
-        if self.side_feedback_fresh(side, now_monotonic) and joint_name in self.measured_rad:
-            self.latched_targets_rad[joint_name] = clamp(
-                self.measured_rad[joint_name], spec.lower_rad, spec.upper_rad
-            )
         side_still_active = any(self.specs[n].side == side for n in self.active_directions)
         if was_active and not side_still_active:
             self.stop_burst_by_side[side] = self.STOP_BURST_FRAMES
@@ -189,12 +183,6 @@ class HandJogEngine:
         for side in ("left", "right"):
             was_preset = self.stop_hand_preset(side, now)
             if side in active_sides or was_preset:
-                if self.side_feedback_fresh(side, now):
-                    for name in self.joint_order_by_side[side]:
-                        spec = self.specs[name]
-                        self.latched_targets_rad[name] = clamp(
-                            self.measured_rad[name], spec.lower_rad, spec.upper_rad
-                        )
                 self.stop_burst_by_side[side] = self.STOP_BURST_FRAMES
 
     def abort_immediately(self) -> None:
@@ -232,7 +220,7 @@ class HandJogEngine:
                 continue
 
             if self.preset_active_by_side.get(side, False):
-                self._seed_side(side, now_monotonic, force_from_measured=False)
+                self._seed_side(side, now_monotonic)
                 all_done = True
                 for name in order:
                     spec = self.specs[name]
@@ -240,14 +228,9 @@ class HandJogEngine:
                     prev = self.latched_targets_rad[name]
                     delta = clamp(goal - prev, -preset_step_rad, preset_step_rad)
                     cand = clamp(prev + delta, spec.lower_rad, spec.upper_rad)
-                    if fresh:
-                        m_val = self.measured_rad[name]
-                        cand = clamp(cand, m_val - math.radians(24.0), m_val + math.radians(24.0))
-                        cand = clamp(cand, spec.lower_rad, spec.upper_rad)
                     self.latched_targets_rad[name] = cand
+                    self.last_commanded_rad[name] = cand
                     if abs(goal - cand) > 1e-4:
-                        all_done = False
-                    if fresh and abs(math.degrees(goal - self.measured_rad[name])) > self.PRESET_TOLERANCE_DEG:
                         all_done = False
                 outputs[side] = (list(order), [self.latched_targets_rad[n] for n in order])
                 if all_done:
@@ -259,22 +242,22 @@ class HandJogEngine:
                 (n, d) for n, d in self.active_directions.items() if self.specs[n].side == side
             ]
             if side_active:
-                self._seed_side(side, now_monotonic, force_from_measured=False)
+                self._seed_side(side, now_monotonic)
                 for name, direction in side_active:
                     spec = self.specs[name]
                     prev = self.latched_targets_rad[name]
-                    cand = prev + direction * step_rad
-                    if fresh:
-                        m_val = self.measured_rad[name]
-                        cand = clamp(cand, m_val - lead_rad, m_val + lead_rad)
-                    cand = clamp(cand, spec.lower_rad, spec.upper_rad)
+                    cand = clamp(prev + direction * step_rad, spec.lower_rad, spec.upper_rad)
                     self.latched_targets_rad[name] = cand
+                for name in order:
+                    self.last_commanded_rad[name] = self.latched_targets_rad[name]
                 outputs[side] = (list(order), [self.latched_targets_rad[n] for n in order])
                 continue
 
             if self.stop_burst_by_side.get(side, 0) > 0:
                 self.stop_burst_by_side[side] -= 1
-                self._seed_side(side, now_monotonic, force_from_measured=False)
+                self._seed_side(side, now_monotonic)
+                for name in order:
+                    self.last_commanded_rad[name] = self.latched_targets_rad[name]
                 outputs[side] = (list(order), [self.latched_targets_rad[n] for n in order])
 
         return outputs

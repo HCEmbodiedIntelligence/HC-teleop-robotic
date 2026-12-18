@@ -13,6 +13,7 @@ from .profiles import (
     clamp,
 )
 from .feedback import JointFeedback
+from .safety import describe_ownership_block
 
 
 class WaistJogEngine:
@@ -92,18 +93,18 @@ class WaistJogEngine:
 
     def ready_to_jog(self, now_monotonic: float) -> tuple[bool, str]:
         if not self.feedback_fresh(now_monotonic):
-            return False, "未收到新鲜的腰部关节反馈 (/observation/joint_states)"
+            return False, "尚未收到腰部关节实时反馈，请检查机器人驱动是否运行"
         if not self.can_output_commands():
-            return False, f"当前控制权状态为 {self.ownership_state}，请先开启「程序控制 (AUTO)」"
+            return False, describe_ownership_block(self.ownership_state)
         return True, "就绪"
 
     def ready_to_jog_arms(self, now_monotonic: float) -> tuple[bool, str]:
         if not self.arm_feedback_fresh(now_monotonic):
-            return False, "未收到新鲜的双臂关节反馈 (/observation/joint_states)"
+            return False, "尚未收到双臂关节实时反馈，请检查机器人驱动是否运行"
         if not self.feedback_fresh(now_monotonic):
-            return False, "未收到新鲜的全身关节反馈 (/observation/joint_states)"
+            return False, "尚未收到全身关节实时反馈，请检查机器人驱动是否运行"
         if not self.can_output_commands():
-            return False, f"当前控制权状态为 {self.ownership_state}，请先开启「程序控制 (AUTO)」"
+            return False, describe_ownership_block(self.ownership_state)
         return True, "就绪"
 
     def _seed_group_latched_from_measured(self, names: tuple[str, ...]) -> None:

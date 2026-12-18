@@ -4,6 +4,7 @@ from __future__ import annotations
 from typing import Any
 import json
 import math
+from .safety import describe_ownership_block
 from .profiles import clamp
 
 
@@ -145,11 +146,11 @@ class ChassisJogEngine:
 
     def ready_to_jog(self) -> tuple[bool, str]:
         if not self.hardware_ready:
-            return False, "硬件未就绪 (/status/hardware/ready=false)"
+            return False, "当前处于安全锁定或硬件未就绪，请先点击上方「① 解除安全锁」"
         if self.ownership_state != "AUTO":
-            return False, f"当前控制权状态为 {self.ownership_state}，请先开启「程序控制 (AUTO)」"
+            return False, describe_ownership_block(self.ownership_state)
         if self.chassis_fault:
-            return False, "底盘上报故障 (agvState.fault=true)"
+            return False, "底盘存在故障报警（请检查底盘急停或底盘状态，双臂/腰部不受影响）"
         return True, "就绪"
 
     def press(self, action: str) -> tuple[bool, str]:

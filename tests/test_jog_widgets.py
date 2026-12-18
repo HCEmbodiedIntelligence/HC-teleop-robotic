@@ -121,3 +121,89 @@ def test_failed_jog_release_keeps_error_and_tab_switch_preserves_preset(app):
     assert not win.session.engine.homing_active
     assert "正在慢速运动到" not in win.lbl_msg.text()
     win.close()
+
+
+def test_beginner_guidance_badges_and_step_buttons_transition(app):
+    win = make_window("x1l")
+    win.ros_node.safety_stop_active = True
+    now = time.monotonic()
+    win.ros_node.guard.hardware(False, now)
+    win.ros_node.guard.ownership(
+        dict(
+            state="OFF",
+            phase="revoke",
+            source="vr",
+            session_id="",
+            epoch=0,
+            published_stamp_ns=100,
+            controller_instance_id="robot",
+        ),
+        now,
+    )
+    win._on_tick()
+    assert "安全锁定中" in win.lbl_hw.text()
+    assert "待机中" in win.lbl_auth.text()
+    assert "第 ① 步" in win.lbl_guide.text()
+    assert "解除安全锁" in win.btn_resume.text()
+    assert "请先解除安全锁" in win.btn_auto.text()
+
+    # Step 1 done -> safety unlocked, ready for step 2
+    now = time.monotonic()
+    win.ros_node.safety_stop_active = False
+    win.ros_node.guard.hardware(True, now)
+    win._on_tick()
+    assert "已允许" in win.lbl_hw.text()
+    assert "第 ② 步" in win.lbl_guide.text()
+    assert "已解除" in win.btn_resume.text()
+    assert "开启面板控制 (AUTO)" in win.btn_auto.text()
+
+    # Step 2 done -> AUTO granted
+    now = time.monotonic()
+    win.ros_node.guard.ownership(
+        dict(
+            state="AUTO",
+            phase="grant",
+            source="motion",
+            session_id="s1",
+            epoch=1,
+            published_stamp_ns=200,
+            controller_instance_id="robot",
+        ),
+        now,
+    )
+    win._on_tick()
+    assert "面板控制中 (AUTO)" in win.lbl_auth.text()
+    assert "已就绪" in win.lbl_guide.text()
+    assert "面板控制已开启" in win.btn_auto.text()
+    win.close()
+
+
+def test_ws_only_without_dds_warns_and_blocks_jog(app):
+    win = make_window("x1l")
+    now = time.monotonic()
+    win.ros_node.dds_control_connected = lambda: False
+    win.ros_node.guard.hardware(True, now)
+    win.ros_node.guard.ownership(
+        dict(
+            state="AUTO",
+            phase="grant",
+            source="motion",
+            session_id="s1",
+            epoch=1,
+            published_stamp_ns=100,
+            controller_instance_id="robot",
+        ),
+        now,
+    )
+    fb = {n: 0.0 for n in win.session.engine.full_body_order}
+    win.session.engine.update_feedback(fb, now, 100)
+    win._on_tick()
+    assert "无DDS控制链路" in win.lbl_feedback.text()
+    assert "控制链路未通" in win.lbl_guide.text()
+    assert "已就绪" not in win.lbl_guide.text()
+
+    win._start_jog("JGJ_Joint", 1)
+    assert "未启动点动" in win.lbl_msg.text()
+    assert "有线" in win.lbl_msg.text()
+    assert not win.session.engine.active_directions
+    win.close()

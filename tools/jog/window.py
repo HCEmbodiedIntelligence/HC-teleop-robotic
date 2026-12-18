@@ -20,6 +20,65 @@ from .session import JogSession
 from .layout import JogPanelLayout
 
 
+def format_ownership_badge(auth_state: str, hw_ready: bool) -> tuple[str, str]:
+    """Map raw ownership state codes into beginner-friendly Chinese badge text and stylesheet."""
+    state = str(auth_state or "UNKNOWN").upper()
+    if state == "AUTO":
+        return (
+            "控制模式: 面板控制中 (AUTO)",
+            "padding: 5px 10px; border-radius: 5px; background-color: #065F46; color: #A7F3D0; font-weight: bold;",
+        )
+    if state == "OFF":
+        return (
+            "控制模式: 待机中 (未接管)",
+            "padding: 5px 10px; border-radius: 5px; background-color: #374151; color: #E5E7EB; font-weight: bold;",
+        )
+    if state == "HOLD":
+        return (
+            "控制模式: 已暂停 (HOLD)",
+            "padding: 5px 10px; border-radius: 5px; background-color: #78350F; color: #FDE68A; font-weight: bold;",
+        )
+    if state == "RETURNING":
+        return (
+            "控制模式: 正在切换...",
+            "padding: 5px 10px; border-radius: 5px; background-color: #1E3A8A; color: #BFDBFE; font-weight: bold;",
+        )
+    if state in ("TAKEOVER", "MANUAL"):
+        return (
+            "控制模式: VR 手动接管中",
+            "padding: 5px 10px; border-radius: 5px; background-color: #1E3A8A; color: #BFDBFE; font-weight: bold;",
+        )
+    if state == "ESTOP":
+        return (
+            "控制模式: 急停锁定",
+            "padding: 5px 10px; border-radius: 5px; background-color: #7F1D1D; color: #FCA5A5; font-weight: bold;",
+        )
+    if state == "FAULT":
+        return (
+            "控制模式: 故障保护",
+            "padding: 5px 10px; border-radius: 5px; background-color: #7F1D1D; color: #FCA5A5; font-weight: bold;",
+        )
+    if state == "NOT_READY":
+        return (
+            "控制模式: 等待安全解锁",
+            "padding: 5px 10px; border-radius: 5px; background-color: #78350F; color: #FDE68A; font-weight: bold;",
+        )
+    if state in ("UNKNOWN", "STALE"):
+        return (
+            "控制模式: 等待连接...",
+            "padding: 5px 10px; border-radius: 5px; background-color: #374151; color: #D1D5DB; font-weight: bold;",
+        )
+    if state == "BLOCKED":
+        return (
+            "控制模式: 未授权已拦截",
+            "padding: 5px 10px; border-radius: 5px; background-color: #78350F; color: #FDE68A; font-weight: bold;",
+        )
+    return (
+        f"控制模式: {state}",
+        "padding: 5px 10px; border-radius: 5px; background-color: #78350F; color: #FDE68A; font-weight: bold;",
+    )
+
+
 class WaistJogWindow(JogPanelLayout):
     discovery_finished = QtCore.pyqtSignal(object)
     action_finished = QtCore.pyqtSignal(object)
@@ -165,6 +224,16 @@ class WaistJogWindow(JogPanelLayout):
 
         threading.Thread(target=_worker, daemon=True).start()
 
+    def _dds_control_connected(self) -> bool:
+        fn = getattr(self.ros_node, "dds_control_connected", None)
+        return bool(fn()) if callable(fn) else True
+
+    def _dds_missing_message(self, prefix: str = "未启动点动") -> str:
+        return (
+            f"{prefix}：DDS 控制链路未连上机器人（当前 IP: {self.session.robot_ip} "
+            "仅收到网页预览反馈，无法下发控制）。请在顶部「在线机器人」切换为有线网卡 IP（如 192.168.8.10）重新连接。"
+        )
+
     def _on_discovery_finished(self, found_obj: object) -> None:
         self._discovering = False
         self.btn_rescan_robots.setEnabled(True)
@@ -177,8 +246,10 @@ class WaistJogWindow(JogPanelLayout):
         current_added = False
         selected_idx = 0
         for r in robots:
-            is_cur = (r.robot_ip == self.session.robot_ip) or (self.session.robot_ip in r.alternate_ips)
-            prefix = "● [当前连接] " if is_cur else ""
+            exact_cur = r.robot_ip == self.session.robot_ip
+            alt_cur = self.session.robot_ip in r.alternate_ips
+            is_cur = exact_cur or alt_cur
+            prefix = "● [当前连接] " if exact_cur else ("⚡ [推荐切换有线] " if alt_cur else "")
             if is_cur:
                 current_added = True
                 selected_idx = self.robot_combo.count()
@@ -190,7 +261,7 @@ class WaistJogWindow(JogPanelLayout):
                     "profile_id": r.profile_id,
                     "domain_id": r.domain_id,
                     "display_name": r.display_name,
-                    "is_current": is_cur,
+                    "is_current": exact_cur,
                 },
             )
         if not current_added:
@@ -251,19 +322,28 @@ class WaistJogWindow(JogPanelLayout):
 
     def _request_resume(self) -> None:
         answer = QtWidgets.QMessageBox.question(
-            self, "确认恢复输出",
-            f"确定已排除故障并允许 {self.session.profile.display_name} ({self.session.robot_ip}) 恢复硬件输出？",
-            QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No, QtWidgets.QMessageBox.No,
+            self,
+            "确认解除安全锁",
+            f"请确认 {self.session.profile.display_name} ({self.session.robot_ip}) 周围无障碍且急停原因已排除，\n"
+            "解除安全锁后还需点击「② 开启面板控制 (AUTO)」才会开始响应点动。是否继续？",
+            QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
+            QtWidgets.QMessageBox.No,
         )
         if answer == QtWidgets.QMessageBox.Yes:
-            self._call_http_action("resume", "恢复请求已受理，请等待硬件就绪再申请 AUTO")
+            self._call_http_action(
+                "resume",
+                "安全锁已解除！请等待上方变为「硬件输出: 已允许 ✓」后，点击「② 开启面板控制 (AUTO)」。",
+            )
 
     def _call_http_action(self, action: str, ok_text: str) -> None:
         if self._pending_action is not None:
             self._set_message("上一请求尚未结束，仍可随时急停", error=True)
             return
         if action == "start_model" and self.ros_node.guard.latched:
-            self._set_message("面板处于急停锁定，请先确认安全并单独恢复", error=True)
+            self._set_message(
+                "当前处于急停锁定状态，请先确认现场安全，点击「① 解除急停锁定」，再点「② 开启面板控制 (AUTO)」。",
+                error=True,
+            )
             return
         if action not in ("estop", "login"):
             self._stop_all_jogs()
@@ -301,12 +381,19 @@ class WaistJogWindow(JogPanelLayout):
             return
         self._pending_action = None
         if error:
-            prefix = "急停未确认，面板已锁定，请检查现场" if action == "estop" else "操作未完成"
-            self._set_message(f"{prefix}：{error}", error=True)
+            if action == "estop":
+                self._set_message(f"急停未确认，面板已锁定，请检查现场：{error}", error=True)
+            elif error.startswith(("无法", "请", "当前", "机器人", "中间件", "检测到")):
+                self._set_message(error, error=True)
+            else:
+                self._set_message(f"操作未完成：{error}", error=True)
             return
         if action == "resume":
             with self.ros_node.lock:
                 self.ros_node.guard.resume_accepted()
+            ingest_safety = getattr(self.ros_node, "ingest_safety_state", None)
+            if callable(ingest_safety):
+                ingest_safety(False, "")
         elif action == "login":
             self.edit_pass.clear()
         elif action != "estop":
@@ -330,10 +417,13 @@ class WaistJogWindow(JogPanelLayout):
     ) -> None:
         self._stop_all_jogs()
         enabling = any(v is True for v in (left, right, both))
+        if enabling and not self._dds_control_connected():
+            self._set_message(self._dds_missing_message("无法开启拖拽"), error=True)
+            return
         with self.ros_node.lock:
             now = time.monotonic()
             if enabling and not self.ros_node.guard.refresh(now):
-                self._set_message("请先申请 AUTO，待授权和硬件就绪后再开启拖拽", error=True)
+                self._set_message("请先完成「① 解除安全锁」和「② 开启面板控制 (AUTO)」后再开启拖拽模式。", error=True)
                 return
             if enabling and not (self.session.drag_tracker.status_online(now) and self.session.engine.arm_feedback_fresh(now)):
                 self._set_message("拖拽状态或双臂反馈已超时", error=True)
@@ -369,6 +459,9 @@ class WaistJogWindow(JogPanelLayout):
         with self.ros_node.lock:
             self.ros_node.guard.stop()
             self._last_active_motion = self._snapshot_motion_locked()
+        ingest_safety = getattr(self.ros_node, "ingest_safety_state", None)
+        if callable(ingest_safety):
+            ingest_safety(True, "panel_estop")
         failures = []
         for name, send in (
             ("DDS", self.ros_node.publish_estop),
@@ -384,6 +477,9 @@ class WaistJogWindow(JogPanelLayout):
         self._call_http_action("estop", f"急停请求已受理，面板已锁定，请核实设备状态{detail}")
 
     def _start_jog(self, joint_name: str, direction: int) -> None:
+        if not self._dds_control_connected():
+            self._set_message(self._dds_missing_message("未启动点动"), error=True)
+            return
         now = time.monotonic()
         with self.ros_node.lock:
             if joint_name in LEFT_ARM_JOINTS and self.session.drag_tracker.is_drag_enabled("left"):
@@ -415,6 +511,9 @@ class WaistJogWindow(JogPanelLayout):
             self._set_message(f"{joint_name} 已松开立停。")
 
     def _start_hand_jog(self, joint_name: str, direction: int) -> None:
+        if not self._dds_control_connected():
+            self._set_message(self._dds_missing_message("未启动手指点动"), error=True)
+            return
         now = time.monotonic()
         with self.ros_node.lock:
             ok, reason = self.session.hand_engine.press(joint_name, direction, now)
@@ -438,6 +537,9 @@ class WaistJogWindow(JogPanelLayout):
             self._set_message(f"灵巧手 {lbl} 已松开立停。")
 
     def _start_hand_preset(self, side: str, mode: str) -> None:
+        if not self._dds_control_connected():
+            self._set_message(self._dds_missing_message("无法启动运动"), error=True)
+            return
         now = time.monotonic()
         with self.ros_node.lock:
             if not self.session.hand_engine.side_feedback_fresh(side, now):
@@ -448,6 +550,9 @@ class WaistJogWindow(JogPanelLayout):
         self._set_message(msg, error=not ok)
 
     def _start_both_hands_preset(self, mode: str) -> None:
+        if not self._dds_control_connected():
+            self._set_message(self._dds_missing_message("无法启动运动"), error=True)
+            return
         now = time.monotonic()
         with self.ros_node.lock:
             if not all(self.session.hand_engine.side_feedback_fresh(side, now) for side in ("left", "right")):
@@ -463,6 +568,9 @@ class WaistJogWindow(JogPanelLayout):
             self._set_message(msg_l if not ok_l else msg_r, error=True)
 
     def _start_chassis_jog(self, action: str) -> None:
+        if not self._dds_control_connected():
+            self._set_message(self._dds_missing_message("未启动底盘点动"), error=True)
+            return
         with self.ros_node.lock:
             ok, reason = self.session.chassis_engine.press(action)
             self._last_active_motion = self._snapshot_motion_locked()
@@ -479,6 +587,9 @@ class WaistJogWindow(JogPanelLayout):
             self._set_message(f"底盘 [{action}] 已松开立停。")
 
     def _start_arm_home(self, side: str = "both") -> None:
+        if not self._dds_control_connected():
+            self._set_message(self._dds_missing_message("无法启动运动"), error=True)
+            return
         now = time.monotonic()
         with self.ros_node.lock:
             if (side in ("both", "left") and self.session.drag_tracker.is_drag_enabled("left")) or (
@@ -499,6 +610,9 @@ class WaistJogWindow(JogPanelLayout):
             self._set_message(f"无法启动手臂回初始位置: {reason}", error=True)
 
     def _start_home(self, *, include_arms: bool) -> None:
+        if not self._dds_control_connected():
+            self._set_message(self._dds_missing_message("无法启动运动"), error=True)
+            return
         now = time.monotonic()
         with self.ros_node.lock:
             if include_arms and self.session.drag_tracker.any_drag_enabled():
@@ -517,6 +631,9 @@ class WaistJogWindow(JogPanelLayout):
             self._set_message(f"无法启动回初始位置: {reason}", error=True)
 
     def _start_recorded_waist(self) -> None:
+        if not self._dds_control_connected():
+            self._set_message(self._dds_missing_message("无法启动运动"), error=True)
+            return
         now = time.monotonic()
         with self.ros_node.lock:
             self.session.chassis_engine.release_all()
@@ -673,11 +790,14 @@ class WaistJogWindow(JogPanelLayout):
             can_output = self.session.engine.can_output_commands()
             hw_ready = self.session.engine.hardware_ready
             auth_state = self.session.engine.ownership_state
+            latched = bool(self.ros_node.guard.latched)
+            safety_locked = getattr(self.ros_node, "safety_stop_active", None)
             measured_copy = dict(self.session.engine.measured_rad)
             targets_copy = dict(self.session.engine.latched_targets_rad)
             active_copy = dict(self.session.engine.active_directions)
             hand_measured_copy = dict(self.session.hand_engine.measured_rad)
             hand_targets_copy = dict(self.session.hand_engine.latched_targets_rad)
+            hand_last_cmd_copy = dict(self.session.hand_engine.last_commanded_rad)
             hand_active_copy = dict(self.session.hand_engine.active_directions)
             transport = self.ros_node.feedback_transport
             c_online = self.session.chassis_engine.status_online(now)
@@ -715,8 +835,11 @@ class WaistJogWindow(JogPanelLayout):
                 f"正在慢速运动到 [{homing_lbl}]... 剩余最大偏差 {homing_err:.1f}°（按 Space 或「停止预设运动」随时立停）"
             )
         elif aborted:
+            auth_label, _ = format_ownership_badge(auth_state, hw_ready)
+            auth_short = auth_label.replace("控制模式: ", "")
+            hw_short = "已允许" if hw_ready else "未解锁/未就绪"
             self._set_message(
-                f"运动已中止：控制权 {auth_state}，硬件 {'READY' if hw_ready else 'NOT READY'}，请确认状态后重试。",
+                f"运动已中止：{auth_short}，硬件输出{hw_short}，请根据上方引导确认状态后重试。",
                 error=True,
             )
         elif drag_err and getattr(self, "_last_shown_drag_err", "") != drag_err:
@@ -785,7 +908,7 @@ class WaistJogWindow(JogPanelLayout):
         if c_fault:
             self._update_styled_widget(
                 self.lbl_chassis,
-                "底盘: 故障 (FAULT)",
+                "底盘: 故障（仅影响底盘）",
                 "padding: 5px 10px; border-radius: 5px; background-color: #7F1D1D; color: #FCA5A5; font-weight: bold;",
             )
         elif c_online:
@@ -802,7 +925,14 @@ class WaistJogWindow(JogPanelLayout):
                 "padding: 5px 10px; border-radius: 5px; background-color: #374151; color: #D1D5DB; font-weight: bold;",
             )
 
-        if fresh and arm_fresh:
+        dds_ok = self._dds_control_connected()
+        if (fresh or arm_fresh) and not dds_ok:
+            self._update_styled_widget(
+                self.lbl_feedback,
+                "双臂+腰反馈: 仅WS预览 (无DDS控制链路)",
+                "padding: 5px 10px; border-radius: 5px; background-color: #7F1D1D; color: #FCA5A5; font-weight: bold;",
+            )
+        elif fresh and arm_fresh:
             self._update_styled_widget(
                 self.lbl_feedback,
                 f"双臂+腰反馈: 在线 [{transport}] ({self.ros_node.feedback_count} 帧)",
@@ -845,27 +975,111 @@ class WaistJogWindow(JogPanelLayout):
         if hw_ready:
             self._update_styled_widget(
                 self.lbl_hw,
-                "硬件状态: READY",
+                "硬件输出: 已允许 ✓",
                 "padding: 5px 10px; border-radius: 5px; background-color: #065F46; color: #A7F3D0; font-weight: bold;",
+            )
+        elif latched:
+            self._update_styled_widget(
+                self.lbl_hw,
+                "硬件输出: 已急停锁定",
+                "padding: 5px 10px; border-radius: 5px; background-color: #7F1D1D; color: #FCA5A5; font-weight: bold;",
+            )
+        elif safety_locked is True:
+            self._update_styled_widget(
+                self.lbl_hw,
+                "硬件输出: 安全锁定中（待解除）",
+                "padding: 5px 10px; border-radius: 5px; background-color: #78350F; color: #FDE68A; font-weight: bold;",
+            )
+        elif safety_locked is False:
+            self._update_styled_widget(
+                self.lbl_hw,
+                "硬件输出: 驱动未就绪（请查报错）",
+                "padding: 5px 10px; border-radius: 5px; background-color: #7F1D1D; color: #FCA5A5; font-weight: bold;",
             )
         else:
             self._update_styled_widget(
                 self.lbl_hw,
-                "硬件状态: NOT READY",
+                "硬件输出: 未解锁 / 未就绪",
                 "padding: 5px 10px; border-radius: 5px; background-color: #78350F; color: #FDE68A; font-weight: bold;",
             )
 
-        if auth_state == "AUTO":
+        auth_txt, auth_style = format_ownership_badge(auth_state, hw_ready)
+        self._update_styled_widget(self.lbl_auth, auth_txt, auth_style)
+
+        if latched:
+            guide_txt = "第 ① 步：当前处于「急停锁定」状态。请确认机器人周围安全后，点击「① 解除急停锁定」。"
+            guide_style = "padding: 7px 12px; border-radius: 6px; background-color: #7F1D1D; color: #FCA5A5; font-weight: bold;"
+        elif not dds_ok:
+            guide_txt = (
+                f"⚠️ 控制链路未通（DDS 未连上机器人，当前 IP: {self.session.robot_ip}）："
+                "仅收到网页预览反馈，按按钮机器人不会动！请在顶部「在线机器人」切换为有线 IP（如 192.168.8.10）后点击「切换机器人」。"
+            )
+            guide_style = "padding: 7px 12px; border-radius: 6px; background-color: #7F1D1D; color: #FCA5A5; font-weight: bold;"
+        elif not hw_ready:
+            if safety_locked is True:
+                guide_txt = "第 ① 步：机器人默认处于「安全锁定」状态（禁止输出）。确认周围安全后，请先点击下方「① 解除安全锁」。"
+                guide_style = "padding: 7px 12px; border-radius: 6px; background-color: #78350F; color: #FDE68A; font-weight: bold;"
+            elif safety_locked is False:
+                guide_txt = "请检查硬件：安全锁已解除，但底层硬件驱动尚未就绪（请查看机器人端机械臂驱动日志或物理急停）。"
+                guide_style = "padding: 7px 12px; border-radius: 6px; background-color: #7F1D1D; color: #FCA5A5; font-weight: bold;"
+            else:
+                guide_txt = "第 ① 步：当前安全锁定或硬件未就绪，暂不能开启控制。如已确认现场安全，请先点击「① 解除安全锁」。"
+                guide_style = "padding: 7px 12px; border-radius: 6px; background-color: #78350F; color: #FDE68A; font-weight: bold;"
+        elif auth_state != "AUTO":
+            guide_txt = "第 ② 步：安全锁已解除 ✓！请点击「② 开启面板控制 (AUTO)」，即可开始点动、拖拽或回初始位。"
+            guide_style = "padding: 7px 12px; border-radius: 6px; background-color: #1E3A8A; color: #DBEAFE; font-weight: bold;"
+        else:
+            guide_txt = "已就绪 ✓：面板控制已开启！按住下方关节、手指、腰部或底盘按钮即可运动（松手立停，Space 随时急停）。"
+            guide_style = "padding: 7px 12px; border-radius: 6px; background-color: #065F46; color: #A7F3D0; font-weight: bold;"
+        self._update_styled_widget(self.lbl_guide, guide_txt, guide_style)
+
+        if latched or not hw_ready:
             self._update_styled_widget(
-                self.lbl_auth,
-                "控制权: AUTO (按轴检查反馈)",
-                "padding: 5px 10px; border-radius: 5px; background-color: #065F46; color: #A7F3D0; font-weight: bold;",
+                self.btn_resume,
+                "① 解除急停锁定" if latched else "① 解除安全锁（请先点此）",
+                "background-color: #D97706; border-color: #FBBF24; color: #FFFFFF;",
+            )
+            self._update_styled_widget(
+                self.btn_auto,
+                "② 开启面板控制（请先解除安全锁）",
+                "background-color: #1F2937; border-color: #4B5563; color: #9CA3AF;",
+            )
+            self._update_styled_widget(
+                self.btn_hold,
+                "暂停运动 (HOLD)",
+                "background-color: #374151; border-color: #4B5563; color: #9CA3AF;",
+            )
+        elif auth_state != "AUTO":
+            self._update_styled_widget(
+                self.btn_resume,
+                "① 安全锁已解除 ✓",
+                "background-color: #374151; border-color: #4B5563; color: #A7F3D0;",
+            )
+            self._update_styled_widget(
+                self.btn_auto,
+                "② 开启面板控制 (AUTO)",
+                "background-color: #059669; border-color: #34D399; color: #FFFFFF;",
+            )
+            self._update_styled_widget(
+                self.btn_hold,
+                "暂停运动 (HOLD)",
+                "background-color: #374151; border-color: #4B5563; color: #9CA3AF;",
             )
         else:
             self._update_styled_widget(
-                self.lbl_auth,
-                f"控制权: {auth_state} (需切 AUTO)",
-                "padding: 5px 10px; border-radius: 5px; background-color: #78350F; color: #FDE68A; font-weight: bold;",
+                self.btn_resume,
+                "① 安全锁已解除 ✓",
+                "background-color: #374151; border-color: #4B5563; color: #A7F3D0;",
+            )
+            self._update_styled_widget(
+                self.btn_auto,
+                "② 面板控制已开启 ✓",
+                "background-color: #065F46; border-color: #10B981; color: #A7F3D0;",
+            )
+            self._update_styled_widget(
+                self.btn_hold,
+                "暂停运动 (HOLD)",
+                "background-color: #B45309; border-color: #F59E0B; color: #FFFFFF;",
             )
 
         for jname, w in self._joint_widgets.items():
@@ -896,12 +1110,15 @@ class WaistJogWindow(JogPanelLayout):
             hbar: QtWidgets.QProgressBar = w["bar"]
             hlbl: QtWidgets.QLabel = w["angles"]
             has_m = hname in hand_measured_copy
-            has_t = hname in hand_targets_copy
-            if has_m or has_t:
-                disp_rad = hand_measured_copy[hname] if has_m else hand_targets_copy[hname]
-                disp_deg = math.degrees(disp_rad)
-                t_deg = math.degrees(hand_targets_copy.get(hname, disp_rad))
-                ratio = (disp_deg - fspec.lower_deg) / max(
+            has_t = hname in hand_targets_copy or hname in hand_last_cmd_copy
+            if has_t or has_m:
+                cmd_rad = (
+                    hand_targets_copy[hname]
+                    if hname in hand_targets_copy
+                    else hand_last_cmd_copy.get(hname, fspec.open_rad)
+                )
+                cmd_deg = math.degrees(cmd_rad)
+                ratio = (cmd_deg - fspec.lower_deg) / max(
                     1e-6, fspec.upper_deg - fspec.lower_deg
                 )
                 hbar.setValue(int(round(clamp(ratio, 0.0, 1.0) * 1000)))
@@ -910,9 +1127,17 @@ class WaistJogWindow(JogPanelLayout):
                     state_tag = " [▲+]"
                 elif hand_active_copy.get(hname) == -1:
                     state_tag = " [▼-]"
-                hbar.setFormat(f"{disp_deg:+.1f}°{state_tag}")
-                prefix = "实测" if has_m else "开环"
-                hlbl.setText(f"{prefix}: {disp_deg:+6.1f}° ({disp_rad:+.3f}) | 目标: {t_deg:+6.1f}°")
+                hbar.setFormat(f"{cmd_deg:+.1f}°{state_tag}" if has_t else f"默认 {cmd_deg:+.1f}°")
+                if has_t and has_m:
+                    m_deg = math.degrees(hand_measured_copy[hname])
+                    hlbl.setText(
+                        f"目标: {cmd_deg:+6.1f}° ({cmd_rad:+.3f}) | 传感器: {m_deg:+6.1f}°"
+                    )
+                elif has_t:
+                    hlbl.setText(f"目标: {cmd_deg:+6.1f}° ({cmd_rad:+.3f}) | 传感器: --.-°")
+                else:
+                    m_deg = math.degrees(hand_measured_copy[hname])
+                    hlbl.setText(f"默认: {fspec.open_deg:+6.1f}° | 传感器: {m_deg:+6.1f}°")
             else:
                 hbar.setFormat("待命")
                 hlbl.setText(f"张开默认: {fspec.open_deg:+6.1f}° | 目标: --.-°")

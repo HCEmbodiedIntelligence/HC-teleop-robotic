@@ -278,8 +278,8 @@ class JogPanelLayout(QtWidgets.QWidget):
         self.lbl_feedback = QtWidgets.QLabel("关节反馈: 等待连接...")
         self.lbl_hands = QtWidgets.QLabel("灵巧手: 等待状态...")
         self.lbl_chassis = QtWidgets.QLabel("底盘: 等待状态...")
-        self.lbl_hw = QtWidgets.QLabel("硬件: 未知")
-        self.lbl_auth = QtWidgets.QLabel("控制权: UNKNOWN")
+        self.lbl_hw = QtWidgets.QLabel("硬件输出: 检测中...")
+        self.lbl_auth = QtWidgets.QLabel("控制模式: 检测中...")
         for lbl in (
             self.lbl_feedback,
             self.lbl_hands,
@@ -293,51 +293,71 @@ class JogPanelLayout(QtWidgets.QWidget):
             badges_row.addWidget(lbl)
         status_layout.addLayout(badges_row)
 
-        net_hint = (
-            f"FastDDS 单播绑定: {self.session.fastdds_xml}"
-            if self.session.fastdds_xml
-            else "FastDDS: 默认局域网发现 (本机模式或外部已指定 XML)"
-        )
+        net_mode = "FastDDS 单播绑定" if self.session.fastdds_xml else "默认局域网发现"
         lbl_hint = QtWidgets.QLabel(
-            f"目标机器人: {self.session.robot_ip} (ROS_DOMAIN_ID={self.session.domain_id})  |  {net_hint}\n"
-            "提示: 急停后请先确认现场安全再单独恢复。收到 AUTO 授权、硬件就绪及有效反馈后才可点动。"
+            f"目标机器人: {self.session.robot_ip} (Domain {self.session.domain_id})  |  连接方式: {net_mode}"
         )
+        if self.session.fastdds_xml:
+            lbl_hint.setToolTip(f"FastDDS 单播配置文件: {self.session.fastdds_xml}")
         lbl_hint.setStyleSheet("color: #9CA3AF; font-size: 12px;")
         status_layout.addWidget(lbl_hint)
 
+        self.lbl_guide = QtWidgets.QLabel("操作引导：正在检测机器人状态，请稍候...")
+        self.lbl_guide.setWordWrap(True)
+        self.lbl_guide.setStyleSheet(
+            "padding: 7px 12px; border-radius: 6px; background-color: #1E3A8A; color: #DBEAFE; font-weight: bold;"
+        )
+        status_layout.addWidget(self.lbl_guide)
+
         ctrl_row = QtWidgets.QHBoxLayout()
-        btn_auto = QtWidgets.QPushButton("开启程序控制 (AUTO)")
-        btn_auto.setStyleSheet("background-color: #059669; border-color: #10B981;")
-        btn_auto.clicked.connect(
-            lambda: self._call_http_action("start_model", "已申请 AUTO，请等待控制权与反馈就绪")
+        self.btn_resume = QtWidgets.QPushButton("① 解除安全锁")
+        self.btn_resume.setToolTip("机器人开机或急停后会默认处于安全锁定状态，确认周围安全后请先点此解锁")
+        self.btn_resume.setStyleSheet("background-color: #D97706; border-color: #F59E0B; color: #FFFFFF;")
+        self.btn_resume.clicked.connect(self._request_resume)
+
+        self.btn_auto = QtWidgets.QPushButton("② 开启面板控制 (AUTO)")
+        self.btn_auto.setToolTip("解除安全锁后点此获取控制权，即可开始单关节点动、拖拽示教或回初始位")
+        self.btn_auto.setStyleSheet("background-color: #059669; border-color: #10B981; color: #FFFFFF;")
+        self.btn_auto.clicked.connect(
+            lambda: self._call_http_action(
+                "start_model",
+                "面板控制 (AUTO) 已开启！现在可以按住任意关节、灵巧手、腰部或底盘按钮进行点动（松手即停）。",
+            )
         )
 
-        btn_hold = QtWidgets.QPushButton("暂停控制 (HOLD)")
-        btn_hold.setStyleSheet("background-color: #D97706; border-color: #F59E0B;")
-        btn_hold.clicked.connect(lambda: self._call_http_action("hold", "已申请暂停 (HOLD)"))
-
-        btn_vr = QtWidgets.QPushButton("退出程序控制")
-        btn_vr.clicked.connect(
-            lambda: self._call_http_action("disable", "已申请退出程序控制，请确认 VR 状态")
+        self.btn_hold = QtWidgets.QPushButton("暂停运动 (HOLD)")
+        self.btn_hold.setToolTip("临时暂停当前面板运动，保持控制会话不断开，可随时再点「② 开启面板控制 (AUTO)」恢复")
+        self.btn_hold.setStyleSheet("background-color: #374151; border-color: #4B5563;")
+        self.btn_hold.clicked.connect(
+            lambda: self._call_http_action(
+                "hold",
+                "已暂停面板运动 (HOLD)，如需继续操作请点击「② 开启面板控制 (AUTO)」",
+            )
         )
 
-        btn_resume = QtWidgets.QPushButton("安全恢复")
-        btn_resume.clicked.connect(self._request_resume)
-        btn_estop = QtWidgets.QPushButton("紧急停止")
-        btn_estop.setStyleSheet("background-color: #DC2626; border-color: #EF4444; color: white;")
-        btn_estop.clicked.connect(self._trigger_estop)
+        self.btn_vr = QtWidgets.QPushButton("交回 VR / 退出控制")
+        self.btn_vr.setToolTip("退出当前面板控制权，交还给 VR 头显或空闲待机")
+        self.btn_vr.clicked.connect(
+            lambda: self._call_http_action("disable", "已退出面板控制，控制权已交回 VR / 待机模式")
+        )
 
-        for b in (btn_auto, btn_hold, btn_vr, btn_resume, btn_estop):
+        self.btn_estop = QtWidgets.QPushButton("紧急停止")
+        self.btn_estop.setToolTip("立即停止所有运动并锁定安全状态（恢复需先确认安全再点「① 解除安全锁」）")
+        self.btn_estop.setStyleSheet("background-color: #DC2626; border-color: #EF4444; color: white;")
+        self.btn_estop.clicked.connect(self._trigger_estop)
+
+        for b in (self.btn_resume, self.btn_auto, self.btn_hold, self.btn_vr, self.btn_estop):
             b.setFocusPolicy(QtCore.Qt.NoFocus)
+            b.setMinimumHeight(36)
             ctrl_row.addWidget(b)
         status_layout.addLayout(ctrl_row)
 
         auth_row = QtWidgets.QHBoxLayout()
-        auth_row.addWidget(QtWidgets.QLabel("中间件访问令牌"))
+        auth_row.addWidget(QtWidgets.QLabel("中间件密码:"))
         self.edit_pass = QtWidgets.QLineEdit()
         self.edit_pass.setEchoMode(QtWidgets.QLineEdit.Password)
-        self.edit_pass.setPlaceholderText("未开鉴权无需填写")
-        self.edit_pass.setFixedWidth(140)
+        self.edit_pass.setPlaceholderText("未开启登录保护时无需填写")
+        self.edit_pass.setFixedWidth(180)
         auth_row.addWidget(self.edit_pass)
         btn_login = QtWidgets.QPushButton("登录中间件")
         btn_login.clicked.connect(self._login_middleware)
@@ -416,7 +436,7 @@ class JogPanelLayout(QtWidgets.QWidget):
         root.addWidget(self.tabs, stretch=1)
 
         self.lbl_msg = QtWidgets.QLabel(
-            "就绪：先点击「开启程序控制 (AUTO)」，然后按住任意手臂关节、手指关节、腰部或底盘按钮即可单独点动，松手立停。"
+            "使用步骤：① 确认周围安全后点击「① 解除安全锁」 → ② 点击「② 开启面板控制 (AUTO)」 → ③ 按住任意关节、灵巧手、腰部或底盘按钮即可点动（松手立停）。"
         )
         self.lbl_msg.setStyleSheet(
             "padding: 8px 10px; border-radius: 6px; background-color: #1F2937; color: #E5E7EB;"
@@ -541,6 +561,12 @@ class JogPanelLayout(QtWidgets.QWidget):
         btn_both_close.clicked.connect(lambda: self._start_both_hands_preset("closed"))
         h_speed_row.addWidget(btn_both_close)
         hands_v.addLayout(h_speed_row)
+
+        lbl_hand_tip = QtWidgets.QLabel(
+            "提示：单指点动按指令目标角步进（其余 9 轴严格保持不动）；首次进入建议先点「全张开」或「全握拳」对齐当前手势。"
+        )
+        lbl_hand_tip.setStyleSheet("color: #9CA3AF; font-size: 12px;")
+        hands_v.addWidget(lbl_hand_tip)
 
         hands_scroll = QtWidgets.QScrollArea()
         hands_scroll.setWidgetResizable(True)
