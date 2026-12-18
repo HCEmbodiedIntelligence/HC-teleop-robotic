@@ -151,7 +151,7 @@ hc_load_cpu_topology() {
     has_ecat=1
   elif [[ "${HC_HAS_ETHERCAT_MASTER:-auto}" == "0" || "${HC_HAS_ETHERCAT_MASTER:-auto}" == "false" ]]; then
     has_ecat=0
-  elif pgrep -f "[j]oint_driver_redis" >/dev/null 2>&1; then
+  elif pgrep -f "[j]oint_driver_redis|(^|/)[t]est_redis([[:space:]]|$)" >/dev/null 2>&1; then
     has_ecat=1
   fi
 

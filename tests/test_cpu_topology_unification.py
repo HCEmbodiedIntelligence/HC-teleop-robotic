@@ -8,7 +8,7 @@ from pathlib import Path
 import subprocess
 
 from tools.diagnostics.hc_rt_cpu_fence import _resolve_fence_policy
-from tools.runtime.cpu_topology import format_cpu_set, load_cpu_topology, parse_cpu_list
+from tools.runtime.cpu_topology import detect_ethercat_master, format_cpu_set, load_cpu_topology, parse_cpu_list
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 HC_X1_ROOT = REPO_ROOT.parent / "HC_X1"
@@ -132,4 +132,26 @@ def test_standalone_fence_script_parses_inline_comments(tmp_path: Path) -> None:
         text=True,
     )
     assert json.loads(out) == {"rt": [1, 2, 3, 4], "sup": [5, 6], "ds": [7]}
+
+
+def test_detect_ethercat_master_recognizes_x1_test_redis_and_x1l_joint_driver(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("HC_HAS_ETHERCAT_MASTER", raising=False)
+    fake_proc = tmp_path / "proc"
+    fake_proc.mkdir()
+
+    def _add_proc(pid: int, cmd: bytes) -> None:
+        d = fake_proc / str(pid)
+        d.mkdir()
+        (d / "cmdline").write_bytes(cmd)
+
+    _add_proc(100, b"pytest\x00tests/test_redis_helper.py\x00")
+    assert detect_ethercat_master(proc_root=fake_proc) is False
+
+    _add_proc(101, b"./build/test_redis\x00")
+    assert detect_ethercat_master(proc_root=fake_proc) is True
+
+    (fake_proc / "101" / "cmdline").write_bytes(b"pytest\x00other\x00")
+    _add_proc(102, b"/home/niic/Projects/JointDriver/build-ec/examples/joint_driver_redis\x00")
+    assert detect_ethercat_master(proc_root=fake_proc) is True
+
 

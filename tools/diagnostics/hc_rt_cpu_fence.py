@@ -99,11 +99,24 @@ def _resolve_fence_policy() -> dict[str, object]:
                 cfg[k.strip()] = v
             break
 
-    has_ecat = any(
-        b"joint_driver_redis" in (Path("/proc") / e / "cmdline").read_bytes()
-        for e in os.listdir("/proc")
-        if e.isdigit() and (Path("/proc") / e / "cmdline").exists()
-    )
+    def _has_ecat_cmd(raw_cmd: bytes) -> bool:
+        if b"joint_driver_redis" in raw_cmd:
+            return True
+        return any(tok.rsplit(b"/", 1)[-1] == b"test_redis" for tok in raw_cmd.split(b"\x00") if tok)
+
+    has_ecat = False
+    for e in os.listdir("/proc"):
+        if not e.isdigit():
+            continue
+        cmd_path = Path("/proc") / e / "cmdline"
+        if not cmd_path.exists():
+            continue
+        try:
+            if _has_ecat_cmd(cmd_path.read_bytes()):
+                has_ecat = True
+                break
+        except OSError:
+            continue
     rt_excl = _parse_cpu_list_fallback(
         os.environ.get("HC_RT_EXCLUSIVE_CPUS")
         or (cfg.get("HC_X1L_RT_EXCLUSIVE_CPUS", "1-4") if has_ecat else cfg.get("HC_STD_RT_EXCLUSIVE_CPUS", "1-3"))
@@ -172,6 +185,7 @@ def sweep_once(policy: dict[str, object] | None = None) -> int:
                         "multiprocessing.resource_tracker",
                         "omnihand_o10_rs485_bridge",
                         "joint_driver_redis",
+                        "/test_redis",
                     )
                 )
             )

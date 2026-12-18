@@ -98,28 +98,39 @@ def parse_env_file(path: Path | None) -> dict[str, str]:
     return values
 
 
-def detect_ethercat_master() -> bool:
-    """Return True when X1L's joint_driver_redis (1 kHz ecat_task on CPU 1) is active."""
+def _cmdline_has_ethercat_master(cmd: bytes) -> bool:
+    """Return True when a /proc/<pid>/cmdline matches joint_driver_redis or X1's test_redis."""
+    if b"joint_driver_redis" in cmd:
+        return True
+    for tok in cmd.split(b"\x00"):
+        if not tok:
+            continue
+        if tok.rsplit(b"/", 1)[-1] == b"test_redis":
+            return True
+    return False
+
+
+def detect_ethercat_master(proc_root: Path = Path("/proc")) -> bool:
+    """Return True when an EtherCAT waist driver (joint_driver_redis or X1 test_redis) on CPU 1 is active."""
     override = os.environ.get("HC_HAS_ETHERCAT_MASTER", "").strip().lower()
     if override in {"1", "true", "yes", "on"}:
         return True
     if override in {"0", "false", "no", "off"}:
         return False
-    proc = Path("/proc")
-    if proc.is_dir():
-        for entry in proc.iterdir():
+    if proc_root.is_dir():
+        for entry in proc_root.iterdir():
             if not entry.name.isdigit():
                 continue
             try:
                 cmd = (entry / "cmdline").read_bytes()
-                if b"joint_driver_redis" in cmd:
+                if _cmdline_has_ethercat_master(cmd):
                     return True
             except OSError:
                 continue
         return False
     try:
         res = subprocess.run(
-            ["pgrep", "-f", "[j]oint_driver_redis"],
+            ["pgrep", "-f", "[j]oint_driver_redis|(^|/)[t]est_redis([[:space:]]|$)"],
             capture_output=True,
             check=False,
         )
