@@ -3,7 +3,13 @@ from __future__ import annotations
 
 import math
 from PyQt5 import QtCore, QtWidgets
-from .profiles import FingerJointSpec, LEFT_ARM_JOINTS, RIGHT_ARM_JOINTS, WaistJointSpec
+from .profiles import (
+    FingerJointSpec,
+    LEFT_ARM_JOINTS,
+    RIGHT_ARM_JOINTS,
+    WaistJointSpec,
+    format_waist_angles_deg,
+)
 from .hands import HandJogEngine
 from .chassis import ChassisJogEngine
 
@@ -641,19 +647,48 @@ class JogPanelLayout(QtWidgets.QWidget):
         waist_tab = QtWidgets.QWidget()
         waist_v = QtWidgets.QVBoxLayout(waist_tab)
         waist_hdr = QtWidgets.QHBoxLayout()
-        btn_w_home = QtWidgets.QPushButton("腰部慢速回初始位 (原 Home · 4°/s)")
+        home_deg = format_waist_angles_deg(
+            self.session.profile.home_joints_rad,
+            self.session.profile.joints,
+        )
+        home_text = (
+            f"腰部慢速回初始位 ({home_deg} · 4°/s)"
+            if home_deg
+            else "腰部慢速回初始位 (原 Home · 4°/s)"
+        )
+        btn_w_home = QtWidgets.QPushButton(home_text)
         btn_w_home.setFocusPolicy(QtCore.Qt.NoFocus)
         btn_w_home.setStyleSheet("background-color: #1D4ED8; border-color: #3B82F6;")
         btn_w_home.clicked.connect(lambda: self._start_home(include_arms=False))
         waist_hdr.addWidget(btn_w_home)
-        if self.session.profile.recorded_waist_rad:
-            btn_rec_waist = QtWidgets.QPushButton("腰部慢速去记录位 (-8.9°/+8.9°/+32.1°)")
-            btn_rec_waist.setFocusPolicy(QtCore.Qt.NoFocus)
-            btn_rec_waist.setStyleSheet("background-color: #0F766E; border-color: #14B8A6;")
-            btn_rec_waist.clicked.connect(self._start_recorded_waist)
-            waist_hdr.addWidget(btn_rec_waist)
+
+        self._waist_presets_layout = QtWidgets.QHBoxLayout()
+        self._waist_presets_layout.setSpacing(6)
+        waist_hdr.addLayout(self._waist_presets_layout)
+
+        self.btn_capture_waist = QtWidgets.QPushButton("📌 记录当前腰姿")
+        self.btn_capture_waist.setFocusPolicy(QtCore.Qt.NoFocus)
+        self.btn_capture_waist.setToolTip(
+            "将当前实测腰部角度保存为本机型的专属慢速预设位（与其它机型互不影响）"
+        )
+        self.btn_capture_waist.setStyleSheet(
+            "background-color: #374151; border-color: #6B7280; color: #F9FAFB;"
+        )
+        self.btn_capture_waist.clicked.connect(lambda: self._capture_current_waist_preset())
+        waist_hdr.addWidget(self.btn_capture_waist)
+
+        self.btn_delete_waist_preset = QtWidgets.QPushButton("🗑 删除预设")
+        self.btn_delete_waist_preset.setFocusPolicy(QtCore.Qt.NoFocus)
+        self.btn_delete_waist_preset.setToolTip("删除本机型下人工新增的自定义腰部预设")
+        self.btn_delete_waist_preset.setStyleSheet(
+            "background-color: #4B5563; border-color: #6B7280; color: #E5E7EB;"
+        )
+        self.btn_delete_waist_preset.clicked.connect(lambda: self._delete_custom_waist_preset())
+        waist_hdr.addWidget(self.btn_delete_waist_preset)
+
         waist_hdr.addStretch(1)
         waist_v.addLayout(waist_hdr)
+        self._rebuild_waist_preset_buttons()
 
         joints_box = QtWidgets.QGroupBox(
             "腰部单关节点动面板（需机器人端开启 waist_control:=true · 支持鼠标按住或本页快捷键）"

@@ -654,6 +654,38 @@ def test_arm_drag_tracker_parses_servo_error_codes_and_builds_clear_json():
     assert ArmDragStateTracker.build_clear_errors_json("bad") == '{"side":"both"}'
 
 
+def test_x1_and_x1l_keep_independent_builtin_waist_presets():
+    x1l = ROBOT_WAIST_PROFILES["x1l"]
+    x1 = ROBOT_WAIST_PROFILES["x1"]
+
+    assert x1l.recorded_waist_rad == {
+        "JGJ_Joint": pytest.approx(-0.154487),
+        "QGJ_Joint": pytest.approx(0.154658),
+        "YGJ_Joint": pytest.approx(0.559774),
+        "QG_Joint": pytest.approx(0.002321),
+    }
+    assert x1.recorded_waist_rad == {
+        "leg_1": pytest.approx(0.012886),
+        "leg_2": pytest.approx(0.159711),
+        "zhi": pytest.approx(0.529443),
+    }
+    for spec in x1.joints:
+        assert spec.lower_rad <= x1.recorded_waist_rad[spec.name] <= spec.upper_rad
+
+    engine = WaistJogEngine(x1)
+    engine.update_ownership("AUTO", "motion")
+    fb = {"leg_1": 0.0, "leg_2": 0.0, "zhi": 0.0}
+    engine.update_feedback(fb, now_monotonic=10.0)
+    ok, _ = engine.start_recorded_waist(now_monotonic=10.0)
+    assert ok and engine.homing_active
+    cmd = engine.step(0.02, now_monotonic=10.02)
+    assert cmd is not None
+    names, positions = cmd
+    assert tuple(names) == ("leg_1", "leg_2", "zhi")
+    out = dict(zip(names, positions))
+    assert abs(math.degrees(out["zhi"] - fb["zhi"])) == pytest.approx(0.08)
+
+
 
 
 

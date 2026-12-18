@@ -33,6 +33,28 @@ class WaistJointSpec:
 
 
 @dataclass(frozen=True)
+class WaistPreset:
+    """按机型隔离的腰部预设姿态（弧度）。builtin=True 为代码固化预设。"""
+
+    preset_id: str
+    label: str
+    joints_rad: dict[str, float]
+    builtin: bool = True
+
+
+def format_waist_angles_deg(
+    joints_rad: dict[str, float],
+    specs: tuple[WaistJointSpec, ...],
+) -> str:
+    """按机型关节顺序将腰部弧度字典格式化为简要角度串。"""
+    parts: list[str] = []
+    for spec in specs:
+        if spec.name in joints_rad:
+            parts.append(f"{math.degrees(float(joints_rad[spec.name])):+.1f}°")
+    return "/".join(parts)
+
+
+@dataclass(frozen=True)
 class RobotWaistProfile:
     """机型腰部配置参数。"""
 
@@ -47,6 +69,7 @@ class RobotWaistProfile:
     joints: tuple[WaistJointSpec, ...]
     home_joints_rad: dict[str, float]
     recorded_waist_rad: dict[str, float]
+    waist_presets: tuple[WaistPreset, ...] = ()
 
 
 ARM_JOINT_ORDER: tuple[str, ...] = (
@@ -284,6 +307,13 @@ _X1_HOME_JOINTS = _load_home_joints(
     },
 )
 
+# 2026-12-18 实机采样记录的 X1 3 轴腰部姿态（不改动原 Home，作为 X1 专属慢速预设位）
+_X1_RECORDED_WAIST_JOINTS: dict[str, float] = {
+    "leg_1": 0.012886,
+    "leg_2": 0.159711,
+    "zhi": 0.529443,
+}
+
 
 ROBOT_WAIST_PROFILES: dict[str, RobotWaistProfile] = {
     "x1l": RobotWaistProfile(
@@ -303,6 +333,9 @@ ROBOT_WAIST_PROFILES: dict[str, RobotWaistProfile] = {
         ),
         home_joints_rad=_X1L_HOME_JOINTS,
         recorded_waist_rad=_X1L_RECORDED_WAIST_JOINTS,
+        waist_presets=(
+            WaistPreset("x1l_recorded", "腰部慢速去记录位", _X1L_RECORDED_WAIST_JOINTS, builtin=True),
+        ),
     ),
     "x1": RobotWaistProfile(
         robot_id="x1",
@@ -319,7 +352,10 @@ ROBOT_WAIST_PROFILES: dict[str, RobotWaistProfile] = {
             WaistJointSpec("zhi", "腰部俯仰关节 (zhi)", *_X1_URDF_LIMITS["zhi"], "Z", "X"),
         ),
         home_joints_rad=_X1_HOME_JOINTS,
-        recorded_waist_rad={},
+        recorded_waist_rad=_X1_RECORDED_WAIST_JOINTS,
+        waist_presets=(
+            WaistPreset("x1_recorded", "腰部慢速去记录位", _X1_RECORDED_WAIST_JOINTS, builtin=True),
+        ),
     ),
 }
 

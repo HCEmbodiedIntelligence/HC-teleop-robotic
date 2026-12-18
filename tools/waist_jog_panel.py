@@ -15,10 +15,12 @@ if not __package__:
 
 from tools.jog.profiles import (
     WaistJointSpec,
+    WaistPreset,
     RobotWaistProfile,
     FingerJointSpec,
     clamp,
     ensure_robot_profile,
+    format_waist_angles_deg,
     resolve_profile_id_from_status,
     resolve_target,
     PROJECT_ROOT,
@@ -82,6 +84,7 @@ __all__ = [
     "RobotWaistProfile",
     "WaistJogEngine",
     "WaistJointSpec",
+    "WaistPreset",
     "build_fastdds_unicast_xml",
     "clamp",
     "configure_fastdds_environment",
@@ -91,6 +94,7 @@ __all__ = [
     "discover_robots",
     "ensure_robot_profile",
     "enumerate_broadcast_targets",
+    "format_waist_angles_deg",
     "main",
     "parse_args",
     "parse_pico_discovery_reply",

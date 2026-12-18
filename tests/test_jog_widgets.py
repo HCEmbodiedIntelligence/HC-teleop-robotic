@@ -17,9 +17,10 @@ from tools.waist_jog_panel import ROBOT_WAIST_PROFILES, parse_args
 
 
 @pytest.fixture
-def app(monkeypatch):
+def app(monkeypatch, tmp_path):
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
     monkeypatch.setattr(QtCore.QTimer, "singleShot", lambda *args: None)
+    monkeypatch.setenv("HC_WAIST_PRESETS_PATH", str(tmp_path / "waist_presets.json"))
     return app
 
 
@@ -322,3 +323,61 @@ def test_arm_fault_badges_and_clear_error_action(app, monkeypatch):
     assert "正常" in win.lbl_arms_diag.text()
     assert "正常: 关节阻抗" in win._arm_diag_badges["right"].text()
     win.close()
+
+
+def test_per_robot_custom_waist_preset_capture_isolation_and_delete(app):
+    win_x1 = make_window("x1")
+    win_x1l = make_window("x1l")
+
+    x1_btn_texts = [b.text() for b in win_x1._waist_preset_buttons]
+    x1l_btn_texts = [b.text() for b in win_x1l._waist_preset_buttons]
+    assert any("+0.7°/+9.2°/+30.3°" in t for t in x1_btn_texts)
+    assert any("-8.9°/+8.9°/+32.1°/+0.1°" in t for t in x1l_btn_texts)
+    assert not win_x1.btn_delete_waist_preset.isVisible()
+
+    # Without feedback, capture is cleanly rejected
+    assert win_x1._capture_current_waist_preset("无反馈测试") is False
+    assert "无法记录当前腰部位置" in win_x1.lbl_msg.text()
+
+    # Capture a custom X1 waist pose cleanly isolated from X1L
+    now = time.monotonic()
+    win_x1.ros_node.guard.hardware(True, now)
+    win_x1.ros_node.guard.ownership(
+        dict(
+            state="AUTO",
+            phase="grant",
+            source="motion",
+            session_id="s1",
+            epoch=1,
+            published_stamp_ns=100,
+            controller_instance_id="robot",
+        ),
+        now,
+    )
+    win_x1.session.engine.update_feedback({"leg_1": 0.1, "leg_2": 0.2, "zhi": -0.3}, now, 100)
+    assert win_x1._capture_current_waist_preset("X1自定义站姿") is True
+    assert len(win_x1._waist_preset_buttons) == 2
+    assert any("X1自定义站姿" in b.text() for b in win_x1._waist_preset_buttons)
+    assert not win_x1.btn_delete_waist_preset.isHidden()
+
+    # X1L window does not inherit X1 custom presets and retains its builtin X1L preset
+    win_x1l_reloaded = make_window("x1l")
+    assert len(win_x1l_reloaded._waist_preset_buttons) == 1
+    assert "-8.9°/+8.9°/+32.1°/+0.1°" in win_x1l_reloaded._waist_preset_buttons[0].text()
+
+    # Clicking the custom preset button starts 4 deg/s motion toward the captured joints
+    win_x1.session.engine.update_feedback({"leg_1": 0.0, "leg_2": 0.0, "zhi": 0.0}, time.monotonic(), 101)
+    win_x1._waist_preset_buttons[1].click()
+    assert win_x1.session.engine.homing_active
+    assert win_x1.session.engine.homing_goals_rad["zhi"] == pytest.approx(-0.3)
+
+    # Deleting the custom preset leaves the X1 builtin recorded preset intact
+    custom_id = next(p.preset_id for p in win_x1._loaded_waist_presets if not p.builtin)
+    assert win_x1._delete_custom_waist_preset(custom_id) is True
+    assert len(win_x1._waist_preset_buttons) == 1
+    assert any("+0.7°/+9.2°/+30.3°" in b.text() for b in win_x1._waist_preset_buttons)
+    assert not win_x1.btn_delete_waist_preset.isVisible()
+
+    win_x1.close()
+    win_x1l.close()
+    win_x1l_reloaded.close()

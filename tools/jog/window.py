@@ -12,10 +12,17 @@ from .profiles import (
     LEFT_ARM_JOINTS,
     RIGHT_ARM_JOINTS,
     WaistJointSpec,
+    WaistPreset,
     clamp,
+    format_waist_angles_deg,
 )
 from .chassis import ArmDragStateTracker
 from .discovery import DEFAULT_DISCOVERY_PORT, DiscoveredRobot, discover_robots
+from .presets import (
+    delete_custom_waist_preset,
+    load_waist_presets_for_profile,
+    save_custom_waist_preset,
+)
 from .session import JogSession
 from .layout import JogPanelLayout
 
@@ -700,6 +707,53 @@ class WaistJogWindow(JogPanelLayout):
         else:
             self._set_message(f"无法启动回初始位置: {reason}", error=True)
 
+    def _rebuild_waist_preset_buttons(self) -> None:
+        while self._waist_presets_layout.count():
+            item = self._waist_presets_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+        presets = load_waist_presets_for_profile(self.session.profile)
+        self._loaded_waist_presets: list[WaistPreset] = presets
+        self._waist_preset_buttons: list[QtWidgets.QPushButton] = []
+        for preset in presets:
+            deg_str = format_waist_angles_deg(preset.joints_rad, self.session.profile.joints)
+            text = f"{preset.label} ({deg_str})" if deg_str else preset.label
+            btn = QtWidgets.QPushButton(text)
+            btn.setFocusPolicy(QtCore.Qt.NoFocus)
+            if preset.builtin:
+                btn.setStyleSheet("background-color: #0F766E; border-color: #14B8A6;")
+                btn.setToolTip(f"{self.session.profile.display_name} 固化腰部预设（4°/s 慢速到达，随时可打断）")
+            else:
+                btn.setStyleSheet("background-color: #065F46; border-color: #10B981;")
+                btn.setToolTip(f"{self.session.profile.display_name} 自定义腰部预设（4°/s 慢速到达）")
+            btn.clicked.connect(lambda _=False, p=preset: self._start_waist_preset(p))
+            self._waist_presets_layout.addWidget(btn)
+            self._waist_preset_buttons.append(btn)
+        self.btn_delete_waist_preset.setVisible(any(not p.builtin for p in presets))
+
+    def _start_waist_preset(self, preset: WaistPreset) -> None:
+        if not self._dds_control_connected():
+            self._set_message(self._dds_missing_message("无法启动运动"), error=True)
+            return
+        now = time.monotonic()
+        with self.ros_node.lock:
+            self.session.chassis_engine.release_all()
+            ok, reason = self.session.engine.start_waist_preset(
+                preset.joints_rad,
+                label=f"{preset.label} (4°/s)",
+                now_monotonic=now,
+            )
+            self._last_active_motion = self._snapshot_motion_locked()
+            err_deg = self.session.engine.homing_max_error_deg
+            lbl = self.session.engine.homing_label
+        if ok:
+            self._set_message(
+                f"正在慢速运动到 [{lbl}]，当前最大偏差 {err_deg:.1f}°（按 Space / 停止预设运动 可随时立停）..."
+            )
+        else:
+            self._set_message(f"无法启动运动到腰部预设: {reason}", error=True)
+
     def _start_recorded_waist(self) -> None:
         if not self._dds_control_connected():
             self._set_message(self._dds_missing_message("无法启动运动"), error=True)
@@ -717,6 +771,76 @@ class WaistJogWindow(JogPanelLayout):
             )
         else:
             self._set_message(f"无法启动运动到记录位: {reason}", error=True)
+
+    def _capture_current_waist_preset(self, preset_label: str | None = None) -> bool:
+        now = time.monotonic()
+        with self.ros_node.lock:
+            if not self.session.engine.feedback_fresh(now):
+                self._set_message("尚未收到腰部实时反馈，无法记录当前腰部位置。", error=True)
+                return False
+            measured = {
+                spec.name: float(self.session.engine.measured_rad[spec.name])
+                for spec in self.session.profile.joints
+            }
+        summary = format_waist_angles_deg(measured, self.session.profile.joints)
+        if preset_label is None:
+            custom_count = sum(1 for p in self._loaded_waist_presets if not p.builtin)
+            default_name = f"自定义腰姿 {custom_count + 1}"
+            text, ok = QtWidgets.QInputDialog.getText(
+                self,
+                f"记录 {self.session.profile.display_name} 腰部预设",
+                f"当前腰部实测角度：{summary}\n请输入预设按钮名称（仅保存给 {self.session.profile.robot_id} 使用）：",
+                QtWidgets.QLineEdit.Normal,
+                default_name,
+            )
+            if not ok:
+                return False
+            label = str(text or "").strip()
+        else:
+            label = str(preset_label).strip()
+        if not label:
+            self._set_message("预设名称不能为空。", error=True)
+            return False
+        saved = save_custom_waist_preset(self.session.profile, label, measured)
+        self._rebuild_waist_preset_buttons()
+        saved_deg = format_waist_angles_deg(saved.joints_rad, self.session.profile.joints)
+        self._set_message(
+            f"已记录 {self.session.profile.display_name} 腰部预设 [{saved.label}] ({saved_deg})。"
+        )
+        return True
+
+    def _delete_custom_waist_preset(self, preset_id: str | None = None) -> bool:
+        customs = [p for p in getattr(self, "_loaded_waist_presets", []) if not p.builtin]
+        if not customs:
+            self._set_message("当前机型没有可删除的自定义腰部预设。", error=True)
+            return False
+        target_preset: WaistPreset | None = None
+        if preset_id is not None:
+            target_preset = next((p for p in customs if p.preset_id == preset_id), None)
+        else:
+            choices = [
+                f"{p.label} ({format_waist_angles_deg(p.joints_rad, self.session.profile.joints)})"
+                for p in customs
+            ]
+            item, ok = QtWidgets.QInputDialog.getItem(
+                self,
+                f"删除 {self.session.profile.display_name} 自定义腰部预设",
+                "选择要删除的自定义预设（机型固化预设不会被删除）：",
+                choices,
+                0,
+                False,
+            )
+            if not ok or item not in choices:
+                return False
+            target_preset = customs[choices.index(item)]
+        if target_preset is None:
+            self._set_message("未找到指定的自定义腰部预设。", error=True)
+            return False
+        if delete_custom_waist_preset(self.session.profile, target_preset.preset_id):
+            self._rebuild_waist_preset_buttons()
+            self._set_message(f"已删除 {self.session.profile.display_name} 预设 [{target_preset.label}]。")
+            return True
+        return False
 
     def _on_tab_changed(self) -> None:
         now = time.monotonic()

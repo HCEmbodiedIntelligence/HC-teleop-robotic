@@ -208,13 +208,27 @@ class WaistJogEngine:
             now_monotonic=now_monotonic,
         )
 
-    def start_recorded_waist(self, *, now_monotonic: float) -> tuple[bool, str]:
-        """慢速运动到实机记录的腰部姿态。"""
-        if not self.profile.recorded_waist_rad:
+    def start_waist_preset(
+        self,
+        target_waist_rad: dict[str, float],
+        *,
+        label: str = "记录腰部位置 (4°/s)",
+        now_monotonic: float,
+    ) -> tuple[bool, str]:
+        """慢速运动到指定腰部预设姿态 (4°/s)。"""
+        if not target_waist_rad:
             return False, "当前机型未配置记录腰部姿态"
         return self.start_preset_motion(
-            self.profile.recorded_waist_rad,
+            target_waist_rad,
             self.joint_order,
+            label=label,
+            now_monotonic=now_monotonic,
+        )
+
+    def start_recorded_waist(self, *, now_monotonic: float) -> tuple[bool, str]:
+        """慢速运动到实机记录的腰部姿态。"""
+        return self.start_waist_preset(
+            self.profile.recorded_waist_rad,
             label="记录腰部位置 (4°/s)",
             now_monotonic=now_monotonic,
         )
