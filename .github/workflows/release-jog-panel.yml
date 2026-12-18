@@ -21,7 +21,7 @@ jobs:
       - name: Install system packages
         run: |
           sudo apt-get update
-          sudo apt-get install -y squashfs-tools libegl1 libxkbcommon-x11-0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-shape0 libxcb-xinerama0
+          sudo apt-get install -y squashfs-tools libgl1 libegl1 libxkbcommon-x11-0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-shape0 libxcb-xinerama0
       - name: Install Python packaging dependencies
         run: |
           python -m pip install --upgrade pip
@@ -31,6 +31,7 @@ jobs:
       - name: Smoke-test x86_64 AppImage
         run: |
           QT_QPA_PLATFORM=offscreen ./dist/HC-JogPanel-x86_64.AppImage --appimage-extract-and-run --help
+          QT_QPA_PLATFORM=offscreen ./dist/HC-JogPanel-x86_64.AppImage --appimage-extract-and-run --smoke-test
           ls -lh dist/HC-JogPanel-x86_64.AppImage
       - uses: actions/upload-artifact@v4
         with:
@@ -41,22 +42,21 @@ jobs:
     runs-on: ubuntu-22.04-arm
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.10"
-      - name: Install system packages
+      - name: Install system packages and PyQt5
         run: |
           sudo apt-get update
-          sudo apt-get install -y squashfs-tools libegl1 libxkbcommon-x11-0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-shape0 libxcb-xinerama0
+          sudo apt-get install -y python3-pyqt5 python3-pip python3-venv squashfs-tools libgl1 libegl1 libxkbcommon-x11-0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-shape0 libxcb-xinerama0
       - name: Install Python packaging dependencies
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install pyinstaller PyQt5 aiohttp PyYAML psutil
+          /usr/bin/python3 -m venv --system-site-packages /tmp/pkg-venv
+          /tmp/pkg-venv/bin/python -m pip install --upgrade pip
+          /tmp/pkg-venv/bin/python -m pip install pyinstaller aiohttp PyYAML psutil
       - name: Build aarch64 AppImage
-        run: python tools/packaging/build_jog_panel.py --output-dir dist
+        run: /tmp/pkg-venv/bin/python tools/packaging/build_jog_panel.py --output-dir dist
       - name: Smoke-test aarch64 AppImage
         run: |
           QT_QPA_PLATFORM=offscreen ./dist/HC-JogPanel-aarch64.AppImage --appimage-extract-and-run --help
+          QT_QPA_PLATFORM=offscreen ./dist/HC-JogPanel-aarch64.AppImage --appimage-extract-and-run --smoke-test
           ls -lh dist/HC-JogPanel-aarch64.AppImage
       - uses: actions/upload-artifact@v4
         with:
@@ -79,7 +79,10 @@ jobs:
       - name: Smoke-test Windows executable
         shell: pwsh
         run: |
-          .\dist\HC-JogPanel-win64.exe --help
+          $p = Start-Process -FilePath .\dist\HC-JogPanel-win64.exe -ArgumentList '--smoke-test' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { exit $p.ExitCode }
+          $p2 = Start-Process -FilePath .\dist\HC-JogPanel-win64.exe -ArgumentList '--help' -Wait -PassThru
+          if ($p2.ExitCode -ne 0) { exit $p2.ExitCode }
           Get-Item dist\HC-JogPanel-win64.exe | Select-Object Name, Length
       - uses: actions/upload-artifact@v4
         with:

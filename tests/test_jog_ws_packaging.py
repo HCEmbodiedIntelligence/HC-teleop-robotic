@@ -295,3 +295,20 @@ def test_windows_paths_frozen_assets_and_psutil_network_discovery(monkeypatch, t
     brds = discovery.enumerate_broadcast_targets()
     assert "192.168.8.255" in brds
     assert "192.168.10.255" in brds
+
+
+def test_smoke_test_and_null_std_streams(monkeypatch):
+    from tools import waist_jog_panel
+
+    monkeypatch.setattr(waist_jog_panel.sys, "stdout", None)
+    monkeypatch.setattr(waist_jog_panel.sys, "stderr", None)
+    waist_jog_panel._ensure_std_streams()
+    try:
+        assert waist_jog_panel.sys.stdout is not None
+        assert waist_jog_panel.sys.stderr is not None
+        assert waist_jog_panel.parse_args(["--smoke-test"]).smoke_test is True
+        assert waist_jog_panel._run_smoke_test() == 0
+    finally:
+        for stream in (waist_jog_panel.sys.stdout, waist_jog_panel.sys.stderr):
+            if stream is not None and not getattr(stream, "closed", False):
+                stream.close()

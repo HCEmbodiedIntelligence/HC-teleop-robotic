@@ -325,6 +325,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="auto",
         help="控制传输后端（auto 优先免 ROS WebSocket 并兼容旧版 DDS，ws 强制纯 WebSocket，dds 强制本地 ROS 2）",
     )
+    parser.add_argument(
+        "--smoke-test",
+        action="store_true",
+        help="校验打包内置资源与运行依赖后立即退出（供 CI 冒烟测试使用）",
+    )
     return parser.parse_args(argv)
 
 
@@ -374,9 +379,39 @@ def _ensure_system_ros_python() -> None:
         os.execv("/bin/bash", ["/bin/bash", "-c", bash_cmd])
 
 
+def _ensure_std_streams() -> None:
+    """Guarantee writable stdout/stderr when launched with PyInstaller --windowed."""
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")
+
+
+def _run_smoke_test() -> int:
+    """Verify bundled runtime dependencies, WebSocket bridge, and URDF/YAML assets."""
+    import aiohttp  # noqa: F401
+    import psutil  # noqa: F401
+    import yaml  # noqa: F401
+    from PyQt5 import QtWidgets  # noqa: F401
+    from tools.jog.profiles import resolve_resource_path
+    from tools.jog.ws_bridge import WaistJogWsBridge  # noqa: F401
+
+    for rid in ("x1", "x1l"):
+        prof = ensure_robot_profile(rid)
+        assert prof.joints, f"{rid} waist joints missing"
+        assert prof.home_joints_rad, f"{rid} home_joints_rad missing"
+        assert resolve_resource_path(prof.urdf_relpath).is_file(), f"Missing URDF: {prof.urdf_relpath}"
+        assert resolve_resource_path(prof.teleop_relpath).is_file(), f"Missing YAML: {prof.teleop_relpath}"
+    print("SMOKE_OK x1 x1l", flush=True)
+    return 0
+
+
 def main() -> int:
+    _ensure_std_streams()
     _ensure_system_ros_python()
     args = parse_args()
+    if getattr(args, "smoke_test", False):
+        return _run_smoke_test()
     return run_gui(args)
 
 
