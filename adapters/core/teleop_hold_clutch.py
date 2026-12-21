@@ -332,14 +332,18 @@ class TeleopHoldClutchMixin:
             and self.solver_rearm.release_observed
             and self._complete_feedback_fresh()
         ):
-            if getattr(self, "cpp_full_body_active", False):
-                self._sync_model()
-            for arm in self.arms.values():
-                arm.target_local = self._relative_pose(
-                    self._link_pose(arm.base_index), self._link_pose(arm.ee_index)
-                )
-                arm.predictor.reset()
+            with (getattr(self, "_model_lock", None) or nullcontext()):
+                if callable(getattr(self, "_sync_model", None)) and getattr(
+                    self, "joint_state", None
+                ):
+                    self._sync_model()
+                for arm in self.arms.values():
+                    arm.target_local = self._relative_pose(
+                        self._link_pose(arm.base_index), self._link_pose(arm.ee_index)
+                    )
+                    arm.predictor.reset()
             with self._command_state_lock:
+                self.solver_rearm.restart_for_clutch_resume()
                 self.solver_rearm.homing_complete()
                 self.solver_rearm.observe_feedback()
                 cutoff = int(self.get_clock().now().nanoseconds)

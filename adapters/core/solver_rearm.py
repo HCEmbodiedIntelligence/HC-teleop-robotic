@@ -27,6 +27,11 @@ class SolverRearmGate:
         self.reset_cutoff_ns = 0
         self.release_observed = False
 
+    def restart_for_clutch_resume(self) -> None:
+        """Restart the reset handshake from any phase, keeping an observed release."""
+        self.state = self.HOMING
+        self.reset_cutoff_ns = 0
+
     def homing_complete(self) -> None:
         if self.state == self.HOMING:
             self.state = self.WAIT_FEEDBACK

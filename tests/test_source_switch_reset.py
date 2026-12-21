@@ -863,3 +863,140 @@ def test_hardware_loss_cancels_clutch_handshake_without_reopening_output(rig):
     teleop.solver_rearm.reset_published(1)
     teleop._solver_reset_ack_callback(Header(stamp=solver.get_clock().now().to_msg(), frame_id='clutch'))
     assert teleop.solver_rearm.state == teleop.solver_rearm.WAIT_ACK
+
+
+def test_post_home_with_unreached_waist_holds_solver_and_resumes_without_twitch(rig):
+    from sensor_msgs.msg import JointState
+
+    teleop, solver = rig
+    teleop.enabled = True
+    teleop.control['home_feedback_timeout'] = 0.05
+    teleop.solver_clutch_pub = Mock()
+    teleop.controller_target_pub = Mock()
+
+    # Arms sit at initial_joints while a read-only waist stays deviated.
+    def make_msg(waist_offset=0.35, arm_offset=0.0):
+        vals = {n: float(v) for n, v in teleop.initial_joints.items()}
+        for wn in teleop.body.joint_names:
+            vals[wn] += waist_offset
+        vals['Joint1_R'] += arm_offset
+        m = JointState(name=list(vals), position=list(vals.values()))
+        m.header.stamp = solver.get_clock().now().to_msg()
+        return m
+
+    initial_msg = make_msg(waist_offset=0.35)
+    teleop._joint_state_callback(initial_msg)
+    solver._joint_callback(initial_msg)
+    right_input(teleop, grip=False)
+    teleop._set_generic_home_targets()
+    assert teleop.homing
+    teleop.solver_rearm.observe_clutch(False)
+
+    # Expected FK pose using actual measured waist.
+    teleop._sync_model()
+    arm = teleop.arms['right']
+    expected_measured_local = teleop._relative_pose(
+        teleop._link_pose(arm.base_index), teleop._link_pose(arm.ee_index)
+    )
+
+    # Drive homing until home_feedback_timeout completes with waist still deviated.
+    clock = [teleop.homing_last_time]
+    teleop._monotonic = lambda: clock[0]
+    for _ in range(20):
+        clock[0] += 0.02
+        teleop._update_homing(dict(teleop.joint_state))
+        if not teleop.homing:
+            break
+    assert not teleop.homing
+
+    # 1. Target must match measured pose, not virtual initial_joints waist pose.
+    assert np.allclose(arm.target_local[0], expected_measured_local[0], atol=1e-6)
+    assert np.allclose(arm.target_local[1], expected_measured_local[1], atol=1e-6)
+
+    # 2. Solver stays held in HOMING without premature unfreeze.
+    assert teleop._clutch_solver_held is True
+    assert not teleop._clutch_resume_pending
+    assert teleop.solver_rearm.state == teleop.solver_rearm.HOMING
+    hold = teleop.solver_clutch_pub.publish.call_args.args[0]
+    assert hold.frame_id == 'hold'
+    solver._clutch_callback(hold)
+    frozen = solver.controller.command_q[solver.clutch_q_indices].copy()
+    for _ in range(5):
+        solver._tick()
+        assert np.allclose(solver.controller.command_q[solver.clutch_q_indices], frozen)
+    assert solver.command_pub.publish.call_args.args[0].header.frame_id == 'solver_clutch_hold'
+
+    # 3. First right Grip press triggers clutch resume handshake and starts smoothly.
+    clock[0] += 0.02
+    right_input(teleop, grip=True)
+    teleop._control_tick()
+    resume = teleop.solver_clutch_pub.publish.call_args.args[0]
+    assert resume.frame_id == 'resume'
+    assert teleop._clutch_resume_pending is True
+    assert teleop.solver_rearm.blocked
+    solver._clutch_callback(resume)
+    fresh = make_msg(waist_offset=0.35, arm_offset=0.01)
+    teleop._joint_state_callback(fresh)
+    solver._joint_callback(fresh)
+    assert not solver.clutch_reset_pending
+    ack = solver.reset_ack_pub.publish.call_args.args[0]
+    assert ack.frame_id == 'clutch'
+    teleop._solver_reset_ack_callback(ack)
+    assert teleop.solver_rearm.state == teleop.solver_rearm.WAIT_SOLVER
+
+    teleop._control_tick()
+    targets = teleop.controller_target_pub.publish.call_args.args[0]
+    assert solver._ee_callback(targets)
+    solver._tick()
+    first_output = solver.command_pub.publish.call_args.args[0]
+    measured = dict(zip(fresh.name, fresh.position))
+    first = dict(zip(first_output.name, first_output.position))
+    assert max(abs(first[n] - measured[n]) for n in arm.joint_names) <= 0.002
+    teleop._generic_command_callback(first_output)
+    teleop._control_tick()
+    assert not teleop.solver_rearm.blocked
+    assert teleop.arms['right'].active
+
+
+def test_publish_target_poses_precedes_cpp_low_rate_state_sync():
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+    from adapters.core.teleop_tick_pipeline import generic_control_tick
+
+    order = []
+    arm = SimpleNamespace(
+        active=False,
+        pose_stamp=10.0,
+        joy_stamp=10.0,
+        base_index=0,
+        ee_index=1,
+        target_local=([0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]),
+        reference_vr=None,
+        reference_local_ee=None,
+        target_world=None,
+    )
+    node = MagicMock()
+    node.enabled = True
+    node.homing = False
+    node.backend = 'v23'
+    node.cpp_full_body_active = True
+    node.external_ik = True
+    node._aux_hand_timer = object()
+    node.control = {'pose_timeout': 1.0, 'input_timeout': 1.0}
+    node.arms = {'right': arm, 'left': SimpleNamespace(**arm.__dict__)}
+    node.body = SimpleNamespace(active=False, joint_names=[])
+    node.body_config = {'enabled': False}
+    node.generic_aux_command = {}
+    node.solver_rearm = SimpleNamespace(blocked=False)
+    node._home_gesture_triggered.return_value = False
+    node._input_fresh.return_value = True
+    node._clutch_pressed.return_value = False
+    node._update_waist_clutch.return_value = False
+    node._left_stick_active.return_value = False
+    node._right_stick_yaw_active.return_value = False
+    node._apply_collision_latch.return_value = (True, False)
+    node._publish_target_poses.side_effect = lambda: order.append('publish_target_poses')
+    node._sync_cpp_low_rate_state.side_effect = lambda **kw: order.append('sync_cpp_low_rate_state')
+
+    generic_control_tick(node, 10.0, True, {})
+    assert order == ['publish_target_poses', 'sync_cpp_low_rate_state']

@@ -73,3 +73,25 @@ class SolverRearmGateTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_clutch_resume_restarts_reset_from_any_phase_and_keeps_release():
+    from adapters.core.solver_rearm import SolverRearmGate
+
+    gate = SolverRearmGate()
+    gate.start_homing()
+    gate.observe_clutch(False)  # grips released for the home gesture
+    gate.homing_complete()
+    assert gate.observe_feedback()
+    gate.reset_published(10)
+    # First Grip press arrives while the post-home reset ACK is still pending.
+    gate.restart_for_clutch_resume()
+    gate.homing_complete()
+    assert gate.observe_feedback()
+    gate.reset_published(20)
+    assert gate.observe_reset_ack(30)
+    assert gate.observe_solver_output(40)
+    # Release was already observed, so the held press opens control directly.
+    assert gate.state == gate.WAIT_PRESS
+    assert gate.observe_clutch(True)
+    assert not gate.blocked

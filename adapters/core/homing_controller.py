@@ -293,11 +293,36 @@ def update_homing(node: Any, command: dict[str, float]) -> None:
             node.homing = False
         node.homing_velocity.clear()
         _capture_home_targets(node, names, deactivate_arms=True)
+        # initial_joints may contain joints that were never reached (e.g. a
+        # read-only waist). Arm and torso tasks must come from the measured pose,
+        # otherwise external IK drifts toward a virtual-waist target and the first
+        # right Grip press after homing twitches the arms.
+        if callable(getattr(node, "_sync_model", None)) and getattr(node, "joint_state", None):
+            with (getattr(node, "_model_lock", None) or nullcontext()):
+                node._sync_model()
+                for arm in node.arms.values():
+                    arm.target_local = node._relative_pose(
+                        node._link_pose(arm.base_index), node._link_pose(arm.ee_index)
+                    )
+                    arm.reference_local_ee = arm.target_local
+                node.body.target_base = node._relative_pose(
+                    node._root_pose(), node._link_pose(node.body.torso_index)
+                )
         clear_body_reference(node)
         node.neck_reference_head = None
         node.base_yaw_alignment_offset = 0.0
         if node.external_ik:
-            node.solver_rearm.homing_complete()
+            if node.backend == "v23" and node.control.get("clutch_reset_on_release", False):
+                with (getattr(node, "_command_state_lock", None) or nullcontext()):
+                    node._clutch_solver_held = True
+                    node._clutch_resume_pending = False
+                clutch_pub = getattr(node, "solver_clutch_pub", None)
+                if clutch_pub is not None:
+                    clutch_pub.publish(
+                        Header(stamp=node.get_clock().now().to_msg(), frame_id="hold")
+                    )
+            else:
+                node.solver_rearm.homing_complete()
         node.get_logger().info(
             f"{node.backend} controller homing complete: {', '.join(names)}"
         )

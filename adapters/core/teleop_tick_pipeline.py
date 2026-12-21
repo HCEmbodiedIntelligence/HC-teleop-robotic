@@ -1108,6 +1108,9 @@ def generic_control_tick(
     if getattr(node, "_aux_hand_timer", None) is None:
         node._publish_generic_grippers(now)
 
+    # Always publish all three finite tasks before syncing C++ clutch/rearm flags
+    # so the solver never enables tracking on a stale pre-press ee_targets pose.
+    node._publish_target_poses()
     if node.backend == "motion":
         node._publish_motion_aux()
     elif getattr(node, "cpp_full_body_active", False):
@@ -1115,9 +1118,6 @@ def generic_control_tick(
     elif node.backend == "v23" and (body_command or neck_command):
         node._publish_independent_body(body_command | neck_command, now)
 
-    # Always publish all three finite tasks. The copied solver otherwise sees
-    # an uninitialised target at startup and CasADi/C++ clutch resume waits for fresh ee_targets.
-    node._publish_target_poses()
     node._publish_status(now, feedback_fresh)
 
 
