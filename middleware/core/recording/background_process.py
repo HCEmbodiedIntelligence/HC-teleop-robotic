@@ -21,6 +21,38 @@ class BackgroundProcessStopped(BackgroundProcessError):
 
 
 _stop_requested = None
+_artifact_cpus: frozenset[int] = frozenset()
+
+
+def bundle_encode_cpus(job: dict) -> frozenset[int]:
+    """Only X1L auto-mode encoders may share unused capacity on the recording pool."""
+    if not _artifact_cpus or (job.get('local_robot') or {}).get('profile_id') != 'x1l':
+        return frozenset()
+    if os.environ.get('HC_TRANSCODE_CPUS', '').strip().lower() not in ('', 'auto'):
+        return frozenset()
+    from tools.runtime.cpu_topology import load_cpu_topology
+    try:
+        topo = load_cpu_topology(has_ethercat_master=True)
+    except (OSError, ValueError):
+        return frozenset()
+    pool = _artifact_cpus & topo.recording_cpus & topo.media_cpus & topo.safe_system_cpus
+    reserved = topo.rt_exclusive_cpus | topo.support_cpus | topo.dataset_cpus | {
+        topo.ecat_cpu, topo.v23_cpu, topo.control_cpu, topo.marvin_rt_cpu, topo.fence_daemon_cpu,
+    }
+    return pool - reserved
+
+
+def configure_bundle_encoder(cpus: frozenset[int]) -> None:
+    """Linux pid 0 targets the calling stream thread, before it starts codec threads."""
+    if not cpus or not hasattr(os, 'SCHED_IDLE'):
+        return
+    try:
+        # Never widen the mask unless the lower scheduling class is in effect.
+        os.sched_setscheduler(0, os.SCHED_IDLE, os.sched_param(0))
+        os.sched_setaffinity(0, cpus)
+    except (AttributeError, OSError, ValueError):
+        # The original low-priority single-core worker remains a valid fallback.
+        return
 
 
 def stopping():
@@ -58,7 +90,7 @@ def _exit_with_parent():
 
 
 def _serve(connection, stop):
-    global _stop_requested
+    global _stop_requested, _artifact_cpus
     _stop_requested = stop
     if os.name == 'posix':
         os.setsid()
@@ -70,6 +102,10 @@ def _serve(connection, stop):
                 online = _parse_cpu_list(
                     Path('/sys/devices/system/cpu/online').read_text(encoding='utf-8')
                 )
+                # Save the inherited mask before pinning the reader. Never grant
+                # encoders CPUs excluded by taskset or the launcher's cpuset.
+                if mp.current_process().name == 'hc-artifact-worker' and len(online) >= 12:
+                    _artifact_cpus = frozenset(os.sched_getaffinity(0)) & online
                 spec = os.environ.get('HC_TRANSCODE_CPUS', '').strip().lower()
                 if spec and spec not in {'auto', 'off', 'none', 'false'}:
                     target = _parse_cpu_list(spec) & online

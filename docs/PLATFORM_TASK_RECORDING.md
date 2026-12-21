@@ -33,7 +33,11 @@
 
 停止录制后的封存、CRC64/SHA256 校验、MCAP＋MP4 转换及入队由 `hc-artifact-worker` 执行；网络上传及上传前后完整性校验由 `hc-upload-worker` 执行。两个进程按需启动并复用，各自串行执行任务，采用 `spawn`，不从已经运行的 ROS 多线程进程直接 fork。主进程只传文件路径和任务快照，不通过 IPC 复制录制文件。原有 MCAP 写入与 LeRobot 导出仍使用各自的进程。
 
-Linux 后台工作进程使用 nice +10；后台视频编码及 BLAS/OpenMP 线程数限制为 1。原有上传限速继续生效：`uploads.bandwidth_bytes_per_second` 默认 4 MiB/s，`uploads.read_bytes_per_second` 默认 16 MiB/s，封存首次校验也遵守读取上限。同一无线链路承载 VR 与上传时，可降低上传限速或将上传切换到有线链路；进程隔离不会隔离物理网络带宽。
+Linux 后台工作进程使用 nice +10，BLAS/OpenMP 线程数限制为 1。X1L 在 12 核及以上主机上自动打包时，六路编码线程各自以 `SCHED_IDLE` 调度，默认每路一个编码线程。可用核取启动时继承的 CPU 集合与 `HC_RECORDING_CPUS`、`HC_MEDIA_CPUS`、`HC_SAFE_SYSTEM_CPUS` 的交集，再排除实时控制、支撑、关节数据和系统管理专用核。标准 X1L 使用 CPU 8–11，读包线程继续使用 CPU 11。没有可用核或无法降低调度优先级时，编码线程沿用原来的亲和性。X1、上传进程和 LeRobot 导出策略不变。
+
+`HC_TRANSCODE_CPUS` 未设置或为 `auto` 时启用上述策略。显式设为 `11` 可恢复单核打包。原有 `HC_VIDEO_ENCODE_THREADS` 和 `HC_DEPTH_ENCODE_THREADS` 仍可分别指定编码线程数。进程启动时加载配置，运行中的打包进程不会自动重载。持续录制时需分别检查排队时长和实际打包时长，媒体核繁忙时后台转码会让出算力。
+
+原有上传限速继续生效。`uploads.bandwidth_bytes_per_second` 默认 4 MiB/s，`uploads.read_bytes_per_second` 默认 16 MiB/s，封存首次校验也遵守读取上限。同一无线链路承载 VR 与上传时，可降低上传限速或将上传切换到有线链路；进程隔离不会隔离物理网络带宽。
 
 MCAP＋MP4 转换直接读取源 MCAP，不额外预扫描源文件计算 CRC64 或 SHA256。重试按照录制身份复用已整理包，不再比对源文件摘要；已有包含 `source_sha256` 的包仍可复用。最终上传资产继续按平台契约计算和校验 SHA256/CRC64。
 

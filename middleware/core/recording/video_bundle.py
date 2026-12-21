@@ -19,6 +19,8 @@ except ImportError:  # pragma: no cover - non-POSIX fallback
 from humanoid_upload.bundle import checksum
 from humanoid_upload.common import atomic_json, canonical, read_json, Limiter, UploadError
 
+from .background_process import bundle_encode_cpus, configure_bundle_encoder
+
 VERSION = 'hc-topic-video/v1'
 DEPTH_MKV_CODEC = 'ffv1'
 DEPTH_MKV_PIX_FMT = 'gray16le'
@@ -32,6 +34,7 @@ def resolve_encode_thread_count(
     job: dict | None = None,
     *,
     cpu_count: int | None = None,
+    idle_pool: bool = False,
 ) -> int:
     """Return bounded encoder thread count for RGB H.264 or depth FFV1 streams."""
     cores = max(1, int(cpu_count if cpu_count is not None else (os.cpu_count() or 2)))
@@ -48,7 +51,8 @@ def resolve_encode_thread_count(
                 return min(cores, parsed)
         except (TypeError, ValueError):
             pass
-    return max(1, min(cores, default))
+    # Six independent stream threads already run concurrently on the X1L pool.
+    return 1 if idle_pool else max(1, min(cores, default))
 
 
 def ensure_available():
@@ -108,6 +112,7 @@ class _StreamEncodeWorker:
         width: int,
         height: int,
         thread_count: int,
+        encode_cpus: frozenset[int],
         abort_event: threading.Event,
     ) -> None:
         self.out_path = out_path
@@ -116,6 +121,7 @@ class _StreamEncodeWorker:
         self.width = int(width)
         self.height = int(height)
         self.thread_count = int(thread_count)
+        self.encode_cpus = encode_cpus
         self.abort_event = abort_event
         self.queue: queue.Queue = queue.Queue(maxsize=_STREAM_QUEUE_MAXSIZE)
         self.error: Exception | None = None
@@ -154,6 +160,7 @@ class _StreamEncodeWorker:
             self._thread.join()
 
     def _run(self) -> None:
+        configure_bundle_encoder(self.encode_cpus)
         import av
         import numpy as np
         from .lerobot_export import decode_rgb
@@ -336,6 +343,7 @@ def prepare(source, target, job, *, read_bytes_per_second=256*1024**2):
         videos, counts, channels, schemas, decoders, origins, last_pts = {}, {}, {}, {}, {}, {}, {}
         workers: dict[int, _StreamEncodeWorker] = {}
         abort_event = threading.Event()
+        encode_cpus = bundle_encode_cpus(job)
         fps = Fraction(str(job.get('video_fps', 30)))
 
         def first_worker_error() -> Exception | None:
@@ -422,7 +430,10 @@ def prepare(source, target, job, *, read_bytes_per_second=256*1024**2):
                                     fps=fps,
                                     width=width,
                                     height=height,
-                                    thread_count=resolve_encode_thread_count('rgb', job),
+                                    encode_cpus=encode_cpus,
+                                    thread_count=resolve_encode_thread_count(
+                                        'rgb', job, idle_pool=bool(encode_cpus),
+                                    ),
                                     abort_event=abort_event,
                                 )
                                 worker.start()
@@ -462,7 +473,10 @@ def prepare(source, target, job, *, read_bytes_per_second=256*1024**2):
                                     fps=fps,
                                     width=width,
                                     height=height,
-                                    thread_count=resolve_encode_thread_count('depth', job),
+                                    encode_cpus=encode_cpus,
+                                    thread_count=resolve_encode_thread_count(
+                                        'depth', job, idle_pool=bool(encode_cpus),
+                                    ),
                                     abort_event=abort_event,
                                 )
                                 worker.start()
