@@ -47,6 +47,30 @@ MCAP＋MP4 转换直接读取源 MCAP，不额外预扫描源文件计算 CRC64 
 
 `GET /api/uploads` 与平台连接状态的 `processes` 字段提供后台 PID、运行/忙碌状态及优先级。真机验收应分别观察 UDP `received`、`processed`、`processing_dropped`、ROS `/vrdata` 频率和接收间隔；总平均频率可能掩盖先停顿再集中处理的情况。
 
+## 离线修复 X1L 头部相机外参
+
+旧版 X1L 的 `/observation/cameras/head/extrinsics` 可能发布机械坐标系 `TBXJ_Link`。
+在装有 ROS 2 Humble、NumPy、SciPy 和项目依赖的机器上，从项目根目录执行以下命令。无需启动节点。
+
+```bash
+source /opt/ros/humble/setup.bash
+fixer=tools/diagnostics/fix_x1l_head.py
+root=runtime/topic_recordings
+# 默认只检查。可将通配符换成单条录制的名称。
+/usr/bin/python3 "$fixer" "$root"/bundles/teleop_*
+# 根据需要选择单文件或完整录包，分别另存到独立目录。
+/usr/bin/python3 "$fixer" --out "$HOME/x1l-repaired/mcap" "$root"/.bundle_sources/teleop_*.mcap
+/usr/bin/python3 "$fixer" --out "$HOME/x1l-repaired/bundles" "$root"/bundles/teleop_*
+```
+
+工具按录制元数据确认机型，逐帧比对同一时间戳的关节正运动学和头部外参。
+`needs_fix` 表示需修正，`already_optical` 表示已经是光学坐标系，`corrected` 表示已另存并校验。
+遇到 X1、帧名与姿态不一致、反馈缺失或目标已存在等情况会返回 `rejected`，继续处理其他输入，最后以非零状态退出。
+
+修正只在相机局部坐标系右乘 `Rz(π)` 并将子帧改为 `eye_rgb_optical`，保留原平移、时间戳、腕部外参和图像数据。
+完整录包要传入包含 `raw.mcap`、`session.json`、`manifest.json` 和 `videos/` 的目录。
+工具校验视频和原清单，更新副本中 `raw.mcap` 的大小及校验值。副本保留原录制 ID，仅供离线使用，避免与原包重复入库。
+
 ## 验证范围
 
 `tests/test_platform_task_recording.py` 使用真实 MCAP 覆盖 A/B 连续录制、重复启动、并发浏览器、断网、重启、凭据更新、历史补选和旧队列迁移。`tests/test_platform_end_to_end.py` 连接平台 HTTP 路由及内存对象存储，验证连接响应/提交响应丢失、分片不重复、跨组织拒绝和归属变更；通过 `HC_PLATFORM_SOURCE` 指向平台 `backend/src` 启用。
