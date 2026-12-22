@@ -196,9 +196,10 @@ class VrDataTests(unittest.TestCase):
             )
             frame = dict(packet.as_dict(), hc_received_ns=456_000_000, input_mode="hand")
             runtime._on_pose(packet, frame)
-            runtime._on_safety_resume.assert_not_called()
+            runtime._on_safety_resume.assert_called_once_with("VR hand tracking session started")
 
             # Controller physical A button still resumes as expected
+            runtime._on_safety_resume.reset_mock()
             ctrl_frame = dict(packet.as_dict(), hc_received_ns=457_000_000, input_mode="controller")
             runtime._on_pose(packet, ctrl_frame)
             runtime._on_safety_resume.assert_called_once_with("VR controller A button pressed")

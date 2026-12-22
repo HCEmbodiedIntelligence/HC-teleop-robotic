@@ -295,7 +295,7 @@ class VrGatewayTests(unittest.TestCase):
 
             first_decoded = decode_vr_frame(json.dumps(received_poses[0][1]), trigger_axis=0)
             self.assertIsNotNone(first_decoded)
-            self.assertFalse(first_decoded.resume_requested)
+            self.assertTrue(first_decoded.resume_requested)
             self.assertIn("head", first_decoded.poses)
             self.assertIn("left", first_decoded.poses)
 
@@ -491,7 +491,7 @@ class VrGatewayTests(unittest.TestCase):
             sender.close()
 
 
-    def test_hand_mode_first_frame_with_both_hands_never_requests_resume(self) -> None:
+    def test_hand_mode_first_frame_emits_one_shot_resume_only_once(self) -> None:
         from adapters.core.vr_input import decode_vr_frame
 
         pose_port = _unused_udp_port()
@@ -531,7 +531,13 @@ class VrGatewayTests(unittest.TestCase):
             while len(received_poses) < 2 and time.monotonic() < deadline:
                 time.sleep(0.005)
             self.assertGreaterEqual(len(received_poses), 2)
-            for pose_dict in received_poses:
+            first_dict = received_poses[0]
+            first_decoded = decode_vr_frame(json.dumps(first_dict), trigger_axis=0)
+            self.assertIsNotNone(first_decoded)
+            self.assertTrue(first_decoded.resume_requested)
+            self.assertEqual(first_dict["inputs"]["right"]["pressed_mask"] & 1, 1)
+            self.assertEqual(first_dict["inputs"]["right"]["held_mask"] & 1, 0)
+            for pose_dict in received_poses[1:]:
                 decoded = decode_vr_frame(json.dumps(pose_dict), trigger_axis=0)
                 self.assertIsNotNone(decoded)
                 self.assertFalse(decoded.resume_requested)

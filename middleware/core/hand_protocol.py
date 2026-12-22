@@ -296,6 +296,7 @@ class HandFrameAssembler:
         self._pending_robot_home: bool = False
         self._home_pulse_start: float | None = None
         self._home_pulse_end: float | None = None
+        self._session_resumed: bool = False
         self.home_trigger_count: int = 0
 
     def reset(self, clear_session: bool = True) -> None:
@@ -308,6 +309,7 @@ class HandFrameAssembler:
         self._pending_robot_home = False
         self._home_pulse_start = None
         self._home_pulse_end = None
+        self._session_resumed = False
         if clear_session:
             self._last_seq = [None, None]
 
@@ -448,6 +450,10 @@ class HandFrameAssembler:
 
         left_primary = (-1.0, 0.0) if home_pulse_active else (0.0, 0.0)
         right_primary = (1.0, 0.0) if home_pulse_active else (0.0, 0.0)
+
+        if not self._session_resumed and head_valid:
+            self._session_resumed = True
+            right_pressed |= 1
 
         self._out_sequence = (self._out_sequence + 1) & 0xFFFFFFFF
         if side == 1:

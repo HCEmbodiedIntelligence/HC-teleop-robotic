@@ -73,12 +73,7 @@ class VrPoseHandler:
         input_mode: str | None = None,
         denied_reason: str | None = None,
     ) -> None:
-        # 手势跟踪激活与软急停解除严格分离：裸手出现绝不自动合成虚拟 A 恢复，必须由手柄物理按键/显式 UI 确认。
-        if input_mode == "hand":
-            self.last_a_held = False
-            return
-
-        # 右手柄 A 键 (bit 0) 上升沿：非人工介入模式下解除软急停 / 恢复遥操作。
+        # 右手柄 A 键 (bit 0) 上升沿，或裸手 UDP 会话首帧虚拟 A：非人工介入模式下解除软急停 / 恢复遥操作。
         a_held = bool(right_held & 1)
         a_down = bool(right_pressed & 1) or (a_held and not self.last_a_held)
         self.last_a_held = a_held
@@ -92,7 +87,12 @@ class VrPoseHandler:
             ros is not None and getattr(ros, "ownership", None) and ros.ownership.active
         )
         if a_down and not intervention_active:
-            self._runtime._dispatch_safety_resume("VR controller A button pressed")
+            reason = (
+                "VR hand tracking session started"
+                if input_mode == "hand"
+                else "VR controller A button pressed"
+            )
+            self._runtime._dispatch_safety_resume(reason)
 
     def _handle_mark_gesture(
         self,
