@@ -143,6 +143,23 @@ class ArmTeleopConfigTests(unittest.TestCase):
         np.testing.assert_allclose(mapping @ [0.0, 0.0, 1.0], [1.0, 0.0, 0.0])
         self.assertAlmostEqual(abs(float(np.linalg.det(mapping))), 1.0)
 
+    def test_x1l_home_gesture_and_feedback_timeout_are_zero(self):
+        from adapters.core.arm_teleop_config import validate_teleop_config
+
+        x1l_path = (
+            Path(__file__).resolve().parents[1]
+            / "adapters"
+            / "robots"
+            / "x1l"
+            / "arm_teleop.yaml"
+        )
+        cfg = yaml.safe_load(x1l_path.read_text(encoding="utf-8"))
+        validate_teleop_config(cfg, x1l_path, external_ik=True)
+        control = cfg["control"]
+        self.assertEqual(float(control["home_gesture_threshold"]), 0.70)
+        self.assertEqual(float(control["home_gesture_hold_seconds"]), 0.0)
+        self.assertEqual(float(control["home_feedback_timeout"]), 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()
