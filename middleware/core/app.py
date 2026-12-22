@@ -947,7 +947,7 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
         )
 
     async def get_status(_request: web.Request) -> web.Response:
-        return web.json_response(runtime.status())
+        return web.json_response(await asyncio.to_thread(runtime.status))
 
     async def auth_status(request: web.Request) -> web.Response:
         security = get_security_config()
@@ -1076,7 +1076,9 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
         )
         await ws.prepare(request)
         runtime.websockets.add(ws)
-        await ws.send_json(envelope("connected", "middleware", runtime.status()))
+        await ws.send_json(
+            envelope("connected", "middleware", await asyncio.to_thread(runtime.status))
+        )
         jog_base_moving = False
         jog_last_base_mono = 0.0
 
@@ -1235,7 +1237,7 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
             if not runtime.websockets:
                 continue
             try:
-                snapshot = runtime.status()
+                snapshot = await asyncio.to_thread(runtime.status)
             except Exception:
                 continue
             runtime.broadcaster.schedule(envelope("status", "middleware", snapshot))

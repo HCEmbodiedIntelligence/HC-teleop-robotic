@@ -138,6 +138,7 @@ class TopicRecorder(TopicRecorderCatalogMixin, CorrectionSupport):
         self._error_queue = self._mp.Queue(maxsize=4)
         self._ready_event = self._mp.Event()
         self._process: Any = None
+        self._lifecycle_lock = threading.RLock()
         self._lock = threading.Lock()
         self._last_error: str | None = None
         self._active_metadata: dict[str, str] = {}
@@ -185,99 +186,105 @@ class TopicRecorder(TopicRecorderCatalogMixin, CorrectionSupport):
         filename: str = "",
         metadata: dict[str, Any] | None = None,
     ) -> str:
-        if self.corrections:
-            raise ValueError("correction capture owns recording; exit the intervention session first")
-        self.stop()
-        if self.status()["export_state"] == "exporting":
-            self._detach_export()
-        if self.save_format in ("lerobot", "both"):
-            from .lerobot_export import ensure_export_available
+        with self._lifecycle_lock:
+            if self.corrections:
+                raise ValueError("correction capture owns recording; exit the intervention session first")
+            self.stop()
+            if self.status()["export_state"] == "exporting":
+                self._detach_export()
+            if self.save_format in ("lerobot", "both"):
+                from .lerobot_export import ensure_export_available
 
-            ensure_export_available()
-        if self.save_format == "mcap_mp4":
-            from .video_bundle import ensure_available
+                ensure_export_available()
+            if self.save_format == "mcap_mp4":
+                from .video_bundle import ensure_available
 
-            ensure_available()
-        self._export_state, self._export_error, self._lerobot_path = "idle", None, ""
-        self.directory.mkdir(parents=True, exist_ok=True)
-        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        fname = filename.strip() if filename else f"ros2_{stamp}.mcap"
-        if not fname.endswith(".mcap"):
-            fname += ".mcap"
-        # Keep the complete source, including /vrdata, for recovery and audit.
-        source_dir = (
-            self.directory / ".lerobot_sources"
-            if self.save_format == "lerobot"
-            else self.directory / ".bundle_sources"
-            if self.save_format == "mcap_mp4"
-            else self.directory
-        )
-        source_dir.mkdir(parents=True, exist_ok=True)
-        fname = Path(fname).name
-        self.path = source_dir / fname
-        if self.path.exists():
-            raise FileExistsError(f"录制文件已存在: {self.path}")
-        if takeover_path(self.path).exists():
-            raise FileExistsError(f"接管标注文件已存在: {takeover_path(self.path)}")
-        # Freeze the platform task at capture start, never at conversion/upload time.
-        binding = self.binding_snapshot() if self.binding_snapshot else None
-        self._capture_identity = (
-            None
-            if self.task_managed
-            else self._artifacts.begin(self.path, self.save_format, metadata or {}, binding)
-        )
-        self._active_metadata = {
-            str(key): str(value)
-            for key, value in (metadata or {}).items()
-            if value is not None
-        }
-        frozen = self._active_metadata.get("capture_snapshot") or self._active_metadata.get("capture_snapshots")
-        from .capture_formats import frozen_motion_projection
-
-        motion = frozen_motion_projection(self._active_metadata)
-        self._recording_topics = self._frozen_topics if frozen and motion is None else self._ordinary_topics
-        from .public_servo import RECORDING_KEY, public_servo_topics
-
-        self._active_metadata.pop(RECORDING_KEY, None)
-        if not self._reusable and _ordinary_capture(self._active_metadata):
-            if self._public_servo_contract:
-                info = json.loads(self._active_metadata.get("robot_api_info") or "{}")
-                contract = (
-                    self._public_servo_contract
-                    if set(public_servo_topics(info)) == self._servo_topics
-                    else "partial"
-                )
-                self._active_metadata[RECORDING_KEY] = contract
-        elif self._recording_topics is not None and self._servo_ordinary_only:
-            self._recording_topics = tuple(
-                pair for pair in self._recording_topics if pair[0] not in self._servo_ordinary_only
+                ensure_available()
+            with self._lock:
+                self._export_state, self._export_error, self._lerobot_path = "idle", None, ""
+            self.directory.mkdir(parents=True, exist_ok=True)
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            fname = filename.strip() if filename else f"ros2_{stamp}.mcap"
+            if not fname.endswith(".mcap"):
+                fname += ".mcap"
+            # Keep the complete source, including /vrdata, for recovery and audit.
+            source_dir = (
+                self.directory / ".lerobot_sources"
+                if self.save_format == "lerobot"
+                else self.directory / ".bundle_sources"
+                if self.save_format == "mcap_mp4"
+                else self.directory
             )
-        self._capture_window.motion_snapshot.value = motion is not None
-        # Snapshot captures and prearmed correction slots own their boundaries.
-        self._capture_window.reset(
-            not self._reusable and _ordinary_capture(self._active_metadata),
-            action_at_publication=self.publication_capture is not None
-            and self.records_topic("/action/joint_states", "sensor_msgs/msg/JointState"),
-        )
-        self._capture_evidence = {}
-        prepare_window = getattr(self, "prepare_capture_window", None)
-        if prepare_window is not None:
-            prepare_window()
-        with self._lock:
-            self._drain_queue(self._queue)
-            self._drain_queue(self._bulk_queue)
-            self._drain_queue(self._error_queue)
-            self._ready_event.clear()
-            self._finish_event.clear()
-            self._finished_event.clear()
-            _counter_set(self._accepted, 0)
-            _counter_set(self._queued_bytes, 0)
-            self._last_error = None
-            _counter_set(self._messages, 0)
-            _counter_set(self._dropped, 0)
+            source_dir.mkdir(parents=True, exist_ok=True)
+            fname = Path(fname).name
+            target_path = source_dir / fname
+            if target_path.exists():
+                raise FileExistsError(f"录制文件已存在: {target_path}")
+            if takeover_path(target_path).exists():
+                raise FileExistsError(f"接管标注文件已存在: {takeover_path(target_path)}")
+            with self._lock:
+                self.path = target_path
+            # Freeze the platform task at capture start, never at conversion/upload time.
+            binding = self.binding_snapshot() if self.binding_snapshot else None
+            self._capture_identity = (
+                None
+                if self.task_managed
+                else self._artifacts.begin(self.path, self.save_format, metadata or {}, binding)
+            )
+            self._active_metadata = {
+                str(key): str(value)
+                for key, value in (metadata or {}).items()
+                if value is not None
+            }
+            frozen = self._active_metadata.get("capture_snapshot") or self._active_metadata.get("capture_snapshots")
+            from .capture_formats import frozen_motion_projection
+
+            motion = frozen_motion_projection(self._active_metadata)
+            self._recording_topics = self._frozen_topics if frozen and motion is None else self._ordinary_topics
+            from .public_servo import RECORDING_KEY, public_servo_topics
+
+            self._active_metadata.pop(RECORDING_KEY, None)
+            if not self._reusable and _ordinary_capture(self._active_metadata):
+                if self._public_servo_contract:
+                    info = json.loads(self._active_metadata.get("robot_api_info") or "{}")
+                    contract = (
+                        self._public_servo_contract
+                        if set(public_servo_topics(info)) == self._servo_topics
+                        else "partial"
+                    )
+                    self._active_metadata[RECORDING_KEY] = contract
+            elif self._recording_topics is not None and self._servo_ordinary_only:
+                self._recording_topics = tuple(
+                    pair for pair in self._recording_topics if pair[0] not in self._servo_ordinary_only
+                )
+            self._capture_window.motion_snapshot.value = motion is not None
+            # Snapshot captures and prearmed correction slots own their boundaries.
+            self._capture_window.reset(
+                not self._reusable and _ordinary_capture(self._active_metadata),
+                action_at_publication=self.publication_capture is not None
+                and self.records_topic("/action/joint_states", "sensor_msgs/msg/JointState"),
+            )
+            with self._lock:
+                self._capture_evidence = {}
+            prepare_window = getattr(self, "prepare_capture_window", None)
+            if prepare_window is not None:
+                prepare_window()
+            with self._lock:
+                self._drain_queue(self._queue)
+                self._drain_queue(self._bulk_queue)
+                self._drain_queue(self._error_queue)
+                self._ready_event.clear()
+                self._finish_event.clear()
+                self._finished_event.clear()
+                _counter_set(self._accepted, 0)
+                _counter_set(self._queued_bytes, 0)
+                self._last_error = None
+                _counter_set(self._messages, 0)
+                _counter_set(self._dropped, 0)
+                process = self._process if self._reusable else None
             if self._reusable:
-                if self._process is None or not self._process.is_alive():
-                    self._process = self._mp.Process(
+                if process is None or not process.is_alive():
+                    process = self._mp.Process(
                         target=_reusable_writer_process,
                         args=(
                             self._writer_control,
@@ -295,10 +302,12 @@ class TopicRecorder(TopicRecorderCatalogMixin, CorrectionSupport):
                         name="correction-writer",
                         daemon=True,
                     )
-                    self._process.start()
+                    process.start()
+                    with self._lock:
+                        self._process = process
                 self._writer_control.put_nowait((str(self.path), self._active_metadata, self._recording_topics))
             else:
-                self._process = self._mp.Process(
+                process = self._mp.Process(
                     target=_mcap_writer_process,
                     args=(
                         str(self.path),
@@ -321,19 +330,24 @@ class TopicRecorder(TopicRecorderCatalogMixin, CorrectionSupport):
                     name="mcap-writer",
                     daemon=True,
                 )
-                self._process.start()
+                process.start()
             if not self._ready_event.wait(timeout=5.0):
-                self._process.terminate()
-                self._process.join(timeout=2.0)
-                self._process = None
+                process.terminate()
+                process.join(timeout=2.0)
+                with self._lock:
+                    self._process = None
                 raise TimeoutError("MCAP writer did not become ready within 5 seconds")
-            if not self._process.is_alive():
+            if not process.is_alive():
                 try:
-                    self._last_error = self._error_queue.get_nowait()
+                    last_error = self._error_queue.get_nowait()
                 except queue.Empty:
-                    self._last_error = "MCAP writer exited during startup"
-                self._process = None
-                raise RuntimeError(self._last_error)
+                    last_error = "MCAP writer exited during startup"
+                with self._lock:
+                    self._last_error = last_error
+                    self._process = None
+                raise RuntimeError(last_error)
+            with self._lock:
+                self._process = process
             self._artifacts.mark_started(self._capture_identity)
             if self.takeovers and not self._reusable:
                 self.takeovers.begin(self.path)
@@ -352,7 +366,7 @@ class TopicRecorder(TopicRecorderCatalogMixin, CorrectionSupport):
                     raise
             with self._ingress_lock:
                 self._accepting_event.set()
-        return str(self.path)
+            return str(self.path)
 
     def request_capture_stop(self):
         """Fence recorder admission at intent time, before task-state fsync/drain."""
@@ -369,88 +383,104 @@ class TopicRecorder(TopicRecorderCatalogMixin, CorrectionSupport):
         return self._capture_window.snapshot()
 
     def stop(self) -> dict[str, Any]:
-        self.request_capture_stop()
-        capture = self.publication_capture
-        if capture is not None:
-            capture.close_admission()
-        process = self._process
-        if process is None:
+        with self._lifecycle_lock:
+            self.request_capture_stop()
+            capture = self.publication_capture
+            if capture is not None:
+                capture.close_admission()
+            with self._lock:
+                process = self._process
+            if process is None:
+                return self.status()
+            if self._reusable and self._finished_event.is_set():
+                return self.status()
+            # This intent precedes draining and sealing. New actuator publications
+            # were fenced above; only the recorder's sensor ingress remains open.
+            capture_ended_at = datetime.now(timezone.utc).isoformat()
+            if self._capture_window.enabled():
+                deadline = time.monotonic() + self._capture_window.late_remaining_seconds()
+                while process.is_alive() and time.monotonic() < deadline:
+                    time.sleep(min(0.01, max(0.0, deadline - time.monotonic())))
+            # Stop ordinary DDS ingress immediately. Reserved action publications
+            # have a separate admission path so a delayed writer cannot extend the
+            # video/state tail after action admission has already stopped.
+            with self._ingress_lock:
+                self._capture_window.close_raw()
+                self._accepting_event.clear()
+            if capture is not None:
+                capture.end_generation()
+                capture_error = capture.status().get("error")
+                if capture_error:
+                    with self._lock:
+                        self._last_error = self._last_error or capture_error
+            # Separate end signal; accepted counts include packets still in a
+            # multiprocessing feeder. A full queue never loses data to make room
+            # for a sentinel, nor can Queue.empty() finish before a feeder flushes.
+            with self._ingress_lock:
+                self._accepting_event.clear()
+                takeover_write = self.takeovers.finish(self.path) if self.takeovers else None
+                self._finish_event.set()
+            if self._reusable:
+                while not self._finished_event.wait(timeout=0.1):
+                    if not process.is_alive():
+                        raise RuntimeError("MCAP slot exited before completing accepted data")
+            else:
+                process.join()
+                with self._lock:
+                    self._process = None
+            if process.exitcode not in (None, 0):
+                with self._lock:
+                    self._last_error = f"MCAP writer exited with code {process.exitcode}"
+            self.status()  # Drain writer errors before exporting a closed source.
+            evidence = read_capture_metadata(self.path)
+            with self._lock:
+                self._capture_evidence = evidence
+            if takeover_write is not None:
+                try:
+                    takeover_write.result()
+                except OSError as exc:
+                    with self._lock:
+                        self._last_error = f"Failed to save takeover times: {exc}"
+            if process.exitcode not in (None, 0):
+                with self._lock:
+                    if not self._last_error:
+                        self._last_error = f"MCAP writer exited with code {process.exitcode}"
+            with self._lock:
+                last_error = self._last_error
+            self._artifacts.close(self._capture_identity, last_error, capture_ended_at)
+            self._capture_identity = None
+            # The dataset page deliberately uses a compact listing so hundreds of
+            # historical MCAP files do not get opened on every refresh. Cache the
+            # one file that just closed, including its embedded robot metadata, so
+            # the compact row is complete immediately and after a server restart.
+            if self.path is not None and not last_error and self.path.is_file():
+                try:
+                    stat = self.path.stat()
+                    cache_key = "file:" + str(self.path.resolve())
+                    self._cached_inspection(
+                        cache_key,
+                        (stat.st_size, stat.st_mtime_ns),
+                        lambda: _inspect_mcap_file(self.path),
+                        self._inspection_cache_path(self.path),
+                    )
+                except OSError:
+                    pass
+            if self.save_format in ("lerobot", "both") and not last_error:
+                self._start_lerobot_export()
             return self.status()
-        if self._reusable and self._finished_event.is_set():
-            return self.status()
-        # This intent precedes draining and sealing. New actuator publications
-        # were fenced above; only the recorder's sensor ingress remains open.
-        capture_ended_at = datetime.now(timezone.utc).isoformat()
-        if self._capture_window.enabled():
-            deadline = time.monotonic() + self._capture_window.late_remaining_seconds()
-            while process.is_alive() and time.monotonic() < deadline:
-                time.sleep(min(0.01, max(0.0, deadline - time.monotonic())))
-        # Stop ordinary DDS ingress immediately. Reserved action publications
-        # have a separate admission path so a delayed writer cannot extend the
-        # video/state tail after action admission has already stopped.
-        with self._ingress_lock:
-            self._capture_window.close_raw()
-            self._accepting_event.clear()
-        if capture is not None:
-            capture.end_generation()
-            capture_error = capture.status().get("error")
-            if capture_error:
-                self._last_error = self._last_error or capture_error
-        # Separate end signal; accepted counts include packets still in a
-        # multiprocessing feeder. A full queue never loses data to make room
-        # for a sentinel, nor can Queue.empty() finish before a feeder flushes.
-        with self._ingress_lock:
-            self._accepting_event.clear()
-            takeover_write = self.takeovers.finish(self.path) if self.takeovers else None
-            self._finish_event.set()
-        if self._reusable:
-            while not self._finished_event.wait(timeout=0.1):
-                if not process.is_alive():
-                    raise RuntimeError("MCAP slot exited before completing accepted data")
-        else:
-            process.join()
-            self._process = None
-        if process.exitcode not in (None, 0):
-            self._last_error = f"MCAP writer exited with code {process.exitcode}"
-        self.status()  # Drain writer errors before exporting a closed source.
-        self._capture_evidence = read_capture_metadata(self.path)
-        if takeover_write is not None:
-            try:
-                takeover_write.result()
-            except OSError as exc:
-                self._last_error = f"Failed to save takeover times: {exc}"
-        if process.exitcode not in (None, 0) and not self._last_error:
-            self._last_error = f"MCAP writer exited with code {process.exitcode}"
-        self._artifacts.close(self._capture_identity, self._last_error, capture_ended_at)
-        self._capture_identity = None
-        # The dataset page deliberately uses a compact listing so hundreds of
-        # historical MCAP files do not get opened on every refresh. Cache the
-        # one file that just closed, including its embedded robot metadata, so
-        # the compact row is complete immediately and after a server restart.
-        if self.path is not None and not self._last_error and self.path.is_file():
-            try:
-                stat = self.path.stat()
-                cache_key = "file:" + str(self.path.resolve())
-                self._cached_inspection(
-                    cache_key,
-                    (stat.st_size, stat.st_mtime_ns),
-                    lambda: _inspect_mcap_file(self.path),
-                    self._inspection_cache_path(self.path),
-                )
-            except OSError:
-                pass
-        if self.save_format in ("lerobot", "both") and not self._last_error:
-            self._start_lerobot_export()
-        return self.status()
 
     def close_writer(self):
-        self.stop()
-        if self._reusable and self._process:
-            self._writer_control.put(None, timeout=1.0)
-            self._process.join(timeout=5.0)
-            if self._process.is_alive():
-                raise TimeoutError("prepared MCAP writer did not exit")
-            self._process = None
+        with self._lifecycle_lock:
+            self.stop()
+            with self._lock:
+                process = self._process
+            if self._reusable and process:
+                self._writer_control.put(None, timeout=1.0)
+                process.join(timeout=5.0)
+                if process.is_alive():
+                    raise TimeoutError("prepared MCAP writer did not exit")
+                with self._lock:
+                    self._process = None
 
     def is_recording(self) -> bool:
         process = self._process
@@ -503,16 +533,24 @@ class TopicRecorder(TopicRecorderCatalogMixin, CorrectionSupport):
         self._poll_export()
         while True:
             try:
-                self._last_error = self._error_queue.get_nowait()
+                err = self._error_queue.get_nowait()
             except queue.Empty:
                 break
-        process = self._process
+            with self._lock:
+                self._last_error = err
         with self._lock:
+            process = self._process
+            path = self.path
+            last_error = self._last_error
+            capture_evidence = self._capture_evidence
+            export_state = self._export_state
+            export_error = self._export_error
+            lerobot_path = self._lerobot_path
             active = self._accepting_event.is_set() and process is not None and process.is_alive()
             return {
                 "recording": active,
-                "path": str(self.path) if self.path else "",
-                "active_file": self.path.name if self.path and active else "",
+                "path": str(path) if path else "",
+                "active_file": path.name if path and active else "",
                 "corrections": self.corrections.status() if self.corrections else None,
                 "messages": _counter_get(self._messages),
                 "accepted": _counter_get(self._accepted),
@@ -535,14 +573,14 @@ class TopicRecorder(TopicRecorderCatalogMixin, CorrectionSupport):
                 "writer_priority": "low",
                 "upload_handoff_errors": dict(self._artifacts.recovery_errors),
                 "format": self.save_format,
-                "export_state": self._export_state,
+                "export_state": export_state,
                 "export_progress": self.export_progress(),
-                "export_error": self._export_error,
-                "lerobot_path": self._lerobot_path,
+                "export_error": export_error,
+                "lerobot_path": lerobot_path,
                 "publication_capture": capture_status,
                 "capture_window": self._capture_window.snapshot(),
-                "capture_audit": self._capture_evidence.get("capture_audit"),
-                "error": self._last_error or (capture_status or {}).get("error") or None,
+                "capture_audit": capture_evidence.get("capture_audit"),
+                "error": last_error or (capture_status or {}).get("error") or None,
             }
 
     def shutdown(self):
