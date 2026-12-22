@@ -259,7 +259,7 @@ def register_recording_routes(
             return web.json_response(
                 failure, status=upload_failure_status(failure["code"])
             )
-        status = recorder.status()
+        status = await asyncio.to_thread(recorder.status)
         if not status.get("recording") or status.get("path") != path:
             return web.json_response(
                 {"ok": True, "recording": False, "path": path, "replayed": True}
@@ -281,7 +281,7 @@ def register_recording_routes(
     async def get_recording_status(_request: web.Request) -> web.Response:
         if runtime.recorder is None:
             return web.json_response({"recording": False, "enabled": False})
-        return web.json_response(runtime.recorder.status())
+        return web.json_response(await asyncio.to_thread(runtime.recorder.status))
 
     async def get_recordings(request: web.Request) -> web.Response:
         if runtime.recorder is None:

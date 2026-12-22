@@ -47,6 +47,8 @@ class TaskRecorder(CorrectionSupport):
         self.state_dir = platform.directory / 'task-recordings'
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.lock = threading.RLock()
+        self._status_lock = threading.Lock()
+        self._active_job_snapshot = None
         self.finalizer = ThreadPoolExecutor(max_workers=1, thread_name_prefix='recording-seal')
         self.jobs = {}
         self.active = None
@@ -70,6 +72,12 @@ class TaskRecorder(CorrectionSupport):
 
     def save(self, job):
         atomic_json(self.state_dir / (job['recording_id'] + '.json'), job)
+
+    def _sync_active_snapshot(self):
+        job = self.jobs.get(self.active) if self.active else None
+        snap = copy.deepcopy(job) if job is not None else None
+        with self._status_lock:
+            self._active_job_snapshot = snap
 
     def set_selection(self, selection):
         with self.lock:
@@ -254,7 +262,11 @@ class TaskRecorder(CorrectionSupport):
                 # permission to start again over possibly existing raw bytes.
                 job.update(state='starting', started_at=now(), error=None, code=None)
                 self.save(job)
-                if not inputs_prepared and self.prepare_recording is not None:
+                if (
+                    not inputs_prepared
+                    and self.prepare_recording is not None
+                    and getattr(writer, 'prepare_capture_window', None) != self.prepare_recording
+                ):
                     self.prepare_recording()
                 writer.lerobot_task = binding['task']['name'] if binding else self.default_lerobot_task
                 job['path'] = writer.start(job['chosen_filename'], capture_metadata)
@@ -269,6 +281,7 @@ class TaskRecorder(CorrectionSupport):
                     job['started_at'] = None
                 else:
                     self.active = identity
+                    self._sync_active_snapshot()
                 self.save(job)
                 return job['path']
             except Exception:
@@ -288,6 +301,7 @@ class TaskRecorder(CorrectionSupport):
                 job['capture_window'] = window
                 job['stop_requested_at'] = datetime.fromtimestamp(
                     window['stop_requested_ns']/1e9, timezone.utc).isoformat()
+            self._sync_active_snapshot()
             self.save(job)
             result = self.recorder.stop()
             job.update(ended_at=job.get('stop_requested_at') or now(), state='finalizing')
@@ -297,6 +311,7 @@ class TaskRecorder(CorrectionSupport):
             if result.get('error'):
                 job.update(state='interrupted', error='录制未完整关闭，请检查原始文件')
             self.active = None
+            self._sync_active_snapshot()
             self.save(job)
             if job['state'] == 'finalizing':
                 self.submit(job)
@@ -625,11 +640,17 @@ class TaskRecorder(CorrectionSupport):
         return job
 
     def status(self):
-        with self.lock:
-            return {**self.recorder.status(), 'task_recording': copy.deepcopy(self.jobs.get(self.active)),
-                    'recording': self.is_recording(),
-                    'recording_selection': self.platform.recording_selection(),
-                    'corrections': self.corrections.status() if self.corrections else None}
+        with self._status_lock:
+            active_snap = self._active_job_snapshot
+        task_job = copy.deepcopy(active_snap) if active_snap is not None else None
+        corrections = self.corrections
+        return {
+            **self.recorder.status(),
+            'task_recording': task_job,
+            'recording': self.is_recording(),
+            'recording_selection': self.platform.recording_selection(),
+            'corrections': corrections.status() if corrections else None,
+        }
 
     def is_recording(self):
         return self.recorder.is_recording() or bool(self.corrections and self.corrections.active)

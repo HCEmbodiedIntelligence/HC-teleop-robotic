@@ -939,6 +939,14 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
     app[SECURITY_CONFIG_KEY] = get_security_config
     app[AUTH_TOKEN_PROVIDER_KEY] = get_expected_token
     static_dir = Path(__file__).parent / "static"
+    status_executor = ThreadPoolExecutor(
+        max_workers=2, thread_name_prefix="status-query"
+    )
+
+    async def _read_runtime_status() -> dict[str, Any]:
+        return await asyncio.get_running_loop().run_in_executor(
+            status_executor, runtime.status
+        )
 
     async def index(_request: web.Request) -> web.FileResponse:
         return web.FileResponse(
@@ -947,7 +955,7 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
         )
 
     async def get_status(_request: web.Request) -> web.Response:
-        return web.json_response(await asyncio.to_thread(runtime.status))
+        return web.json_response(await _read_runtime_status())
 
     async def auth_status(request: web.Request) -> web.Response:
         security = get_security_config()
@@ -1077,7 +1085,7 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
         await ws.prepare(request)
         runtime.websockets.add(ws)
         await ws.send_json(
-            envelope("connected", "middleware", await asyncio.to_thread(runtime.status))
+            envelope("connected", "middleware", await _read_runtime_status())
         )
         jog_base_moving = False
         jog_last_base_mono = 0.0
@@ -1237,7 +1245,7 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
             if not runtime.websockets:
                 continue
             try:
-                snapshot = await asyncio.to_thread(runtime.status)
+                snapshot = await _read_runtime_status()
             except Exception:
                 continue
             runtime.broadcaster.schedule(envelope("status", "middleware", snapshot))
@@ -1349,6 +1357,7 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
             await platform_local.close()
 
     async def close_diagnostics(_app: web.Application) -> None:
+        status_executor.shutdown(wait=False, cancel_futures=True)
         logging.getLogger().removeHandler(diagnostic_handler)
         await asyncio.to_thread(diagnostics.close)
 

@@ -57,6 +57,7 @@ class PlatformConnection:
         queue = queue if queue.is_absolute() else self.config_dir / queue
         self.directory = queue.resolve()
         self._lock = threading.RLock()
+        self._selection_lock = threading.Lock()
         self._connection_generation = 0
         self._heartbeat_stop = threading.Event()
         self._heartbeat_thread = None
@@ -215,7 +216,8 @@ class PlatformConnection:
                 next_state['auto_upload'] = True
             next_state['worker_enabled'] = True
             atomic_json(self.path, next_state)
-            self.state = next_state
+            with self._selection_lock:
+                self.state = next_state
             self._connection_generation += 1
             self.error = None
             self.upload.start()
@@ -331,12 +333,13 @@ class PlatformConnection:
         return validate_snapshot(snapshot, **expected)
 
     def recording_selection(self):
-        with self._lock:
-            if not self.state.get('uploads_enabled', False):
+        with self._selection_lock:
+            state = self.state
+            if not state.get('uploads_enabled', False):
                 return {'mode': 'local'}
             # Older releases only remembered a recent upload task. That is not
             # consent to use it for future captures, so default to local capture.
-            return copy.deepcopy(self.state.get('recording_selection', {'mode': 'local'}))
+            return copy.deepcopy(state.get('recording_selection', {'mode': 'local'}))
 
     def set_recording_selection(self, selection):
         with self._lock:
@@ -352,7 +355,8 @@ class PlatformConnection:
                 value['expected_plan_revision'] = plan['revision']
             next_state = {**self.state, 'recording_selection': value}
             atomic_json(self.path, next_state)
-            self.state = next_state
+            with self._selection_lock:
+                self.state = next_state
             return {'recording_selection': copy.deepcopy(value)}
 
     def set_upload_format(self, value):
@@ -379,8 +383,9 @@ class PlatformConnection:
         if type(enabled) is not bool:
             raise UploadError('UPLOAD_REQUEST_INVALID')
         with self._lock:
-            self.state['uploads_enabled'] = enabled
-            self.state['worker_enabled'] = enabled
+            with self._selection_lock:
+                self.state['uploads_enabled'] = enabled
+                self.state['worker_enabled'] = enabled
             self.save()
         if enabled:
             self.upload.start()
