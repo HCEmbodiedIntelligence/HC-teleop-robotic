@@ -168,13 +168,48 @@ class CameraProcessService:
         self._process = None
 
 
+def _resolve_camera_worker_nice() -> int:
+    """Resolve nice value for WebRTC camera worker processes."""
+    import os
+
+    raw = os.environ.get("HC_WEBRTC_NICE", "").strip()
+    if raw:
+        try:
+            return max(-10, min(19, int(raw)))
+        except ValueError:
+            pass
+    topology_active = os.environ.get("HC_TOPOLOGY_ACTIVE", "").strip() == "1"
+    media_cpus = os.environ.get("HC_MEDIA_CPUS", "").strip().lower()
+    if topology_active or media_cpus not in ("", "off", "none", "false"):
+        return -2
+    return 5
+
+
+def _apply_camera_worker_priority() -> int | None:
+    """Apply resolved nice value; when partitioned, never fall back to +5."""
+    import os
+
+    target = _resolve_camera_worker_nice()
+    try:
+        cur = os.nice(0)
+    except OSError:
+        return None
+    try:
+        return os.nice(target - cur)
+    except OSError:
+        if target < 0:
+            try:
+                cur = os.nice(0)
+                return os.nice(0 - cur) if cur != 0 else cur
+            except OSError:
+                return None
+        return None
+
+
 def _camera_worker(connection, config: dict[str, Any], domain_id: int):
     """Spawn entrypoint; inherit no live ROS contexts or locks from the parent."""
     import os
-    try:
-        os.nice(5)
-    except OSError:
-        pass
+    _apply_camera_worker_priority()
     from .camera import CameraService
     camera = CameraService(config, domain_id)
     context = node = executor = ros_thread = None

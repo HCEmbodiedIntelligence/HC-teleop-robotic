@@ -208,6 +208,44 @@ class JetsonH264Tests(unittest.TestCase):
         self.assertFalse(codec.set_bitrate(800_000))
         self.assertEqual(codec.bit_rate, 500_000)
 
+    def test_nvv4l2h264enc_allows_live_bitrate_update_without_playing_flag(self):
+        self.pipeline.encoder.find_property = lambda name: NS(flags=1251)
+        self.pipeline.encoder.get_factory = lambda: NS(get_name=lambda: 'nvv4l2h264enc')
+        codec = JetsonH264Codec(64, 48, 1_000_000)
+        self.addCleanup(codec.close)
+        self.assertTrue(codec.set_bitrate(2_500_000))
+        self.assertEqual(codec.bit_rate, 2_500_000)
+
+        jpeg_codec = JetsonJpegH264Codec(64, 48, 1_000_000)
+        self.addCleanup(jpeg_codec.close)
+        jpg = b'\xff\xd8\xff\xc0\x00\x11\x08\x00\x30\x00\x40\x03\x01\x22\x00\x02\x11\x01\x03\x11\x01\xff\xd9'
+        jpeg_codec.encode_jpeg(jpg, pts_ns=33_333_333)
+        self.assertTrue(jpeg_codec.set_bitrate(1_800_000))
+        self.assertEqual(jpeg_codec.bit_rate, 1_800_000)
+
+        # Readback mismatch returns False instead of raising a fatal hardware error
+        orig_get = self.pipeline.encoder.get_property
+        self.pipeline.encoder.get_property = lambda name: 999_999
+        self.assertFalse(codec.set_bitrate(1_200_000))
+        self.assertEqual(codec.bit_rate, 2_500_000)
+        self.pipeline.encoder.get_property = orig_get
+
+        # FastH264Encoder performs live update with zero reconfigurations
+        token = encoder_backend.set('jetson')
+        try:
+            encoder = FastH264Encoder()
+        finally:
+            encoder_backend.reset(token)
+        self.addCleanup(encoder.close)
+        self.pipeline.first = True
+        list(encoder._encode_frame(video_frame(), False))
+        encoder._last_configuration = -100
+        encoder.target_bitrate = 500_000
+        list(encoder._encode_frame(video_frame(1), False))
+        self.assertEqual(encoder.dynamic_bitrate_updates, 1)
+        self.assertEqual(encoder.reconfigurations, 0)
+        self.assertEqual(encoder.configured_bitrate, 500_000)
+
     def test_missing_plugin_is_actionable(self):
         self.gst.ElementFactory.find = lambda name: name != 'nvv4l2h264enc'
         with self.assertRaisesRegex(RuntimeError, 'nvidia-l4t-gstreamer'):
@@ -483,6 +521,9 @@ class RealJetsonTests(unittest.TestCase):
                 pts_ns = (index + 1) * 1_000_000_000 // 30
                 data = b''.join(codec.encode_jpeg(jpg, pts_ns=pts_ns, force_keyframe=(index == 2)))
                 frames.extend(decoder.decode(av.Packet(data)))
+                if index == 1:
+                    self.assertTrue(codec.set_bitrate(2_500_000))
+                    self.assertEqual(codec.bit_rate, 2_500_000)
             frames.extend(decoder.decode(None))
             self.assertEqual(len(frames), 4)
             self.assertTrue(all((f.width, f.height) == (640, 400) for f in frames))

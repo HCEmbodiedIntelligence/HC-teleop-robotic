@@ -121,14 +121,39 @@ def _configure_nvenc_element(encoder, bit_rate: int) -> None:
             encoder.set_property(name, value)
 
 
-def _apply_playing_bitrate(gst, encoder, bitrate: int) -> bool:
+def _apply_playing_bitrate(gst, encoder, bitrate: int, bus=None) -> bool:
     prop = encoder.find_property('bitrate')
-    if not prop or not int(prop.flags) & int(gst.PARAM_MUTABLE_PLAYING):
+    if not prop:
+        return False
+    flags = int(prop.flags)
+    mutable_playing = bool(flags & int(gst.PARAM_MUTABLE_PLAYING))
+    writable = bool(flags & int(getattr(gst, 'PARAM_WRITABLE', 2)))
+    factory_fn = getattr(encoder, 'get_factory', None)
+    factory = factory_fn() if callable(factory_fn) else None
+    factory_name = (
+        factory.get_name()
+        if factory is not None and callable(getattr(factory, 'get_name', None))
+        else ''
+    )
+    allow_nvenc_live = (factory_name == 'nvv4l2h264enc' and writable)
+    if not mutable_playing and not allow_nvenc_live:
         return False
     target = int(bitrate)
-    encoder.set_property('bitrate', target)
-    if encoder.get_property('bitrate') != target:
-        raise RuntimeError('Jetson encoder rejected bitrate update')
+    if mutable_playing:
+        encoder.set_property('bitrate', target)
+        if encoder.get_property('bitrate') != target:
+            raise RuntimeError('Jetson encoder rejected bitrate update')
+        return True
+    try:
+        encoder.set_property('bitrate', target)
+        if encoder.get_property('bitrate') != target:
+            return False
+        if bus is not None and bus.have_pending():
+            error = bus.timed_pop_filtered(0, gst.MessageType.ERROR)
+            if error is not None:
+                return False
+    except Exception:
+        return False
     return True
 
 
@@ -221,7 +246,7 @@ class JetsonH264Codec:
         with self._lock:
             if self.closed:
                 raise RuntimeError('Jetson encoder is closed')
-            if not _apply_playing_bitrate(self.Gst, self.encoder, bitrate):
+            if not _apply_playing_bitrate(self.Gst, self.encoder, bitrate, bus=self.bus):
                 return False
             self.bit_rate = int(bitrate)
             return True
@@ -478,7 +503,7 @@ class JetsonJpegH264Codec:
             if self.encoder is None:
                 self.bit_rate = int(bitrate)
                 return True
-            if not _apply_playing_bitrate(self.Gst, self.encoder, bitrate):
+            if not _apply_playing_bitrate(self.Gst, self.encoder, bitrate, bus=self.bus):
                 return False
             self.bit_rate = int(bitrate)
             return True

@@ -164,6 +164,7 @@ class CpuTopology:
     marvin_rtprio: int
     camera_nice: int
     recording_nice: int
+    webrtc_nice: int = -2
 
 
 def load_cpu_topology(
@@ -233,5 +234,6 @@ def load_cpu_topology(
         marvin_nice=int(get_val("HC_MARVIN_NICE", "-15")),
         marvin_rtprio=int(get_val("HC_MARVIN_RTPRIO", "45")),
         camera_nice=int(get_val("HC_CAMERA_NICE", "-3")),
-        recording_nice=int(get_val("HC_RECORDING_NICE", "0")),
+        recording_nice=int(get_val("HC_RECORDING_NICE", "5")),
+        webrtc_nice=int(get_val("HC_WEBRTC_NICE", "-2")),
     )

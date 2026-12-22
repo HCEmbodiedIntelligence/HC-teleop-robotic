@@ -137,6 +137,7 @@ hc_load_cpu_topology() {
   local _ov_marvin_rt="${HC_MARVIN_RTPRIO-__UNSET__}"
   local _ov_cam_nice="${HC_CAMERA_NICE-__UNSET__}"
   local _ov_x1_cam_nice="${HC_X1_CAMERA_NICE-__UNSET__}"
+  local _ov_webrtc_nice="${HC_WEBRTC_NICE-__UNSET__}"
   local _ov_rec_nice="${HC_RECORDING_NICE-__UNSET__}"
 
   local topo_file=""
@@ -209,7 +210,8 @@ hc_load_cpu_topology() {
   fi
   HC_X1_CAMERA_NICE="${_ov_x1_cam_nice}"
   [[ "${HC_X1_CAMERA_NICE}" == "__UNSET__" ]] && HC_X1_CAMERA_NICE="${HC_CAMERA_NICE}"
-  [[ "${_ov_rec_nice}" != "__UNSET__" ]] && HC_RECORDING_NICE="${_ov_rec_nice}" || HC_RECORDING_NICE="${HC_RECORDING_NICE:-0}"
+  [[ "${_ov_webrtc_nice}" != "__UNSET__" ]] && HC_WEBRTC_NICE="${_ov_webrtc_nice}" || HC_WEBRTC_NICE="${HC_WEBRTC_NICE:--2}"
+  [[ "${_ov_rec_nice}" != "__UNSET__" ]] && HC_RECORDING_NICE="${_ov_rec_nice}" || HC_RECORDING_NICE="${HC_RECORDING_NICE:-5}"
 
   export HC_FENCE_DAEMON_CPU="${HC_FENCE_DAEMON_CPU:-0}"
   export HC_SAFE_SYSTEM_CPUS="${HC_SAFE_SYSTEM_CPUS:-0,8-11}"
@@ -217,7 +219,7 @@ hc_load_cpu_topology() {
   export HC_SUPPORT_CPUS HC_X1_SUPPORT_CPUS HC_MEDIA_CPUS HC_X1_MEDIA_CPUS
   export HC_DATASET_CPUS HC_RECORDING_CPUS
   export HC_V23_NICE HC_V23_RTPRIO HC_CONTROL_NICE HC_CONTROL_RTPRIO
-  export HC_MARVIN_NICE HC_MARVIN_RTPRIO HC_CAMERA_NICE HC_X1_CAMERA_NICE HC_RECORDING_NICE
+  export HC_MARVIN_NICE HC_MARVIN_RTPRIO HC_CAMERA_NICE HC_X1_CAMERA_NICE HC_WEBRTC_NICE HC_RECORDING_NICE
 
   local min_cores="${HC_TOPOLOGY_MIN_CORES:-12}"
   if command -v taskset >/dev/null 2>&1 && [[ "$(nproc --all 2>/dev/null || echo 1)" -ge "${min_cores}" ]]; then
