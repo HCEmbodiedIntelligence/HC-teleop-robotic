@@ -91,10 +91,14 @@ class CaptureWindow:
             deadline = self._values[6] + self._values[5]
         return max(0., (deadline-time.monotonic_ns())/1e9)
 
-    def allows(self, event):
-        stamp, clock = sample_time(event)
+    def window_bounds(self):
         with self._values.get_lock():
             enabled, start, end, closed, pre_roll = self._values[:5]
+        return bool(enabled), start, end, closed, pre_roll
+
+    def allows(self, event):
+        stamp, clock = sample_time(event)
+        enabled, start, end, _closed, pre_roll = self.window_bounds()
         return (not enabled or bool(start and stamp >= start - pre_roll
                 and (not end or stamp <= end))), clock
 

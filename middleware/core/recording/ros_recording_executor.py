@@ -203,6 +203,15 @@ def _raw_recording_process(
         shared_reader = reader_group in {"small", "poses", "camera_meta"}
         if not shared_reader or not apply_dataset_affinity(include_media=True):
             _apply_recording_cpu_affinity()
+        if hasattr(os, "setpriority") and hasattr(os, "PRIO_PROCESS"):
+            try:
+                raw_nice = os.environ.get(
+                    "HC_RECORDING_READER_NICE",
+                    os.environ.get("HC_WEBRTC_NICE", "-2"),
+                ).strip()
+                os.setpriority(os.PRIO_PROCESS, 0, max(-3, min(0, int(raw_nice))))
+            except (OSError, ValueError):
+                pass
     # A custom capture may explicitly select a raw program input. Only inferred
     # ordinary Servo items use accepted-command mirrors.
     config = {**config, 'public_servo_recording_topics': {
@@ -241,17 +250,50 @@ def _raw_recording_process(
     max_rates = {str(item['topic']): float(item.get('max_hz', 0.))
                  for item in subscriptions}
 
+    pending_live_events: list[dict[str, Any]] = []
+
+    def flush_pending_events() -> None:
+        if not pending_live_events:
+            return
+        batch = list(pending_live_events)
+        pending_live_events.clear()
+        from . import mcap_writer_worker as _mw_mod
+        from . import topic_recorder as _tr_mod
+
+        if (
+            ingress_resources is not None
+            and getattr(_tr_mod, "enqueue_record", None) is _mw_mod.enqueue_record
+        ):
+            accepted_n = _mw_mod.enqueue_records_batch(
+                ingress_resources,
+                batch,
+                capture_window=capture_window if sensor_window else None,
+            )
+            counters["recorded"] += accepted_n
+            counters["rejected"] += len(batch) - accepted_n
+            return
+        for event in batch:
+            if enqueue(event):
+                counters["recorded"] += 1
+            else:
+                counters["rejected"] += 1
+
     def record_event(event, received_at, *, historical=False):
         if not admit_event(event, received_at, max_rates[event["topic"]], capture_window, gate, counters):
             return
-        if enqueue(event):
-            counters['recorded'] += 1
-            if historical:
+        if historical:
+            flush_pending_events()
+            if enqueue(event):
+                counters['recorded'] += 1
                 counters['preroll_recorded'] += 1
-        else:
-            # enqueue_record owns the shared drop counts and returns False
-            # on rejection. Count the reader outcome without counting it twice.
-            counters['rejected'] += 1
+            else:
+                # enqueue_record owns the shared drop counts and returns False
+                # on rejection. Count the reader outcome without counting it twice.
+                counters['rejected'] += 1
+            return
+        pending_live_events.append(event)
+        if len(pending_live_events) >= 64:
+            flush_pending_events()
 
     def window_id():
         return (capture_window.snapshot().get("admission_start_monotonic_ns")
@@ -299,6 +341,7 @@ def _raw_recording_process(
     has_capture_subscriptions = False
 
     def publish_status(state: str, error: str | None = None) -> None:
+        flush_pending_events()
         now = time.monotonic()
         _put_latest(
             status_queue,
@@ -385,13 +428,7 @@ def _raw_recording_process(
             max_hz = float(item.get("max_hz", 0.0))
             message_type = get_message(msg_type)
 
-            def callback(
-                raw_data: bytes,
-                *,
-                topic: str = topic,
-                msg_type: str = msg_type,
-                max_hz: float = max_hz,
-            ) -> None:
+            def _handle_raw_sample(raw_data: bytes) -> None:
                 nonlocal capture_active
                 entry_mono_ns, entry_wall_ns = time.monotonic_ns(), time.time_ns()
                 now = entry_mono_ns/1e9
@@ -438,6 +475,30 @@ def _raw_recording_process(
                         preroll.remember(now, event, allow_extra=has_capture_subscriptions)
                     else:
                         preroll.remember(now, event)
+
+            def callback(
+                raw_data: bytes,
+                *,
+                source: str = source,
+                message_type: Any = message_type,
+            ) -> None:
+                _handle_raw_sample(raw_data)
+                sub_obj = ros_subscriptions.get(source)
+                sub_handle = getattr(sub_obj, "handle", None)
+                if sub_handle is None or not callable(getattr(sub_handle, "take_message", None)):
+                    return
+                drain_limit = 3 if reader_group == "images" else 31
+                for _ in range(drain_limit):
+                    if stop_event.is_set() or reset_event.is_set():
+                        break
+                    try:
+                        with sub_handle:
+                            extra_info = sub_handle.take_message(message_type, True)
+                    except Exception:
+                        break
+                    if not extra_info:
+                        break
+                    _handle_raw_sample(extra_info[0])
 
             sub_qos = (
                 qos_profile_sensor_data
@@ -523,6 +584,7 @@ def _raw_recording_process(
                         and any(message_counts.get(t, 0) == 0 for t in pending_topics)
                     ):
                         executor.spin_once(timeout_sec=0.01)
+                    flush_pending_events()
                 if sensor_window and capture_window.enabled():
                     preroll_deadline = time.monotonic() + 0.26
                     while (
@@ -532,6 +594,7 @@ def _raw_recording_process(
                         and time.monotonic() < preroll_deadline
                     ):
                         executor.spin_once(timeout_sec=0.01)
+                    flush_pending_events()
                 if not accepting_event.is_set():
                     for t in timestamps:
                         timestamps[t].clear()
@@ -544,6 +607,7 @@ def _raw_recording_process(
 
         def deactivate_capture_subscriptions() -> None:
             nonlocal capture_seen, has_capture_subscriptions
+            flush_pending_events()
             for source in list(ros_subscriptions):
                 if source not in idle_topics:
                     node.destroy_subscription(ros_subscriptions.pop(source))
@@ -590,7 +654,7 @@ def _raw_recording_process(
             if ros_subscriptions:
                 before = counters["received"]
                 executor.spin_once(timeout_sec=0.02)
-                if counters["received"] != before:
+                if counters["received"] != before or getattr(executor, "_cb_iter", None) is not None:
                     for _ in range(128):
                         if (
                             stop_event.is_set()
@@ -600,8 +664,9 @@ def _raw_recording_process(
                             break
                         step_before = counters["received"]
                         executor.spin_once(timeout_sec=0.0)
-                        if counters["received"] == step_before:
+                        if counters["received"] == step_before and getattr(executor, "_cb_iter", None) is None:
                             break
+                flush_pending_events()
             else:
                 stop_event.wait(0.05)
             now = time.monotonic()
@@ -627,6 +692,7 @@ def _raw_recording_process(
             f"{type(exc).__name__}: {exc}\n{traceback.format_exc(limit=8)}",
         )
     finally:
+        flush_pending_events()
         frame_log.close()
         if qos_observer is not None:
             try:

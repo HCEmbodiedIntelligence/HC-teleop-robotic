@@ -239,6 +239,103 @@ def enqueue_record(resources, event, *, allow_closed=False, finished=None, captu
         return False
 
 
+def enqueue_records_batch(resources, events, *, capture_window=None) -> int:
+    """Admit and enqueue a batch of events under a single ingress lock acquisition."""
+    if not events:
+        return 0
+    if len(events) == 1:
+        return 1 if enqueue_record(resources, events[0], capture_window=capture_window) else 0
+    target, accepting, dropped, lock, accepted, queued_bytes, budget = resources[:7]
+    stats = resources[7] if len(resources) > 7 else None
+    bulk_target = resources[8] if len(resources) > 8 else None
+    prepared: list[tuple[dict[str, Any], int, int]] = []
+    check_window = capture_window is not None
+    for event in events:
+        raw = event.get("_raw")
+        size = (
+            len(raw) + 1024
+            if isinstance(raw, bytes)
+            else len(json.dumps(event, ensure_ascii=False).encode()) + 1024
+        )
+        stamp = sample_time(event)[0] if check_window else 0
+        prepared.append((event, size, stamp))
+
+    small_payloads: list[dict[str, Any]] = []
+    bulk_payloads: list[dict[str, Any]] = []
+    small_bytes = 0
+    bulk_bytes = 0
+    budget_drops = 0
+
+    with lock:
+        if not accepting.is_set():
+            if stats is not None:
+                stats[2] += len(events)
+            return 0
+        if check_window:
+            win_enabled, win_start, win_end, _closed, win_preroll = capture_window.window_bounds()
+        else:
+            win_enabled = False
+            win_start = win_end = win_preroll = 0
+        cur_bytes = _counter_get(queued_bytes)
+        for event, size, stamp in prepared:
+            if win_enabled and not bool(
+                win_start and stamp >= win_start - win_preroll and (not win_end or stamp <= win_end)
+            ):
+                continue
+            is_bulk = bulk_target is not None and size > 16384
+            effective_budget = (
+                budget - 32 * 1024**2
+                if (is_bulk and budget >= 96 * 1024**2)
+                else budget
+            )
+            if cur_bytes + size > effective_budget:
+                budget_drops += 1
+                continue
+            cur_bytes += size
+            payload = {**event, "_queue_bytes": size}
+            if is_bulk:
+                bulk_payloads.append(payload)
+                bulk_bytes += size
+            else:
+                small_payloads.append(payload)
+                small_bytes += size
+        if budget_drops:
+            _counter_add(dropped, budget_drops)
+            if stats is not None:
+                stats[1] += budget_drops
+        admitted_n = len(small_payloads) + len(bulk_payloads)
+        if admitted_n:
+            _counter_set(queued_bytes, cur_bytes)
+            if stats is not None:
+                stats[4] = max(stats[4], cur_bytes)
+            _counter_add(accepted, admitted_n)
+
+    enqueued_total = admitted_n
+    for payloads, total_bytes, dest_q in (
+        (small_payloads, small_bytes, target),
+        (bulk_payloads, bulk_bytes, bulk_target),
+    ):
+        if not payloads or dest_q is None:
+            continue
+        item = (
+            payloads[0]
+            if len(payloads) == 1
+            else {"_batch": payloads, "_queue_bytes": total_bytes}
+        )
+        try:
+            dest_q.put_nowait(item)
+        except queue.Full:
+            count = len(payloads)
+            with lock:
+                _counter_add(queued_bytes, -total_bytes)
+                _counter_add(accepted, -count)
+                _counter_add(dropped, count)
+                if stats is not None:
+                    stats[0] += count
+            enqueued_total -= count
+    return enqueued_total
+
+
 def _matches_recording_topics(event, topics):
     """Page-configured recordings accept only their selected ROS messages."""
     return topics is None or (
@@ -547,6 +644,12 @@ def _mcap_writer_process(
                         poll_fds.add(fd)
                 if poll_fds:
                     poller = candidate_poller
+            def _append_dequeued(dst: list[dict[str, Any]], item: Any) -> None:
+                if isinstance(item, dict) and isinstance(item.get("_batch"), list):
+                    dst.extend(item["_batch"])
+                else:
+                    dst.append(item)
+
             try:
                 while True:
                     if finish_event.is_set() and _counter_get(messages) >= _counter_get(accepted):
@@ -554,14 +657,14 @@ def _mcap_writer_process(
                     batch = []
                     while len(batch) < 256:
                         try:
-                            batch.append(event_queue.get_nowait())
+                            _append_dequeued(batch, event_queue.get_nowait())
                         except queue.Empty:
                             break
                     if bulk_queue is not None:
                         bulk_cap = 64
                         for _ in range(bulk_cap):
                             try:
-                                batch.append(bulk_queue.get_nowait())
+                                _append_dequeued(batch, bulk_queue.get_nowait())
                             except queue.Empty:
                                 break
                     if not batch:
@@ -576,12 +679,12 @@ def _mcap_writer_process(
                                 write_event(output)
                         if bulk_queue is None:
                             try:
-                                batch.append(event_queue.get(timeout=0.1))
+                                _append_dequeued(batch, event_queue.get(timeout=0.1))
                             except queue.Empty:
                                 continue
                             while len(batch) < 64:
                                 try:
-                                    batch.append(event_queue.get_nowait())
+                                    _append_dequeued(batch, event_queue.get_nowait())
                                 except queue.Empty:
                                     break
                         else:

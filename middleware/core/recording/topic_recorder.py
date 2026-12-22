@@ -44,6 +44,7 @@ from .mcap_writer_worker import (
     _resolve_recording_nice,
     _reusable_writer_process,
     enqueue_record,
+    enqueue_records_batch,
 )
 from .recorder_catalog_mixin import TopicRecorderCatalogMixin
 from .takeover_log import takeover_path
@@ -398,9 +399,33 @@ class TopicRecorder(TopicRecorderCatalogMixin, CorrectionSupport):
             # were fenced above; only the recorder's sensor ingress remains open.
             capture_ended_at = datetime.now(timezone.utc).isoformat()
             if self._capture_window.enabled():
-                deadline = time.monotonic() + self._capture_window.late_remaining_seconds()
-                while process.is_alive() and time.monotonic() < deadline:
-                    time.sleep(min(0.01, max(0.0, deadline - time.monotonic())))
+                min_deadline = time.monotonic() + self._capture_window.late_remaining_seconds()
+                raw_extra = self.config.get(
+                    "max_stop_backlog_drain_sec",
+                    os.environ.get("HC_RECORDING_MAX_STOP_DRAIN_SEC", "0.60"),
+                )
+                try:
+                    max_extra = max(0.0, float(raw_extra))
+                except (TypeError, ValueError):
+                    max_extra = 0.60
+                hard_deadline = min_deadline + max_extra
+                last_accepted = _counter_get(self._accepted)
+                last_advance = time.monotonic()
+                quiescent_sec = 0.06
+                while process.is_alive():
+                    now_mono = time.monotonic()
+                    cur_accepted = _counter_get(self._accepted)
+                    if cur_accepted != last_accepted:
+                        last_accepted = cur_accepted
+                        last_advance = now_mono
+                    if now_mono >= hard_deadline:
+                        break
+                    if now_mono >= min_deadline and (now_mono - last_advance) >= quiescent_sec:
+                        break
+                    target_wait = min_deadline if now_mono < min_deadline else min(
+                        hard_deadline, last_advance + quiescent_sec
+                    )
+                    time.sleep(min(0.01, max(0.002, target_wait - now_mono)))
             # Stop ordinary DDS ingress immediately. Reserved action publications
             # have a separate admission path so a delayed writer cannot extend the
             # video/state tail after action admission has already stopped.
@@ -626,6 +651,7 @@ __all__ = [
     "_reusable_writer_process",
     "_write_inspection_cache",
     "enqueue_record",
+    "enqueue_records_batch",
     "read_recording_metadata",
     "subprocess",
 ]
