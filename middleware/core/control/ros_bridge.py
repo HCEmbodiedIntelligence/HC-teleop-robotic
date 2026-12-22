@@ -378,7 +378,10 @@ class RosBridge:
             ):
                 return False
             req_sid = str(payload.get("session_id") or "").strip()
-            if req_sid and req_sid != str(self.ownership.session_id or ""):
+            owner_sid = getattr(self.ownership, "session", None)
+            if owner_sid is None:
+                owner_sid = getattr(self.ownership, "session_id", "")
+            if req_sid and req_sid != str(owner_sid or ""):
                 return False
             if payload.get("epoch") is not None:
                 try:

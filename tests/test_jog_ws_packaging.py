@@ -35,7 +35,7 @@ def _make_minimal_ros_bridge(state: str = "AUTO", session_id: str = "sess-1", ep
     bridge.ownership = SimpleNamespace(
         active=(state in ("AUTO", "HOLD", "MANUAL")),
         state=state,
-        session_id=session_id,
+        session=session_id,
         epoch=epoch,
     )
     bridge._boundary = SimpleNamespace(
@@ -89,6 +89,34 @@ def test_ros_bridge_submit_jog_command_authority_and_channels(monkeypatch):
         "publish",
         ("/control/arms/clear_errors", "std_msgs/msg/String", {"data": '{"side":"right"}'}),
     )
+
+
+def test_ros_bridge_submit_jog_command_real_ownership(monkeypatch):
+    import sys
+    from middleware.core.control.control_ownership import ControlOwnership
+
+    class FakeJointState:
+        def __init__(self, name=(), position=()):
+            self.name = list(name)
+            self.position = list(position)
+            self.header = SimpleNamespace(stamp=SimpleNamespace(sec=0, nanosec=0), frame_id="")
+
+    monkeypatch.setitem(sys.modules, "sensor_msgs", SimpleNamespace(msg=SimpleNamespace(JointState=FakeJointState)))
+    monkeypatch.setitem(sys.modules, "sensor_msgs.msg", SimpleNamespace(JointState=FakeJointState))
+
+    bridge = _make_minimal_ros_bridge(state="AUTO")
+    owner = ControlOwnership()
+    owner.state = "AUTO"
+    owner.session = "sess-real"
+    owner.epoch = 4
+    bridge.ownership = owner
+
+    assert bridge.submit_jog_command(
+        {"op": "joints", "names": ["leg_1"], "positions": [0.1], "session_id": "sess-real", "epoch": 4}
+    ) is True
+    assert bridge.submit_jog_command(
+        {"op": "joints", "names": ["leg_1"], "positions": [0.1], "session_id": "sess-wrong", "epoch": 4}
+    ) is False
 
 
 def test_ws_jog_command_watchdog_and_disconnect_brake(tmp_path: Path):
