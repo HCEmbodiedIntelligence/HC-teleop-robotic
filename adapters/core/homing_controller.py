@@ -42,16 +42,18 @@ from .pybullet_kinematics import reset_named_joints
 
 
 def home_allowed(node: Any) -> bool:
+    names = node._homing_joint_names()
     return (
         node.control_source == "vr"
         and not node.source_feedback_pending
+        and bool(names)
         and (
             not (getattr(node, "intervention", None) and node.intervention.active)
             or node.intervention.can_home()
         )
         and node._monotonic() - node.joint_state_stamp
         <= float(node.control["joint_state_timeout"])
-        and all(name in node.joint_state for name in node._homing_joint_names())
+        and all(name in node.joint_state for name in names)
     )
 
 
@@ -105,15 +107,25 @@ def home_gesture_triggered(node: Any, now: float) -> bool:
 def homing_joint_names(node: Any) -> list[str]:
     configured = node.control.get("home_joint_names")
     if configured is not None:
-        return list(configured)
-    return (
-        ordered_homing_joint_names(
-            node.arms["right"].joint_names,
-            node.arms["left"].joint_names,
-            node.body.joint_names,
+        candidates = list(configured)
+    else:
+        candidates = (
+            ordered_homing_joint_names(
+                node.arms["right"].joint_names,
+                node.arms["left"].joint_names,
+                node.body.joint_names,
+            )
+            + node.neck_joint_names
         )
-        + node.neck_joint_names
-    )
+    hw_groups = getattr(node, "hardware_group_enabled", None) or {}
+    disabled: set[str] = set()
+    if "right" in node.arms and not hw_groups.get("right", True):
+        disabled.update(node.arms["right"].joint_names)
+    if "left" in node.arms and not hw_groups.get("left", True):
+        disabled.update(node.arms["left"].joint_names)
+    if not hw_groups.get("waist", True):
+        disabled.update(getattr(node.body, "joint_names", ()) or ())
+    return [name for name in candidates if name not in disabled]
 
 
 def begin_joint_home_trajectory(node: Any) -> None:
@@ -153,6 +165,37 @@ def check_initial_homing(node: Any) -> None:
             node._start_homing()
 
 
+def _seed_homing_start_command(node: Any, names: list[str]) -> None:
+    """Seed homing start from latched idle hold when close to feedback for seamless step-0."""
+    idle_holds = getattr(node, "idle_holds", None)
+    latched_map = (
+        getattr(idle_holds, "latched", None) if idle_holds is not None else None
+    )
+    if not isinstance(latched_map, dict) and idle_holds is not None:
+        latched_map = getattr(idle_holds, "_latched", None)
+    latched_by_joint: dict[str, float] = {}
+    if isinstance(latched_map, dict):
+        for side_vals in latched_map.values():
+            if isinstance(side_vals, dict):
+                for k, v in side_vals.items():
+                    try:
+                        fv = float(v)
+                    except (TypeError, ValueError):
+                        continue
+                    if math.isfinite(fv):
+                        latched_by_joint[k] = fv
+    tolerance = max(0.05, float(node.control.get("home_tolerance", 0.05)))
+    for name in names:
+        if name not in node.joint_state:
+            continue
+        measured = float(node.joint_state[name])
+        latched = latched_by_joint.get(name)
+        if latched is not None and abs(latched - measured) <= tolerance:
+            node.last_command[name] = latched
+        else:
+            node.last_command[name] = measured
+
+
 def _capture_home_targets(
     node: Any,
     names: list[str],
@@ -160,6 +203,8 @@ def _capture_home_targets(
     deactivate_arms: bool = False,
 ) -> None:
     """Reset the PyBullet model to initial_joints and capture arm/torso home targets."""
+    if callable(getattr(node, "_sync_model", None)) and getattr(node, "joint_state", None):
+        node._sync_model()
     reset_named_joints(node, names, node.initial_joints)
     for arm in node.arms.values():
         arm.target_local = node._relative_pose(
@@ -174,16 +219,18 @@ def _capture_home_targets(
 
 
 def start_homing(node: Any) -> None:
+    homing_names = node._homing_joint_names()
+    if not homing_names:
+        node.get_logger().warning("homing skipped: no enabled hardware joints to home")
+        return
     node._release_all(send_base_zero=True)
     node.base_zero_pending = False
-    for name in node._homing_joint_names():
-        if name in node.joint_state:
-            node.last_command[name] = node.joint_state[name]
+    _seed_homing_start_command(node, homing_names)
     node.homing = True
     node._begin_joint_home_trajectory()
     node.get_logger().info(
         "both sticks outward: homing "
-        f"{', '.join(node._homing_joint_names())} to initial_joints"
+        f"{', '.join(homing_names)} to initial_joints"
     )
 
 
@@ -206,12 +253,24 @@ def update_homing(node: Any, command: dict[str, float]) -> None:
         node.homing_velocity = dict.fromkeys(names, 0.0)
         dt = nominal_dt
     node.homing_last_time = now
-    maximum_velocity = float(node.control["home_joint_velocity"])
-    maximum_acceleration = float(
-        node.control.get("home_joint_acceleration", 2.0 * maximum_velocity)
+    base_max_vel = float(node.control["home_joint_velocity"])
+    base_max_acc = float(
+        node.control.get("home_joint_acceleration", 2.0 * base_max_vel)
+    )
+    body_set = set(getattr(node.body, "joint_names", ()) or ())
+    raw_body_vel = (getattr(node, "body_config", None) or {}).get("max_joint_velocity")
+    body_max_vel = (
+        min(base_max_vel, float(raw_body_vel))
+        if (raw_body_vel is not None and float(raw_body_vel) > 0.0)
+        else base_max_vel
     )
     next_values = previous.copy()
     for index, name in enumerate(names):
+        is_body = name in body_set
+        maximum_velocity = body_max_vel if is_body else base_max_vel
+        maximum_acceleration = (
+            min(base_max_acc, 2.0 * maximum_velocity) if is_body else base_max_acc
+        )
         error = target[index] - previous[index]
         old_velocity = float(node.homing_velocity.get(name, 0.0))
         # Start discrete braking one acceleration step before the
@@ -333,18 +392,27 @@ def set_generic_home_targets(node: Any) -> None:
     if node.backend == "motion":
         node._request_motion_home()
         return
+    homing_names = node._homing_joint_names()
+    if not homing_names:
+        node.get_logger().warning("homing skipped: no enabled hardware joints to home")
+        return
     node._cancel_solver_clutch()
     node._release_all(send_base_zero=True)
     node.solver_rearm.start_homing()
     node.base_zero_pending = False
-    homing_names = node._homing_joint_names()
     _capture_home_targets(node, homing_names, deactivate_arms=False)
     node._sync_model()
     clear_body_reference(node)
+    homed_set = set(homing_names)
+    with (getattr(node, "_command_state_lock", None) or nullcontext()):
+        for name in getattr(node.body, "joint_names", ()) or ():
+            if name not in homed_set:
+                node.generic_aux_command.pop(name, None)
     node.homing = True
     for name in node.controlled_names:
         if name in node.joint_state:
             node.last_command[name] = float(node.joint_state[name])
+    _seed_homing_start_command(node, homing_names)
     node._begin_joint_home_trajectory()
     node.get_logger().info(
         f"homing triggered: {node.backend} controller moving "

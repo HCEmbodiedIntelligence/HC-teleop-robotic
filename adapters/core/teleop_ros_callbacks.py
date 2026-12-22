@@ -539,6 +539,111 @@ class TeleopRosCallbacksMixin:
             if not self.initial_homing_done:
                 self._check_initial_homing()
 
+    def _apply_hardware_capabilities(
+        self, updates: dict[str, bool], *, source: str
+    ) -> None:
+        caps = getattr(self, "hardware_group_enabled", None)
+        if not isinstance(caps, dict):
+            caps = {"right": True, "left": True, "waist": True}
+            self.hardware_group_enabled = caps
+        before = dict(caps)
+        for key in ("right", "left", "waist"):
+            if key in updates:
+                caps[key] = bool(updates[key])
+        observed = bool(getattr(self, "_hardware_capabilities_observed", False))
+        if not observed or caps != before:
+            self._hardware_capabilities_observed = True
+            self.get_logger().info(
+                f"hardware control capabilities ({source}): "
+                f"right_arm={caps['right']}, left_arm={caps['left']}, waist={caps['waist']}"
+            )
+        if not self.is_waist_control_enabled():
+            with (getattr(self, "_command_state_lock", None) or nullcontext()):
+                self.body.active = False
+                for name in getattr(self.body, "joint_names", ()) or ():
+                    self.generic_aux_command.pop(name, None)
+            clear_body_reference(self, clear_smoothed=True)
+        for side in ("right", "left"):
+            if (
+                side in self.arms
+                and not self.is_arm_control_enabled(side)
+                and self.arms[side].active
+            ):
+                self._release_arm(self.arms[side])
+
+    def _drag_status_callback(self, message: String) -> None:
+        try:
+            payload = json.loads(message.data)
+        except (ValueError, TypeError):
+            return
+        if not isinstance(payload, dict):
+            return
+        updates: dict[str, bool] = {}
+        left_obj = payload.get("left")
+        if isinstance(left_obj, dict) and isinstance(
+            left_obj.get("control_enabled"), bool
+        ):
+            updates["left"] = left_obj["control_enabled"]
+        right_obj = payload.get("right")
+        if isinstance(right_obj, dict) and isinstance(
+            right_obj.get("control_enabled"), bool
+        ):
+            updates["right"] = right_obj["control_enabled"]
+        if isinstance(payload.get("waist_control_enabled"), bool):
+            w_en = payload.get("waist_enabled", True)
+            updates["waist"] = bool(w_en) and payload["waist_control_enabled"]
+            self._waist_capability_resolved = True
+        if updates:
+            self._apply_hardware_capabilities(updates, source="drag_status")
+        if not getattr(self, "_waist_capability_resolved", False):
+            self._poll_bridge_waist_capability()
+
+    def _poll_bridge_waist_capability(self) -> None:
+        client = getattr(self, "_bridge_param_client", None)
+        if client is None:
+            return
+        if getattr(self, "_bridge_param_future", None) is not None:
+            return
+        now = self._monotonic()
+        last = float(getattr(self, "_last_bridge_param_query_mono", -math.inf))
+        if now - last < 2.0:
+            return
+        try:
+            if not client.service_is_ready():
+                return
+            from rcl_interfaces.srv import GetParameters
+
+            req = GetParameters.Request()
+            req.names = ["enable_waist", "enable_waist_control"]
+            future = client.call_async(req)
+        except Exception:
+            return
+        self._last_bridge_param_query_mono = now
+        self._bridge_param_future = future
+        future.add_done_callback(self._on_bridge_param_response)
+
+    def _on_bridge_param_response(self, future: Any) -> None:
+        self._bridge_param_future = None
+        try:
+            res = future.result()
+        except Exception:
+            return
+        values = list(getattr(res, "values", ()) or ())
+        if len(values) < 2:
+            return
+
+        def _bool_param(val: Any) -> bool:
+            ptype = int(getattr(val, "type", 0))
+            if ptype == 1:
+                return bool(getattr(val, "bool_value", True))
+            if ptype == 0:
+                return True
+            return bool(getattr(val, "bool_value", True))
+
+        waist_on = _bool_param(values[0]) and _bool_param(values[1])
+        self._waist_capability_resolved = True
+        self._apply_hardware_capabilities({"waist": waist_on}, source="bridge_params")
+
     def _shared_collision_status(self, message: String) -> None:
         try:
             status = json.loads(message.data)

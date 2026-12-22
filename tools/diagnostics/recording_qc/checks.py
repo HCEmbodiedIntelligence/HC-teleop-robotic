@@ -251,10 +251,14 @@ def check_sources(scan: RecordingScan) -> GateResult:
         g3_fail.append("hc_teleop.x1l_action_completion.synthesize_silent_holds=true (must be false)")
 
     act_fids = dict(scan.joint_frame_ids.get("/action/joint_states", {}))
-    if len(act_fids) > 1:
+    valid_real_fids = frozenset({"", "home"})
+    invalid_fids = {
+        fid: cnt for fid, cnt in act_fids.items() if fid not in valid_real_fids
+    }
+    if invalid_fids:
         g3_fail.append(
-            f"/action/joint_states has mixed header.frame_id values {act_fids} "
-            "(indicative of mixed real + synthesized frames)"
+            f"/action/joint_states has non-command header.frame_id values {invalid_fids} "
+            f"(seen={act_fids}; expected only '' or 'home')"
         )
 
     return GateResult(
@@ -266,6 +270,7 @@ def check_sources(scan: RecordingScan) -> GateResult:
             "nan_filled_frames": nan_filled,
             "unfilled_action_frames": unfilled,
             "synthesize_silent_holds": synth_flag or None,
+            "homing_frames": int(act_fids.get("home", 0)),
             "action_frame_ids": act_fids,
         },
         g3_warn,

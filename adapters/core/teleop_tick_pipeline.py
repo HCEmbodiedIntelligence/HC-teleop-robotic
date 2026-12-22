@@ -298,8 +298,14 @@ def evaluate_clutch_and_base_gates(
     base_allowed, arms_requested = node._apply_collision_latch(
         base_requested, arms_requested
     )
+    waist_hw_enabled = (
+        node.is_waist_control_enabled()
+        if callable(getattr(node, "is_waist_control_enabled", None))
+        else bool((getattr(node, "hardware_group_enabled", None) or {}).get("waist", True))
+    )
     body_requested = (
         waist_active
+        and waist_hw_enabled
         and base_allowed
         and bool(node.body_config.get("enabled", True))
         and now - node.body.head_stamp <= float(node.control["pose_timeout"])
@@ -1019,9 +1025,13 @@ def generic_control_tick(
             node._publish_status(now, feedback_fresh)
             return
         if getattr(node, "cpp_full_body_active", False):
+            homing_names = node._homing_joint_names()
+            homing_payload = {
+                name: float(command[name]) for name in homing_names if name in command
+            }
             with _lock_for(node, "_command_state_lock"):
-                node.last_command.update(command)
-            node._sync_cpp_low_rate_state(aux_targets=command, force=True)
+                node.last_command.update(homing_payload)
+            node._sync_cpp_low_rate_state(aux_targets=homing_payload, force=True)
         else:
             publish_homing_command(node, command, fallback_to_last=True)
         node._publish_target_poses()
@@ -1081,7 +1091,12 @@ def generic_control_tick(
         for side in ("right", "left"):
             arm = node.arms[side]
             pose_fresh = now - arm.pose_stamp <= float(node.control["pose_timeout"])
-            if arms_requested and pose_fresh:
+            arm_hw_enabled = (
+                node.is_arm_control_enabled(side)
+                if callable(getattr(node, "is_arm_control_enabled", None))
+                else bool((getattr(node, "hardware_group_enabled", None) or {}).get(side, True))
+            )
+            if arms_requested and pose_fresh and arm_hw_enabled:
                 if not arm.active:
                     node._engage_arm(arm)
                 if arm.active:

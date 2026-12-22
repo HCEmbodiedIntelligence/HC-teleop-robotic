@@ -315,6 +315,13 @@ def publish_status(node: Any, now: float, feedback_fresh: bool) -> None:
                 node, "clutch_homing", "clutch_resume_pending", "_clutch_resume_pending", False
             ),
             "hardware_ready": node.hardware_ready,
+            "hardware_group_enabled": dict(
+                getattr(
+                    node,
+                    "hardware_group_enabled",
+                    {"right": True, "left": True, "waist": True},
+                )
+            ),
             "emits_measured_arm_holds": node.backend == "v23",
         },
         "control_tick_timing": getattr(node, "control_tick_metrics", None),

@@ -212,6 +212,7 @@ def format_report(report: dict[str, Any]) -> str:
     lines.append(
         f"  synthesized_hold_frames={g3['synthesized_hold_frames']}, "
         f"nan_filled_frames={g3['nan_filled_frames']}, "
+        f"homing_frames={g3.get('homing_frames', 0)}, "
         f"action_frame_ids={g3['action_frame_ids']}"
     )
     lines.append(

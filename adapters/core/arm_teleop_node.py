@@ -328,6 +328,15 @@ class RobotArmTeleopNode(
         self._clutch_solver_held = False
         self._clutch_resume_pending = False
         self.hardware_ready = False
+        self.hardware_group_enabled: dict[str, bool] = {
+            "right": True,
+            "left": True,
+            "waist": True,
+        }
+        self._hardware_capabilities_observed = False
+        self._waist_capability_resolved = False
+        self._last_bridge_param_query_mono = -math.inf
+        self._bridge_param_future = None
         self.collision_enabled = bool(
             self.control.get("collision_avoidance_enabled", True)
         )
@@ -736,6 +745,25 @@ class RobotArmTeleopNode(
             self._hardware_ready_callback,
             latest_reliable_qos,
         )
+        self.create_subscription(
+            String,
+            self.control.get("drag_status_topic", "/status/arms/drag"),
+            self._drag_status_callback,
+            10,
+        )
+        self._bridge_param_client = None
+        try:
+            from rcl_interfaces.srv import GetParameters
+
+            self._bridge_param_client = self.create_client(
+                GetParameters,
+                self.control.get(
+                    "hardware_bridge_param_service",
+                    "/hc_tj_marvin_bridge/get_parameters",
+                ),
+            )
+        except Exception:
+            self._bridge_param_client = None
         vr_latest_qos = QoSProfile(
             depth=1,
             history=HistoryPolicy.KEEP_LAST,
@@ -829,6 +857,16 @@ class RobotArmTeleopNode(
         return create_body_runtime(self, config)
 
     # ── Clocks-bound pipeline entrypoints (preserve module-level monkeypatch) ─
+
+    def is_arm_control_enabled(self, side: str) -> bool:
+        return bool(
+            (getattr(self, "hardware_group_enabled", None) or {}).get(side, True)
+        )
+
+    def is_waist_control_enabled(self) -> bool:
+        return bool(
+            (getattr(self, "hardware_group_enabled", None) or {}).get("waist", True)
+        )
 
     def _generic_command_callback(self, message: JointState) -> None:
         generic_command_callback(self, message, measure_clocks=_measure_clocks)

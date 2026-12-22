@@ -145,6 +145,11 @@ class TeleopHoldClutchMixin:
             side
             for side, arm in self.arms.items()
             if arm.active
+            and (
+                self.is_arm_control_enabled(side)
+                if callable(getattr(self, "is_arm_control_enabled", None))
+                else True
+            )
             and arm.pose is not None
             and now - arm.pose_stamp <= self.control["pose_timeout"]
         }
