@@ -60,7 +60,9 @@ class LegacyTopicControl:
 
         self._publisher_type, self._serialize_message = Publisher, _serialize_joint_state
         profile = Path(bridge.config['legacy_control_profile'])
-        self.teleop = yaml.safe_load((profile/'arm_teleop.yaml').read_text())
+        from adapters.core.profile_inheritance import load_profile_yaml
+
+        self.teleop = load_profile_yaml(profile / 'arm_teleop.yaml')
         self.settings = bridge.config.get('intervention', {})
         self.max_age = self.FEEDBACK_MAX_AGE_S
         self.arm_velocity = float(self.settings.get('max_arm_velocity_rad_s', .25))

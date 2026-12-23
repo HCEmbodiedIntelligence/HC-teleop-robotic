@@ -146,6 +146,14 @@ def _resolve_recording_nice(nice_delta: int | None = None) -> int:
             pass
     if nice_delta is not None:
         return max(0, min(19, int(nice_delta)))
+    try:
+        from tools.runtime.process_policy import resolve_role_policy
+
+        policy = resolve_role_policy("recording_writer")
+        if policy.nice is not None:
+            return max(0, min(19, int(policy.nice)))
+    except Exception:
+        pass
     return 5
 
 
@@ -473,9 +481,13 @@ def _mcap_writer_process(
         else None
     )
     from .x1l_recording_action import X1lRecordingActionBuffer, ordinary_x1l_capture
+    from ..robot.profile_capabilities import resolve_action_completion_joint_order
 
     x1l_action_buffer = (
-        X1lRecordingActionBuffer(synthesize_silent_holds=False)
+        X1lRecordingActionBuffer(
+            joint_order=resolve_action_completion_joint_order(metadata),
+            synthesize_silent_holds=False,
+        )
         if label_buffer is None and ordinary_x1l_capture(metadata, recording_topics)
         else None
     )

@@ -191,8 +191,9 @@ class RobotArmTeleopNode(
         self._command_publish_lock = threading.Lock()
         self._aux_hand_timer = None
         self.config_path = Path(config_path).expanduser().resolve()
-        with self.config_path.open(encoding="utf-8") as stream:
-            self.config = yaml.safe_load(stream)
+        from adapters.core.profile_inheritance import load_profile_yaml
+
+        self.config = load_profile_yaml(self.config_path)
         # Simulation and external drivers share the same body parameters.
         self.control = self.config.get("control", {})
         self.body_config = self.config.get("body", {})
@@ -751,6 +752,23 @@ class RobotArmTeleopNode(
             self._drag_status_callback,
             10,
         )
+        try:
+            from middleware.core.robot.hardware_manifest import MANIFEST_TOPIC
+
+            manifest_qos = QoSProfile(
+                depth=1,
+                history=HistoryPolicy.KEEP_LAST,
+                reliability=ReliabilityPolicy.RELIABLE,
+                durability=DurabilityPolicy.TRANSIENT_LOCAL,
+            )
+            self.create_subscription(
+                String,
+                MANIFEST_TOPIC,
+                self._hardware_manifest_callback,
+                manifest_qos,
+            )
+        except Exception:
+            pass
         self._bridge_param_client = None
         try:
             from rcl_interfaces.srv import GetParameters
@@ -824,6 +842,7 @@ class RobotArmTeleopNode(
             f"enabled={self.enabled}"
         )
         from middleware.core.control.qos_event_observer import QosEventObserver
+        from middleware.core.robot.profile_capabilities import uses_v23_legacy_intervention_topics
 
         observed_nodes = [
             n for n in (self, self._command_node, self._aux_node) if n is not None
@@ -832,7 +851,8 @@ class RobotArmTeleopNode(
             observed_nodes,
             enabled=(
                 None
-                if self.backend == "v23" and self.config_path.parent.name in {"x1", "x1l"}
+                if self.backend == "v23"
+                and uses_v23_legacy_intervention_topics(self.config, self.config_path.parent.name)
                 else False
             ),
         )

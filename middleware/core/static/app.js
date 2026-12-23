@@ -674,7 +674,46 @@ async function toggleSafety() {
   }
 }
 
+function renderGlobalBlockers(blockers) {
+  const banner = $('#globalBlockerBanner');
+  if (!banner) return;
+  if (!blockers || typeof blockers !== 'object') {
+    banner.hidden = true;
+    return;
+  }
+  const state = String(blockers.state || 'ready');
+  const items = Array.isArray(blockers.items) ? blockers.items : [];
+  if (state === 'ready' && items.length === 0) {
+    banner.hidden = true;
+    return;
+  }
+  banner.hidden = false;
+  banner.className = state === 'blocked'
+    ? 'global-blocker-banner blocked'
+    : state === 'warning'
+      ? 'global-blocker-banner warning'
+      : 'global-blocker-banner';
+  setText('#globalBlockerHeadline', blockers.headline || '系统就绪');
+  const detailsEl = $('#globalBlockerDetails');
+  if (detailsEl) {
+    const visible = items.filter((item) => item && item.detail).slice(0, 3);
+    detailsEl.textContent = visible.map((item) => `${item.title} · ${item.detail}`).join('；');
+  }
+  const logsBtn = $('#globalBlockerLogsBtn');
+  if (logsBtn) {
+    logsBtn.hidden = state === 'ready';
+    if (!logsBtn.dataset.bound) {
+      logsBtn.dataset.bound = '1';
+      logsBtn.addEventListener('click', () => {
+        if (typeof switchPage === 'function') switchPage('logs');
+        else window.location.hash = '#logs';
+      });
+    }
+  }
+}
+
 function renderStatus(data) {
+  renderGlobalBlockers(data.active_blockers);
   renderControlRuntime(data.control_runtime);
   const ros=data.ros||{}, vr=data.vr||{}, cam=data.camera||{};
   const domain = ros.domain_id ?? config?.ros?.domain_id ?? 0;

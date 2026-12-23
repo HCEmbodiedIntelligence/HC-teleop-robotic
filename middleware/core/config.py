@@ -1074,9 +1074,10 @@ class ConfigStore:
         if path is None or not path.is_file():
             return validated
         try:
-            with path.open(encoding="utf-8") as stream:
-                robot = validate_robot_middleware(yaml.safe_load(stream))
-        except (OSError, yaml.YAMLError) as exc:
+            from adapters.core.profile_inheritance import load_profile_yaml
+
+            robot = validate_robot_middleware(load_profile_yaml(path))
+        except (OSError, yaml.YAMLError, ValueError) as exc:
             raise ConfigError(f"unable to read robot middleware {path}: {exc}") from exc
         # Replace each robot-owned field, including complete lists and camera
         # settings, so no settings from the previously selected robot survive.

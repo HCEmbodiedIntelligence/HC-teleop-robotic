@@ -72,5 +72,16 @@ def load_session_profile_metadata(
             metadata[X1_JOINT_CONTRACT_KEY] = json.dumps(
                 native_joint_contract(api.teleop), separators=(",", ":")
             )
+    teleop_path = profile_dir / "arm_teleop.yaml"
+    if teleop_path.is_file():
+        try:
+            from adapters.core.profile_inheritance import load_profile_yaml
+            from .profile_capabilities import build_profile_capabilities
+
+            teleop_cfg = load_profile_yaml(teleop_path)
+            caps = build_profile_capabilities(teleop_cfg, profile_id)
+            metadata["capabilities_json"] = json.dumps(caps, separators=(",", ":"))
+        except Exception:
+            pass
     return metadata
 

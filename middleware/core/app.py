@@ -36,6 +36,8 @@ from .control.intervention_api import register_intervention_routes
 from .control.ros_bridge import RosBridge
 from .control.safety_controller import SafetyController
 from .control.teleop_api import register_teleop_routes
+from .active_blockers import evaluate_active_blockers
+from .robot.hardware_manifest import infer_manifest_from_observations
 from .diagnostic_logs import DiagnosticLogHandler, DiagnosticLogs, register_log_routes
 from .media.camera_api import build_camera_services, register_camera_routes
 from .media.camera_process import CameraProcessService as CameraService
@@ -555,6 +557,40 @@ class MiddlewareRuntime:
         # 独立原始订阅器直接统计话题到达率，避免受控制、WS 序列化或相机回调干扰。
         return {**bridge_health, **recording_health}
 
+    def _build_hardware_manifest(self) -> dict[str, Any]:
+        profile_meta = self.session_profile_metadata or {}
+        active_id = str(profile_meta.get("profile_id") or self.config.get("robot_profiles", {}).get("active") or "")
+        exp_arms: list[str] = []
+        exp_waist: list[str] = []
+        try:
+            pdir = selected_profile(self.config, self.config_dir)
+            teleop_path = pdir / "arm_teleop.yaml"
+            if teleop_path.is_file():
+                from adapters.core.profile_inheritance import load_profile_yaml
+
+                teleop = load_profile_yaml(teleop_path)
+                for side in ("right", "left"):
+                    exp_arms.extend((teleop.get("arms", {}).get(side) or {}).get("joint_names") or ())
+                exp_waist.extend((teleop.get("body") or {}).get("waist_joint_names") or ())
+        except Exception:
+            pass
+        ros = self.ros
+        obs_names = list(getattr(ros, "_latest_observed_joint_names", ()) or ()) if ros else []
+        drag = getattr(ros, "_latest_drag_status", None) if ros else None
+        caps = getattr(ros, "_latest_teleop_capabilities", None) if ros else None
+        explicit = getattr(ros, "_explicit_hardware_manifest", None) if ros else None
+        domain_id = self.config.get("ros", {}).get("domain_id")
+        return infer_manifest_from_observations(
+            active_profile_id=active_id,
+            expected_arm_joints=exp_arms,
+            expected_waist_joints=exp_waist,
+            observed_joint_names=obs_names,
+            drag_status=drag,
+            teleop_capabilities=caps,
+            explicit_manifest=explicit,
+            ros_domain_id=int(domain_id) if isinstance(domain_id, int) else None,
+        )
+
     def status(self) -> dict[str, Any]:
         recording_executor_status = (
             self.recording_ros.status()
@@ -575,9 +611,23 @@ class MiddlewareRuntime:
         )
         camera_status["enabled"] = camera_enabled and bool(camera_streams)
         camera_status["streams"] = camera_streams
-        return {
+        manifest = self._build_hardware_manifest()
+        diagnostics = getattr(self, "diagnostics", None)
+        diag_summary = None
+        if diagnostics is not None:
+            try:
+                with diagnostics._lock:
+                    merged = {e["id"]: e for e in diagnostics._protected_alerts}
+                    for e in diagnostics._entries:
+                        merged[e["id"]] = e
+                    entries = [merged[k] for k in sorted(merged)]
+                diag_summary = diagnostics._summary(entries)
+            except Exception:
+                diag_summary = None
+        payload = {
             "status": "ok",
             "version": 1,
+            "runtime_mode": os.environ.get("HC_RUNTIME_MODE", "simulation"),
             "jog_ws_control": True,
             "runtime_profile": self.session_profile_metadata,
             "control_runtime": (
@@ -589,10 +639,12 @@ class MiddlewareRuntime:
             "uptime_seconds": round(time.time() - self.started_at, 1),
             "websocket_clients": len(self.websockets),
             "safety_stop_active": bool(self._safety_reason),
+            "safety_reason": self._safety_reason,
             "ros": ros_status,
             "recording_executor": recording_executor_status,
             "vr": self.vr.status() if self.vr else {"state": "stopped"},
             "camera": camera_status,
+            "hardware_manifest": manifest,
             "recording": (
                 self.recorder.status()
                 if self.recorder
@@ -604,6 +656,10 @@ class MiddlewareRuntime:
                 else {"state": "idle", "is_active": False}
             ),
         }
+        payload["active_blockers"] = evaluate_active_blockers(
+            payload, diagnostics_summary=diag_summary, hardware_manifest=manifest
+        )
+        return payload
 
 
 _PUBLIC_PATHS = frozenset(
@@ -1271,6 +1327,7 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
         nonlocal platform_gateway, platform_local, viewer_sender, managed_owner
         await asyncio.to_thread(diagnostics.start)
         logging.getLogger().addHandler(diagnostic_handler)
+        logging.getLogger(__name__).propagate = True
         runtime_started = False
         try:
             platform_config = os.environ.get("HC_TELEOP_DEVICE_CONFIG")
@@ -1368,7 +1425,11 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
     app.router.add_get("/", index)
     app.router.add_get("/dashboard/", index)
     app.router.add_static("/static/", static_dir)
+    async def get_hardware_manifest(_request: web.Request) -> web.Response:
+        return web.json_response(await asyncio.to_thread(runtime._build_hardware_manifest))
+
     app.router.add_get("/api/status", get_status)
+    app.router.add_get("/api/hardware/manifest", get_hardware_manifest)
     app.router.add_get("/health", get_status)
     app.router.add_get("/api/auth/status", auth_status)
     app.router.add_post("/api/auth/login", auth_login)

@@ -25,21 +25,20 @@ _artifact_cpus: frozenset[int] = frozenset()
 
 
 def bundle_encode_cpus(job: dict) -> frozenset[int]:
-    """Only X1L auto-mode encoders may share unused capacity on the recording pool."""
-    if not _artifact_cpus or (job.get('local_robot') or {}).get('profile_id') != 'x1l':
+    """Auto-mode encoders for capable profiles may share unused capacity on the recording pool."""
+    from ..robot.profile_capabilities import allows_parallel_bundle_transcode
+
+    if not _artifact_cpus or not allows_parallel_bundle_transcode(job):
         return frozenset()
     if os.environ.get('HC_TRANSCODE_CPUS', '').strip().lower() not in ('', 'auto'):
         return frozenset()
-    from tools.runtime.cpu_topology import load_cpu_topology
+    from tools.runtime.process_policy import resolve_role_policy
+
     try:
-        topo = load_cpu_topology(has_ethercat_master=True)
+        policy = resolve_role_policy('artifact_worker', allowed_cpus=set(_artifact_cpus))
     except (OSError, ValueError):
         return frozenset()
-    pool = _artifact_cpus & topo.recording_cpus & topo.media_cpus & topo.safe_system_cpus
-    reserved = topo.rt_exclusive_cpus | topo.support_cpus | topo.dataset_cpus | {
-        topo.ecat_cpu, topo.v23_cpu, topo.control_cpu, topo.marvin_rt_cpu, topo.fence_daemon_cpu,
-    }
-    return pool - reserved
+    return policy.transcode_pool_cpus
 
 
 def configure_bundle_encoder(cpus: frozenset[int]) -> None:
@@ -94,29 +93,23 @@ def _serve(connection, stop):
     _stop_requested = stop
     if os.name == 'posix':
         os.setsid()
-        os.nice(10)
-        if hasattr(os, 'sched_setaffinity'):
-            try:
-                from pathlib import Path
-                from .mcap_writer_worker import _parse_cpu_list
-                online = _parse_cpu_list(
-                    Path('/sys/devices/system/cpu/online').read_text(encoding='utf-8')
-                )
-                # Save the inherited mask before pinning the reader. Never grant
-                # encoders CPUs excluded by taskset or the launcher's cpuset.
-                if mp.current_process().name == 'hc-artifact-worker' and len(online) >= 12:
-                    _artifact_cpus = frozenset(os.sched_getaffinity(0)) & online
-                spec = os.environ.get('HC_TRANSCODE_CPUS', '').strip().lower()
-                if spec and spec not in {'auto', 'off', 'none', 'false'}:
-                    target = _parse_cpu_list(spec) & online
-                elif len(online) >= 12 and 11 in online:
-                    target = {11}
-                else:
-                    target = set()
-                if target:
-                    os.sched_setaffinity(0, target)
-            except (OSError, ValueError):
-                pass
+        try:
+            from pathlib import Path
+            from .mcap_writer_worker import _parse_cpu_list
+            from tools.runtime.process_policy import apply_process_role
+
+            online = _parse_cpu_list(
+                Path('/sys/devices/system/cpu/online').read_text(encoding='utf-8')
+            )
+            # Save the inherited mask before pinning the reader. Never grant
+            # encoders CPUs excluded by taskset or the launcher's cpuset.
+            if mp.current_process().name == 'hc-artifact-worker' and len(online) >= 12:
+                _artifact_cpus = frozenset(os.sched_getaffinity(0)) & online
+            policy = apply_process_role('artifact_worker')
+            if not policy.applied_nice:
+                os.nice(10)
+        except (OSError, ValueError):
+            os.nice(10)
     os.environ.update(background_environment())
     threading.Thread(target=_exit_with_parent, name='parent-watch', daemon=True).start()
     try:

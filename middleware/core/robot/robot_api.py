@@ -161,10 +161,15 @@ class RobotApiProfile:
 
     def _yaml(self, name):
         try:
-            payload = self._path(name).read_bytes()
+            path = self._path(name)
+            payload = path.read_bytes()
             self._inputs[name] = payload
+            if name in {"arm_teleop.yaml", "middleware.yaml"}:
+                from adapters.core.profile_inheritance import load_profile_yaml
+
+                return _mapping(load_profile_yaml(path), name)
             return _mapping(yaml.safe_load(payload), name)
-        except (OSError, yaml.YAMLError) as exc:
+        except (OSError, yaml.YAMLError, ValueError) as exc:
             raise RobotProfileError(f"cannot read {name}: {exc}") from exc
 
     def _reference(self, reference):

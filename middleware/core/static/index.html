@@ -30,6 +30,16 @@
         <button class="danger" id="stopButton" disabled>获取急停状态…</button>
       </div>
     </header>
+    <div id="globalBlockerBanner" class="global-blocker-banner" role="status" hidden>
+      <div class="global-blocker-main">
+        <i id="globalBlockerDot"></i>
+        <div>
+          <strong id="globalBlockerHeadline">系统就绪</strong>
+          <div id="globalBlockerDetails" class="global-blocker-details"></div>
+        </div>
+      </div>
+      <button type="button" id="globalBlockerLogsBtn" class="global-blocker-action" hidden>查看运行日志</button>
+    </div>
 
     <section class="page" id="overview">
       <div class="metrics">

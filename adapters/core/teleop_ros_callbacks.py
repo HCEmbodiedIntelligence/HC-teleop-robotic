@@ -571,6 +571,25 @@ class TeleopRosCallbacksMixin:
             ):
                 self._release_arm(self.arms[side])
 
+    def _hardware_manifest_callback(self, message: String) -> None:
+        from middleware.core.robot.hardware_manifest import parse_hardware_manifest
+
+        parsed = parse_hardware_manifest(getattr(message, "data", ""))
+        if parsed is None:
+            return
+        self._hardware_manifest = parsed
+        cg = parsed.get("controllable_groups") or {}
+        updates: dict[str, bool] = {}
+        if isinstance(cg.get("right_arm"), bool):
+            updates["right"] = cg["right_arm"]
+        if isinstance(cg.get("left_arm"), bool):
+            updates["left"] = cg["left_arm"]
+        if isinstance(cg.get("waist"), bool):
+            updates["waist"] = cg["waist"]
+            self._waist_capability_resolved = True
+        if updates:
+            self._apply_hardware_capabilities(updates, source="hardware_manifest")
+
     def _drag_status_callback(self, message: String) -> None:
         try:
             payload = json.loads(message.data)

@@ -16,7 +16,12 @@ def unified_profile(profile_dir):
     """Use one explicit backend choice for middleware, controller and simulation."""
     profile = Path(profile_dir)
     teleop = profile / 'arm_teleop.yaml'
-    config = (yaml.safe_load(teleop.read_text()) or {}) if teleop.is_file() else {}
+    if teleop.is_file():
+        from adapters.core.profile_inheritance import load_profile_yaml
+
+        config = load_profile_yaml(teleop)
+    else:
+        config = {}
     return (profile / 'robot_api.yaml').is_file() and backend(config, os.environ.get('HC_CONTROL_BACKEND')) == 'motion'
 
 

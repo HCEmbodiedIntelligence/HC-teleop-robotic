@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import os
 import threading
+import time
 
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import (
@@ -21,16 +22,21 @@ from .ros_executor import create_single_threaded_executor
 
 
 class QosEventObserver:
-    def __init__(self, nodes, *, enabled=None):
+    def __init__(self, nodes, *, enabled=None, on_mismatch=None):
         self._nodes = tuple(nodes)
         self._enabled = enabled
+        self._on_mismatch = on_mismatch
         self._observer = self._executor = self._thread = None
         self._entries = []
+        self._handler_meta = {}
+        self._mismatches = {}
+        self._last_reported = {}
         self._closing = False
         self._started = False
         self._stop = threading.Event()
         self._lock = threading.RLock()
         self._state = dict(enabled=False, moved=0, moved_total=0, restored=0,
+                           mismatch_total=0, mismatches=[],
                            error='', running=False, thread_alive=False, poll_interval_ms=100)
 
     def _update(self, **fields):
@@ -82,19 +88,7 @@ class QosEventObserver:
             self._executor = create_single_threaded_executor(SingleThreadedExecutor, context=context)
             self._executor.add_node(self._observer)
             for owner in self._nodes:
-                for endpoint in (*owner.publishers, *owner.subscriptions):
-                    for handler in endpoint.event_handlers:
-                        if not self._is_default_incompatible(handler):
-                            continue
-                        if handler not in tuple(owner.waitables):
-                            continue
-                        original_group = handler.callback_group
-                        owner.remove_waitable(handler)
-                        self._entries.append((owner, handler, original_group))
-                        handler.callback_group = self._group
-                        self._group.add_entity(handler)
-                        self._observer.add_waitable(handler)
-            self._update(moved=len(self._entries), moved_total=len(self._entries))
+                self._attach_owner_handlers(owner)
             self._thread = threading.Thread(target=self._run,
                 name='qos-event-observer', daemon=True)
             self._update(running=True)
@@ -107,22 +101,84 @@ class QosEventObserver:
             logging.getLogger(__name__).warning('QoS observer unavailable; original handlers retained: %s', exc)
             return False
 
-    def _run(self):
-        if hasattr(os, 'sched_getaffinity') and hasattr(os, 'sched_setaffinity'):
+    def _attach_owner_handlers(self, owner):
+        attached = 0
+        if self._observer is None:
+            return 0
+        pub_ids = {id(ep) for ep in owner.publishers}
+        for endpoint in (*owner.publishers, *owner.subscriptions):
+            kind = 'publisher' if id(endpoint) in pub_ids else 'subscription'
+            topic = str(getattr(endpoint, 'topic_name', '') or getattr(endpoint, 'topic', '') or '')
             try:
-                cur = os.sched_getaffinity(0)
-                if len(cur) == 1:
-                    from .control_process import _parse_cpu_list
-                    with open('/sys/devices/system/cpu/online', encoding='utf-8') as f:
-                        online = _parse_cpu_list(f.read())
-                    with open('/sys/devices/system/cpu/isolated', encoding='utf-8') as f:
-                        isolated = _parse_cpu_list(f.read())
-                    if cur <= isolated:
-                        non_iso = online - isolated
-                        if non_iso:
-                            os.sched_setaffinity(0, non_iso)
-            except OSError:
+                node_name = str(owner.get_name())
+            except Exception:
+                node_name = ''
+            for handler in endpoint.event_handlers:
+                if not self._is_default_incompatible(handler):
+                    continue
+                if handler not in tuple(owner.waitables):
+                    continue
+                original_group = handler.callback_group
+                owner.remove_waitable(handler)
+                self._entries.append((owner, handler, original_group))
+                ev_type = getattr(handler.event_type, 'name', str(handler.event_type))
+                self._handler_meta[handler] = {
+                    'node': node_name,
+                    'topic': topic,
+                    'endpoint_kind': kind,
+                    'event_type': str(ev_type),
+                }
+                handler.callback_group = self._group
+                self._group.add_entity(handler)
+                self._observer.add_waitable(handler)
+                attached += 1
+        self._update(moved=len(self._entries), moved_total=self._state['moved_total'] + attached)
+        return attached
+
+    def refresh(self):
+        """Attach default incompatible-QoS handlers from newly created endpoints."""
+        if self._closing or self._observer is None:
+            return 0
+        with self._lock:
+            moved = 0
+            for owner in self._nodes:
+                moved += self._attach_owner_handlers(owner)
+            return moved
+
+    def _record_mismatch(self, entity):
+        meta = self._handler_meta.get(entity)
+        if not meta:
+            meta = {'node': '', 'topic': '', 'endpoint_kind': 'unknown', 'event_type': 'INCOMPATIBLE_QOS'}
+        key = (meta['topic'], meta['endpoint_kind'], meta['event_type'])
+        now_wall = time.time()
+        now_mono = time.monotonic()
+        with self._lock:
+            rec = self._mismatches.get(key)
+            if rec is None:
+                rec = {**meta, 'count': 0, 'first_seen': now_wall, 'last_seen': now_wall}
+                self._mismatches[key] = rec
+            rec['count'] += 1
+            rec['last_seen'] = now_wall
+            total = sum(item['count'] for item in self._mismatches.values())
+            snapshot = [dict(item) for item in self._mismatches.values()]
+            self._update(mismatches=snapshot, mismatch_total=total)
+            callback = self._on_mismatch
+            last_rep = self._last_reported.get(key, -1e9)
+            should_report = callback is not None and (now_mono - last_rep >= 5.0)
+            if should_report:
+                self._last_reported[key] = now_mono
+        if should_report:
+            try:
+                callback(dict(rec))
+            except Exception:
                 pass
+
+    def _run(self):
+        try:
+            from tools.runtime.process_policy import apply_process_role
+            apply_process_role('qos_observer')
+        except Exception:
+            pass
         try:
             # Some RMWs wake event-only wait sets on ordinary data activity.
             # Unbounded spin then just moves CPU consumption to this thread.
@@ -133,13 +189,14 @@ class QosEventObserver:
                     if self._stop.is_set():
                         break
                     try:
-                        handler, _, _ = self._executor.wait_for_ready_callbacks(timeout_sec=0.)
+                        handler, entity, _ = self._executor.wait_for_ready_callbacks(timeout_sec=0.)
                     except TimeoutException:
                         break
                     handler()
                     failure = handler.exception()
                     if failure is not None:
                         raise failure
+                    self._record_mismatch(entity)
                 self._stop.wait(.1)
         except (ExternalShutdownException, ShutdownException):
             pass

@@ -17,6 +17,7 @@ from urllib.parse import quote
 import yaml
 from aiohttp import web
 
+from adapters.core.profile_inheritance import load_profile_yaml
 from ..config import ConfigError
 from ..runtime_mode import configure_environment
 from .robot_profiles import RobotProfileError, UrdfModel, validate_profile_id
@@ -211,7 +212,7 @@ class SimulationService:
         profile = self.profiles.root / name
         try:
             if (profile / 'arm_teleop.yaml').is_file():
-                config = yaml.safe_load((profile / 'arm_teleop.yaml').read_text())
+                config = load_profile_yaml(profile / 'arm_teleop.yaml')
                 urdf_rel = config.get('robot', {}).get('urdf_path') if isinstance(config, dict) else None
                 if not urdf_rel and isinstance(config, dict):
                     urdf_rel = config.get('urdf_path')
@@ -367,7 +368,7 @@ def register_simulation_routes(app, service):
             config_path = folder / 'arm_teleop.yaml'
             if not config_path.is_file():
                 config_path = folder / 'vr_configs.yml'
-            config = yaml.safe_load(config_path.read_text()) or {}
+            config = load_profile_yaml(config_path) if config_path.name == 'arm_teleop.yaml' else (yaml.safe_load(config_path.read_text()) or {})
             relative = config.get('robot', {}).get('urdf_path') or config.get('urdf_path') or meta.get('urdf')
             if not isinstance(relative, str):
                 raise ValueError('profile has no URDF path')

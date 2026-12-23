@@ -97,13 +97,8 @@ def main():
     from ..control.qos_event_observer import QosEventObserver
     from ..control.ros_executor import create_single_threaded_executor
     request = json.loads(sys.stdin.readline())
-    from .reader_affinity import apply_dataset_affinity
-    apply_dataset_affinity()
-    if hasattr(os, 'setpriority') and hasattr(os, 'PRIO_PROCESS'):
-        try:
-            os.setpriority(os.PRIO_PROCESS, 0, -3)
-        except OSError:
-            pass
+    from tools.runtime.process_policy import apply_process_role
+    apply_process_role('dataset_projection')
     domain = int(request['domain_id'])
     os.environ['ROS_DOMAIN_ID'] = str(domain)
     stopped = threading.Event()

@@ -410,6 +410,8 @@ class RosBridgeRunner:
                         )
                     except Exception:
                         payload = {}
+                if topic == "/observation/joint_states" and isinstance(payload.get("name"), list):
+                    bridge._latest_observed_joint_names = list(payload["name"])
                 event = envelope(
                     "ros_message",
                     "ros2",
@@ -455,6 +457,72 @@ class RosBridgeRunner:
             )
             self.subscription_names.append("/vrdata")
 
+        try:
+            from std_msgs.msg import String
+            from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
+            from ..robot.hardware_manifest import MANIFEST_TOPIC, parse_hardware_manifest
+            import json as _json
+
+            def _on_manifest(message: Any) -> None:
+                parsed = parse_hardware_manifest(getattr(message, "data", ""))
+                if parsed is not None:
+                    bridge._explicit_hardware_manifest = parsed
+
+            def _on_drag_status(message: Any) -> None:
+                try:
+                    data = _json.loads(getattr(message, "data", ""))
+                except (ValueError, TypeError):
+                    return
+                if isinstance(data, dict):
+                    bridge._latest_drag_status = data
+
+            def _on_teleop_caps(message: Any) -> None:
+                try:
+                    data = _json.loads(getattr(message, "data", ""))
+                except (ValueError, TypeError):
+                    return
+                if isinstance(data, dict):
+                    caps = (data.get("hardware_capabilities")
+                            or (data.get("control") or {}).get("hardware_capabilities"))
+                    if isinstance(caps, dict):
+                        bridge._latest_teleop_capabilities = caps
+
+            manifest_qos = QoSProfile(
+                depth=1,
+                history=HistoryPolicy.KEEP_LAST,
+                reliability=ReliabilityPolicy.RELIABLE,
+                durability=DurabilityPolicy.TRANSIENT_LOCAL,
+            )
+            self.subscriptions.append(
+                self.telemetry_node.create_subscription(
+                    String,
+                    MANIFEST_TOPIC,
+                    _on_manifest,
+                    manifest_qos,
+                    callback_group=bridge._telemetry_callback_group,
+                )
+            )
+            self.subscriptions.append(
+                self.telemetry_node.create_subscription(
+                    String,
+                    "/status/arms/drag",
+                    _on_drag_status,
+                    10,
+                    callback_group=bridge._telemetry_callback_group,
+                )
+            )
+            self.subscriptions.append(
+                self.telemetry_node.create_subscription(
+                    String,
+                    "/status/teleop",
+                    _on_teleop_caps,
+                    10,
+                    callback_group=bridge._telemetry_callback_group,
+                )
+            )
+        except Exception:
+            pass
+
         if bridge.config.get("rosout_diagnostics", True):
             try:
                 from rcl_interfaces.msg import Log as RosoutLog
@@ -493,11 +561,37 @@ class RosBridgeRunner:
             except Exception:
                 pass
 
+    def _make_qos_mismatch_callback(self) -> Any:
+        bridge = self.bridge
+
+        def _on_qos_mismatch(record: dict[str, Any]) -> None:
+            topic = str(record.get("topic") or "<unknown>")
+            kind = str(record.get("endpoint_kind") or "unknown")
+            node = str(record.get("node") or "")
+            ev_type = str(record.get("event_type") or "INCOMPATIBLE_QOS")
+            bridge.on_event(
+                {
+                    "kind": "qos_mismatch",
+                    "source": "dds/qos",
+                    "subsystem": "ros",
+                    "payload": {
+                        "level": "error",
+                        "message": f"QoS 协议不匹配 话题 {topic} ({kind} on {node}, event={ev_type})",
+                        **record,
+                    },
+                },
+                ["websocket"],
+            )
+
+        return _on_qos_mismatch
+
     def _spin_actor_loop(self, get_message: Any, set_message_fields: Any) -> None:
         from .qos_event_observer import QosEventObserver
 
         bridge = self.bridge
-        bridge._qos_event_observer = QosEventObserver([self.node])
+        bridge._qos_event_observer = QosEventObserver(
+            [self.node], on_mismatch=self._make_qos_mismatch_callback()
+        )
         bridge._qos_event_observer.start()
         bridge._actor_thread_ident = threading.get_ident()
         bridge._actor_flush_commands = lambda: bridge._drain_commands(
@@ -550,7 +644,9 @@ class RosBridgeRunner:
                 seen_node_ids.add(id(candidate))
                 unique_nodes.append(candidate)
         if unique_nodes:
-            bridge._qos_event_observer = QosEventObserver(unique_nodes)
+            bridge._qos_event_observer = QosEventObserver(
+                unique_nodes, on_mismatch=self._make_qos_mismatch_callback()
+            )
             bridge._qos_event_observer.start()
 
         self.telemetry_executor_thread = threading.Thread(

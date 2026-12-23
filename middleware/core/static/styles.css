@@ -76,7 +76,42 @@ main{margin-left:230px;
 header{display:flex;
   align-items:center;
   justify-content:space-between;
-  margin-bottom:28px}
+  margin-bottom:20px}
+.global-blocker-banner{display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:16px;
+  padding:12px 16px;
+  margin-bottom:16px;
+  border-radius:7px;
+  border:1px solid #b7eb8f;
+  background:#f6ffed;
+  color:#237804}
+.global-blocker-banner.warning{border-color:#ffe58f;
+  background:#fffbe6;
+  color:#ad6800}
+.global-blocker-banner.blocked{border-color:#ffccc7;
+  background:#fff2f0;
+  color:#a8071a}
+.global-blocker-main{display:flex;
+  align-items:flex-start;
+  gap:10px;
+  min-width:0}
+.global-blocker-main i{width:9px;
+  height:9px;
+  margin-top:6px;
+  border-radius:50%;
+  flex:none;
+  background:#52c41a}
+.global-blocker-banner.warning .global-blocker-main i{background:#faad14}
+.global-blocker-banner.blocked .global-blocker-main i{background:#f5222d}
+.global-blocker-details{font-size:12px;
+  margin-top:3px;
+  color:#595959;
+  line-height:1.45}
+.global-blocker-action{flex:none;
+  font-size:12px;
+  padding:6px 10px}
 .eyebrow{font:11px monospace;
   color:var(--cyan);
   letter-spacing:2px;

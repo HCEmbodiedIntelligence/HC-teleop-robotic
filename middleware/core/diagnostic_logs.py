@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import queue
 import re
+import sys
 import threading
 import time
 import traceback
@@ -45,7 +46,27 @@ _ROUTINE_SAFETY_EXACT = frozenset({
 })
 _ROUTINE_SAFETY_PREFIXES = ('robot profile applied:',)
 _RECENT_ERROR_SECONDS = 300
-_EXTERNAL_HISTORY_GRACE_SECONDS = 5.0
+_EXTERNAL_HISTORY_GRACE_SECONDS = 300.0
+_NOISE_SUBSTRINGS = (
+    'NvMMLiteOpen',
+    'NvMMLiteBlockCreate',
+    'NVMEDIA: Need to set EMC bandwidth',
+    'NvVideo: bBlitMode is set to TRUE',
+    '===== NvVideo: NVENC =====',
+    'Opening in BLOCKING MODE',
+    'H264: extProfile =',
+)
+_BRACKET_LEVEL_RE = re.compile(
+    r'\[(?:DEBUG|INFO|WARN(?:ING)?|ERR(?:OR)?|FATAL|CRITICAL)\]', re.I
+)
+_MODULE_BRACKET_LEVEL_RE = re.compile(
+    r'\[[^\]\n]{0,64}?(?:^|[\s:_-])(DEBUG|INFO|WARN(?:ING)?|ERR(?:OR)?|FATAL|CRITICAL)\s*\]',
+    re.I,
+)
+_UNBRACKETED_EXC_RE = re.compile(
+    r'(?:^|\n)\s*(?:(WARNING|ERROR|CRITICAL):|(Traceback \(most recent call last\)|[A-Za-z_][A-Za-z0-9_]*(?:Error|Exception):))'
+)
+_TERMINAL_DEDUP_SECONDS = 3.0
 _ROSOUT_LEVELS = {10: 'debug', 20: 'info', 30: 'warning', 40: 'error', 50: 'critical'}
 _LOCAL_ROSOUT_PREFIXES = (
     'hc_teleop_middleware',
@@ -391,12 +412,24 @@ class DiagnosticLogHandler(logging.Handler):
 class DiagnosticLogs:
     def __init__(self, project_root, log_dir=None, *, queue_size=1024,
                  max_entries=2000, max_bytes=5 * 1024 * 1024, backups=4,
-                 poll_interval=.25, external_roots=()):
+                 poll_interval=.25, external_roots=(), terminal_echo=None,
+                 terminal_stream=None):
         self.project = Path(project_root).resolve()
         self.max_entries = max(10, min(int(max_entries), 10000))
         self.max_bytes = max(512, min(int(max_bytes), 20 * 1024 * 1024))
         self.backups = max(1, min(int(backups), 8))
         self.poll_interval = max(.02, float(poll_interval))
+        if terminal_echo is None:
+            env_echo = os.environ.get('HC_DIAGNOSTIC_TERMINAL_ECHO', '').strip().lower()
+            if env_echo in {'0', 'false', 'off', 'no'}:
+                terminal_echo = False
+            elif env_echo in {'1', 'true', 'on', 'yes'}:
+                terminal_echo = True
+            else:
+                terminal_echo = not bool(os.environ.get('PYTEST_CURRENT_TEST'))
+        self.terminal_echo = bool(terminal_echo)
+        self._terminal_stream = terminal_stream
+        self._terminal_recent: dict[tuple[str, str, str], float] = {}
         if log_dir is None:
             label = datetime.now().strftime('session_%Y%m%d_%H%M%S') + '_' + os.urandom(3).hex()
             log_dir = self.project / 'runtime/middleware_logs' / label
@@ -414,6 +447,7 @@ class DiagnosticLogs:
         self.journal = path / 'diagnostic_events.jsonl'
         self._queue = queue.Queue(maxsize=max(1, int(queue_size)))
         self._entries = deque(maxlen=self.max_entries)
+        self._protected_alerts = deque(maxlen=max(50, self.max_entries // 4))
         self._lock = threading.Lock()
         self._thread = None
         self._stop = threading.Event()
@@ -475,6 +509,9 @@ class DiagnosticLogs:
         recovered = self._read_journal(self.current_root)
         with self._lock:
             self._entries.extend(recovered[-self.max_entries:])
+            for item in recovered:
+                if _LEVELS.get(item.get('level'), 20) >= _LEVELS['warning']:
+                    self._protected_alerts.append(item)
         self._next_id = max((e['id'] for e in recovered), default=0) + 1
         self._seen = {e.get('event_key') for e in recovered if e.get('event_key')}
         self._thread = threading.Thread(target=self._run, name='diagnostic-log-worker', daemon=True)
@@ -630,11 +667,14 @@ class DiagnosticLogs:
             message = _format_control_clip(payload)
         is_routine_stop = kind == 'safety_stop' and _is_routine_safety_stop(message)
         is_fault_state = event.get('state') in {'FAULT', 'ESTOP'} and kind != 'ack'
-        if (kind in {'vr_input_fault', 'inference_fault'}
+        if (kind in {'vr_input_fault', 'inference_fault', 'qos_mismatch'}
                 or (kind == 'safety_stop' and not is_routine_stop)
                 or is_fault_state
                 or kind in _CONTROL_DIAGNOSTICS):
             level = 'error'
+        if kind == 'qos_mismatch' and not wrapper.get('subsystem') and not payload.get('subsystem'):
+            payload = dict(payload)
+            wrapper = {**wrapper, 'subsystem': 'ros'}
         if kind == 'manual_input_timeout' and 'input_gap_ms' in payload:
             message = (f"{payload.get('reason', 'teleop input timeout')}: "
                        f"{payload['input_gap_ms']} ms > {payload.get('limit_ms', '?')} ms")
@@ -662,6 +702,10 @@ class DiagnosticLogs:
                 'incident_id': event.get('incident_id') or payload.get('incident_id')}
 
     def _raw_entry(self, text, file, line, raw_key=None, label=None):
+        if not text or not text.strip():
+            return []
+        if any(noise in text for noise in _NOISE_SUBSTRINGS):
+            return []
         # Structured control errors are also printed into middleware.log. Reuse
         # their original identity rather than count them twice.
         if '[control-event] ' in text:
@@ -672,9 +716,18 @@ class DiagnosticLogs:
                             for e in events if isinstance(e, dict)]
             except ValueError:
                 pass
-        level_match = re.search(r'\[(DEBUG|INFO|WARN(?:ING)?|ERROR|FATAL|CRITICAL)\]', text, re.I)
-        level = level_match[1].lower() if level_match else 'info'
-        level = {'warn': 'warning', 'fatal': 'critical'}.get(level, level)
+        level_match = _BRACKET_LEVEL_RE.search(text)
+        raw_level = level_match[0][1:-1].lower() if level_match else None
+        if raw_level is None:
+            mod_match = _MODULE_BRACKET_LEVEL_RE.search(text)
+            if mod_match:
+                raw_level = mod_match[1].lower()
+        if raw_level is None:
+            exc_match = _UNBRACKETED_EXC_RE.search(text)
+            if exc_match:
+                raw_level = exc_match[1].lower() if exc_match[1] else 'error'
+        level = raw_level or 'info'
+        level = {'warn': 'warning', 'err': 'error', 'fatal': 'critical'}.get(level, level)
         if 'Traceback (most recent call last)' in text:
             level = 'error'
         timestamp = _extract_log_epoch(text)
@@ -686,6 +739,49 @@ class DiagnosticLogs:
                  'cause_key': None, 'owner_key': None, 'incident_id': None}
         return [entry]
 
+    def _echo_to_terminal(self, entry):
+        if not self.terminal_echo or entry is None:
+            return
+        level = str(entry.get('level') or 'info').lower()
+        if _LEVELS.get(level, 20) < _LEVELS['warning']:
+            return
+        if entry.get('kind') == 'safety_stop' and _is_routine_safety_stop(entry.get('message')):
+            return
+        if entry.get('source') == 'middleware/middleware' and entry.get('kind') == 'saved_log':
+            return
+        source = str(entry.get('source') or 'middleware')
+        message = str(entry.get('message') or '').strip()
+        if not message:
+            return
+        first_line = message.splitlines()[0][:320]
+        dedup_key = (source, level, first_line[:200])
+        now = time.monotonic()
+        last = self._terminal_recent.get(dedup_key)
+        if last is not None and (now - last) < _TERMINAL_DEDUP_SECONDS:
+            return
+        if len(self._terminal_recent) >= 256:
+            cutoff = now - _TERMINAL_DEDUP_SECONDS
+            self._terminal_recent = {k: ts for k, ts in self._terminal_recent.items() if ts >= cutoff}
+            if len(self._terminal_recent) >= 256:
+                self._terminal_recent.clear()
+        self._terminal_recent[dedup_key] = now
+        stream = self._terminal_stream if self._terminal_stream is not None else (sys.__stderr__ or sys.stderr)
+        if stream is None:
+            return
+        tag = f'[HC-DIAG {level.upper()}] [{source}] {first_line}\n'
+        try:
+            isatty = bool(getattr(stream, 'isatty', lambda: False)())
+        except Exception:
+            isatty = False
+        if isatty:
+            color = '\033[1;31m' if _LEVELS.get(level, 20) >= _LEVELS['error'] else '\033[1;33m'
+            tag = f'{color}{tag.rstrip()}\033[0m\n'
+        try:
+            stream.write(tag)
+            stream.flush()
+        except Exception:
+            pass
+
     def _append(self, entry, *, persist=True):
         if entry is None or entry.get('event_key') in self._seen:
             return
@@ -694,10 +790,17 @@ class DiagnosticLogs:
         self._next_id += 1
         with self._lock:
             self._entries.append(entry)
+            if _LEVELS.get(entry.get('level'), 20) >= _LEVELS['warning']:
+                self._protected_alerts.append(entry)
             if entry.get('event_key'):
                 self._seen.add(entry['event_key'])
             if len(self._seen) > self.max_entries * 2:
-                self._seen = {e['event_key'] for e in self._entries if e.get('event_key')}
+                self._seen = {
+                    e['event_key']
+                    for e in (*self._protected_alerts, *self._entries)
+                    if e.get('event_key')
+                }
+        self._echo_to_terminal(entry)
         if persist:
             self._write(entry)
 
@@ -741,15 +844,21 @@ class DiagnosticLogs:
                     stat = os.fstat(stream.fileno())
                     state = self._tails.get(path)
                     if state is None or state['inode'] != stat.st_ino or stat.st_size < state['offset']:
-                        if (state is None and label
-                                and stat.st_mtime < self._started_at - _EXTERNAL_HISTORY_GRACE_SECONDS):
-                            # Long-lived external stacks (e.g. HC_X1) stay up across
-                            # middleware restarts; don't backfill dormant historical logs.
-                            start_offset = stat.st_size
+                        preexisting = False
+                        if label and state is None:
+                            if stat.st_mtime < self._started_at - _EXTERNAL_HISTORY_GRACE_SECONDS:
+                                # Dormant external logs older than the grace window are skipped.
+                                start_offset = stat.st_size
+                            else:
+                                # Active external stacks (e.g. HC_X1) may have started minutes before
+                                # middleware; scan the recent tail for timestamped warnings/errors.
+                                start_offset = max(0, stat.st_size - 65536)
+                                preexisting = stat.st_mtime < self._started_at
                         else:
                             start_offset = max(0, stat.st_size - self.max_bytes)
                         state = {'inode': stat.st_ino, 'offset': start_offset,
-                                 'line': 0, 'partial': b'', 'pending': [], 'pending_line': 1}
+                                 'line': 0, 'partial': b'', 'pending': [], 'pending_line': 1,
+                                 'preexisting': preexisting}
                         self._tails[path] = state
                         if state['offset'] and state['offset'] < stat.st_size:
                             stream.seek(state['offset'])
@@ -773,6 +882,8 @@ class DiagnosticLogs:
                             self._flush_raw(path, state, root, label)
                     if not chunk and state['pending']:
                         self._flush_raw(path, state, root, label)
+                    if state.get('preexisting') and not state['pending'] and state['offset'] >= stat.st_size:
+                        state['preexisting'] = False
             except OSError:
                 continue
             except Exception as exc:
@@ -786,6 +897,8 @@ class DiagnosticLogs:
         if label:
             line_epoch = _extract_log_epoch(text)
             if line_epoch is not None and line_epoch < self._started_at - _EXTERNAL_HISTORY_GRACE_SECONDS:
+                return
+            if state.get('preexisting') and line_epoch is None:
                 return
         relative = str(path.relative_to(root or self.current_root))
         shown = f'{label}/{relative}' if label else relative
@@ -879,7 +992,7 @@ class DiagnosticLogs:
                 if entry.get('message') == 'control_diagnostic' and isinstance(entry.get('details'), dict):
                     entry['message'] = _text(_format_control_diagnostic(entry['details']))
             is_fault = ((entry['kind'] == 'safety_stop' and not is_routine_stop)
-                        or entry['kind'] == 'inference_fault'
+                        or entry['kind'] in {'inference_fault', 'qos_mismatch'}
                         or (entry['kind'] == 'revoked' and entry.get('details', {}).get('state') in {'FAULT', 'ESTOP'}))
             # Explicit event identity wins, even when its parent has fallen
             # outside retention. Only legacy records without a cause pointer
@@ -947,7 +1060,10 @@ class DiagnosticLogs:
             raise ValueError('invalid log level')
         if session == self.current_session_id:
             with self._lock:
-                entries = list(self._entries)
+                merged = {e['id']: e for e in self._protected_alerts}
+                for e in self._entries:
+                    merged[e['id']] = e
+                entries = [merged[k] for k in sorted(merged)]
         else:
             entries = self._read_journal(root)
             if not entries:

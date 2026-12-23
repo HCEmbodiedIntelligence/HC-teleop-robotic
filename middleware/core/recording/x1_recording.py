@@ -76,8 +76,12 @@ def native_joint_contract(teleop):
 
 
 def is_x1(config):
-    return Path(config.get('legacy_control_profile') or '').name == 'x1'
+    from ..robot.profile_capabilities import uses_action_label_provenance
+
+    return uses_action_label_provenance(config)
 
 
 def ordinary_x1_capture(metadata):
-    return metadata.get('profile_id') == 'x1' and not metadata.get('capture_mode')
+    from ..robot.profile_capabilities import uses_action_label_provenance
+
+    return bool(uses_action_label_provenance(metadata) and not metadata.get('capture_mode'))

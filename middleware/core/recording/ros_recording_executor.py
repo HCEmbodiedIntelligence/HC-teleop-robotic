@@ -200,18 +200,12 @@ def _raw_recording_process(
     if not normal_priority:
         _lower_recording_priority()
     else:
-        shared_reader = reader_group in {"small", "poses", "camera_meta"}
-        if not shared_reader or not apply_dataset_affinity(include_media=True):
+        from tools.runtime.process_policy import apply_process_role
+
+        role = "recording_reader_shared" if reader_group in {"small", "poses", "camera_meta"} else "recording_reader_media"
+        policy = apply_process_role(role)
+        if not policy.applied_affinity:
             _apply_recording_cpu_affinity()
-        if hasattr(os, "setpriority") and hasattr(os, "PRIO_PROCESS"):
-            try:
-                raw_nice = os.environ.get(
-                    "HC_RECORDING_READER_NICE",
-                    os.environ.get("HC_WEBRTC_NICE", "-2"),
-                ).strip()
-                os.setpriority(os.PRIO_PROCESS, 0, max(-3, min(0, int(raw_nice))))
-            except (OSError, ValueError):
-                pass
     # A custom capture may explicitly select a raw program input. Only inferred
     # ordinary Servo items use accepted-command mirrors.
     config = {**config, 'public_servo_recording_topics': {
@@ -380,6 +374,11 @@ def _raw_recording_process(
                     'scope': 'ordinary warm sensors excluding reliable Servo events and logical grip samples',
                 } if sensor_window else None,
                 "preroll_buffered_messages": len(preroll.samples),
+                "qos_mismatches": (
+                    qos_observer.status().get("mismatches", [])
+                    if qos_observer is not None and callable(getattr(qos_observer, "status", None))
+                    else []
+                ),
                 "error": error,
                 **counters,
             },
@@ -602,6 +601,11 @@ def _raw_recording_process(
                     for k in counters:
                         counters[k] = 0
             if not reset_event.is_set():
+                if qos_observer is not None:
+                    try:
+                        qos_observer.refresh()
+                    except Exception:
+                        pass
                 subscriptions_ready_event.set()
                 publish_status("ready")
 
@@ -746,10 +750,9 @@ class RosRecordingExecutor:
         self._process: Any = None
         groups = recording_reader_groups(config, self.subscriptions)
         self._isolated_readers = groups[0][0] != 'all'
-        legacy_profile_name = Path(config.get('legacy_control_profile') or '').name
-        self._normal_priority = (
-            legacy_profile_name in {'x1', 'x1l'} and isolated_control_process_enabled(config)
-        )
+        from ..robot.profile_capabilities import uses_normal_recording_priority
+
+        self._normal_priority = uses_normal_recording_priority(config)
         self._workers = []
         for index, (name, items) in enumerate(groups):
             self._workers.append(dict(name=name, subscriptions=items, process=None, status={},
@@ -867,6 +870,12 @@ class RosRecordingExecutor:
                 topics=[topic for state in states for topic in (state.get('warm_qos_override') or {}).get('topics', [])],
                 scope='ordinary warm sensors excluding reliable Servo events and logical grip samples')
                 if any(state.get('warm_qos_override') is not None for state in states) else None)
+            combined['qos_mismatches'] = [
+                item
+                for state in states
+                for item in (state.get('qos_mismatches') or ())
+                if isinstance(item, dict)
+            ]
         combined['readers'] = [{**worker['status'], 'group': worker['name']} for worker in self._workers]
         with self._lock:
             self._status.update(combined)

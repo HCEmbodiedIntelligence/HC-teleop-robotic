@@ -21,7 +21,9 @@ def load_camera_metadata(config, config_dir):
     from ..robot.robot_api import RobotApiProfile, selected_profile
 
     directory = selected_profile(config, config_dir)
-    teleop = yaml.safe_load((directory / 'arm_teleop.yaml').read_text())
+    from adapters.core.profile_inheritance import load_profile_yaml
+
+    teleop = load_profile_yaml(directory / 'arm_teleop.yaml')
     settings = dict(teleop.get('camera_metadata', {}))
     if settings.get('hardware_publishes', False) and os.environ.get('HC_RUNTIME_MODE') == 'teleop':
         return {'source': 'hardware'}
