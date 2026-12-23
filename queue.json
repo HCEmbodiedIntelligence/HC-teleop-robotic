@@ -1,12 +1,12 @@
 {
   "schema_version": 1,
   "repo": "HCEmbodiedIntelligence/HC-teleop-robotic",
-  "generated_at": "2026-12-02T08:17:11Z",
+  "generated_at": "2026-12-23T09:15:18Z",
   "counts": {
     "gate_passing_candidates": 0,
     "needing_tests": 0,
     "ready_to_merge": 0,
-    "total_open_scanned": 0
+    "total_open_scanned": 1
   },
   "items": [],
   "ready_to_merge": []
