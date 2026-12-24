@@ -111,6 +111,14 @@ class SafetyController:
         """修复丢失的 UDP 安全事件或头显重连状态，不改变执行器使能状态。"""
         if runtime.ros is None or runtime.vr is None:
             return
+        vr_status = runtime.vr.status() if callable(getattr(runtime.vr, "status", None)) else None
+        if (
+            isinstance(vr_status, dict)
+            and not vr_status.get("peer")
+            and not vr_status.get("active_peer")
+        ):
+            # 尚未收到当前会话头显连接时，不向旧地址或预填地址周期性空发 safety_stop。
+            return
         status = runtime.ros.status()
         if status.get("state") != "running":
             return  # 未知状态绝不能清除头显急停锁存。

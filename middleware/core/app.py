@@ -341,13 +341,15 @@ class MiddlewareRuntime:
         for camera in self.cameras.values():
             camera.start()
         self._log("info", "runtime started")
-        if self.config["safety"].get("stop_on_startup", True):
-            self._on_safety_event("middleware startup")
-        self._safety_sync_task = asyncio.create_task(self._sync_safety_state())
-        if self.control_runtime is not None and self.control_runtime.enabled:
+        control_enabled = self.control_runtime is not None and self.control_runtime.enabled
+        if control_enabled:
             self._on_safety_event(
                 "loading control configuration; explicit resume required", force=True
             )
+        elif self.config["safety"].get("stop_on_startup", True):
+            self._on_safety_event("middleware startup")
+        self._safety_sync_task = asyncio.create_task(self._sync_safety_state())
+        if control_enabled:
             await self.control_runtime.start(self.config)
             if self.control_runtime.status()["state"] != "running":
                 self._on_safety_event(self.control_runtime.error, force=True)
@@ -367,22 +369,25 @@ class MiddlewareRuntime:
 
     async def stop(self) -> None:
         self._stopping = True
+        stopped_with_safety_event = False
         # 在排空排队授权前立即撤销输出，隔离核心栅栏也会拒绝头显已提交的恢复请求。
         if self.ros is not None and getattr(self.ros, "isolated_control_process", False) is True:
             self._on_safety_event(
                 "middleware stopping; explicit resume required", force=True
             )
+            stopped_with_safety_event = True
         elif self.ros is not None and getattr(self.ros, "ownership", None) and self.ros.ownership.active:
             self.ros.ownership.disable()
         # 持有生命周期锁等待在途的介入采集准备/清理完成；急停本身绝不竞争此锁。
         async with self._intervention_lifecycle_lock:
-            await self._stop_after_intervention()
+            await self._stop_after_intervention(already_stopped=stopped_with_safety_event)
 
-    async def _stop_after_intervention(self) -> None:
+    async def _stop_after_intervention(self, *, already_stopped: bool = False) -> None:
         if self.control_runtime is not None and self.control_runtime.enabled:
-            self._on_safety_event(
-                "control configuration reload; explicit resume required", force=True
-            )
+            if not already_stopped:
+                self._on_safety_event(
+                    "control configuration reload; explicit resume required", force=True
+                )
             if self._control_watch_task is not None:
                 self._control_watch_task.cancel()
                 await asyncio.gather(self._control_watch_task, return_exceptions=True)

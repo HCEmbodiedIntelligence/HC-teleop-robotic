@@ -171,3 +171,58 @@ def test_vr_initiated_resume_in_vr_mode_emits_udp_safety_resume():
     emit_event, emit_outputs = runtime.emit.call_args.args
     assert emit_event['kind'] == 'safety_resume'
     assert emit_outputs == ['websocket', 'udp']
+
+
+def test_snapshot_skips_sending_to_stale_address_without_connected_peer():
+    runtime = SimpleNamespace(ros=Mock(), vr=Mock(), _safety_reason='loading control configuration; explicit resume required')
+    runtime.vr.status.return_value = {'peer': None, 'active_peer': None}
+    runtime.ros.status.return_value = {'state': 'running', 'command_mux': {'output_enabled': False, 'source': 'vr'}}
+    MiddlewareRuntime._send_safety_snapshot(runtime)
+    runtime.vr.send_event.assert_not_called()
+
+    runtime.vr.status.return_value = {'peer': ['192.168.8.12', 44275], 'active_peer': '192.168.8.12'}
+    MiddlewareRuntime._send_safety_snapshot(runtime)
+    event = runtime.vr.send_event.call_args.args[0]
+    assert event['kind'] == 'safety_stop'
+
+
+def test_stop_emits_only_one_safety_event_with_isolated_control_runtime():
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    runtime = MiddlewareRuntime.__new__(MiddlewareRuntime)
+    runtime._stopping = False
+    runtime._intervention_lifecycle_lock = asyncio.Lock()
+    runtime._control_watch_task = None
+    runtime._safety_sync_task = None
+    runtime._log_drain_task = None
+    runtime.runner = None
+    runtime.site = None
+    runtime.player = None
+    runtime.recorder = None
+    runtime.recording_ros = None
+    runtime.ros = SimpleNamespace(isolated_control_process=True, stop=Mock())
+    runtime.vr = None
+    runtime.cameras = {}
+    runtime.control_runtime = SimpleNamespace(enabled=True, stop=AsyncMock())
+    runtime.diagnostics = None
+    runtime.platform_agent = None
+    runtime._control_commands = None
+    runtime._recording_commands = None
+    runtime._safety_events = []
+    runtime._on_safety_event = lambda reason, **kwargs: runtime._safety_events.append((reason, kwargs))
+    runtime._log = lambda *args, **kwargs: None
+
+    # Mock remaining optional cleanup attributes cleanly.
+    for attr in ('uploads', 'storage_uploads', 'simulation', 'diagnostics_service', 'dataset_worker'):
+        setattr(runtime, attr, None)
+    runtime._stop_after_intervention = MiddlewareRuntime._stop_after_intervention.__get__(runtime, MiddlewareRuntime)
+    # Test stop() emits exactly one safety event instead of two.
+    async def run():
+        try:
+            await MiddlewareRuntime.stop(runtime)
+        except Exception:
+            pass
+    asyncio.run(run())
+    assert len(runtime._safety_events) == 1
+    assert runtime._safety_events[0][0] == 'middleware stopping; explicit resume required'
