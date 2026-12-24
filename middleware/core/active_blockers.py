@@ -19,11 +19,16 @@ _GROUP_LABELS = {
 def _collect_qos_mismatches(status_payload: dict[str, Any]) -> list[dict[str, Any]]:
     collected: list[dict[str, Any]] = []
     ros_status = status_payload.get("ros") or {}
-    obs = ros_status.get("qos_observer") or ros_status.get("qos_events") or {}
-    if isinstance(obs, dict):
-        items = obs.get("mismatches") or []
-        if isinstance(items, list):
-            collected.extend(item for item in items if isinstance(item, dict))
+    actor = ros_status.get("control_actor") or {}
+    for obs in (
+        ros_status.get("qos_observer"),
+        ros_status.get("qos_events"),
+        actor.get("qos_events") if isinstance(actor, dict) else None,
+    ):
+        if isinstance(obs, dict):
+            items = obs.get("mismatches") or []
+            if isinstance(items, list):
+                collected.extend(item for item in items if isinstance(item, dict))
     rec_exec = status_payload.get("recording_executor") or {}
     rec_items = rec_exec.get("qos_mismatches") or []
     if isinstance(rec_items, list):

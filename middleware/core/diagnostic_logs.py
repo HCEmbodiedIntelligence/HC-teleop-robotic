@@ -706,6 +706,8 @@ class DiagnosticLogs:
             return []
         if any(noise in text for noise in _NOISE_SUBSTRINGS):
             return []
+        if '[HC-DIAG ' in text:
+            return []
         # Structured control errors are also printed into middleware.log. Reuse
         # their original identity rather than count them twice.
         if '[control-event] ' in text:

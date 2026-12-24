@@ -77,6 +77,7 @@ def test_diagnostic_logs_severity_parser_noise_filter_and_protected_alerts(tmp_p
             "[HC-Middleware ERR] failed to bind discovery port",
             "[HC-Adapters WARN] retrying bridge parameter query",
             "RuntimeError: boom during startup",
+            "[HC-DIAG ERROR] [dds/qos] echoed line",
         ]
         log_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -91,6 +92,7 @@ def test_diagnostic_logs_severity_parser_noise_filter_and_protected_alerts(tmp_p
         assert levels["[HC-Adapters WARN] retrying bridge parameter query"] == "warning"
         assert levels["RuntimeError: boom during startup"] == "error"
         assert not any("NvMMLite" in m or "NVMEDIA" in m or "NVENC" in m for m in levels)
+        assert not any("[HC-DIAG ERROR] [dds/qos] echoed line" in m for m in levels)
 
         # Flood with 350 INFO entries (> max_entries=100) and verify protected alerts survive.
         for i in range(350):
@@ -315,6 +317,29 @@ def test_evaluate_active_blockers_priorities():
     assert "safety_stop_active" in codes
     assert "control_source_non_vr" in codes
     assert "hardware_readonly_groups" in codes
+
+    actor_qos = evaluate_active_blockers(
+        {
+            "runtime_mode": "teleop",
+            "ros": {
+                "state": "running",
+                "control_actor": {
+                    "qos_events": {
+                        "mismatches": [
+                            {
+                                "topic": "/status/hardware/manifest",
+                                "endpoint_kind": "subscription",
+                                "event_type": "RCL_SUBSCRIPTION_REQUESTED_INCOMPATIBLE_QOS",
+                            }
+                        ]
+                    }
+                },
+            },
+        }
+    )
+    assert actor_qos["state"] == "blocked"
+    qos_items = [item for item in actor_qos["items"] if item["code"] == "qos_mismatch"]
+    assert len(qos_items) == 1 and qos_items[0]["severity"] == "blocked"
 
 
 # ── Step 2: Hardware Self-Description Manifest ──────────────────────────────

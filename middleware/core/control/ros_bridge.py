@@ -245,17 +245,19 @@ class RosBridge:
 
             result = dict(self._status)
             result["messages"] = telemetry_messages
+            qos_events_status = (
+                self._qos_event_observer.status()
+                if self._qos_event_observer is not None
+                else None
+            )
+            result["qos_events"] = qos_events_status
             if self._control_actor_mode:
                 result["control_actor"] = dict(
                     enabled=True,
                     thread_id=self._actor_thread_ident,
                     pending_targets=len(self._actor_targets),
                     pending_replay=len(self._actor_replay),
-                    qos_events=(
-                        self._qos_event_observer.status()
-                        if self._qos_event_observer is not None
-                        else None
-                    ),
+                    qos_events=qos_events_status,
                     **self._actor_counts,
                 )
             with self._callback_timing_lock:
