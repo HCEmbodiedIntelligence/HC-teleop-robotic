@@ -988,11 +988,227 @@
       dispose() { disposed = true; refreshQueued = false; cancelRequest(); if (timer) clearTimer(timer); if (filterTimer) clearTimer(filterTimer); doc.removeEventListener('visibilitychange', onVisibility); }
     };
   }
+  // Floating alert popup center: surfaces active blockers and new warning/error
+  // diagnostic entries directly on top of Status Monitor (and every page) so
+  // operators do not need to open the Logs tab to notice faults.
+  function createAlertCenter(container, options = {}) {
+    if (!container) return null;
+    const doc = container.ownerDocument;
+    const win = options.window || (doc && doc.defaultView) || global;
+    const setTimer = options.setTimeout || global.setTimeout.bind(global);
+    const clearTimer = options.clearTimeout || global.clearTimeout.bind(global);
+    const maxVisible = options.maxVisible || 3;
+    const warnAutoDismissMs = options.warnAutoDismissMs == null ? 9000 : options.warnAutoDismissMs;
+    const cards = new Map();
+    const dismissedKeys = new Set();
+    const levelLabels = {blocked: '阻塞', critical: '严重', error: '报错', warning: '告警'};
+    const severityRank = {warning: 1, error: 2, critical: 3, blocked: 3};
+
+    function el(tag, className, text) {
+      const node = doc.createElement(tag);
+      if (className) node.className = className;
+      if (text != null) node.textContent = String(text);
+      return node;
+    }
+
+    function openLogs() {
+      if (win && win.location) win.location.hash = '#logs';
+      api.panel?.refresh?.();
+    }
+
+    function cancelCardTimer(record) {
+      if (record && record.timer != null) {
+        clearTimer(record.timer);
+        record.timer = null;
+      }
+    }
+
+    function scheduleDismiss(record) {
+      cancelCardTimer(record);
+      if (!record || record.autoDismissMs <= 0 || record.paused) return;
+      record.timer = setTimer(() => removeCard(record.id, true), record.autoDismissMs);
+    }
+
+    function removeCard(id, markDismissed = false) {
+      const record = cards.get(id);
+      if (!record) return;
+      cancelCardTimer(record);
+      cards.delete(id);
+      if (record.node && record.node.parentNode) record.node.remove();
+      if (markDismissed && record.fingerprint) dismissedKeys.add(record.fingerprint);
+    }
+
+    function evictIfNeeded(incomingLevel) {
+      while (cards.size >= maxVisible) {
+        let victim = null;
+        for (const record of cards.values()) {
+          if (!victim) { victim = record; continue; }
+          const vRank = severityRank[victim.level] || 0;
+          const rRank = severityRank[record.level] || 0;
+          if (rRank < vRank || (rRank === vRank && record.createdAt < victim.createdAt)) {
+            victim = record;
+          }
+        }
+        if (!victim) break;
+        if ((severityRank[victim.level] || 0) > (severityRank[incomingLevel] || 0)) break;
+        removeCard(victim.id, false);
+      }
+    }
+
+    function showCard({id, fingerprint, level, title, detail, time, source, sticky}) {
+      const normLevel = Object.hasOwn(levelLabels, level) ? level : 'warning';
+      const fp = fingerprint || `${id}:${normLevel}:${title}:${detail}`;
+      if (dismissedKeys.has(fp)) return false;
+      const existing = cards.get(id);
+      if (existing && existing.fingerprint === fp) return false;
+      if (existing) removeCard(id, false);
+      evictIfNeeded(normLevel);
+      if (cards.size >= maxVisible) return false;
+
+      const node = el('div', `alert-popup ${normLevel}`);
+      node.setAttribute('role', normLevel === 'warning' ? 'status' : 'alert');
+      node.dataset.alertId = id;
+
+      const head = el('div', 'alert-popup-head');
+      const badge = el('span', 'alert-popup-level', levelLabels[normLevel]);
+      const heading = el('strong', 'alert-popup-title', clip(title || '系统异常', 80));
+      heading.title = String(title || '');
+      head.append(badge, heading);
+      if (time) head.append(el('span', 'alert-popup-time', formatShortTime(time)));
+      const closeBtn = el('button', 'alert-popup-close', '×');
+      closeBtn.type = 'button';
+      closeBtn.setAttribute('aria-label', '关闭提示');
+      closeBtn.addEventListener('click', () => removeCard(id, true));
+      head.append(closeBtn);
+      node.append(head);
+
+      const bodyText = clip(detail || '', 260);
+      if (bodyText) node.append(el('p', 'alert-popup-detail', bodyText));
+
+      const actions = el('div', 'alert-popup-actions');
+      const logsBtn = el('button', '', '查看运行日志');
+      logsBtn.type = 'button';
+      logsBtn.addEventListener('click', () => {
+        removeCard(id, true);
+        openLogs();
+      });
+      actions.append(logsBtn);
+      node.append(actions);
+
+      const record = {
+        id,
+        fingerprint: fp,
+        level: normLevel,
+        source: source || 'log',
+        createdAt: Date.now(),
+        subsystem: arguments[0].subsystem || '',
+        autoDismissMs: sticky ? 0 : (normLevel === 'warning' ? warnAutoDismissMs : 0),
+        paused: false,
+        timer: null,
+        node,
+      };
+      node.addEventListener('mouseenter', () => { record.paused = true; cancelCardTimer(record); });
+      node.addEventListener('mouseleave', () => { record.paused = false; scheduleDismiss(record); });
+      cards.set(id, record);
+      container.prepend(node);
+      scheduleDismiss(record);
+      return true;
+    }
+
+    function syncBlockers(blockers) {
+      const items = blockers && Array.isArray(blockers.items) ? blockers.items : [];
+      const activeIds = new Set();
+      const activeFingerprints = new Set();
+      items.forEach(item => {
+        if (!item) return;
+        const sev = item.severity === 'blocked' ? 'blocked' : item.severity === 'warning' ? 'warning' : '';
+        if (!sev) return;
+        const code = String(item.code || item.title || 'blocker');
+        const sub = String(item.subsystem || '');
+        const id = `blocker:${code}:${sub}`;
+        const title = String(item.title || '系统阻塞');
+        const detail = String(item.detail || '');
+        if (code === 'recent_subsystem_error' && sub) {
+          for (const existing of cards.values()) {
+            if (existing.source === 'log' && existing.subsystem === sub && (existing.level === 'error' || existing.level === 'critical')) {
+              return;
+            }
+          }
+        }
+        const fp = `${id}:${sev}:${title}:${detail}`;
+        activeIds.add(id);
+        activeFingerprints.add(fp);
+        showCard({
+          id,
+          fingerprint: fp,
+          level: sev,
+          title,
+          detail,
+          time: blockers.updated_at,
+          source: 'blocker',
+          subsystem: sub,
+          sticky: sev === 'blocked',
+        });
+      });
+      for (const [id, record] of Array.from(cards.entries())) {
+        if (record.source === 'blocker' && !activeIds.has(id)) removeCard(id, false);
+      }
+      for (const fp of Array.from(dismissedKeys)) {
+        if (fp.startsWith('blocker:') && !activeFingerprints.has(fp)) dismissedKeys.delete(fp);
+      }
+    }
+
+    function pushLogEntry(entry) {
+      if (!entry) return false;
+      const lvl = levelOf(entry);
+      const sev = (lvl === 'critical' || lvl === 'fatal') ? 'critical' : lvl === 'error' ? 'error' : lvl === 'warning' ? 'warning' : '';
+      if (!sev) return false;
+      const explained = explainEntry(entry);
+      const cleaned = cleanDisplayMessage(entry.message).text.trim();
+      const srcText = sourceLabel(entry.source);
+      const title = explained ? explained.title : (srcText ? srcText + ' 异常' : '运行异常');
+      const detail = explained
+        ? (explained.hint || cleaned)
+        : (cleaned || '请切换至运行日志页查看详情');
+      const sub = String(entry.subsystem || 'middleware');
+      if (sev === 'error' || sev === 'critical') {
+        removeCard(`blocker:recent_subsystem_error:${sub}`, false);
+      }
+      const id = `log:${sub}:${explained ? explained.groupKey : (entry.kind || sev)}`;
+      const fp = `${id}:${entry.id || ''}`;
+      return showCard({
+        id,
+        fingerprint: fp,
+        level: sev,
+        title,
+        detail,
+        time: entry.time,
+        source: 'log',
+        subsystem: sub,
+        sticky: sev === 'error' || sev === 'critical',
+      });
+    }
+
+    return {
+      syncBlockers,
+      pushLogEntry,
+      clear() {
+        for (const id of Array.from(cards.keys())) removeCard(id, false);
+        dismissedKeys.clear();
+      },
+      size: () => cards.size,
+      dispose() {
+        for (const id of Array.from(cards.keys())) removeCard(id, false);
+      },
+    };
+  }
+
   // Sidebar badge: polls only the error summary so errors are visible from
   // every page, including when the log page itself is not open.
   function watchBadge(link, options = {}) {
     if (!link) return null;
     const fetcher = options.fetch || global.fetch.bind(global);
+    const alertCenter = options.alertCenter || null;
     const doc = link.ownerDocument;
     const badge = doc.createElement('span');
     badge.className = 'diagnostic-log-badge'; badge.hidden = true;
@@ -1000,12 +1216,42 @@
     let timer = null;
     let lastSessionId = '';
     let lastSummary = [];
+    let baselineReady = false;
+    const seenErrorIds = new Map();
+    const seenWarningIds = new Map();
     function applyBadge() {
       const cleared = lastSessionId ? loadClearedState(doc, lastSessionId) : null;
       const count = recentErrors(lastSummary, cleared);
       badge.textContent = count > 99 ? '99+' : String(count);
       badge.hidden = count === 0;
       link.title = count ? '最近 5 分钟有 ' + count + ' 条错误' : '';
+    }
+    function notifyNewEntries() {
+      const cleared = lastSessionId ? loadClearedState(doc, lastSessionId) : null;
+      lastSummary.forEach(group => {
+        if (!group) return;
+        const sub = String(group.subsystem || 'middleware');
+        const err = group.latest_error;
+        const warn = group.latest_warning;
+        const errId = err ? (Number(err.id) || 0) : 0;
+        const warnId = warn ? (Number(warn.id) || 0) : 0;
+        if (!baselineReady) {
+          seenErrorIds.set(sub, errId);
+          seenWarningIds.set(sub, warnId);
+          return;
+        }
+        const prevErr = seenErrorIds.get(sub) || 0;
+        if (err && errId > prevErr) {
+          seenErrorIds.set(sub, errId);
+          if (alertCenter && !isEntryFocusCleared(err, cleared)) alertCenter.pushLogEntry(err);
+        }
+        const prevWarn = seenWarningIds.get(sub) || 0;
+        if (warn && warnId > prevWarn) {
+          seenWarningIds.set(sub, warnId);
+          if (alertCenter) alertCenter.pushLogEntry(warn);
+        }
+      });
+      baselineReady = true;
     }
     const unsubscribe = subscribeClearedChange(doc, changedSession => {
       if (!lastSessionId || changedSession === lastSessionId) applyBadge();
@@ -1016,9 +1262,16 @@
           const response = await fetcher('/api/logs?limit=1&level=error&priority=0', {headers: {'Accept': 'application/json'}});
           if (response.ok) {
             const data = await response.json();
-            lastSessionId = data.session_id || '';
+            const nextSession = data.session_id || '';
+            if (lastSessionId && nextSession && nextSession !== lastSessionId) {
+              baselineReady = false;
+              seenErrorIds.clear();
+              seenWarningIds.clear();
+            }
+            lastSessionId = nextSession;
             lastSummary = Array.isArray(data.summary) ? data.summary : [];
             applyBadge();
+            notifyNewEntries();
           }
         }
       } catch (_) { /* the connection indicator already reports middleware loss */ }
@@ -1028,7 +1281,7 @@
     return {badge, dispose() { unsubscribe(); if (timer) global.clearTimeout(timer); }};
   }
   const api = {
-    mount, watchBadge, recentErrors, subsystemLabel, sourceLabel, kindLabel,
+    mount, watchBadge, createAlertCenter, recentErrors, subsystemLabel, sourceLabel, kindLabel,
     cleanDisplayMessage, explainEntry, collapseEntries,
     isEntryFocusCleared, isGroupErrorCleared,
     LogModel, sortEntries, mergeEntries, visibleEntries, incidentExplanation, formatTime, clip,
@@ -1039,7 +1292,10 @@
     const boot = () => {
       // The page starts hidden; the router calls panel.refresh() when it opens.
       api.panel = mount(global.document.getElementById('diagnosticLogsPanel'));
-      watchBadge(global.document.querySelector('nav a[data-page="logs"]'));
+      const alertCenter = createAlertCenter(global.document.getElementById('alertPopupStack'));
+      global.TeleopAlerts = alertCenter;
+      api.alerts = alertCenter;
+      watchBadge(global.document.querySelector('nav a[data-page="logs"]'), {alertCenter});
     };
     if (global.document.readyState === 'loading') global.document.addEventListener('DOMContentLoaded', boot, {once: true}); else boot();
   }

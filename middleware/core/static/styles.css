@@ -80,9 +80,9 @@ header{display:flex;
 .global-blocker-banner{display:flex;
   align-items:center;
   justify-content:space-between;
-  gap:16px;
-  padding:12px 16px;
-  margin-bottom:16px;
+  gap:12px;
+  padding:7px 12px;
+  margin-bottom:8px;
   border-radius:7px;
   border:1px solid #b7eb8f;
   background:#f6ffed;
@@ -95,23 +95,142 @@ header{display:flex;
   color:#a8071a}
 .global-blocker-main{display:flex;
   align-items:flex-start;
-  gap:10px;
-  min-width:0}
-.global-blocker-main i{width:9px;
-  height:9px;
+  gap:9px;
+  min-width:0;
+  flex:1}
+.global-blocker-main>i{width:8px;
+  height:8px;
   margin-top:6px;
   border-radius:50%;
   flex:none;
   background:#52c41a}
-.global-blocker-banner.warning .global-blocker-main i{background:#faad14}
-.global-blocker-banner.blocked .global-blocker-main i{background:#f5222d}
-.global-blocker-details{font-size:12px;
-  margin-top:3px;
+.global-blocker-banner.warning .global-blocker-main>i{background:#faad14}
+.global-blocker-banner.blocked .global-blocker-main>i{background:#f5222d}
+.global-blocker-body{min-width:0;
+  flex:1}
+.global-blocker-head{display:flex;
+  align-items:center;
+  gap:8px;
+  flex-wrap:wrap;
+  font-size:13px;
+  line-height:1.4}
+.global-blocker-badge{display:inline-flex;
+  align-items:center;
+  padding:1px 6px;
+  border-radius:4px;
+  font-size:11px;
+  font-weight:600;
+  line-height:1.5;
+  background:#e6f4ff;
+  color:#0958d9;
+  border:1px solid #91caff}
+.global-blocker-banner.warning .global-blocker-badge{background:#fff7e6;
+  color:#ad6800;
+  border-color:#ffd591}
+.global-blocker-banner.blocked .global-blocker-badge{background:#ffece8;
+  color:#cf1322;
+  border-color:#ffa39e}
+.global-blocker-details{font-size:11px;
+  margin-top:2px;
   color:#595959;
-  line-height:1.45}
+  line-height:1.35;
+  display:flex;
+  flex-direction:column;
+  gap:1px}
+.global-blocker-item{display:flex;
+  align-items:baseline;
+  gap:6px;
+  min-width:0;
+  overflow-wrap:anywhere}
+.global-blocker-item-dot{width:6px;
+  height:6px;
+  border-radius:50%;
+  flex:none;
+  transform:translateY(-1px);
+  background:#1677ff}
+.global-blocker-item.warning .global-blocker-item-dot{background:#faad14}
+.global-blocker-item.blocked .global-blocker-item-dot{background:#ff4d4f}
 .global-blocker-action{flex:none;
   font-size:12px;
-  padding:6px 10px}
+  padding:5px 10px;
+  min-height:28px}
+.alert-popup-stack{position:fixed;
+  bottom:20px;
+  right:20px;
+  z-index:9000;
+  width:min(368px,calc(100vw - 32px));
+  display:flex;
+  flex-direction:column-reverse;
+  gap:6px;
+  pointer-events:none}
+.alert-popup{pointer-events:auto;
+  background:#ffffff;
+  border:1px solid #d9d9d9;
+  border-left:4px solid #faad14;
+  border-radius:7px;
+  padding:8px 11px;
+  box-shadow:0 8px 24px #0000001f;
+  color:var(--text);
+  animation:alert-popup-in .18s ease-out}
+.alert-popup.blocked,.alert-popup.error,.alert-popup.critical{border-color:#ffccc7;
+  border-left-color:#ff4d4f;
+  background:#fffafa}
+.alert-popup.warning{border-color:#ffe58f;
+  border-left-color:#faad14;
+  background:#fffef6}
+.alert-popup-head{display:flex;
+  align-items:center;
+  gap:7px;
+  min-width:0}
+.alert-popup-level{flex:none;
+  padding:1px 6px;
+  border-radius:4px;
+  font-size:10px;
+  font-weight:600;
+  line-height:1.5;
+  color:#ad6800;
+  background:#fff7e6;
+  border:1px solid #ffd591}
+.alert-popup.blocked .alert-popup-level,.alert-popup.error .alert-popup-level,.alert-popup.critical .alert-popup-level{color:#cf1322;
+  background:#fff1f0;
+  border-color:#ffa39e}
+.alert-popup-title{flex:1;
+  min-width:0;
+  font-size:13px;
+  font-weight:600;
+  line-height:1.35;
+  overflow:hidden;
+  text-overflow:ellipsis;
+  white-space:nowrap}
+.alert-popup-time{flex:none;
+  font:11px ui-monospace,Consolas,monospace;
+  color:var(--muted)}
+.alert-popup-close{flex:none;
+  min-height:0;
+  padding:0 5px;
+  border:0;
+  box-shadow:none;
+  background:transparent;
+  color:#8c8c8c;
+  font-size:16px;
+  line-height:1.2}
+.alert-popup-close:hover{color:var(--text);
+  background:#0000000a;
+  border:0}
+.alert-popup-detail{margin:5px 0 0;
+  font-size:12px;
+  line-height:1.45;
+  color:#434343;
+  overflow-wrap:anywhere}
+.alert-popup-actions{margin-top:7px;
+  display:flex;
+  align-items:center;
+  justify-content:flex-end;
+  gap:6px}
+.alert-popup-actions button{min-height:24px;
+  padding:2px 9px;
+  font-size:11px}
+@keyframes alert-popup-in{from{opacity:0;transform:translateX(12px)}to{opacity:1;transform:none}}
 .eyebrow{font:11px monospace;
   color:var(--cyan);
   letter-spacing:2px;
@@ -1039,6 +1158,80 @@ tbody tr:hover { background: #fafafa; }
 @media (max-width:520px) {
   .control-pipeline { grid-template-columns:minmax(0,1fr); }
   .pipeline-stage:last-child { grid-column:auto; }
+}
+
+/* Compact first-screen layout for Status Monitor so Model Control & DAgger stays above the fold. */
+main { padding: 62px 18px 24px; }
+main > header { min-height: 34px; margin-bottom: 8px; }
+.eyebrow { margin-bottom: 1px; font-size: 10px; line-height: 1.2; }
+h1 { font-size: 18px; line-height: 1.25; }
+#stopButton { min-height: 30px; padding: 4px 12px; }
+#toast { right: auto; left: calc(50% + 112px); transform: translate(-50%, 10px); }
+#toast.show { transform: translate(-50%, 0); }
+#overview .metrics { gap: 8px; margin-bottom: 8px; }
+#overview .metrics article { padding: 8px 12px; }
+#overview .metrics label { font-size: 11px; line-height: 1.25; }
+#overview .metrics strong { font-size: 19px; line-height: 1.2; margin: 3px 0 4px; }
+#overview .metrics article > span { padding-top: 4px; font-size: 11px; line-height: 1.25; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#overview .panel { padding: 9px 12px; }
+#overview .panel-title { margin: -9px -12px 8px; padding: 6px 12px; min-height: 36px; gap: 12px; }
+#overview .panel-title h2 { font-size: 14px; line-height: 1.25; }
+#overview .panel-title p { margin-top: 1px; font-size: 11px; line-height: 1.3; }
+#overview .control-pipeline-panel { margin-bottom: 8px; }
+#overview .pipeline-diagnosis { min-height: 24px; padding: 4px 9px; margin-bottom: 6px; font-size: 11px; }
+#overview .control-pipeline { gap: 6px; }
+#overview .pipeline-stage { padding: 6px 9px; gap: 7px; }
+#overview .pipeline-index { width: 18px; height: 18px; flex-basis: 18px; font-size: 10px; }
+#overview .pipeline-stage label { margin-bottom: 1px; font-size: 10px; }
+#overview .pipeline-stage strong { font-size: 14px; line-height: 1.2; }
+#overview .pipeline-stage small { margin-top: 1px; font-size: 10px; }
+#overview .pipeline-footnote { margin: 4px 0 0; font-size: 10px; line-height: 1.25; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#overview .grid { gap: 8px; }
+#overview .source-panel, #overview .system-panel { min-height: 0; }
+#overview .source-switch { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+#overview .source-switch button { padding: 6px 9px; gap: 2px; min-height: 0; border-radius: 5px; }
+#overview .source-switch button strong { font-size: 13px; line-height: 1.25; }
+#overview .source-switch button small { font-size: 10px; line-height: 1.25; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+#overview .monitor-stats { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 5px; margin-top: 6px; }
+#overview .monitor-stats div { padding: 5px 7px; }
+#overview .monitor-stats div:last-child { grid-column: span 2; }
+#overview .monitor-stats dt { font-size: 10px; margin-bottom: 1px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#overview .monitor-stats dd { font-size: 11px; line-height: 1.3; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#overview .monitor-stats code { font-size: 10px; }
+#overview .health-grid { gap: 5px; }
+#overview .health-grid > div { padding: 5px 9px; min-width: 0; }
+#overview .health-grid label { margin: 0 0 1px; font-size: 10px; }
+#overview .health-grid strong { font-size: 13px; line-height: 1.2; }
+#overview .health-grid small { margin-top: 1px; font-size: 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.health-cell-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 1px; }
+#overview .health-cell-head label { margin: 0; }
+.camera-detail-toggle { min-height: 0; padding: 0 6px; font-size: 10px; line-height: 1.45; border-radius: 4px; color: #1677ff; border-color: #d9d9d9; background: #fff; }
+.camera-detail-toggle:hover { border-color: #4096ff; background: #e6f4ff; }
+.camera-meta-detail-box { margin-top: 5px; padding: 6px 8px; border-radius: 5px; border: 1px solid #f0f0f0; background: #fafafa; color: #595959; font-size: 11px; line-height: 1.4; overflow-wrap: anywhere; }
+#overview .tracking.compact { margin-top: 6px; gap: 5px; }
+#overview .tracking.compact div { padding: 5px 9px; font-size: 12px; }
+#overview .teleop-state-line { margin-top: 6px; gap: 14px; font-size: 11px; }
+#overview .intervention-meta-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 14px; margin-bottom: 7px; }
+#overview .intervention-capture-label { flex: 0 0 250px; margin: 0; font-size: 11px; }
+#overview .intervention-capture-label select { margin-top: 3px; padding: 4px 8px; min-height: 28px; font-size: 12px; }
+#overview .intervention-status-copy { flex: 1 1 300px; min-width: 0; display: grid; gap: 2px; }
+#overview .intervention-status-copy p { margin: 0; line-height: 1.35; }
+#overview .intervention-status-copy .form-help { border-left: 0; padding-left: 0; font-size: 11px; }
+#overview #interventionReadiness { color: var(--text); font-size: 12px; font-weight: 500; }
+#overview #interventionError:empty { display: none; }
+#overview .intervention-actions { display: flex; flex-wrap: wrap; gap: 7px; }
+#overview .intervention-actions button { min-height: 29px; padding: 4px 10px; font-size: 12px; }
+@media (max-width:1100px) {
+  #overview .monitor-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  #overview .monitor-stats div:last-child { grid-column: auto; }
+}
+@media (max-width:900px) {
+  #toast { left: 50%; }
+}
+@media (max-width:700px) {
+  #overview .source-switch { grid-template-columns: minmax(0, 1fr); }
+  #overview .intervention-capture-label { flex: 1 1 100%; }
+  .alert-popup-stack { bottom: 12px; right: 12px; width: calc(100vw - 24px); }
 }
 
 /* Topic tables: manual column sizing, independent of incoming live values. */

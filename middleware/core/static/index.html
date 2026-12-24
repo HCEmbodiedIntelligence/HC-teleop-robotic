@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>HC Teleop Middleware</title>
-  <link rel="stylesheet" href="/static/styles.css?v=32-dataset-sticky-toolbar">
+  <link rel="stylesheet" href="/static/styles.css?v=34-overview-alerts">
   <link rel="stylesheet" href="/static/diagnostic_logs.css?v=4-compact">
   <link rel="stylesheet" href="/static/storage_panel.css?v=3">
 </head>
@@ -33,8 +33,11 @@
     <div id="globalBlockerBanner" class="global-blocker-banner" role="status" hidden>
       <div class="global-blocker-main">
         <i id="globalBlockerDot"></i>
-        <div>
-          <strong id="globalBlockerHeadline">系统就绪</strong>
+        <div class="global-blocker-body">
+          <div class="global-blocker-head">
+            <span id="globalBlockerBadge" class="global-blocker-badge" hidden></span>
+            <strong id="globalBlockerHeadline">系统就绪</strong>
+          </div>
           <div id="globalBlockerDetails" class="global-blocker-details"></div>
         </div>
       </div>
@@ -62,21 +65,27 @@
       </article>
       <div class="grid two">
         <article class="panel intervention-panel">
-          <div class="panel-title"><div><h2>模型控制与 DAgger</h2><p>先开始模型控制，允许推理端下发动作。需要手柄接管时再开启 DAgger；关闭 DAgger 后模型继续控制。</p></div><span id="interventionState" class="tag">模型控制未开启</span></div>
-          <label>录制范围<select id="interventionCaptureMode" aria-describedby="interventionCaptureHint">
-            <option value="corrections_only">仅人工接管片段（默认）</option>
-            <option value="full_session">整个会话（模型动作执行 + 人工接管）</option>
-          </select></label>
-          <p id="interventionCaptureHint" class="form-help">自动录制开启时，每次人工接管（含接管回零）单独保存；使用“话题录制”中勾选的数据项。</p>
-          <p id="interventionReadiness" role="status">开始模型控制后，可按需开启 DAgger。</p>
-          <p id="interventionError" class="error" role="alert"></p>
-          <button data-intervention="start_model" disabled>开始模型控制</button>
-          <button data-intervention="enable_dagger" disabled>开启 DAgger</button>
-          <button data-intervention="disable_dagger" disabled>关闭 DAgger</button>
-          <button data-intervention="hold" disabled>暂停机器人</button>
-          <button id="interventionHome" disabled>回零</button>
-          <button data-intervention="recover" disabled>故障复位</button>
-          <button data-intervention="disable" disabled>结束模型控制，切回 VR</button>
+          <div class="panel-title"><div><h2>模型控制与 DAgger</h2><p>开始模型控制后可按需开启 DAgger；右 Grip 接管，松开交还模型。</p></div><span id="interventionState" class="tag">模型控制未开启</span></div>
+          <div class="intervention-meta-row">
+            <label class="intervention-capture-label">录制范围<select id="interventionCaptureMode" aria-describedby="interventionCaptureHint">
+              <option value="corrections_only">仅人工接管片段（默认）</option>
+              <option value="full_session">整个会话（模型动作执行 + 人工接管）</option>
+            </select></label>
+            <div class="intervention-status-copy">
+              <p id="interventionReadiness" role="status">开始模型控制后，可按需开启 DAgger。</p>
+              <p id="interventionCaptureHint" class="form-help">自动录制开启时，每次人工接管（含接管回零）单独保存；使用“话题录制”中勾选的数据项。</p>
+              <p id="interventionError" class="error" role="alert"></p>
+            </div>
+          </div>
+          <div class="intervention-actions">
+            <button data-intervention="start_model" disabled>开始模型控制</button>
+            <button data-intervention="enable_dagger" disabled>开启 DAgger</button>
+            <button data-intervention="disable_dagger" disabled>关闭 DAgger</button>
+            <button data-intervention="hold" disabled>暂停机器人</button>
+            <button id="interventionHome" disabled>回零</button>
+            <button data-intervention="recover" disabled>故障复位</button>
+            <button data-intervention="disable" disabled>结束模型控制，切回 VR</button>
+          </div>
         </article>
         <article class="panel source-panel">
           <div class="panel-title"><div><h2>控制源切换</h2><p id="controlSourceHint">用于普通控制时选择 VR、程序或外骨骼；DAgger 接管内由 Grip 自动接管和交还，无需手动切源。</p></div><span id="muxSafetyBadge" class="tag">等待状态</span></div>
@@ -92,9 +101,10 @@
           <div class="health-grid">
             <div><label>VR UDP</label><strong id="vrState">--</strong><small id="vrMeta">等待数据</small></div>
             <div><label>控制后端</label><strong id="teleopBackend">--</strong><small id="teleopMode">未连接</small></div>
-            <div><label>相机</label><strong id="cameraState">--</strong><small id="cameraMeta">等待数据</small></div>
+            <div><div class="health-cell-head"><label>相机</label><button type="button" id="cameraMetaToggle" class="camera-detail-toggle" aria-expanded="false" aria-controls="cameraMetaDetail" hidden>详情</button></div><strong id="cameraState">--</strong><small id="cameraMeta">等待数据</small></div>
             <div><label>网页连接</label><strong id="wsClients">0</strong><small>WebSocket 客户端</small></div>
           </div>
+          <div id="cameraMetaDetail" class="camera-meta-detail-box" hidden></div>
           <div class="tracking compact"><div><i id="trackHead"></i><span>头显</span></div><div><i id="trackLeft"></i><span>左手柄</span></div><div><i id="trackRight"></i><span>右手柄</span></div></div>
           <div class="teleop-state-line"><span>左离合 <b id="teleopLeft">保持</b></span><span>右离合 <b id="teleopRight">保持</b></span><span>控制反馈 <b id="teleopFeedback">--</b></span></div>
         </article>
@@ -854,8 +864,9 @@
     </form>
   </dialog>
 
+  <div id="alertPopupStack" class="alert-popup-stack" aria-live="polite" aria-label="实时异常提醒"></div>
   <script src="/static/storage_panel.js?v=10"></script>
-  <script src="/static/diagnostic_logs.js?v=7-compact"></script>
+  <script src="/static/diagnostic_logs.js?v=8-alerts"></script>
   <script type="module" src="/static/modules/main.js?v=1"></script>
 </body>
 </html>

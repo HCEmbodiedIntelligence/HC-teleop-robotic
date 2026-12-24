@@ -82,6 +82,17 @@ export function cameraMetric(value,digits=1,suffix='') {
   return value!=null && Number.isFinite(Number(value)) && Number(value)>=0
     ? `${Number(value).toFixed(digits)}${suffix}` : '--';
 }
+export function cameraMonitorShortSummary(stream,health) {
+  if(!stream)return '未启用 / 尚未应用';
+  if(stream.error)return `异常：${stream.error}`;
+  const inputFps=cameraActualFps(stream,health);
+  const parts=[inputFps>0?'接收中':'等待图像',`输入 ${inputFps.toFixed(1)} FPS`];
+  if(stream.webrtc_output_fps!=null)parts.push(`输出 ${cameraMetric(stream.webrtc_output_fps)} FPS`);
+  if(stream.webrtc_feedback_received)parts.push(`丢包 ${cameraMetric(stream.webrtc_fraction_lost_pct,2,'%')}`);
+  if(stream.webrtc_rtt_ms!=null)parts.push(`RTT ${cameraMetric(stream.webrtc_rtt_ms)} ms`);
+  if(stream.webrtc_bitrate_mbps!=null)parts.push(`${cameraMetric(stream.webrtc_bitrate_mbps,2)} Mbps`);
+  return parts.join(' · ');
+}
 export function cameraMonitorSummary(stream,health) {
   if(!stream)return '未启用 / 尚未应用';
   if(stream.error)return `异常：${stream.error}`;

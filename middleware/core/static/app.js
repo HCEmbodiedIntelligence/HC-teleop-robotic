@@ -512,6 +512,9 @@ function renderCommandMux(ros) {
   setText('#vrCommandTopic',mux.vr_topic||'/control/vr/joint_states');
   setText('#exoCommandTopic',mux.exoskeleton_topic||'/control/exoskeleton/joint_states');
   setText('#outputCommandTopic',mux.output_topic||'/action/joint_states');
+  if($('#vrCommandTopic'))$('#vrCommandTopic').title=mux.vr_topic||'/control/vr/joint_states';
+  if($('#exoCommandTopic'))$('#exoCommandTopic').title=mux.exoskeleton_topic||'/control/exoskeleton/joint_states';
+  if($('#outputCommandTopic'))$('#outputCommandTopic').title=mux.output_topic||'/action/joint_states';
   setText('#muxForwarded',String(mux.forwarded||0));
   setText('#hardwareReadyState',mux.hardware_ready===true?'就绪':mux.hardware_ready===false?'未就绪':'未知');
   setText('#hardwareReadyAge',Number.isFinite(mux.hardware_ready_age)?mux.hardware_ready_age.toFixed(3)+' s':'未知');
@@ -676,15 +679,20 @@ async function toggleSafety() {
 
 function renderGlobalBlockers(blockers) {
   const banner = $('#globalBlockerBanner');
-  if (!banner) return;
+  if (!banner) {
+    globalThis.TeleopAlerts?.syncBlockers?.(blockers);
+    return;
+  }
   if (!blockers || typeof blockers !== 'object') {
     banner.hidden = true;
+    globalThis.TeleopAlerts?.syncBlockers?.(null);
     return;
   }
   const state = String(blockers.state || 'ready');
   const items = Array.isArray(blockers.items) ? blockers.items : [];
   if (state === 'ready' && items.length === 0) {
     banner.hidden = true;
+    globalThis.TeleopAlerts?.syncBlockers?.(blockers);
     return;
   }
   banner.hidden = false;
@@ -693,23 +701,43 @@ function renderGlobalBlockers(blockers) {
     : state === 'warning'
       ? 'global-blocker-banner warning'
       : 'global-blocker-banner';
+  const badgeEl = $('#globalBlockerBadge');
+  if (badgeEl) {
+    badgeEl.textContent = state === 'blocked' ? '阻塞' : state === 'warning' ? '告警' : '提示';
+    badgeEl.hidden = false;
+  }
   setText('#globalBlockerHeadline', blockers.headline || '系统就绪');
   const detailsEl = $('#globalBlockerDetails');
   if (detailsEl) {
-    const visible = items.filter((item) => item && item.detail).slice(0, 3);
-    detailsEl.textContent = visible.map((item) => `${item.title} · ${item.detail}`).join('；');
+    const visible = items.filter((item) => item && item.detail).slice(0, 4);
+    if (typeof document?.createElement === 'function' && typeof detailsEl.replaceChildren === 'function') {
+      detailsEl.replaceChildren(...visible.map((item) => {
+        const row = document.createElement('div');
+        const sev = item.severity === 'blocked' ? 'blocked' : item.severity === 'warning' ? 'warning' : 'info';
+        row.className = `global-blocker-item ${sev}`;
+        const dot = document.createElement('i');
+        dot.className = 'global-blocker-item-dot';
+        const text = document.createElement('span');
+        text.textContent = `${item.title || '系统提示'} · ${item.detail}`;
+        row.append(dot, text);
+        return row;
+      }));
+    } else {
+      detailsEl.textContent = visible.map((item) => `${item.title} · ${item.detail}`).join('；');
+    }
   }
   const logsBtn = $('#globalBlockerLogsBtn');
   if (logsBtn) {
     logsBtn.hidden = state === 'ready';
-    if (!logsBtn.dataset.bound) {
+    if (logsBtn.dataset && !logsBtn.dataset.bound && typeof logsBtn.addEventListener === 'function') {
       logsBtn.dataset.bound = '1';
       logsBtn.addEventListener('click', () => {
-        if (typeof switchPage === 'function') switchPage('logs');
-        else window.location.hash = '#logs';
+        window.location.hash = '#logs';
+        window.TeleopDiagnosticLogs?.panel?.refresh?.();
       });
     }
   }
+  globalThis.TeleopAlerts?.syncBlockers?.(blockers);
 }
 
 function renderStatus(data) {
@@ -727,10 +755,36 @@ function renderStatus(data) {
   setText('#vrMeta',vr.timeout ? '位姿流已超时' : `v${vr.protocol_version||'--'} · ${vr.received||0} 包`);
   renderCameraStatus(cam,ros.topic_health||{});
   setState('#cameraState', cam.state);
-  setText(
-    '#cameraMeta',
-    cam.error || (cam.state === 'disabled' ? '未开启头显视频投射' : cameraMonitorSummary(cam,ros.topic_health?.[cam.topic]))
-  );
+  const camHealth=ros.topic_health?.[cam.topic];
+  const camFull=cam.error || (cam.state === 'disabled' ? '未开启头显视频投射' : cameraMonitorSummary(cam,camHealth));
+  const camShort=cam.error || (cam.state === 'disabled' ? '未开启头显视频投射' : cameraMonitorShortSummary(cam,camHealth));
+  const camMetaEl=$('#cameraMeta');
+  if(camMetaEl){
+    camMetaEl.textContent=camShort;
+    camMetaEl.title=camFull;
+  }
+  const camDetailEl=$('#cameraMetaDetail');
+  const camToggleEl=$('#cameraMetaToggle');
+  if(camDetailEl)camDetailEl.textContent=camFull;
+  if(camToggleEl){
+    const hasExtra=Boolean(camFull && camFull !== camShort);
+    camToggleEl.hidden=!hasExtra;
+    if(!hasExtra && camDetailEl){
+      camDetailEl.hidden=true;
+      camToggleEl.textContent='详情';
+      camToggleEl.setAttribute?.('aria-expanded','false');
+    }
+    if(camToggleEl.dataset && !camToggleEl.dataset.bound && typeof camToggleEl.addEventListener === 'function'){
+      camToggleEl.dataset.bound='1';
+      camToggleEl.addEventListener('click',()=>{
+        if(!camDetailEl)return;
+        const expanded=camDetailEl.hidden;
+        camDetailEl.hidden=!expanded;
+        camToggleEl.textContent=expanded?'收起':'详情';
+        camToggleEl.setAttribute?.('aria-expanded',String(expanded));
+      });
+    }
+  }
   setText('#wsClients',data.websocket_clients||0);
   const recording=data.recording||{};
   const isRecording=Boolean(recording.recording);
@@ -1046,6 +1100,17 @@ function cameraActualFps(stream,health) {
 function cameraMetric(value,digits=1,suffix='') {
   return value!=null && Number.isFinite(Number(value)) && Number(value)>=0
     ? `${Number(value).toFixed(digits)}${suffix}` : '--';
+}
+function cameraMonitorShortSummary(stream,health) {
+  if(!stream)return '未启用 / 尚未应用';
+  if(stream.error)return `异常：${stream.error}`;
+  const inputFps=cameraActualFps(stream,health);
+  const parts=[inputFps>0?'接收中':'等待图像',`输入 ${inputFps.toFixed(1)} FPS`];
+  if(stream.webrtc_output_fps!=null)parts.push(`输出 ${cameraMetric(stream.webrtc_output_fps)} FPS`);
+  if(stream.webrtc_feedback_received)parts.push(`丢包 ${cameraMetric(stream.webrtc_fraction_lost_pct,2,'%')}`);
+  if(stream.webrtc_rtt_ms!=null)parts.push(`RTT ${cameraMetric(stream.webrtc_rtt_ms)} ms`);
+  if(stream.webrtc_bitrate_mbps!=null)parts.push(`${cameraMetric(stream.webrtc_bitrate_mbps,2)} Mbps`);
+  return parts.join(' · ');
 }
 function cameraMonitorSummary(stream,health) {
   if(!stream)return '未启用 / 尚未应用';
