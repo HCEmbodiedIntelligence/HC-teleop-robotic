@@ -301,6 +301,7 @@ def publish_status(node: Any, now: float, feedback_fresh: bool) -> None:
             "command_fresh": now - node.generic_command_stamp
             <= float(node.control["joint_state_timeout"]),
             "command_messages": node.generic_command_count,
+            "cpp_full_body": bool(getattr(node, "cpp_full_body_active", False)),
             # Bounded counters/timings; formatting stays in this existing
             # low-rate status publication, outside the command callback.
             "pipeline": _generic_pipeline_snapshot(
