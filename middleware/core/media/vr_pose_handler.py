@@ -26,7 +26,7 @@ class VrPoseHandler:
         denied_reason: str,
         *,
         force: bool = False,
-        event_kind: str = "control_locked",
+        event_kind: str = "safety_stop",
     ) -> None:
         vr = getattr(self._runtime, "vr", None)
         if vr is None:

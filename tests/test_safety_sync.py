@@ -74,16 +74,16 @@ def test_real_ownership_stop_states_still_emit_safety_stop(ownership_state, reas
     ('exoskeleton', '无法控制在外骨骼控制类型下'),
     ('motion', '无法控制在程序控制类型下'),
 ])
-def test_non_vr_mux_source_emits_control_locked_not_safety_stop(source, expected_reason):
+def test_non_vr_mux_source_emits_safety_stop_control_lock(source, expected_reason):
     runtime = snapshot(True, source=source, safety_reason='')
     event = runtime.vr.send_event.call_args.args[0]
-    assert event['kind'] == 'control_locked'
+    assert event['kind'] == 'safety_stop'
     assert event['payload']['reason'] == expected_reason
     assert event['payload']['control_locked'] is True
 
 
 @pytest.mark.parametrize('ownership_state', ['AUTO', 'RETURNING', 'HOLD'])
-def test_non_dagger_program_ownership_emits_control_locked_not_safety_stop(ownership_state):
+def test_non_dagger_program_ownership_emits_safety_stop_control_lock(ownership_state):
     runtime = snapshot(
         True,
         safety_reason='',
@@ -94,7 +94,7 @@ def test_non_dagger_program_ownership_emits_control_locked_not_safety_stop(owner
         },
     )
     event = runtime.vr.send_event.call_args.args[0]
-    assert event['kind'] == 'control_locked'
+    assert event['kind'] == 'safety_stop'
     assert event['payload']['reason'] == '无法控制在程序控制类型下'
     assert event['payload']['control_locked'] is True
 
@@ -144,7 +144,7 @@ def test_dashboard_resume_never_sends_udp_safety_resume(source, expected_notice)
         runtime.vr.send_event.assert_not_called()
     else:
         vr_event = runtime.vr.send_event.call_args.args[0]
-        assert vr_event['kind'] == 'control_locked'
+        assert vr_event['kind'] == 'safety_stop'
         assert vr_event['payload']['reason'] == expected_notice
 
 

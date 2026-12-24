@@ -120,7 +120,7 @@ class SafetyController:
         if denied_reason:
             runtime.vr.send_event(
                 envelope(
-                    "control_locked",
+                    "safety_stop",
                     "middleware",
                     {
                         "reason": denied_reason,
@@ -412,7 +412,7 @@ class SafetyController:
             if denied_vr and getattr(runtime, "vr", None) is not None:
                 runtime.vr.send_event(
                     envelope(
-                        "control_locked",
+                        "safety_stop",
                         "middleware",
                         {
                             "reason": denied_vr,

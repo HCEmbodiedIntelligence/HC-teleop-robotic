@@ -299,7 +299,7 @@ class VrDataTests(unittest.TestCase):
                 self.assertEqual(sent["payload"]["reason"], expected_reason)
                 self.assertTrue(sent["payload"]["control_locked"])
 
-        # Passive VR pose/hand packets while locked must emit control_locked, not safety_stop.
+        # Passive VR pose/hand packets while locked also emit safety_stop with control_locked.
         passive_packet = PosePacket(
             protocol_version=2,
             sequence=2,
@@ -323,7 +323,7 @@ class VrDataTests(unittest.TestCase):
             runtime._on_safety_resume.assert_not_called()
             runtime.ros.publish.assert_not_called()
             sent = runtime.vr.send_event.call_args.args[0]
-            self.assertEqual(sent["kind"], "control_locked")
+            self.assertEqual(sent["kind"], "safety_stop")
             self.assertEqual(sent["payload"]["reason"], "无法控制在程序控制类型下")
             self.assertTrue(sent["payload"]["control_locked"])
 
