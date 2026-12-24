@@ -21,7 +21,13 @@ class VrPoseHandler:
         self.last_replay_status_sent_at = 0.0
         self.last_denied_notice_sent_at = 0.0
 
-    def _send_denied_notice(self, denied_reason: str, *, force: bool = False) -> None:
+    def _send_denied_notice(
+        self,
+        denied_reason: str,
+        *,
+        force: bool = False,
+        event_kind: str = "control_locked",
+    ) -> None:
         vr = getattr(self._runtime, "vr", None)
         if vr is None:
             return
@@ -30,7 +36,7 @@ class VrPoseHandler:
             return
         vr.send_event(
             envelope(
-                "safety_stop",
+                event_kind,
                 "middleware",
                 {
                     "reason": denied_reason,
@@ -79,7 +85,7 @@ class VrPoseHandler:
         self.last_a_held = a_held
 
         if a_down and denied_reason:
-            self._send_denied_notice(denied_reason, force=True)
+            self._send_denied_notice(denied_reason, force=True, event_kind="safety_stop")
             return
 
         ros = self._runtime.ros

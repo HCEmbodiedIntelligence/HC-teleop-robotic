@@ -299,6 +299,34 @@ class VrDataTests(unittest.TestCase):
                 self.assertEqual(sent["payload"]["reason"], expected_reason)
                 self.assertTrue(sent["payload"]["control_locked"])
 
+        # Passive VR pose/hand packets while locked must emit control_locked, not safety_stop.
+        passive_packet = PosePacket(
+            protocol_version=2,
+            sequence=2,
+            vr_timestamp=10.1,
+            flags=7,
+            head=pose,
+            left=pose,
+            right=pose,
+            right_input=ControllerInput(held_mask=0, pressed_mask=0, grip=0.0),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = MiddlewareRuntime(validate_config({}), Path(directory))
+            runtime.ros = cases[-1][0]
+            runtime.vr = Mock()
+            runtime._on_safety_resume = Mock()
+
+            runtime._on_pose(
+                passive_packet,
+                dict(passive_packet.as_dict(), hc_received_ns=458_000_000, input_mode="controller"),
+            )
+            runtime._on_safety_resume.assert_not_called()
+            runtime.ros.publish.assert_not_called()
+            sent = runtime.vr.send_event.call_args.args[0]
+            self.assertEqual(sent["kind"], "control_locked")
+            self.assertEqual(sent["payload"]["reason"], "无法控制在程序控制类型下")
+            self.assertTrue(sent["payload"]["control_locked"])
+
 
 if __name__ == "__main__":
     unittest.main()

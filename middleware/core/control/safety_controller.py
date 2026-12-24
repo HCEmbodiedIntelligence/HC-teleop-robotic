@@ -120,7 +120,7 @@ class SafetyController:
         if denied_reason:
             runtime.vr.send_event(
                 envelope(
-                    "safety_stop",
+                    "control_locked",
                     "middleware",
                     {
                         "reason": denied_reason,
@@ -133,29 +133,28 @@ class SafetyController:
         enabled = status.get("command_mux", {}).get("output_enabled")
         if not isinstance(enabled, bool):
             return
+        if enabled:
+            # 后台状态同步绝不向头显下发 safety_resume，避免自动解除 VR 本地急停。
+            return
         ownership = status.get("ownership")
         ownership_state = ownership.get("state") if isinstance(ownership, dict) else ""
-        if not enabled and ownership_state in {"TAKEOVER", "RETURNING"}:
+        if ownership_state in {"TAKEOVER", "RETURNING"}:
             return  # 正常 DAgger 交接撤销旧控制源，不视为急停。
         ownership_reason = (
             str(ownership.get("reason") or "")
             if isinstance(ownership, dict) and ownership_state in {"HOLD", "FAULT", "ESTOP"}
             else ""
         )
+        safety_reason = str(getattr(runtime, "_safety_reason", "") or "").strip()
+        if not ownership_reason and not safety_reason:
+            # 常规切源或结束模型控制切回 VR 时仅关闭输出门控，不向头显发送急停。
+            return
         runtime.vr.send_event(
             envelope(
-                "safety_resume" if enabled else "safety_stop",
+                "safety_stop",
                 "middleware",
                 {
-                    "reason": (
-                        "middleware state synchronization"
-                        if enabled
-                        else (
-                            ownership_reason
-                            or runtime._safety_reason
-                            or "command output disabled; explicit resume required"
-                        )
-                    ),
+                    "reason": ownership_reason or safety_reason,
                     "state_snapshot": True,
                 },
             )
@@ -403,7 +402,9 @@ class SafetyController:
             if runtime.player is not None:
                 runtime.player.acknowledge_reset()
             denied_vr = SafetyController.runtime_vr_denied_reason(runtime)
-            outputs = ["websocket"] if denied_vr else ["websocket", "udp"]
+            from_vr = str(reason or "").startswith("VR ")
+            # 仅 VR 端主动发起的恢复才回传 UDP safety_resume，网页端解除急停不得自动解除 VR 急停。
+            outputs = ["websocket", "udp"] if (from_vr and not denied_vr) else ["websocket"]
             runtime.emit(
                 envelope("safety_resume", "middleware", {"reason": reason}),
                 outputs,
@@ -411,7 +412,7 @@ class SafetyController:
             if denied_vr and getattr(runtime, "vr", None) is not None:
                 runtime.vr.send_event(
                     envelope(
-                        "safety_stop",
+                        "control_locked",
                         "middleware",
                         {
                             "reason": denied_vr,
