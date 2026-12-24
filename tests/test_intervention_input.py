@@ -243,3 +243,76 @@ def test_motion_grant_acknowledges_without_headset_or_manual_anchor(monkeypatch)
         assert ack['success'] and ack['phase'] == phase and ack['token'] == token.key()
     assert receiver.active and not receiver.granted and not receiver.valid
     receiver.anchor.assert_not_called()
+
+
+def test_single_arm_dagger_takeover_ignores_disabled_arm():
+    clutch = ClutchInput({'takeover_clutch_side': 'right', 'clutch_axis': 1})
+    frame = packet(1, 1.)
+    frame['tracking']['left'] = False
+    assert clutch.sample(frame, required_sides=('right',)) == (True, True)
+    assert clutch.sample(packet(2, 0.), required_sides=('right',)) == (True, False)
+
+    left = SimpleNamespace(
+        active=True, pose=None, pose_stamp=0.,
+        reference_vr=object(), reference_local_ee=object(), target_local=object(),
+    )
+    right = SimpleNamespace(
+        active=False, pose=object(), pose_stamp=2.,
+        reference_vr=None, reference_local_ee=None, target_local=None,
+    )
+
+    def engage(arm):
+        arm.active = True
+        arm.reference_vr = ('vr',)
+        arm.reference_local_ee = ('ee',)
+
+    def release(arm):
+        arm.active = False
+        arm.reference_vr = None
+        arm.reference_local_ee = None
+
+    updated = []
+    node = SimpleNamespace(
+        arms={'right': right, 'left': left},
+        is_arm_control_enabled=lambda side: side == 'right',
+        control={'pose_timeout': 0.5, 'joint_state_timeout': 0.5, 'rate_hz': 100.0},
+        config={'grippers': {'max_velocity': 1.0}},
+        backend='other',
+        robot_api=SimpleNamespace(driver={'kind': 'other'}),
+        motion_grips={},
+        grip_controllers={},
+        joint_state={},
+        joint_state_stamp=2.,
+        homing=False,
+        _sync_model=lambda: None,
+        _engage_arm=engage,
+        _release_arm=release,
+        _update_arm_target=updated.append,
+        _publish_target_poses=lambda: None,
+        _publish_status=lambda *args: None,
+    )
+    receiver = InterventionTeleop.__new__(InterventionTeleop)
+    receiver.node = node
+    receiver.valid = True
+    receiver.input = SimpleNamespace(pressed=True)
+    receiver.last_input = 2.
+    receiver.permit_time = 2.
+    receiver.token = ControlToken('controller', 'session', 1, 'vr')
+    receiver.granted = True
+    receiver.triggers = {}
+    receiver.grippers = {}
+    receiver.grip_targets = {}
+    receiver.relative_grips = {}
+    receiver.hand_feedback = {}
+    receiver.hand_commands = {}
+    receiver.heartbeat = Mock()
+
+    with patch('adapters.core.intervention.time.monotonic', return_value=2.):
+        receiver.anchor()
+        assert right.active and not left.active and left.target_local is None
+        # Simulate /status/arms/drag clearing the disabled left arm again.
+        release(left)
+        receiver.tick(2., True)
+    assert receiver.granted is True
+    receiver.heartbeat.assert_not_called()
+    assert updated == [right]

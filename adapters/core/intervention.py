@@ -27,7 +27,7 @@ class ClutchInput:
         self.sequence = -1
         self.source_time = -math.inf
 
-    def sample(self, value):
+    def sample(self, value, *, required_sides=('left', 'right')):
         sequence, source_time = value['sequence'], value['vr_timestamp']
         if (type(sequence) is not int or not 0 <= sequence <= 0xffffffff
                 or type(source_time) not in (int, float) or not math.isfinite(source_time)):
@@ -43,7 +43,8 @@ class ClutchInput:
             valid = (value.get('protocol_version', 0) >= 2 and
                      value['tracking']['head'] is True and
                      type(axis) in (float, int) and math.isfinite(axis) and 0 <= axis <= 1)
-            for side in ('left', 'right'):
+            sides = tuple(dict.fromkeys((*required_sides, self.side)))
+            for side in sides:
                 pose = value['poses'][side]
                 xyz, quat = pose['position'], pose['quaternion']
                 valid &= (value['tracking'][side] is True and len(xyz) == 3 and len(quat) == 4 and
@@ -248,6 +249,19 @@ class InterventionTeleop:
         with (getattr(self, '_hand_lock', None) or nullcontext()):
             self._apply_hands_locked(*unpacked, seen, now_clock_ns)
 
+    def _controllable_arms(self):
+        arms = getattr(self.node, 'arms', None)
+        if not isinstance(arms, dict):
+            return []
+        check = getattr(self.node, 'is_arm_control_enabled', None)
+        if not callable(check):
+            return list(arms.items())
+        return [
+            (side, arm)
+            for side, arm in arms.items()
+            if check(side)
+        ]
+
     def observe(self, payload):
         String = getattr(self, '_String', None)
         if String is None:
@@ -264,7 +278,8 @@ class InterventionTeleop:
                 self.input_instance = uuid.uuid4().hex
                 self.granted = False
                 self._pause_held = self._resume_held = self._resume_armed = False
-            sample = self.input.sample(value)
+            req_sides = tuple(side for side, _ in self._controllable_arms()) or ('left', 'right')
+            sample = self.input.sample(value, required_sides=req_sides)
             if sample is None:
                 return
             age = self.node.get_clock().now().nanoseconds-stamp
@@ -386,12 +401,24 @@ class InterventionTeleop:
             for name, (q, stamp) in hand_feedback.items():
                 if now-stamp <= .25:
                     node.joint_state[name] = q
-        for arm in node.arms.values():
+        active_arms = self._controllable_arms()
+        if not active_arms:
+            raise ValueError('no controllable arms enabled')
+        active_sides = {side for side, _ in active_arms}
+        for _side, arm in active_arms:
             if arm.pose is None or now-arm.pose_stamp > min(.2, node.control['pose_timeout']):
                 raise ValueError('arm tracking is stale')
             node._engage_arm(arm)
             if not arm.active:
                 raise ValueError('relative arm reference unavailable')
+        for side, arm in node.arms.items():
+            if side not in active_sides:
+                if hasattr(node, '_release_arm'):
+                    node._release_arm(arm)
+                else:
+                    arm.active = False
+                    arm.reference_vr = None
+                arm.target_local = None
         # These actuators have measured feedback and a checked final routing
         # path. A hand without that capability stays held; no guessed position.
         if node.backend == 'motion':
@@ -510,12 +537,15 @@ class InterventionTeleop:
                 self.anchor()
             node._publish_status(now, feedback_fresh)
             return
-        if any(not arm.active or arm.reference_vr is None or arm.reference_local_ee is None
-               for arm in node.arms.values()):
+        active_arms = self._controllable_arms()
+        if not active_arms or any(
+            not arm.active or arm.reference_vr is None or arm.reference_local_ee is None
+            for _side, arm in active_arms
+        ):
             self.granted = False
             self.heartbeat(False, 'manual reference was revoked')
             return
-        for arm in node.arms.values():
+        for _side, arm in active_arms:
             node._update_arm_target(arm)
         if node.backend != 'v23':
             node._publish_target_poses()
