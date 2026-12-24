@@ -520,11 +520,13 @@ export function renderTeleopStatus(event) {
     const rearmNames={wait_feedback:'等待回零反馈',wait_reset:'准备复位 IK',wait_ack:'等待 IK 复位确认',wait_solver:'等待复位后的新 IK 解',wait_release:'请松开右 Grip',wait_press:'请重新按下右 Grip'};
     const external=value.backend==='generic'||value.backend==='v23';
     const solver=value.generic_controller||{};
-    const healthy=solver.solver_fresh&&solver.command_fresh;
+    const controlSource=String(value.control_source||'vr').toLowerCase();
+    const healthy=Boolean(solver.solver_fresh&&(solver.cpp_full_body||solver.command_fresh));
+    const standby=external&&!healthy&&controlSource!=='vr';
     const backendLabel=value.backend==='motion'?'Motion':value.backend==='v23'?'重构 v2.3':value.backend==='generic'?'原版通用 IK':'旧版 PyBullet IK';
     const modeName=value.mode==='ik_rearming'?(rearmNames[solver.rearm_state]||'IK 重新武装'):(names[value.mode]||value.mode);
     setText('#teleopMode',value.enabled?modeName:'已停用');
-    setText('#teleopBackend',external?`${backendLabel}${healthy?' 正常':' 未响应'}`:backendLabel);
+    setText('#teleopBackend',external?`${backendLabel}${healthy?' 正常':standby?' 待机':' 未响应'}`:backendLabel);
     setText('#teleopLeft',value.left_clutch?'已离合':'保持');
     setText('#teleopRight',value.right_clutch?'已离合':'保持');
     setText('#teleopFeedback',value.feedback_fresh?'正常':'超时');

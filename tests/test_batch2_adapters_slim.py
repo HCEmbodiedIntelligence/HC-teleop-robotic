@@ -152,7 +152,17 @@ def test_publish_status_has_no_legacy_branch():
     payload = published[0]
     assert payload["generic_controller"]["solver_fresh"] is False
     assert payload["generic_controller"]["command_fresh"] is False
+    assert payload["generic_controller"]["cpp_full_body"] is False
     assert payload["arms"]["right"]["ik_converged"] is None
+
+    node.cpp_full_body_active = True
+    node.solver_stamp = 9.9
+    node.last_status_publish = 0.0
+    teleop_publishers.publish_status(node, 10.0, True)
+    payload2 = published[1]
+    assert payload2["generic_controller"]["solver_fresh"] is True
+    assert payload2["generic_controller"]["command_fresh"] is False
+    assert payload2["generic_controller"]["cpp_full_body"] is True
 
 
 def test_collision_guard_delegates_to_shared_helpers():
