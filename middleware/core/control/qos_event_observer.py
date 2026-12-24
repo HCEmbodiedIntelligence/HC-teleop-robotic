@@ -35,6 +35,7 @@ class QosEventObserver:
         self._started = False
         self._stop = threading.Event()
         self._lock = threading.RLock()
+        self._exec_lock = threading.Lock()
         self._state = dict(enabled=False, moved=0, moved_total=0, restored=0,
                            mismatch_total=0, mismatches=[],
                            error='', running=False, thread_alive=False, poll_interval_ms=100)
@@ -130,10 +131,39 @@ class QosEventObserver:
                 }
                 handler.callback_group = self._group
                 self._group.add_entity(handler)
-                self._observer.add_waitable(handler)
+                with self._exec_lock:
+                    self._observer.add_waitable(handler)
                 attached += 1
         self._update(moved=len(self._entries), moved_total=self._state['moved_total'] + attached)
         return attached
+
+    def detach_endpoint(self, owner, endpoint):
+        """Restore moved QoS waitables to owner before destroying endpoint."""
+        handlers = set(getattr(endpoint, 'event_handlers', ()) or ())
+        if not handlers:
+            return 0
+        detached = 0
+        with self._lock:
+            kept = []
+            for entry in self._entries:
+                entry_owner, handler, original_group = entry
+                if entry_owner is not owner or handler not in handlers:
+                    kept.append(entry)
+                    continue
+                if self._observer is not None:
+                    with self._exec_lock:
+                        if handler in tuple(self._observer.waitables):
+                            self._observer.remove_waitable(handler)
+                handler._executor_event = False
+                handler.callback_group = original_group
+                if handler not in tuple(owner.waitables):
+                    owner.add_waitable(handler)
+                self._handler_meta.pop(handler, None)
+                detached += 1
+            if detached:
+                self._entries = kept
+                self._update(moved=len(self._entries))
+        return detached
 
     def refresh(self):
         """Attach default incompatible-QoS handlers from newly created endpoints."""
@@ -189,7 +219,8 @@ class QosEventObserver:
                     if self._stop.is_set():
                         break
                     try:
-                        handler, entity, _ = self._executor.wait_for_ready_callbacks(timeout_sec=0.)
+                        with self._exec_lock:
+                            handler, entity, _ = self._executor.wait_for_ready_callbacks(timeout_sec=0.)
                     except TimeoutException:
                         break
                     handler()

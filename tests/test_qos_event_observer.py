@@ -246,3 +246,19 @@ def test_adapter_sends_base_zero_before_waiting_for_diagnostic_shutdown(monkeypa
         node.destroy_node()
     assert order == ['base zero', 'diagnostic close']
     destroy.assert_not_called()
+
+
+def test_detach_endpoint_restores_waitables_before_destroy(fake):
+    observer = module.QosEventObserver([fake.owner], enabled=True)
+    assert observer.start()
+    try:
+        assert fake.default not in fake.owner.waitables
+        assert observer.status()['moved'] == 1
+        assert observer.detach_endpoint(fake.owner, fake.endpoint) == 1
+        assert fake.default in fake.owner.waitables
+        assert fake.default.callback_group is fake.group
+        assert observer.status()['moved'] == 0
+        # Calling detach_endpoint a second time is safely idempotent.
+        assert observer.detach_endpoint(fake.owner, fake.endpoint) == 0
+    finally:
+        observer.close()

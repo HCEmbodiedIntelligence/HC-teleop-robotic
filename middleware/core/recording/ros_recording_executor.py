@@ -384,6 +384,7 @@ def _raw_recording_process(
             },
         )
 
+    fatal_error: str | None = None
     try:
         import rclpy
         from rclpy.context import Context
@@ -414,6 +415,14 @@ def _raw_recording_process(
         qos_observer = QosEventObserver([node])
         qos_observer.start()
 
+        def destroy_subscription_safe(subscription: Any) -> None:
+            if qos_observer is not None:
+                try:
+                    qos_observer.detach_endpoint(node, subscription)
+                except Exception:
+                    pass
+            node.destroy_subscription(subscription)
+
         def create_subscription(item: dict[str, Any], source: str, *, recording: bool,
                                 warm: bool = False) -> None:
             topic = str(item["topic"])
@@ -421,7 +430,7 @@ def _raw_recording_process(
             if source in ros_subscriptions:
                 if subscription_modes[source] == mode:
                     return
-                node.destroy_subscription(ros_subscriptions.pop(source))
+                destroy_subscription_safe(ros_subscriptions.pop(source))
                 subscription_modes.pop(source, None)
             msg_type = str(item["type"])
             max_hz = float(item.get("max_hz", 0.0))
@@ -519,7 +528,7 @@ def _raw_recording_process(
 
         def destroy_subscriptions() -> None:
             for subscription in ros_subscriptions.values():
-                node.destroy_subscription(subscription)
+                destroy_subscription_safe(subscription)
             ros_subscriptions.clear()
             subscription_modes.clear()
 
@@ -614,7 +623,7 @@ def _raw_recording_process(
             flush_pending_events()
             for source in list(ros_subscriptions):
                 if source not in idle_topics:
-                    node.destroy_subscription(ros_subscriptions.pop(source))
+                    destroy_subscription_safe(ros_subscriptions.pop(source))
                     subscription_modes.pop(source, None)
             for item, source in idle_readers:
                 create_subscription(item, source, recording=False,
@@ -691,10 +700,8 @@ def _raw_recording_process(
                 )
                 last_status = now
     except Exception as exc:
-        publish_status(
-            "error",
-            f"{type(exc).__name__}: {exc}\n{traceback.format_exc(limit=8)}",
-        )
+        fatal_error = f"{type(exc).__name__}: {exc}\n{traceback.format_exc(limit=8)}"
+        publish_status("error", fatal_error)
     finally:
         flush_pending_events()
         frame_log.close()
@@ -720,7 +727,10 @@ def _raw_recording_process(
                 context.try_shutdown()
             except Exception:
                 pass
-        publish_status("stopped")
+        if fatal_error is None:
+            publish_status("stopped")
+        else:
+            publish_status("error", fatal_error)
 
 
 class RosRecordingExecutor:
