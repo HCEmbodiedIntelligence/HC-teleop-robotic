@@ -252,11 +252,13 @@ def plan_resource_allocation(
             "mode": "minimal_shared",
             "warning": f"逻辑核心仅 {logical_count} 个，不足以做实时独占隔离，建议至少 6 核以上工控机",
             "env": {
+                "HC_TOPOLOGY_MIN_CORES": "12",
                 "HC_V23_CPU": str(c0),
                 "HC_CONTROL_CPU": str(all_ids[-1]),
                 "HC_STD_MARVIN_RT_CPU": str(c0),
                 "HC_STD_RT_EXCLUSIVE_CPUS": format_cpu_set({c0}),
                 "HC_STD_SUPPORT_CPUS": format_cpu_set(only),
+                "HC_X1L_ECAT_CPU": str(c0),
                 "HC_X1L_MARVIN_RT_CPU": str(c0),
                 "HC_X1L_RT_EXCLUSIVE_CPUS": format_cpu_set({c0}),
                 "HC_X1L_SUPPORT_CPUS": format_cpu_set(only),
@@ -344,6 +346,7 @@ def plan_resource_allocation(
 
     std_rt_reserved = _expand_smt(std_rt_set)
     x1l_rt_reserved = _expand_smt(x1l_rt_set)
+    all_rt_reserved = std_rt_reserved | x1l_rt_reserved
 
     def _split_remaining(rt_reserved: set[int]) -> tuple[set[int], set[int], set[int]]:
         rem = [cid for cid in all_ids if cid not in (sys_sibs | rt_reserved)]
@@ -357,7 +360,7 @@ def plan_resource_allocation(
             support = set(ordered[:2])
             dataset = {ordered[2]}
             media = set(ordered[3:])
-        elif len(ordered) >= 4:
+        elif len(ordered) >= 3:
             support = {ordered[0]}
             dataset = {ordered[1]}
             media = set(ordered[2:])
@@ -371,12 +374,14 @@ def plan_resource_allocation(
             media = set(ordered) | sys_sibs
         return support, dataset, media
 
-    std_support, std_dataset, std_media = _split_remaining(std_rt_reserved)
-    x1l_support, x1l_dataset, x1l_media = _split_remaining(x1l_rt_reserved)
-
-    media_pool = x1l_media if has_ethercat else std_media
-    dataset_pool = x1l_dataset if has_ethercat else std_dataset
-    safe_system = (sys_sibs | media_pool) - (std_rt_set | x1l_rt_set)
+    # Carve shared dataset & media pools outside the union of STD and X1L RT cores so one
+    # local override file remains collision-free even if EtherCAT starts/stops later.
+    x1l_support, dataset_pool, media_pool = _split_remaining(all_rt_reserved)
+    freed_non_ecat = (x1l_rt_set - std_rt_set) - std_rt_reserved
+    std_support = (freed_non_ecat | x1l_support) - std_rt_reserved
+    if not std_support:
+        std_support = set(x1l_support)
+    safe_system = (sys_sibs | media_pool) - all_rt_reserved
     if not safe_system:
         safe_system = {sys_cpu}
 
@@ -385,11 +390,13 @@ def plan_resource_allocation(
     depth_threads = min(2, max(1, rec_cores // 4))
 
     env_map = {
+        "HC_TOPOLOGY_MIN_CORES": str(min(12, logical_count)),
         "HC_V23_CPU": str(v23_cpu),
         "HC_CONTROL_CPU": str(ctrl_cpu),
         "HC_STD_MARVIN_RT_CPU": str(std_marvin),
         "HC_STD_RT_EXCLUSIVE_CPUS": format_cpu_set(std_rt_set),
         "HC_STD_SUPPORT_CPUS": format_cpu_set(std_support),
+        "HC_X1L_ECAT_CPU": str(ecat_cpu),
         "HC_X1L_MARVIN_RT_CPU": str(x1l_marvin),
         "HC_X1L_RT_EXCLUSIVE_CPUS": format_cpu_set(x1l_rt_set),
         "HC_X1L_SUPPORT_CPUS": format_cpu_set(x1l_support),

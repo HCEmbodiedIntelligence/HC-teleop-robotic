@@ -15,7 +15,11 @@ from .safety_controller import SafetyController
 
 
 def register_teleop_routes(
-    app: web.Application, store: ConfigStore, runtime: Any
+    app: web.Application,
+    store: ConfigStore,
+    runtime: Any,
+    *,
+    simulation: Any = None,
 ) -> None:
     """注册基础 ROS 话题发布、安全控制与遥操控制源接口。"""
 
@@ -197,12 +201,37 @@ def register_teleop_routes(
             status=202 if accepted else 409,
         )
 
-    async def restart_control_runtime(_request: web.Request) -> web.Response:
+    def _check_restart_conflicts() -> web.Response | None:
         if runtime.recorder is not None and runtime.recorder.is_recording():
             return web.json_response(
                 {"ok": False, "error": "请先停止当前录制，再重启控制进程"},
                 status=409,
             )
+        player = getattr(runtime, "player", None)
+        if player is not None and bool((player.status() or {}).get("is_active")):
+            return web.json_response(
+                {"ok": False, "error": "请先停止当前数据集回放，再重启控制进程"},
+                status=409,
+            )
+        if simulation is not None and getattr(simulation, "processes", None):
+            return web.json_response(
+                {"ok": False, "error": "请先停止当前仿真，再重启控制进程"},
+                status=409,
+            )
+        ros_obj = getattr(runtime, "ros", None)
+        own_obj = getattr(ros_obj, "ownership", None) if ros_obj is not None else None
+        own_state = str(getattr(own_obj, "state", "") or "").upper()
+        if own_state in {"AUTO", "MANUAL", "TAKEOVER", "RETURNING"}:
+            return web.json_response(
+                {"ok": False, "error": "请先暂停或结束当前模型控制与人工接管，再重启控制进程"},
+                status=409,
+            )
+        return None
+
+    async def restart_control_runtime(_request: web.Request) -> web.Response:
+        conflict = _check_restart_conflicts()
+        if conflict is not None:
+            return conflict
         ctrl = getattr(runtime, "control_runtime", None)
         if ctrl is None or not getattr(ctrl, "enabled", False):
             return web.json_response(
@@ -213,7 +242,25 @@ def register_teleop_routes(
                 },
                 status=409,
             )
-        await runtime.restart(copy.deepcopy(store.value))
+        sim_lock = getattr(simulation, "lock", None) if simulation is not None else None
+        try:
+            if sim_lock is not None:
+                async with sim_lock:
+                    conflict = _check_restart_conflicts()
+                    if conflict is not None:
+                        return conflict
+                    await runtime.restart(copy.deepcopy(store.value))
+            else:
+                await runtime.restart(copy.deepcopy(store.value))
+        except Exception as exc:
+            return web.json_response(
+                {
+                    "ok": False,
+                    "error": f"控制进程重启异常: {exc}",
+                    "control_runtime": ctrl.status(),
+                },
+                status=503,
+            )
         status = ctrl.status()
         ok = status.get("state") == "running"
         return web.json_response(

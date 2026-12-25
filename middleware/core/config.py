@@ -976,11 +976,22 @@ def resolve_safety_tuning_defaults(
     profile_override: str | None = None,
 ) -> dict[str, Any]:
     """Resolve factory safety, mux, and DAgger tuning defaults for the active robot profile."""
-    active_id = str(
-        profile_override
-        if profile_override is not None
-        else (config.get("robot_profiles", {}).get("active") or "")
-    ).strip()
+    from .robot.robot_profiles import RobotProfileError, validate_profile_id
+
+    if profile_override is not None:
+        try:
+            active_id = validate_profile_id(profile_override)
+        except RobotProfileError as exc:
+            raise ConfigError(str(exc)) from exc
+    else:
+        raw_active = str(config.get("robot_profiles", {}).get("active") or "").strip()
+        if raw_active:
+            try:
+                active_id = validate_profile_id(raw_active)
+            except RobotProfileError:
+                active_id = ""
+        else:
+            active_id = ""
     pid_lower = active_id.lower()
 
     defaults: dict[str, Any] = {
@@ -1018,8 +1029,12 @@ def resolve_safety_tuning_defaults(
     try:
         from .robot.robot_api import selected_profile_root
 
-        proot = selected_profile_root(config, config_dir)
-        pdir = (proot / active_id) if active_id else None
+        proot = selected_profile_root(config, config_dir).resolve()
+        pdir: Path | None = None
+        if active_id:
+            candidate_dir = (proot / active_id).resolve()
+            if candidate_dir.parent == proot:
+                pdir = candidate_dir
         if not is_humanoid_v23 and pdir is not None:
             for candidate in ("overlay.yaml", "middleware.yaml"):
                 cpath = pdir / candidate

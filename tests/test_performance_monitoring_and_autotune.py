@@ -211,9 +211,13 @@ def test_auto_tune_hybrid_smt_topology_and_safe_local_override(tmp_path: Path, m
     # Because CPU 1 is an SMT sibling of CPU 0 (0-1), X1L EtherCAT pool must avoid CPU 0 and CPU 1!
     x1l_rt_set = parse_cpu_list(env["HC_X1L_RT_EXCLUSIVE_CPUS"])
     assert x1l_rt_set.isdisjoint({0, 1})
+    assert int(env["HC_X1L_ECAT_CPU"]) in x1l_rt_set
+    assert int(env["HC_X1L_ECAT_CPU"]) not in {0, 1}
+    assert env["HC_TOPOLOGY_MIN_CORES"] == "12"
     assert any("超线程兄弟" in note for note in plan.get("notes", []))
 
-    # Non-SMT 12-core layout (like 12-core X1L industrial PC) still keeps CPU 1 for EtherCAT.
+    # Non-SMT 12-core layout (like 12-core X1L industrial PC) still keeps CPU 1 for EtherCAT
+    # and produces identical collision-free shared pools regardless of launch-time has_ethercat.
     non_smt = tmp_path / "sys_cpu_12_nosmt"
     non_smt.mkdir()
     (non_smt / "online").write_text("0-11\n", encoding="utf-8")
@@ -221,8 +225,15 @@ def test_auto_tune_hybrid_smt_topology_and_safe_local_override(tmp_path: Path, m
         _write_sysfs_cpu(non_smt, cid, core_id=cid, siblings=f"{cid}", max_freq_khz=3_800_000)
     topo_12 = ath.detect_cpu_topology(non_smt)
     assert topo_12["smt_enabled"] is False
+    plan_12_no_ecat = ath.plan_resource_allocation(topo_12, has_ethercat=False)
     plan_12 = ath.plan_resource_allocation(topo_12, has_ethercat=True)
+    assert plan_12["env"]["HC_X1L_ECAT_CPU"] == "1"
     assert parse_cpu_list(plan_12["env"]["HC_X1L_RT_EXCLUSIVE_CPUS"]) == {1, 2, 3, 4}
+    assert plan_12_no_ecat["env"] == plan_12["env"]
+    assert plan_12["env"]["HC_STD_SUPPORT_CPUS"] == "4-6"
+    assert plan_12["env"]["HC_X1L_SUPPORT_CPUS"] == "5-6"
+    assert plan_12["env"]["HC_DATASET_CPUS"] == "7"
+    assert plan_12["env"]["HC_MEDIA_CPUS"] == "8-11"
 
     # Verify template overwrite protection.
     fake_repo = tmp_path / "repo"
@@ -254,3 +265,41 @@ def test_auto_tune_hybrid_smt_topology_and_safe_local_override(tmp_path: Path, m
         check=False,
     )
     assert res.returncode == 0
+
+
+def test_auto_tune_8_core_activates_policy_and_has_no_mode_switch_overlap(tmp_path: Path, monkeypatch):
+    from tools.runtime.cpu_topology import load_cpu_topology
+    from tools.runtime.process_policy import resolve_role_policy
+
+    sys_cpu = tmp_path / "sys_cpu_8"
+    sys_cpu.mkdir()
+    (sys_cpu / "online").write_text("0-7\n", encoding="utf-8")
+    for cid in range(8):
+        _write_sysfs_cpu(sys_cpu, cid, core_id=cid, siblings=f"{cid}", max_freq_khz=2_200_000)
+
+    topo_8 = ath.detect_cpu_topology(sys_cpu)
+    # Write local override while EtherCAT is NOT running (first-boot deployment scenario).
+    plan_8 = ath.plan_resource_allocation(topo_8, has_ethercat=False)
+    assert plan_8["env"]["HC_TOPOLOGY_MIN_CORES"] == "8"
+    assert plan_8["env"]["HC_X1L_ECAT_CPU"] == "1"
+
+    fake_repo = tmp_path / "repo8"
+    local_ov = ath.write_local_override(ath.render_topology_env_text(plan_8, topo_8), None, repo_root=fake_repo)
+    monkeypatch.setenv("HC_CPU_TOPOLOGY_FILE", str(local_ov))
+
+    online_8 = set(range(8))
+    for has_ecat in (False, True):
+        loaded = load_cpu_topology(fake_repo, has_ethercat_master=has_ecat)
+        assert loaded.min_cores == 8
+        assert loaded.rt_exclusive_cpus.isdisjoint(loaded.support_cpus)
+        assert loaded.rt_exclusive_cpus.isdisjoint(loaded.dataset_cpus)
+        assert loaded.rt_exclusive_cpus.isdisjoint(loaded.media_cpus)
+        assert loaded.support_cpus.isdisjoint(loaded.dataset_cpus)
+        assert loaded.support_cpus.isdisjoint(loaded.media_cpus)
+        assert loaded.dataset_cpus.isdisjoint(loaded.media_cpus)
+        ctrl_pol = resolve_role_policy("control_rt", topology=loaded, online_cpus=online_8, allowed_cpus=online_8)
+        assert ctrl_pol.degraded is False
+        assert ctrl_pol.cpus == frozenset({loaded.control_cpu})
+        art_pol = resolve_role_policy("artifact_worker", topology=loaded, online_cpus=online_8, allowed_cpus=online_8)
+        assert art_pol.degraded is False
+        assert bool(art_pol.transcode_pool_cpus)

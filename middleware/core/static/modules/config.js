@@ -42,12 +42,28 @@ export function renderConfig() {
 }
 
 
+function describeConfigInput(input) {
+  const label = typeof input?.closest === 'function' ? input.closest('label') : null;
+  const firstNode = label?.childNodes?.[0];
+  const labelText = String(firstNode?.textContent || '').trim();
+  return labelText || String(input?.dataset?.path || '配置项');
+}
+
 export function collectConfig() {
-  $$('[data-path]').forEach(input=>{
-    let value=input.type==='checkbox'?input.checked:input.value;
-    if(input.type==='number') value=Number(value);
-    setPath(config,input.dataset.path,value);
-  });
+  for (const input of $$('[data-path]')) {
+    let value = input.type === 'checkbox' ? input.checked : input.value;
+    if (input.type === 'number') {
+      const raw = String(input.value ?? '').trim();
+      if (raw === '') {
+        throw new Error(`数值配置项“${describeConfigInput(input)}”不能为空`);
+      }
+      value = Number(raw);
+      if (!Number.isFinite(value)) {
+        throw new Error(`数值配置项“${describeConfigInput(input)}”格式无效`);
+      }
+    }
+    setPath(config, input.dataset.path, value);
+  }
   if($('#topicRecordingDirectory')) {
     if(!config.ros) config.ros = {};
     if(!config.ros.recording) config.ros.recording = {};

@@ -75,6 +75,9 @@ def test_recovery_endpoints_clear_errors_reset_inference_and_restart(tmp_path: P
         restarted: list[dict] = []
 
         class _FakeRos:
+            def __init__(self):
+                self.ownership = SimpleNamespace(state="OFF")
+
             def status(self):
                 return {"state": "running"}
 
@@ -94,9 +97,13 @@ def test_recovery_endpoints_clear_errors_reset_inference_and_restart(tmp_path: P
             def __init__(self):
                 self.ros = _FakeRos()
                 self.recorder = None
+                self.player = SimpleNamespace(status=lambda: {"is_active": False})
                 self.control_runtime = _FakeCtrl()
+                self.fail_restart = False
 
             async def restart(self, cfg):
+                if self.fail_restart:
+                    raise RuntimeError("boom during restart")
                 restarted.append(cfg)
                 self.control_runtime._state = "running"
 
@@ -104,8 +111,9 @@ def test_recovery_endpoints_clear_errors_reset_inference_and_restart(tmp_path: P
         store = ConfigStore(cfg_path)
         store.save(validate_config({}))
         runtime = _FakeRuntime()
+        fake_sim = SimpleNamespace(processes=[], lock=asyncio.Lock())
         app = web.Application()
-        register_teleop_routes(app, store, runtime)
+        register_teleop_routes(app, store, runtime, simulation=fake_sim)
 
         async with TestClient(TestServer(app)) as client:
             bad = await client.post("/api/teleop/clear_errors", json={"side": "invalid"})
@@ -132,6 +140,30 @@ def test_recovery_endpoints_clear_errors_reset_inference_and_restart(tmp_path: P
             assert recording.status == 409
 
             runtime.recorder = SimpleNamespace(is_recording=lambda: False)
+            runtime.player = SimpleNamespace(status=lambda: {"is_active": True})
+            replaying = await client.post("/api/control/restart")
+            assert replaying.status == 409
+
+            runtime.player = SimpleNamespace(status=lambda: {"is_active": False})
+            fake_sim.processes = [object()]
+            simulating = await client.post("/api/control/restart")
+            assert simulating.status == 409
+
+            fake_sim.processes = []
+            runtime.ros.ownership.state = "AUTO"
+            auto_running = await client.post("/api/control/restart")
+            assert auto_running.status == 409
+
+            # FAULT state is allowed to recover via restart; runtime exceptions return clean 503 JSON.
+            runtime.ros.ownership.state = "FAULT"
+            runtime.fail_restart = True
+            failed_resp = await client.post("/api/control/restart")
+            assert failed_resp.status == 503
+            failed_body = await failed_resp.json()
+            assert failed_body["ok"] is False
+            assert "boom during restart" in failed_body["error"]
+
+            runtime.fail_restart = False
             restarted_resp = await client.post("/api/control/restart")
             assert restarted_resp.status == 200
             assert len(restarted) == 1
@@ -262,3 +294,60 @@ def test_active_blockers_suppresses_non_vr_source_warning_across_active_ownershi
         }
     )
     assert "control_source_non_vr" in [item["code"] for item in off_res["items"]]
+
+
+def test_config_defaults_rejects_traversal_and_ws_connected_counts_current_client(tmp_path: Path):
+    from unittest.mock import AsyncMock, patch
+    from middleware.core.app import create_app
+    from middleware.core.config import ConfigError, resolve_safety_tuning_defaults
+
+    repo_root = Path(__file__).resolve().parents[1]
+    base_cfg = validate_config({"robot_profiles": {"root": str(repo_root / "adapters" / "robots"), "active": "x1"}})
+    for bad_profile in ("../etc", "x1/../../secret", ".hidden", "   "):
+        with pytest.raises(ConfigError):
+            resolve_safety_tuning_defaults(base_cfg, tmp_path, profile_override=bad_profile)
+
+    async def scenario():
+        cfg_path = tmp_path / "config.yaml"
+        store = ConfigStore(cfg_path)
+        store.save(
+            validate_config(
+                {
+                    "ros": {"enabled": False},
+                    "vr": {"enabled": False},
+                    "robot_profiles": {"root": str(repo_root / "adapters" / "robots"), "active": "x1"},
+                }
+            )
+        )
+        with patch.object(MiddlewareRuntime, "start", AsyncMock()), patch.object(
+            MiddlewareRuntime, "stop", AsyncMock()
+        ):
+            app = create_app(store)
+            async with TestClient(TestServer(app)) as client:
+                bad_resp = await client.get("/api/config/defaults?profile=../../etc")
+                assert bad_resp.status == 400
+                bad_json = await bad_resp.json()
+                assert bad_json["code"] == "INVALID_PROFILE"
+
+                ws_resp = await client.get("/api/config/defaults?profile=%20%20")
+                assert ws_resp.status == 400
+
+                good_resp = await client.get("/api/config/defaults?profile=x1")
+                assert good_resp.status == 200
+                good_json = await good_resp.json()
+                assert good_json["profile_id"] == "x1"
+
+                ws1 = await client.ws_connect("/ws")
+                first_msg = await ws1.receive_json()
+                assert first_msg["kind"] == "connected"
+                assert first_msg["payload"]["websocket_clients"] == 1
+
+                ws2 = await client.ws_connect("/ws")
+                second_msg = await ws2.receive_json()
+                assert second_msg["kind"] == "connected"
+                assert second_msg["payload"]["websocket_clients"] == 2
+
+                await ws2.close()
+                await ws1.close()
+
+    asyncio.run(scenario())

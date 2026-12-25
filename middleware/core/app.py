@@ -1108,12 +1108,23 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
 
     async def get_config_defaults(request: web.Request) -> web.Response:
         requested_profile = request.query.get("profile")
-        result = await asyncio.to_thread(
-            resolve_safety_tuning_defaults,
-            store.value,
-            store.path.parent,
-            profile_override=requested_profile if requested_profile else None,
-        )
+        try:
+            result = await asyncio.to_thread(
+                resolve_safety_tuning_defaults,
+                store.value,
+                store.path.parent,
+                profile_override=(
+                    requested_profile
+                    if requested_profile is not None and requested_profile != ""
+                    else None
+                ),
+            )
+        except ConfigError as exc:
+            return web.json_response(
+                {"ok": False, "code": "INVALID_PROFILE", "error": str(exc)},
+                status=400,
+                headers={"Cache-Control": "no-store"},
+            )
         return web.json_response(result, headers={"Cache-Control": "no-store"})
 
     async def get_config(_request: web.Request) -> web.Response:
@@ -1187,6 +1198,11 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
         )
         await ws.prepare(request)
         initial_status = await _read_runtime_status()
+        if not ws.closed and ws not in runtime.websockets:
+            initial_status = {
+                **initial_status,
+                "websocket_clients": int(initial_status.get("websocket_clients") or 0) + 1,
+            }
         await ws.send_json(envelope("connected", "middleware", initial_status))
         if not ws.closed:
             runtime.websockets.add(ws)
@@ -1491,7 +1507,7 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
     register_intervention_routes(app, runtime)
     register_simulation_routes(app, simulation)
     register_profile_routes(app, store, runtime, profiles)
-    register_teleop_routes(app, store, runtime)
+    register_teleop_routes(app, store, runtime, simulation=simulation)
     register_runtime_upload_routes(app, store, runtime)
     if get_security_config()["enable_generic_storage"]:
         from .uploads.storage.api import register_storage_routes

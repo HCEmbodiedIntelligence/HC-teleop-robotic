@@ -430,6 +430,15 @@ test('resetSafetyTuningDefaults restores active profile defaults instead of gene
     assert.equal(doc.querySelector('[data-path="ros.intervention.automatic_recording"]').checked, false);
     assert.equal(doc.querySelector('[data-path="ros.intervention.max_arm_velocity_rad_s"]').value, '2');
     assert.equal(doc.querySelector('[data-path="ros.command_mux.hardware_ready_timeout_sec"]').value, '2');
+
+    // Clearing a numeric field must raise a clear validation error instead of silently coercing "" to 0.
+    const cfgUrl = 'file://' + path.join(__dirname, '../middleware/core/static/modules/config.js');
+    const cfgMod = await import(cfgUrl);
+    const domainInput = doc.querySelector('[data-path="ros.domain_id"]');
+    domainInput.value = '';
+    assert.throws(() => cfgMod.collectConfig(), /数值配置项.*不能为空/);
+    domainInput.value = '0';
+    assert.equal(cfgMod.collectConfig().ros.domain_id, 0);
   } finally {
     for (const id of intervals) clearInterval(id);
     global.setInterval = prevSetInterval;
