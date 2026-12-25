@@ -969,6 +969,100 @@ def validate_config(config: dict[str, Any]) -> dict[str, Any]:
     return value
 
 
+def resolve_safety_tuning_defaults(
+    config: dict[str, Any],
+    config_dir: Path,
+    *,
+    profile_override: str | None = None,
+) -> dict[str, Any]:
+    """Resolve factory safety, mux, and DAgger tuning defaults for the active robot profile."""
+    active_id = str(
+        profile_override
+        if profile_override is not None
+        else (config.get("robot_profiles", {}).get("active") or "")
+    ).strip()
+    pid_lower = active_id.lower()
+
+    defaults: dict[str, Any] = {
+        "safety.enabled": bool(DEFAULT_CONFIG["safety"]["enabled"]),
+        "safety.stop_on_startup": bool(DEFAULT_CONFIG["safety"]["stop_on_startup"]),
+        "vr.web_pose_hz": float(ROBOT_MIDDLEWARE_DEFAULTS["vr"]["web_pose_hz"]),
+        "ros.command_mux.source": str(DEFAULT_CONFIG["ros"]["command_mux"]["source"]),
+        "ros.command_mux.hardware_ready_timeout_sec": float(
+            DEFAULT_CONFIG["ros"]["command_mux"]["hardware_ready_timeout_sec"]
+        ),
+        "ros.intervention.legacy_topics": bool(
+            DEFAULT_CONFIG["ros"]["intervention"]["legacy_topics"]
+        ),
+        "ros.intervention.automatic_recording": bool(
+            DEFAULT_CONFIG["ros"]["intervention"]["automatic_recording"]
+        ),
+        "ros.intervention.first_point_jump_rad": float(
+            DEFAULT_CONFIG["ros"]["intervention"]["first_point_jump_rad"]
+        ),
+        "ros.intervention.max_target_error_rad": float(
+            DEFAULT_CONFIG["ros"]["intervention"]["max_target_error_rad"]
+        ),
+        "ros.intervention.max_arm_velocity_rad_s": float(
+            DEFAULT_CONFIG["ros"]["intervention"]["max_arm_velocity_rad_s"]
+        ),
+        "ros.intervention.max_arm_acceleration_rad_s2": float(
+            DEFAULT_CONFIG["ros"]["intervention"]["max_arm_acceleration_rad_s2"]
+        ),
+        "ros.intervention.peer_heartbeat_timeout_sec": float(
+            DEFAULT_CONFIG["ros"]["intervention"]["peer_heartbeat_timeout_sec"]
+        ),
+    }
+
+    is_humanoid_v23 = pid_lower in {"x1", "x1l"}
+    try:
+        from .robot.robot_api import selected_profile_root
+
+        proot = selected_profile_root(config, config_dir)
+        pdir = (proot / active_id) if active_id else None
+        if not is_humanoid_v23 and pdir is not None:
+            for candidate in ("overlay.yaml", "middleware.yaml"):
+                cpath = pdir / candidate
+                if cpath.is_file() and "_base_hc_humanoid" in cpath.read_text(encoding="utf-8", errors="replace"):
+                    is_humanoid_v23 = True
+                    break
+        base_mw_path = proot / "_base_hc_humanoid" / "base_middleware.yaml"
+        if is_humanoid_v23 and base_mw_path.is_file():
+            base_mw = yaml.safe_load(base_mw_path.read_text(encoding="utf-8")) or {}
+            base_inter = (base_mw.get("ros") or {}).get("intervention") or {}
+            for key in (
+                "legacy_topics",
+                "first_point_jump_rad",
+                "max_target_error_rad",
+                "max_arm_velocity_rad_s",
+                "max_arm_acceleration_rad_s2",
+                "peer_heartbeat_timeout_sec",
+            ):
+                if key in base_inter:
+                    defaults[f"ros.intervention.{key}"] = base_inter[key]
+            base_vr = base_mw.get("vr") or {}
+            if "web_pose_hz" in base_vr:
+                defaults["vr.web_pose_hz"] = float(base_vr["web_pose_hz"])
+    except Exception:
+        pass
+
+    if is_humanoid_v23:
+        defaults["ros.intervention.legacy_topics"] = True
+        defaults["ros.intervention.max_arm_velocity_rad_s"] = float(
+            defaults["ros.intervention.max_arm_velocity_rad_s"]
+            if float(defaults["ros.intervention.max_arm_velocity_rad_s"]) >= 1.0
+            else 2.0
+        )
+    if pid_lower == "x1":
+        defaults["ros.command_mux.hardware_ready_timeout_sec"] = 2.0
+        defaults["ros.intervention.automatic_recording"] = False
+    elif pid_lower == "x1l":
+        defaults["ros.command_mux.hardware_ready_timeout_sec"] = 0.5
+        defaults["ros.intervention.automatic_recording"] = True
+
+    return {"profile_id": active_id, "defaults": defaults}
+
+
 def _robot_middleware_fields(value: dict[str, Any]) -> dict[str, Any]:
     return {
         section: {key: copy.deepcopy(value[section][key]) for key in defaults}

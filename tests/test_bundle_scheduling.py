@@ -36,7 +36,11 @@ def test_x1l_bundle_uses_only_inherited_media_cores(media_pool, monkeypatch):
 
 
 def test_non_x1l_or_explicit_affinity_keeps_previous_policy(media_pool, monkeypatch):
-    assert not bg.bundle_encode_cpus({"local_robot": {"profile_id": "x1"}})
+    # Unified humanoid capabilities enable idle-pool transcoding for both x1 and x1l;
+    # non-humanoid profiles and explicit HC_TRANSCODE_CPUS overrides keep the legacy policy.
+    assert bg.bundle_encode_cpus({"local_robot": {"profile_id": "x1"}}) == {8, 9, 10, 11}
+    assert not bg.bundle_encode_cpus({"local_robot": {"profile_id": "hc_realman"}})
+    assert not bg.bundle_encode_cpus({"local_robot": {"profile_id": "openarmx"}})
     assert not bg.bundle_encode_cpus({})
     for spec in ("11", "8-9", "off", "false", "none"):
         monkeypatch.setenv("HC_TRANSCODE_CPUS", spec)

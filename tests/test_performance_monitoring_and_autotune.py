@@ -208,6 +208,21 @@ def test_auto_tune_hybrid_smt_topology_and_safe_local_override(tmp_path: Path, m
     safe_set = parse_cpu_list(env["HC_SAFE_SYSTEM_CPUS"])
     assert safe_set.isdisjoint(parse_cpu_list(env["HC_STD_RT_EXCLUSIVE_CPUS"]))
     assert safe_set.isdisjoint(parse_cpu_list(env["HC_X1L_RT_EXCLUSIVE_CPUS"]))
+    # Because CPU 1 is an SMT sibling of CPU 0 (0-1), X1L EtherCAT pool must avoid CPU 0 and CPU 1!
+    x1l_rt_set = parse_cpu_list(env["HC_X1L_RT_EXCLUSIVE_CPUS"])
+    assert x1l_rt_set.isdisjoint({0, 1})
+    assert any("超线程兄弟" in note for note in plan.get("notes", []))
+
+    # Non-SMT 12-core layout (like 12-core X1L industrial PC) still keeps CPU 1 for EtherCAT.
+    non_smt = tmp_path / "sys_cpu_12_nosmt"
+    non_smt.mkdir()
+    (non_smt / "online").write_text("0-11\n", encoding="utf-8")
+    for cid in range(12):
+        _write_sysfs_cpu(non_smt, cid, core_id=cid, siblings=f"{cid}", max_freq_khz=3_800_000)
+    topo_12 = ath.detect_cpu_topology(non_smt)
+    assert topo_12["smt_enabled"] is False
+    plan_12 = ath.plan_resource_allocation(topo_12, has_ethercat=True)
+    assert parse_cpu_list(plan_12["env"]["HC_X1L_RT_EXCLUSIVE_CPUS"]) == {1, 2, 3, 4}
 
     # Verify template overwrite protection.
     fake_repo = tmp_path / "repo"

@@ -341,3 +341,104 @@ test('telemetry humanizes intervention errors and exposes blocker action buttons
     dom.window.close();
   }
 });
+
+test('resetSafetyTuningDefaults restores active profile defaults instead of generic 0.25 rad/s fallback', async () => {
+  const html = fs.readFileSync(path.join(__dirname, '../middleware/core/static/index.html'), 'utf8');
+  const dom = new JSDOM(html, {url: 'http://localhost/#config'});
+  const doc = dom.window.document;
+  const prevDoc = global.document;
+  const prevWin = global.window;
+  const prevLoc = global.location;
+  const prevStorage = global.localStorage;
+  const prevFetch = global.fetch;
+  const prevWS = global.WebSocket;
+  const prevSetInterval = global.setInterval;
+  const intervals = [];
+  global.document = doc;
+  global.window = dom.window;
+  global.location = dom.window.location;
+  global.localStorage = dom.window.localStorage;
+  global.setInterval = (fn, ms) => { const id = prevSetInterval(fn, ms); intervals.push(id); return id; };
+  global.WebSocket = class {
+    constructor() { this.readyState = 1; }
+    send() {}
+    close() {}
+  };
+  global.fetch = async (url) => {
+    if (String(url).startsWith('/api/config/defaults')) {
+      return response({
+        profile_id: 'x1',
+        defaults: {
+          'safety.enabled': true,
+          'safety.stop_on_startup': true,
+          'vr.web_pose_hz': 10,
+          'ros.command_mux.source': 'vr',
+          'ros.command_mux.hardware_ready_timeout_sec': 2.0,
+          'ros.intervention.legacy_topics': true,
+          'ros.intervention.automatic_recording': false,
+          'ros.intervention.first_point_jump_rad': 0.5,
+          'ros.intervention.max_target_error_rad': 0.3,
+          'ros.intervention.max_arm_velocity_rad_s': 2.0,
+          'ros.intervention.max_arm_acceleration_rad_s2': 3.0,
+          'ros.intervention.peer_heartbeat_timeout_sec': 1.0,
+        },
+      });
+    }
+    if (url === '/api/config') {
+      return response({
+        server: {host: '0.0.0.0', port: 7876},
+        robot_profiles: {root: '../adapters/robots', active: 'x1'},
+        simulation: {headless: true, with_control: true, debug_joints: false},
+        safety: {enabled: false, stop_on_startup: false},
+        vr: {enabled: true, pose_port: 5005, hand_port: 5008, discovery_port: 5006, outbound_host: '', outbound_port: 5007, pose_timeout_ms: 600, web_pose_hz: 25},
+        camera: {enabled: false, encoder_backend: 'x264', fec: {enabled: false}, streams: []},
+        ros: {
+          domain_id: 13,
+          node_name: 'hc_teleop_middleware',
+          command_mux: {source: 'motion', hardware_ready_timeout_sec: 0.2},
+          intervention: {
+            legacy_topics: false,
+            automatic_recording: true,
+            first_point_jump_rad: 0.9,
+            max_target_error_rad: 0.8,
+            max_arm_velocity_rad_s: 0.1,
+            max_arm_acceleration_rad_s2: 1.0,
+            peer_heartbeat_timeout_sec: 3.5,
+          },
+          recording: {directory: 'runtime/topic_recordings', format: 'mcap', lerobot_fps: 15, lerobot_task: '遥操作'},
+          subscriptions: [],
+        },
+      });
+    }
+    if (url === '/api/robot-profiles') {
+      return response({active: 'x1', profiles: [{id: 'x1', display_name: 'X1'}], standard_topics: {}});
+    }
+    return response({state: 'stopped', logs: []});
+  };
+  try {
+    const mainUrl = 'file://' + path.join(__dirname, '../middleware/core/static/modules/main.js');
+    const mainMod = await import(mainUrl);
+    await mainMod.init();
+    assert.equal(doc.querySelector('[data-path="ros.intervention.legacy_topics"]').checked, false);
+    assert.equal(doc.querySelector('[data-path="ros.intervention.max_arm_velocity_rad_s"]').value, '0.1');
+
+    doc.getElementById('resetSafetyTuningDefaults').click();
+    await settle();
+    await settle();
+
+    assert.equal(doc.querySelector('[data-path="ros.intervention.legacy_topics"]').checked, true);
+    assert.equal(doc.querySelector('[data-path="ros.intervention.automatic_recording"]').checked, false);
+    assert.equal(doc.querySelector('[data-path="ros.intervention.max_arm_velocity_rad_s"]').value, '2');
+    assert.equal(doc.querySelector('[data-path="ros.command_mux.hardware_ready_timeout_sec"]').value, '2');
+  } finally {
+    for (const id of intervals) clearInterval(id);
+    global.setInterval = prevSetInterval;
+    global.document = prevDoc;
+    global.window = prevWin;
+    global.location = prevLoc;
+    global.localStorage = prevStorage;
+    global.fetch = prevFetch;
+    global.WebSocket = prevWS;
+    dom.window.close();
+  }
+});

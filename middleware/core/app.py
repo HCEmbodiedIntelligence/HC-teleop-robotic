@@ -29,6 +29,7 @@ from .config import (
     is_loopback_remote,
     is_origin_allowed,
     isolated_control_process_enabled,
+    resolve_safety_tuning_defaults,
     resolve_server_security,
     validate_config,
 )
@@ -1105,6 +1106,16 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
         resp.del_cookie(security["auth_cookie_name"], path="/")
         return resp
 
+    async def get_config_defaults(request: web.Request) -> web.Response:
+        requested_profile = request.query.get("profile")
+        result = await asyncio.to_thread(
+            resolve_safety_tuning_defaults,
+            store.value,
+            store.path.parent,
+            profile_override=requested_profile if requested_profile else None,
+        )
+        return web.json_response(result, headers={"Cache-Control": "no-store"})
+
     async def get_config(_request: web.Request) -> web.Response:
         snapshot = copy.deepcopy(store.value)
         auth_cfg = snapshot.get("server", {}).get("auth")
@@ -1471,6 +1482,7 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
     app.router.add_post("/api/auth/login", auth_login)
     app.router.add_post("/api/auth/logout", auth_logout)
     app.router.add_get("/api/config", get_config)
+    app.router.add_get("/api/config/defaults", get_config_defaults)
     app.router.add_put("/api/config", put_config)
     app.router.add_get("/ws", websocket)
 

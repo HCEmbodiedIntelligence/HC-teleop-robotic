@@ -6,6 +6,8 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
@@ -165,3 +167,98 @@ def test_runtime_status_caches_diagnostic_summary_and_invalidates_on_version(tmp
     diag._version = 2
     runtime.status()
     assert calls == 2
+
+
+def test_isolated_ros_bridge_forwards_telemetry_readonly_attributes(tmp_path: Path):
+    from middleware.core.control.control_proxies import IsolatedRosBridge
+
+    bare = IsolatedRosBridge.__new__(IsolatedRosBridge)
+    assert bare._latest_drag_status is None
+    assert bare._explicit_hardware_manifest is None
+    with pytest.raises(AttributeError):
+        _ = bare._nonexistent_private_attr
+
+    proxy = IsolatedRosBridge.__new__(IsolatedRosBridge)
+    proxy._telemetry = SimpleNamespace(
+        _latest_observed_joint_names=["Joint1_R", "Joint2_R"],
+        _latest_drag_status={
+            "supported": True,
+            "robot_connected": True,
+            "any_fault": True,
+            "right": {"has_error": True, "err_code": 9, "err_label": "OVERCURRENT"},
+        },
+        _latest_teleop_capabilities={"waist": False, "right_arm": True},
+        _explicit_hardware_manifest={
+            "schema": "hc-hardware-manifest/v1",
+            "source": "explicit_manifest",
+            "robot_model": "x1",
+            "controllable_groups": {"right_arm": True, "left_arm": False},
+        },
+        status=lambda: {"state": "running", "topic_health": {}},
+    )
+    proxy._client = SimpleNamespace(snapshot=lambda: {"state": "running"})
+
+    runtime = MiddlewareRuntime(validate_config({}), tmp_path)
+    runtime.ros = proxy  # type: ignore[assignment]
+    snap = runtime.status()
+    assert snap["hardware_manifest"]["source"] == "explicit_manifest"
+    codes = {item["code"]: item for item in snap["active_blockers"]["items"]}
+    assert "arm_driver_fault" in codes
+    assert "OVERCURRENT" in codes["arm_driver_fault"]["detail"]
+
+
+def test_resolve_safety_tuning_defaults_is_profile_aware():
+    from middleware.core.config import resolve_safety_tuning_defaults
+
+    repo_root = Path(__file__).resolve().parents[1]
+    cfg_dir = repo_root / "middleware"
+    base_cfg = validate_config({"robot_profiles": {"root": "../adapters/robots", "active": "x1"}})
+
+    x1_res = resolve_safety_tuning_defaults(base_cfg, cfg_dir, profile_override="x1")
+    assert x1_res["profile_id"] == "x1"
+    assert x1_res["defaults"]["ros.intervention.legacy_topics"] is True
+    assert x1_res["defaults"]["ros.intervention.max_arm_velocity_rad_s"] == 2.0
+    assert x1_res["defaults"]["ros.command_mux.hardware_ready_timeout_sec"] == 2.0
+    assert x1_res["defaults"]["ros.intervention.automatic_recording"] is False
+
+    x1l_res = resolve_safety_tuning_defaults(base_cfg, cfg_dir, profile_override="x1l")
+    assert x1l_res["defaults"]["ros.intervention.legacy_topics"] is True
+    assert x1l_res["defaults"]["ros.intervention.max_arm_velocity_rad_s"] == 2.0
+    assert x1l_res["defaults"]["ros.command_mux.hardware_ready_timeout_sec"] == 0.5
+    assert x1l_res["defaults"]["ros.intervention.automatic_recording"] is True
+
+    realman_res = resolve_safety_tuning_defaults(base_cfg, cfg_dir, profile_override="HC_REALMAN")
+    assert realman_res["defaults"]["ros.intervention.legacy_topics"] is False
+    assert realman_res["defaults"]["ros.intervention.max_arm_velocity_rad_s"] == 0.25
+    assert realman_res["defaults"]["ros.command_mux.hardware_ready_timeout_sec"] == 0.5
+    assert realman_res["defaults"]["ros.intervention.automatic_recording"] is True
+
+
+def test_active_blockers_suppresses_non_vr_source_warning_across_active_ownership_states():
+    for active_state in ("HOLD", "RETURNING", "AUTO", "TAKEOVER", "MANUAL", "FAULT", "ESTOP"):
+        res = evaluate_active_blockers(
+            {
+                "vr": {"connected": True},
+                "ros": {
+                    "state": "running",
+                    "command_mux": {"active_source": "motion"},
+                    "ownership": {"state": active_state, "dagger_enabled": False},
+                    "topic_health": {},
+                },
+            }
+        )
+        codes = [item["code"] for item in res["items"]]
+        assert "control_source_non_vr" not in codes, f"unexpected warning for state={active_state}"
+
+    off_res = evaluate_active_blockers(
+        {
+            "vr": {"connected": True},
+            "ros": {
+                "state": "running",
+                "command_mux": {"active_source": "motion"},
+                "ownership": {"state": "OFF", "dagger_enabled": False},
+                "topic_health": {},
+            },
+        }
+    )
+    assert "control_source_non_vr" in [item["code"] for item in off_res["items"]]

@@ -384,6 +384,15 @@ class IsolatedRosBridge:
         }
     )
 
+    _TELEMETRY_READONLY_ATTRS = frozenset(
+        {
+            "_latest_observed_joint_names",
+            "_latest_drag_status",
+            "_latest_teleop_capabilities",
+            "_explicit_hardware_manifest",
+        }
+    )
+
     def _rpc(
         self,
         op: str,
@@ -406,6 +415,12 @@ class IsolatedRosBridge:
     def __getattr__(self, name: str) -> Any:
         if name in self._SIMPLE_FORWARD_OPS:
             return lambda: self._client.call(name)
+        if name in self._TELEMETRY_READONLY_ATTRS:
+            try:
+                telemetry = object.__getattribute__(self, "_telemetry")
+            except AttributeError:
+                return None
+            return getattr(telemetry, name, None)
         raise AttributeError(name)
 
     def publish_replay_servo(self, group: str, raw_data: bytes) -> bool:

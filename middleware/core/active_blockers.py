@@ -63,8 +63,10 @@ def _intervention_active(status_payload: dict[str, Any]) -> bool:
     ownership = ros_status.get("ownership") or {}
     if not isinstance(ownership, dict):
         return False
-    state = str(ownership.get("state") or "").upper()
-    return bool(ownership.get("dagger_enabled") or state in {"AUTO", "MANUAL_OVERRIDE", "RETURN_HOLD"})
+    state = str(ownership.get("state") or "").strip().upper()
+    if state and state != "OFF":
+        return True
+    return bool(ownership.get("dagger_enabled"))
 
 
 def _arm_fault_summary(drag_status: dict[str, Any] | None) -> str:

@@ -289,8 +289,17 @@ def plan_resource_allocation(
     )
 
     # Standard (non-EtherCAT) needs 3 RT physical cores: marvin, v23, control.
-    # EtherCAT (X1L / waist master on CPU 1) reserves CPU 1 + 3 RT physical cores when >= 8 cores.
-    ecat_cpu = 1 if (1 in by_id and 1 != sys_cpu) else rt_sorted[0]["cpu_id"]
+    # EtherCAT (X1L / waist master) prefers CPU 1 only when CPU 1 is an independent physical core
+    # (not an SMT sibling of CPU 0's system/IRQ core); otherwise pick an independent physical P-core.
+    plan_notes: list[str] = []
+    if 1 in by_id and 1 != sys_cpu and 1 not in sys_sibs:
+        ecat_cpu = 1
+    else:
+        ecat_cpu = int(rt_sorted[0]["cpu_id"])
+        if 1 in sys_sibs:
+            plan_notes.append(
+                f"逻辑核 1 与系统核 {sys_cpu} 共用同一物理核（超线程兄弟），X1L EtherCAT 独占池已自动避开核 1 并改选独立物理核 {ecat_cpu}"
+            )
     non_ecat_rt = [c for c in rt_sorted if int(c["cpu_id"]) != ecat_cpu]
 
     std_picks = [int(c["cpu_id"]) for c in rt_sorted[:3]]
@@ -298,13 +307,28 @@ def plan_resource_allocation(
         std_picks.append(all_ids[min(len(std_picks), len(all_ids) - 1)])
     std_marvin, v23_cpu, ctrl_cpu = std_picks[0], std_picks[1], std_picks[2]
 
-    # Keep v23_cpu and ctrl_cpu consistent across STD and X1L modes when possible.
-    x1l_pool = [int(c["cpu_id"]) for c in non_ecat_rt if int(c["cpu_id"]) not in {v23_cpu, ctrl_cpu}]
-    if v23_cpu == ecat_cpu and x1l_pool:
-        v23_cpu = x1l_pool.pop(0)
-    if ctrl_cpu == ecat_cpu and x1l_pool:
-        ctrl_cpu = x1l_pool.pop(0)
-    x1l_marvin = x1l_pool[0] if x1l_pool else std_marvin
+    # Keep v23_cpu and ctrl_cpu consistent across STD and X1L modes when possible, while
+    # ensuring X1L always gets 4 distinct physical cores when >= 4 non-system physical cores exist.
+    x1l_non_ecat_picks = [int(c["cpu_id"]) for c in non_ecat_rt[:3]]
+    if ecat_cpu in {std_marvin, v23_cpu, ctrl_cpu} and len(x1l_non_ecat_picks) >= 3:
+        if v23_cpu == ecat_cpu or ctrl_cpu == ecat_cpu:
+            kept = [cid for cid in (v23_cpu, ctrl_cpu) if cid != ecat_cpu]
+            fill = [cid for cid in x1l_non_ecat_picks if cid not in kept]
+            if v23_cpu == ecat_cpu and fill:
+                v23_cpu = fill.pop(0)
+            if ctrl_cpu == ecat_cpu and fill:
+                ctrl_cpu = fill.pop(0)
+            x1l_marvin = fill[0] if fill else x1l_non_ecat_picks[0]
+        else:
+            fill = [cid for cid in x1l_non_ecat_picks if cid not in {v23_cpu, ctrl_cpu}]
+            x1l_marvin = fill[0] if fill else std_marvin
+    else:
+        x1l_pool = [int(c["cpu_id"]) for c in non_ecat_rt if int(c["cpu_id"]) not in {v23_cpu, ctrl_cpu}]
+        if v23_cpu == ecat_cpu and x1l_pool:
+            v23_cpu = x1l_pool.pop(0)
+        if ctrl_cpu == ecat_cpu and x1l_pool:
+            ctrl_cpu = x1l_pool.pop(0)
+        x1l_marvin = x1l_pool[0] if x1l_pool else std_marvin
 
     std_rt_set = {std_marvin, v23_cpu, ctrl_cpu}
     x1l_rt_set = {ecat_cpu, x1l_marvin, v23_cpu, ctrl_cpu}
@@ -383,6 +407,7 @@ def plan_resource_allocation(
         "active_rt_cpus": sorted(active_rt_set),
         "media_pool_count": len(media_pool),
         "recommended_camera_backend": (encoders or {}).get("recommended_camera_backend", "x264"),
+        "notes": plan_notes,
         "env": env_map,
     }
 
@@ -533,6 +558,8 @@ def format_human_report(report: dict[str, Any]) -> str:
     ]
     for note in enc.get("notes") or ():
         lines.append(f"硬件加速提示: {note}")
+    for note in plan.get("notes") or ():
+        lines.append(f"拓扑规划提示: {note}")
     if plan.get("warning"):
         lines.append(f"告警: {plan['warning']}")
     if "benchmark" in report:
