@@ -26,9 +26,23 @@ def _normalize_json_value(value: Any) -> Any:
     return value
 
 
+def _available_cpu_count(cpu_count: int | None = None) -> int:
+    """Return process-usable logical CPU count, honoring sched_getaffinity before os.cpu_count."""
+    if cpu_count is not None:
+        return max(1, int(cpu_count))
+    if hasattr(os, "sched_getaffinity"):
+        try:
+            affinity = os.sched_getaffinity(0)
+            if affinity:
+                return max(1, len(affinity))
+        except OSError:
+            pass
+    return max(1, int(os.cpu_count() or 2))
+
+
 def resolve_export_video_threads(cpu_count: int | None = None) -> int:
     """Return bounded libx264 thread count for offline LeRobot MP4 export."""
-    cores = max(1, int(cpu_count if cpu_count is not None else (os.cpu_count() or 2)))
+    cores = _available_cpu_count(cpu_count)
     raw = os.environ.get("HC_LEROBOT_ENCODE_THREADS") or os.environ.get("HC_VIDEO_ENCODE_THREADS")
     if raw is not None and str(raw).strip() != "":
         try:

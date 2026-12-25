@@ -105,6 +105,7 @@ hc_find_cpu_topology_file() {
     "${HC_CPU_TOPOLOGY_FILE:-}" \
     "/etc/hc-robot/cpu_topology.env" \
     "${HOME}/.config/hc-robot/cpu_topology.env" \
+    "${root:+$root/runtime/cpu_topology.local.env}" \
     "${root:+$root/tools/runtime/cpu_topology.env}" \
     "${root:+$root/../HC-teleop-robotic/tools/runtime/cpu_topology.env}" \
     "/home/niic/HC-teleop-robotic/tools/runtime/cpu_topology.env"; do

@@ -37,6 +37,7 @@ from .control.ros_bridge import RosBridge
 from .control.safety_controller import SafetyController
 from .control.teleop_api import register_teleop_routes
 from .active_blockers import evaluate_active_blockers
+from .system_metrics import SystemPerformanceSampler, summarize_runtime_performance
 from .robot.hardware_manifest import infer_manifest_from_observations
 from .diagnostic_logs import DiagnosticLogHandler, DiagnosticLogs, register_log_routes
 from .media.camera_api import build_camera_services, register_camera_routes
@@ -137,6 +138,7 @@ class MiddlewareRuntime:
         self._control_watch_task = None
         self._manifest_yaml_cache: tuple[tuple[str, int, int], list[str], list[str]] | None = None
         self._diag_summary_cache: tuple[tuple[int, int], list[dict[str, Any]]] | None = None
+        self._perf_sampler = SystemPerformanceSampler()
 
         # 领域协作者（组合替代上帝类）
         self.vr_pose_handler = VrPoseHandler(self)
@@ -647,6 +649,17 @@ class MiddlewareRuntime:
                         self._diag_summary_cache = (cache_key, diag_summary)
             except Exception:
                 diag_summary = None
+        recording_status = (
+            self.recorder.status()
+            if self.recorder
+            else {"recording": False, "enabled": False}
+        )
+        perf_summary = summarize_runtime_performance(
+            self._perf_sampler.sample(),
+            ros_status=ros_status,
+            camera_status=camera_status,
+            recording_status=recording_status,
+        )
         payload = {
             "status": "ok",
             "version": 1,
@@ -668,11 +681,8 @@ class MiddlewareRuntime:
             "vr": self.vr.status() if self.vr else {"state": "stopped"},
             "camera": camera_status,
             "hardware_manifest": manifest,
-            "recording": (
-                self.recorder.status()
-                if self.recorder
-                else {"recording": False, "enabled": False}
-            ),
+            "recording": recording_status,
+            "performance": perf_summary,
             "replay": (
                 self.player.status()
                 if self.player

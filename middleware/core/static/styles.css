@@ -1147,10 +1147,22 @@ tbody tr:hover { background: #fafafa; }
 .source-panel { order:1; }
 .system-panel { order:2; }
 .intervention-panel { order:3; grid-column:1/-1; }
-.joint-monitor-panel { order:4; }
+.perf-monitor-panel { order:4; grid-column:1/-1; }
+.joint-monitor-panel { order:5; }
+
+.perf-monitor-grid { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:6px; }
+.perf-cell { padding:6px 9px; border:1px solid #f0f0f0; border-radius:7px; background:#fafafa; min-width:0; }
+.perf-cell label { display:block; margin:0 0 2px; color:#595959; font-size:10px; line-height:1.25; }
+.perf-cell strong { display:block; color:#389e0d; font:600 13px/1.25 ui-monospace,Consolas,monospace; font-variant-numeric:tabular-nums; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.perf-cell small { display:block; margin-top:2px; color:#8c8c8c; font-size:10px; line-height:1.25; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.perf-cell.warn strong { color:#ad6800; }
+.perf-cell.bad strong { color:#cf1322; }
+.perf-cell.idle strong { color:#595959; }
+.perf-cell.culprit-warn { border-color:#ffd591; background:#fffbe6; }
+.perf-cell.culprit-bad { border-color:#ffa39e; background:#fff2f0; }
 
 @media (max-width:1200px) {
-  .control-pipeline { grid-template-columns:repeat(3,minmax(0,1fr)); }
+  .control-pipeline,.perf-monitor-grid { grid-template-columns:repeat(3,minmax(0,1fr)); }
   .pipeline-stage::after { display:none; }
 }
 @media (max-width:900px) and (min-width:521px) {
@@ -1158,12 +1170,12 @@ tbody tr:hover { background: #fafafa; }
   .monitor-stats,.health-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
 }
 @media (max-width:680px) {
-  .control-pipeline { grid-template-columns:repeat(2,minmax(0,1fr)); }
-  .pipeline-stage:last-child { grid-column:1/-1; }
+  .control-pipeline,.perf-monitor-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .pipeline-stage:last-child,.perf-cell:last-child { grid-column:1/-1; }
 }
 @media (max-width:520px) {
-  .control-pipeline { grid-template-columns:minmax(0,1fr); }
-  .pipeline-stage:last-child { grid-column:auto; }
+  .control-pipeline,.perf-monitor-grid { grid-template-columns:minmax(0,1fr); }
+  .pipeline-stage:last-child,.perf-cell:last-child { grid-column:auto; }
 }
 
 /* Compact first-screen layout for Status Monitor so Model Control & DAgger stays above the fold. */

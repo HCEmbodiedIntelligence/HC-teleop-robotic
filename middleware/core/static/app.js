@@ -916,8 +916,118 @@ function renderGlobalBlockers(blockers) {
   globalThis.TeleopAlerts?.syncBlockers?.(blockers);
 }
 
+function renderPerformanceMonitor(perf) {
+  const panel = $('#perfMonitorPanel');
+  if (!panel) return;
+  if (!perf || typeof perf !== 'object') return;
+  const bottleneck = perf.bottleneck || {};
+  const bState = String(bottleneck.state || 'ok');
+  const bSource = String(bottleneck.source || 'none');
+  const badge = $('#perfBottleneckBadge');
+  if (badge) {
+    badge.textContent = bottleneck.label || (bState === 'ok' ? '正常' : '告警');
+    badge.className = 'tag pipeline-badge ' + (bState === 'bottleneck' ? 'bad' : bState === 'warning' ? 'warn' : 'good');
+  }
+  const diag = $('#perfBottleneckDiagnosis');
+  if (diag) {
+    diag.className = 'pipeline-diagnosis ' + (bState === 'bottleneck' ? 'bad' : bState === 'warning' ? 'warn' : '');
+  }
+  setText('#perfBottleneckText', bottleneck.headline || '控制、回调、编码与写盘耗时均在预算内');
+
+  const psi = perf.psi || {};
+  const cpu = perf.cpu || {};
+  const ctrl = perf.control || {};
+  const cb = perf.callbacks || {};
+  const media = perf.media || {};
+  const rec = perf.recording || {};
+
+  const setCellTone = (selector, tone, sourceKey) => {
+    const el = $(selector);
+    if (!el) return;
+    let cls = 'perf-cell' + (tone ? ' ' + tone : '');
+    if (bSource === sourceKey && bState !== 'ok') {
+      cls += bState === 'bottleneck' ? ' culprit-bad' : ' culprit-warn';
+    }
+    el.className = cls;
+  };
+
+  const peakPct = Number(cpu.peak_pct || 0);
+  const cpuPsi = Number(psi.cpu_some_avg10 || 0);
+  const memPsi = Number(psi.memory_some_avg10 || 0);
+  setText(
+    '#perfCpuPeak',
+    cpu.sampled ? `CPU ${cpu.peak_core ?? '-'} · ${peakPct.toFixed(1)}%` : (cpu.core_count ? `${cpu.core_count} 核采样中` : '--')
+  );
+  setText(
+    '#perfCpuMeta',
+    psi.available
+      ? `均值 ${Number(cpu.avg_pct || 0).toFixed(1)}% · PSI cpu ${cpuPsi.toFixed(1)}% / mem ${memPsi.toFixed(1)}%`
+      : `均值 ${Number(cpu.avg_pct || 0).toFixed(1)}% · PSI 未开启`
+  );
+  setCellTone(
+    '#perfCellCpu',
+    !cpu.sampled ? 'idle' : (peakPct >= 98 || cpuPsi >= 45) ? 'bad' : (peakPct >= 90 || cpuPsi >= 20) ? 'warn' : '',
+    'cpu_core'
+  );
+
+  const ctrlLast = Number(ctrl.last_ms || 0);
+  const ctrlMax = Number(ctrl.max_ms || 0);
+  const ctrlSlow = Number(ctrl.slow_count || 0);
+  const ctrlContention = Number(ctrl.contention_count || 0);
+  setText('#perfControlMs', Number(ctrl.samples || 0) > 0 ? `${ctrlLast.toFixed(2)} ms` : '0.00 ms');
+  setText('#perfControlMeta', `峰值 ${ctrlMax.toFixed(1)} ms · 慢帧 ${ctrlSlow} · 锁竞争 ${ctrlContention}`);
+  setCellTone(
+    '#perfCellControl',
+    (ctrlLast >= 15 || Number(ctrl.recent_contention_count || 0) > 0) ? 'bad'
+      : (ctrlLast >= 10 || Number(ctrl.recent_slow_count || 0) > 0) ? 'warn' : '',
+    'control'
+  );
+
+  const cbMax = Number(cb.max_ms || 0);
+  const cbSlow = Number(cb.slow_count || 0);
+  const cbRecent = Number(cb.recent_slow_count || 0);
+  setText('#perfCallbackMs', `峰值 ${cbMax.toFixed(1)} ms`);
+  setText('#perfCallbackMeta', cb.latest_slow_name ? `慢回调 ${cbSlow} · ${cb.latest_slow_name}` : `慢回调 ${cbSlow} · 无阻塞`);
+  setCellTone(
+    '#perfCellCallback',
+    (cbRecent > 0 && Number(cb.latest_slow_ms || 0) >= 50) ? 'bad' : cbRecent > 0 ? 'warn' : '',
+    'callback'
+  );
+
+  const encMs = Number(media.encode_ms || 0);
+  const p99Ms = Number(media.send_p99_ms || 0);
+  setText('#perfEncodeMs', media.active ? `${encMs.toFixed(1)} / ${p99Ms.toFixed(1)} ms` : '未推流');
+  setText(
+    '#perfEncodeMeta',
+    media.active
+      ? `后端 ${media.backend || '--'} · 覆盖 ${media.overwritten || 0} · 跳帧 ${media.skipped || 0}`
+      : '头显视频流未激活'
+  );
+  setCellTone(
+    '#perfCellEncode',
+    !media.active ? 'idle' : (encMs >= 33 || p99Ms >= 55) ? 'bad' : (encMs >= 22 || p99Ms >= 35) ? 'warn' : '',
+    'encode'
+  );
+
+  const ioPsi = Number(psi.io_some_avg10 || 0);
+  const qPct = Number(rec.queue_pct || 0);
+  const dropped = Number(rec.dropped || 0);
+  setText('#perfIoPressure', `IO ${ioPsi.toFixed(1)}% · 队列 ${qPct.toFixed(1)}%`);
+  setText(
+    '#perfIoMeta',
+    `iowait ${Number(cpu.peak_iowait_pct || 0).toFixed(1)}% · 丢帧 ${dropped}${rec.export_state ? ' · 导出 ' + rec.export_state : ''}`
+  );
+  setCellTone(
+    '#perfCellIo',
+    (ioPsi >= 35 || qPct >= 90 || dropped > 0) ? 'bad'
+      : (ioPsi >= 15 || qPct >= 70 || Number(cpu.peak_iowait_pct || 0) >= 25) ? 'warn' : '',
+    'disk_io'
+  );
+}
+
 function renderStatus(data) {
   renderGlobalBlockers(data.active_blockers);
+  renderPerformanceMonitor(data.performance);
   renderControlRuntime(data.control_runtime);
   const ros=data.ros||{}, vr=data.vr||{}, cam=data.camera||{};
   const domain = ros.domain_id ?? config?.ros?.domain_id ?? 0;

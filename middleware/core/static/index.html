@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>HC Teleop Middleware</title>
-  <link rel="stylesheet" href="/static/styles.css?v=35-actionable-ui">
+  <link rel="stylesheet" href="/static/styles.css?v=36-perf-card">
   <link rel="stylesheet" href="/static/diagnostic_logs.css?v=4-compact">
   <link rel="stylesheet" href="/static/storage_panel.css?v=3">
 </head>
@@ -110,6 +110,17 @@
           <div id="cameraMetaDetail" class="camera-meta-detail-box" hidden></div>
           <div class="tracking compact"><div><i id="trackHead"></i><span>头显</span></div><div><i id="trackLeft"></i><span>左手柄</span></div><div><i id="trackRight"></i><span>右手柄</span></div></div>
           <div class="teleop-state-line"><span>左离合 <b id="teleopLeft">保持</b></span><span>右离合 <b id="teleopRight">保持</b></span><span>控制反馈 <b id="teleopFeedback">--</b></span></div>
+        </article>
+        <article class="panel perf-monitor-panel" id="perfMonitorPanel">
+          <div class="panel-title"><div><h2>实时性能与卡顿归因</h2><p>汇总 Linux PSI 资源竞争、单核峰值与控制、回调、编码、写盘耗时，快速定位偶发卡顿来源。</p></div><span id="perfBottleneckBadge" class="tag">正在检测</span></div>
+          <div class="pipeline-diagnosis idle" id="perfBottleneckDiagnosis" role="status"><i></i><span id="perfBottleneckText">正在采集系统压力与链路耗时…</span></div>
+          <div class="perf-monitor-grid" aria-label="实时性能与卡顿归因指标">
+            <div class="perf-cell" id="perfCellCpu"><label>单核峰值 / CPU 压力</label><strong id="perfCpuPeak">--</strong><small id="perfCpuMeta">等待采样</small></div>
+            <div class="perf-cell" id="perfCellControl"><label>控制转发耗时</label><strong id="perfControlMs">--</strong><small id="perfControlMeta">command_stage_timings</small></div>
+            <div class="perf-cell" id="perfCellCallback"><label>ROS 回调阻塞</label><strong id="perfCallbackMs">--</strong><small id="perfCallbackMeta">slow_callbacks 阈值 20 ms</small></div>
+            <div class="perf-cell" id="perfCellEncode"><label>视频编码 / 推流 P99</label><strong id="perfEncodeMs">--</strong><small id="perfEncodeMeta">等待相机流</small></div>
+            <div class="perf-cell" id="perfCellIo"><label>磁盘 IO / 录制队列</label><strong id="perfIoPressure">--</strong><small id="perfIoMeta">PSI io / 队列预算</small></div>
+          </div>
         </article>
         <article class="panel joint-monitor-panel">
           <div class="panel-title"><div><h2>关节角监控</h2><p>最终下发命令与机器人反馈，角度单位同时显示 rad / °</p></div><span id="jointMonitorCount" class="tag">0 个关节</span></div>

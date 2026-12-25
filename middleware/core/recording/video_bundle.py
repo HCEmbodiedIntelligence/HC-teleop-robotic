@@ -29,6 +29,20 @@ _EXPORT_LOCK_NAME = '.export.lock'
 _STREAM_QUEUE_MAXSIZE = 16
 
 
+def available_cpu_count(cpu_count: int | None = None) -> int:
+    """Return process-usable logical CPU count, honoring sched_getaffinity before os.cpu_count."""
+    if cpu_count is not None:
+        return max(1, int(cpu_count))
+    if hasattr(os, 'sched_getaffinity'):
+        try:
+            affinity = os.sched_getaffinity(0)
+            if affinity:
+                return max(1, len(affinity))
+        except OSError:
+            pass
+    return max(1, int(os.cpu_count() or 2))
+
+
 def resolve_encode_thread_count(
     kind: str = 'rgb',
     job: dict | None = None,
@@ -37,7 +51,7 @@ def resolve_encode_thread_count(
     idle_pool: bool = False,
 ) -> int:
     """Return bounded encoder thread count for RGB H.264 or depth FFV1 streams."""
-    cores = max(1, int(cpu_count if cpu_count is not None else (os.cpu_count() or 2)))
+    cores = available_cpu_count(cpu_count)
     if kind == 'depth':
         default = min(2, max(1, cores // 4))
         raw = (job or {}).get('depth_encode_threads') or os.environ.get('HC_DEPTH_ENCODE_THREADS')

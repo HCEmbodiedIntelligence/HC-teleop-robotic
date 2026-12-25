@@ -1,0 +1,601 @@
+#!/usr/bin/env python3
+"""Lightweight hardware topology detector, video encoder probe, and local override planner.
+
+Reads physical cores, SMT/Hyper-Threading siblings, heterogeneous P/E core frequencies,
+and available hardware H.264 encoders. By default outputs read-only recommendations;
+optionally writes an untracked local override file (default: runtime/cpu_topology.local.env)
+and refuses to overwrite Git-tracked templates.
+"""
+from __future__ import annotations
+
+import argparse
+from dataclasses import asdict, dataclass
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from tools.runtime.cpu_topology import detect_ethercat_master, format_cpu_set, parse_cpu_list
+
+
+@dataclass(frozen=True)
+class LogicalCpuInfo:
+    cpu_id: int
+    package_id: int
+    core_id: int
+    siblings: tuple[int, ...]
+    is_primary_thread: bool
+    max_freq_khz: int
+    tier: str  # "P" or "E"
+
+
+def _read_int(path: Path, default: int = 0) -> int:
+    try:
+        return int(path.read_text(encoding="utf-8", errors="replace").strip())
+    except (OSError, ValueError):
+        return default
+
+
+def detect_cpu_topology(
+    sys_cpu_root: Path | str = Path("/sys/devices/system/cpu"),
+    *,
+    allowed_cpus: set[int] | None = None,
+) -> dict[str, Any]:
+    """Inspect Linux sysfs CPU topology for physical cores, SMT siblings, and P/E tiers."""
+    root = Path(sys_cpu_root)
+    online: set[int] = set()
+    online_file = root / "online"
+    if online_file.is_file():
+        try:
+            online = parse_cpu_list(online_file.read_text(encoding="utf-8").strip())
+        except (OSError, ValueError):
+            online = set()
+    if not online and root.is_dir():
+        for entry in root.iterdir():
+            if entry.is_dir() and entry.name.startswith("cpu") and entry.name[3:].isdigit():
+                online.add(int(entry.name[3:]))
+    if not online:
+        count = os.cpu_count() or 1
+        online = set(range(count))
+    if allowed_cpus:
+        intersected = online & set(allowed_cpus)
+        if intersected:
+            online = intersected
+
+    raw_records: list[dict[str, Any]] = []
+    for cpu_id in sorted(online):
+        cdir = root / f"cpu{cpu_id}"
+        pkg = _read_int(cdir / "topology" / "physical_package_id", 0)
+        core = _read_int(cdir / "topology" / "core_id", cpu_id)
+        sib_path = cdir / "topology" / "thread_siblings_list"
+        siblings_set = {cpu_id}
+        if sib_path.is_file():
+            try:
+                parsed_sibs = parse_cpu_list(sib_path.read_text(encoding="utf-8").strip())
+                if parsed_sibs:
+                    siblings_set = (parsed_sibs & online) or {cpu_id}
+            except (OSError, ValueError):
+                pass
+        siblings = tuple(sorted(siblings_set))
+        freq = _read_int(cdir / "cpufreq" / "cpuinfo_max_freq", 0)
+        if freq <= 0:
+            freq = _read_int(cdir / "acpi_cppc" / "highest_perf", 0)
+        if freq <= 0:
+            freq = _read_int(cdir / "cpu_capacity", 0)
+        raw_records.append(
+            {
+                "cpu_id": cpu_id,
+                "package_id": pkg,
+                "core_id": core,
+                "siblings": siblings,
+                "max_freq_khz": freq,
+            }
+        )
+
+    freqs = [r["max_freq_khz"] for r in raw_records if r["max_freq_khz"] > 0]
+    max_freq = max(freqs) if freqs else 0
+    min_freq = min(freqs) if freqs else 0
+    heterogeneous = bool(max_freq > 0 and min_freq > 0 and (max_freq / max(1, min_freq)) >= 1.12)
+    p_cutoff = int(max_freq * 0.88) if heterogeneous else 0
+
+    logical: list[LogicalCpuInfo] = []
+    physical_keys: set[tuple[int, int]] = set()
+    smt_detected = False
+    for rec in raw_records:
+        sibs = rec["siblings"]
+        if len(sibs) > 1:
+            smt_detected = True
+        physical_keys.add((rec["package_id"], sibs[0]))
+        tier = "P" if (not heterogeneous or rec["max_freq_khz"] >= p_cutoff) else "E"
+        logical.append(
+            LogicalCpuInfo(
+                cpu_id=rec["cpu_id"],
+                package_id=rec["package_id"],
+                core_id=rec["core_id"],
+                siblings=sibs,
+                is_primary_thread=(rec["cpu_id"] == sibs[0]),
+                max_freq_khz=rec["max_freq_khz"],
+                tier=tier,
+            )
+        )
+
+    p_cpus = [c.cpu_id for c in logical if c.tier == "P"]
+    e_cpus = [c.cpu_id for c in logical if c.tier == "E"]
+    return {
+        "logical_count": len(logical),
+        "physical_count": len(physical_keys),
+        "smt_enabled": smt_detected,
+        "heterogeneous": heterogeneous,
+        "p_cores": p_cpus,
+        "e_cores": e_cpus,
+        "cpus": [asdict(c) for c in logical],
+    }
+
+
+def _probe_pyav_encoder(codec_name: str) -> bool:
+    """Verify a PyAV H.264 encoder can actually open and encode one tiny frame."""
+    try:
+        import av
+        import numpy as np
+
+        ctx = av.CodecContext.create(codec_name, "w")
+        ctx.width = 64
+        ctx.height = 64
+        ctx.pix_fmt = "yuv420p"
+        ctx.time_base = "1/30"
+        ctx.bit_rate = 200_000
+        ctx.open()
+        frame = av.VideoFrame.from_ndarray(np.zeros((64, 64, 3), dtype=np.uint8), format="rgb24")
+        frame = frame.reformat(format="yuv420p")
+        frame.pts = 0
+        ctx.encode(frame)
+        ctx.encode(None)
+        return True
+    except Exception:
+        return False
+
+
+def detect_video_encoders(*, smoke_test: bool = True) -> dict[str, Any]:
+    """Detect usable hardware/software H.264 encoders for camera projection and export."""
+    is_jetson = False
+    jetson_encoders: list[str] = []
+    try:
+        from middleware.core.media.jetson_h264 import jetson_platform
+
+        jinfo = jetson_platform()
+        is_jetson = bool(jinfo.get("is_jetson"))
+        jetson_encoders = list(jinfo.get("encoder_devices") or [])
+    except Exception:
+        pass
+
+    has_nvidia_dev = any(Path("/dev").glob("nvidia[0-9]*")) if Path("/dev").is_dir() else False
+    render_nodes = sorted(str(p) for p in Path("/dev/dri").glob("renderD*")) if Path("/dev/dri").is_dir() else []
+
+    ffmpeg_encoders: set[str] = set()
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if ffmpeg_bin:
+        try:
+            res = subprocess.run(
+                [ffmpeg_bin, "-hide_banner", "-encoders"],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+                check=False,
+            )
+            for name in ("h264_nvenc", "h264_vaapi", "h264_qsv", "h264_rkmpp", "libx264"):
+                if name in (res.stdout or ""):
+                    ffmpeg_encoders.add(name)
+        except Exception:
+            pass
+
+    nvenc_usable = False
+    libx264_usable = False
+    if smoke_test:
+        if has_nvidia_dev:
+            nvenc_usable = _probe_pyav_encoder("h264_nvenc")
+        libx264_usable = _probe_pyav_encoder("libx264")
+    else:
+        nvenc_usable = has_nvidia_dev and ("h264_nvenc" in ffmpeg_encoders)
+        libx264_usable = "libx264" in ffmpeg_encoders
+
+    jetson_usable = is_jetson and bool(jetson_encoders)
+    if jetson_usable:
+        recommended_backend = "jetson"
+    elif nvenc_usable:
+        recommended_backend = "nvenc"
+    else:
+        recommended_backend = "x264"
+
+    host_accel_hints: list[str] = []
+    if render_nodes and ("h264_vaapi" in ffmpeg_encoders or "h264_qsv" in ffmpeg_encoders):
+        host_accel_hints.append(
+            f"检测到 DRI 渲染节点 {', '.join(render_nodes)} 且 ffmpeg 支持 VAAPI/QSV（离线转码可用，WebRTC 当前使用 {recommended_backend}）"
+        )
+
+    return {
+        "recommended_camera_backend": recommended_backend,
+        "jetson_usable": jetson_usable,
+        "nvenc_usable": nvenc_usable,
+        "libx264_usable": libx264_usable,
+        "vaapi_or_qsv_present": bool(render_nodes and ({"h264_vaapi", "h264_qsv"} & ffmpeg_encoders)),
+        "dri_render_nodes": render_nodes,
+        "ffmpeg_h264_encoders": sorted(ffmpeg_encoders),
+        "notes": host_accel_hints,
+    }
+
+
+def plan_resource_allocation(
+    topology: dict[str, Any],
+    *,
+    has_ethercat: bool = False,
+    encoders: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Plan grouped CPU pools (system, realtime, support, dataset, media/recording) from hardware topology."""
+    cpus_raw = topology.get("cpus") or []
+    logical_count = int(topology.get("logical_count") or len(cpus_raw) or 1)
+    by_id = {int(c["cpu_id"]): c for c in cpus_raw}
+    all_ids = sorted(by_id) if by_id else list(range(logical_count))
+
+    if logical_count < 4:
+        only = set(all_ids)
+        c0 = all_ids[0]
+        return {
+            "mode": "minimal_shared",
+            "warning": f"逻辑核心仅 {logical_count} 个，不足以做实时独占隔离，建议至少 6 核以上工控机",
+            "env": {
+                "HC_V23_CPU": str(c0),
+                "HC_CONTROL_CPU": str(all_ids[-1]),
+                "HC_STD_MARVIN_RT_CPU": str(c0),
+                "HC_STD_RT_EXCLUSIVE_CPUS": format_cpu_set({c0}),
+                "HC_STD_SUPPORT_CPUS": format_cpu_set(only),
+                "HC_X1L_MARVIN_RT_CPU": str(c0),
+                "HC_X1L_RT_EXCLUSIVE_CPUS": format_cpu_set({c0}),
+                "HC_X1L_SUPPORT_CPUS": format_cpu_set(only),
+                "HC_DATASET_CPUS": format_cpu_set(only),
+                "HC_MEDIA_CPUS": format_cpu_set(only),
+                "HC_RECORDING_CPUS": format_cpu_set(only),
+                "HC_SAFE_SYSTEM_CPUS": format_cpu_set(only),
+                "HC_VIDEO_ENCODE_THREADS": "1",
+                "HC_DEPTH_ENCODE_THREADS": "1",
+            },
+            "recommended_camera_backend": (encoders or {}).get("recommended_camera_backend", "x264"),
+        }
+
+    # Group physical cores: prefer P-cores with higher max_freq_khz for RT, excluding CPU 0's physical core.
+    sys_cpu = all_ids[0]
+    sys_sibs = set(by_id[sys_cpu]["siblings"]) if sys_cpu in by_id and logical_count >= 8 else {sys_cpu}
+
+    primary_candidates = [
+        c
+        for c in cpus_raw
+        if c["is_primary_thread"] and int(c["cpu_id"]) not in sys_sibs
+    ]
+    if len(primary_candidates) < 3:
+        primary_candidates = [c for c in cpus_raw if int(c["cpu_id"]) != sys_cpu]
+
+    # Sort RT candidates: P-core first, higher freq first, lower cpu_id first (deterministic).
+    rt_sorted = sorted(
+        primary_candidates,
+        key=lambda c: (0 if c["tier"] == "P" else 1, -int(c["max_freq_khz"] or 0), int(c["cpu_id"])),
+    )
+
+    # Standard (non-EtherCAT) needs 3 RT physical cores: marvin, v23, control.
+    # EtherCAT (X1L / waist master on CPU 1) reserves CPU 1 + 3 RT physical cores when >= 8 cores.
+    ecat_cpu = 1 if (1 in by_id and 1 != sys_cpu) else rt_sorted[0]["cpu_id"]
+    non_ecat_rt = [c for c in rt_sorted if int(c["cpu_id"]) != ecat_cpu]
+
+    std_picks = [int(c["cpu_id"]) for c in rt_sorted[:3]]
+    while len(std_picks) < 3:
+        std_picks.append(all_ids[min(len(std_picks), len(all_ids) - 1)])
+    std_marvin, v23_cpu, ctrl_cpu = std_picks[0], std_picks[1], std_picks[2]
+
+    # Keep v23_cpu and ctrl_cpu consistent across STD and X1L modes when possible.
+    x1l_pool = [int(c["cpu_id"]) for c in non_ecat_rt if int(c["cpu_id"]) not in {v23_cpu, ctrl_cpu}]
+    if v23_cpu == ecat_cpu and x1l_pool:
+        v23_cpu = x1l_pool.pop(0)
+    if ctrl_cpu == ecat_cpu and x1l_pool:
+        ctrl_cpu = x1l_pool.pop(0)
+    x1l_marvin = x1l_pool[0] if x1l_pool else std_marvin
+
+    std_rt_set = {std_marvin, v23_cpu, ctrl_cpu}
+    x1l_rt_set = {ecat_cpu, x1l_marvin, v23_cpu, ctrl_cpu}
+    active_rt_set = x1l_rt_set if has_ethercat else std_rt_set
+
+    def _expand_smt(cpu_ids: set[int]) -> set[int]:
+        if logical_count < 8:
+            return set(cpu_ids)
+        expanded: set[int] = set()
+        for cid in cpu_ids:
+            expanded.update(by_id[cid]["siblings"] if cid in by_id else (cid,))
+        return expanded
+
+    std_rt_reserved = _expand_smt(std_rt_set)
+    x1l_rt_reserved = _expand_smt(x1l_rt_set)
+
+    def _split_remaining(rt_reserved: set[int]) -> tuple[set[int], set[int], set[int]]:
+        rem = [cid for cid in all_ids if cid not in (sys_sibs | rt_reserved)]
+        if not rem:
+            rem = [cid for cid in all_ids if cid not in rt_reserved] or [sys_cpu]
+        # Prefer P-cores for support, E-cores / higher IDs for wide media & recording pool.
+        rem_p = [cid for cid in rem if by_id.get(cid, {}).get("tier", "P") == "P"]
+        rem_e = [cid for cid in rem if by_id.get(cid, {}).get("tier", "P") == "E"]
+        ordered = rem_p + rem_e
+        if len(ordered) >= 6:
+            support = set(ordered[:2])
+            dataset = {ordered[2]}
+            media = set(ordered[3:])
+        elif len(ordered) >= 4:
+            support = {ordered[0]}
+            dataset = {ordered[1]}
+            media = set(ordered[2:])
+        elif len(ordered) >= 2:
+            support = {ordered[0]}
+            dataset = {ordered[0]}
+            media = set(ordered[1:])
+        else:
+            support = set(ordered)
+            dataset = set(ordered)
+            media = set(ordered) | sys_sibs
+        return support, dataset, media
+
+    std_support, std_dataset, std_media = _split_remaining(std_rt_reserved)
+    x1l_support, x1l_dataset, x1l_media = _split_remaining(x1l_rt_reserved)
+
+    media_pool = x1l_media if has_ethercat else std_media
+    dataset_pool = x1l_dataset if has_ethercat else std_dataset
+    safe_system = (sys_sibs | media_pool) - (std_rt_set | x1l_rt_set)
+    if not safe_system:
+        safe_system = {sys_cpu}
+
+    rec_cores = max(1, len(media_pool))
+    rgb_threads = min(4, max(1, rec_cores // 2))
+    depth_threads = min(2, max(1, rec_cores // 4))
+
+    env_map = {
+        "HC_V23_CPU": str(v23_cpu),
+        "HC_CONTROL_CPU": str(ctrl_cpu),
+        "HC_STD_MARVIN_RT_CPU": str(std_marvin),
+        "HC_STD_RT_EXCLUSIVE_CPUS": format_cpu_set(std_rt_set),
+        "HC_STD_SUPPORT_CPUS": format_cpu_set(std_support),
+        "HC_X1L_MARVIN_RT_CPU": str(x1l_marvin),
+        "HC_X1L_RT_EXCLUSIVE_CPUS": format_cpu_set(x1l_rt_set),
+        "HC_X1L_SUPPORT_CPUS": format_cpu_set(x1l_support),
+        "HC_DATASET_CPUS": format_cpu_set(dataset_pool),
+        "HC_MEDIA_CPUS": format_cpu_set(media_pool),
+        "HC_RECORDING_CPUS": format_cpu_set(media_pool),
+        "HC_SAFE_SYSTEM_CPUS": format_cpu_set(safe_system),
+        "HC_VIDEO_ENCODE_THREADS": str(rgb_threads),
+        "HC_DEPTH_ENCODE_THREADS": str(depth_threads),
+    }
+
+    return {
+        "mode": "heterogeneous_pooled" if topology.get("heterogeneous") else "symmetric_pooled",
+        "has_ethercat": has_ethercat,
+        "active_rt_cpus": sorted(active_rt_set),
+        "media_pool_count": len(media_pool),
+        "recommended_camera_backend": (encoders or {}).get("recommended_camera_backend", "x264"),
+        "env": env_map,
+    }
+
+
+def run_micro_benchmark(
+    *, duration_sec: float = 1.2, work_dir: Path | None = None
+) -> dict[str, Any]:
+    """Run safe offline timer-jitter, synthetic H.264 encode, and disk fsync micro-benchmarks."""
+    period = 0.01  # 100 Hz control rate reference
+    iters = max(20, int(float(duration_sec) / period))
+    jitters_ms: list[float] = []
+    next_deadline = time.monotonic() + period
+    for _ in range(iters):
+        now = time.monotonic()
+        sleep_s = next_deadline - now
+        if sleep_s > 0:
+            time.sleep(sleep_s)
+        actual = time.monotonic()
+        jitters_ms.append(max(0.0, (actual - next_deadline) * 1000.0))
+        next_deadline += period
+    jitters_sorted = sorted(jitters_ms)
+    p95_idx = min(len(jitters_sorted) - 1, int(len(jitters_sorted) * 0.95))
+    p99_idx = min(len(jitters_sorted) - 1, int(len(jitters_sorted) * 0.99))
+
+    encode_bench: dict[str, Any] = {"available": False}
+    try:
+        import av
+        import numpy as np
+
+        ctx = av.CodecContext.create("libx264", "w")
+        ctx.width = 640
+        ctx.height = 480
+        ctx.pix_fmt = "yuv420p"
+        ctx.time_base = "1/30"
+        ctx.bit_rate = 1_500_000
+        ctx.options = {"preset": "ultrafast", "tune": "zerolatency"}
+        ctx.thread_count = 2
+        ctx.open()
+        raw = np.zeros((480, 640, 3), dtype=np.uint8)
+        raw[::4, ::4] = (80, 160, 220)
+        frame = av.VideoFrame.from_ndarray(raw, format="rgb24").reformat(format="yuv420p")
+        frame_times: list[float] = []
+        for pts in range(20):
+            frame.pts = pts
+            t0 = time.monotonic_ns()
+            ctx.encode(frame)
+            frame_times.append((time.monotonic_ns() - t0) / 1e6)
+        ctx.encode(None)
+        avg_enc = sum(frame_times) / len(frame_times)
+        encode_bench = {
+            "available": True,
+            "codec": "libx264",
+            "avg_frame_ms": round(avg_enc, 2),
+            "max_frame_ms": round(max(frame_times), 2),
+            "est_fps_capacity": round(1000.0 / max(0.05, avg_enc), 1),
+        }
+    except Exception:
+        pass
+
+    target_dir = work_dir if work_dir is not None else (REPO_ROOT / "runtime")
+    target_dir.mkdir(parents=True, exist_ok=True)
+    chunk = b"\x5a" * (1024 * 1024)  # 1 MiB
+    chunks = 16
+    chunk_lat_ms: list[float] = []
+    t_start = time.monotonic_ns()
+    with tempfile.NamedTemporaryFile(dir=target_dir, prefix=".hc_bench_", delete=True) as tmp:
+        for _ in range(chunks):
+            c0 = time.monotonic_ns()
+            tmp.write(chunk)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            chunk_lat_ms.append((time.monotonic_ns() - c0) / 1e6)
+    elapsed_s = max(1e-6, (time.monotonic_ns() - t_start) / 1e9)
+    disk_bench = {
+        "throughput_mb_s": round(chunks / elapsed_s, 1),
+        "max_fsync_1mb_ms": round(max(chunk_lat_ms), 2),
+    }
+
+    return {
+        "timer_100hz_jitter_ms": {
+            "avg": round(sum(jitters_ms) / len(jitters_ms), 3),
+            "p95": round(jitters_sorted[p95_idx], 3),
+            "p99": round(jitters_sorted[p99_idx], 3),
+            "max": round(jitters_sorted[-1], 3),
+        },
+        "libx264_640x480": encode_bench,
+        "disk_sync_write": disk_bench,
+    }
+
+
+def render_topology_env_text(plan: dict[str, Any], topology: dict[str, Any]) -> str:
+    """Render an env override snippet compatible with tools/runtime/cpu_topology.env."""
+    lines = [
+        "# Generated by tools/diagnostics/auto_tune_hardware.py (local override, untracked by Git)",
+        f"# Detected: logical={topology.get('logical_count')} physical={topology.get('physical_count')} "
+        f"smt={topology.get('smt_enabled')} heterogeneous={topology.get('heterogeneous')}",
+    ]
+    for key, val in (plan.get("env") or {}).items():
+        lines.append(f'{key}="{val}"')
+    return "\n".join(lines) + "\n"
+
+
+def _is_protected_template(target: Path, repo_root: Path) -> bool:
+    try:
+        rel = target.resolve().relative_to(repo_root.resolve())
+    except ValueError:
+        return False
+    rel_posix = rel.as_posix()
+    if rel_posix.startswith("runtime/"):
+        return False
+    protected_prefixes = (
+        "tools/runtime/cpu_topology.env",
+        "middleware/config.yaml",
+        "adapters/robots/",
+    )
+    return any(rel_posix == p or rel_posix.startswith(p) for p in protected_prefixes)
+
+
+def write_local_override(
+    content: str,
+    output_path: Path | None = None,
+    *,
+    repo_root: Path = REPO_ROOT,
+) -> Path:
+    """Write topology env override to an untracked local file, refusing Git templates."""
+    dest = Path(output_path) if output_path is not None else (repo_root / "runtime" / "cpu_topology.local.env")
+    if _is_protected_template(dest, repo_root):
+        raise ValueError(f"Refusing to overwrite Git-tracked template: {dest}")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_suffix(dest.suffix + ".tmp")
+    tmp.write_text(content, encoding="utf-8")
+    os.replace(tmp, dest)
+    return dest
+
+
+def format_human_report(report: dict[str, Any]) -> str:
+    topo = report["topology"]
+    enc = report["encoders"]
+    plan = report["plan"]
+    lines = [
+        "=== HC 硬件拓扑与编码器自动探测报告 ===",
+        f"CPU 拓扑: {topo['logical_count']} 逻辑核 / {topo['physical_count']} 物理核 | "
+        f"超线程={'开启' if topo['smt_enabled'] else '关闭'} | "
+        f"大小核={'是 (P=' + format_cpu_set(set(topo['p_cores'])) + ', E=' + format_cpu_set(set(topo['e_cores'])) + ')' if topo['heterogeneous'] else '否 (对称核)'}",
+        f"EtherCAT 主站: {'已检测到' if plan.get('has_ethercat') else '未检测到'}",
+        f"推荐相机编码后端: camera.encoder_backend = {enc['recommended_camera_backend']} "
+        f"(Jetson={enc['jetson_usable']}, NVENC={enc['nvenc_usable']}, libx264={enc['libx264_usable']})",
+    ]
+    for note in enc.get("notes") or ():
+        lines.append(f"硬件加速提示: {note}")
+    if plan.get("warning"):
+        lines.append(f"告警: {plan['warning']}")
+    if "benchmark" in report:
+        b = report["benchmark"]
+        j = b["timer_100hz_jitter_ms"]
+        lines.append(
+            f"100Hz 调度抖动: avg={j['avg']} ms | P95={j['p95']} ms | P99={j['p99']} ms | max={j['max']} ms"
+        )
+        if b["libx264_640x480"].get("available"):
+            eb = b["libx264_640x480"]
+            lines.append(f"640x480 软编基准: avg={eb['avg_frame_ms']} ms/帧 (~{eb['est_fps_capacity']} FPS)")
+        db = b["disk_sync_write"]
+        lines.append(f"磁盘同步写基准: {db['throughput_mb_s']} MB/s (1MB fsync 峰值 {db['max_fsync_1mb_ms']} ms)")
+    lines.append("\n--- 推荐本地拓扑配置 (可写入 runtime/cpu_topology.local.env) ---")
+    lines.append(report["recommended_env"].rstrip())
+    if report.get("written_to"):
+        lines.append(f"\n已写入本地覆盖文件: {report['written_to']} (未修改任何 Git 模板)")
+    else:
+        lines.append("\n当前为只读建议模式；如需生成本地覆盖文件，请加参数 --write-local")
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="HC hardware topology & encoder auto-tune advisor")
+    parser.add_argument("--benchmark", action="store_true", help="Run safe offline timer/encode/disk micro-benchmark")
+    parser.add_argument("--benchmark-sec", type=float, default=1.2, help="Timer jitter benchmark duration in seconds")
+    parser.add_argument("--no-encoder-smoke", action="store_true", help="Skip 1-frame PyAV encoder smoke test")
+    parser.add_argument("--json", action="store_true", help="Print machine-readable JSON report")
+    parser.add_argument(
+        "--write-local",
+        nargs="?",
+        const=str(REPO_ROOT / "runtime" / "cpu_topology.local.env"),
+        default=None,
+        metavar="PATH",
+        help="Write recommended env to an untracked local override file (default: runtime/cpu_topology.local.env)",
+    )
+    args = parser.parse_args(argv)
+
+    topo = detect_cpu_topology()
+    enc = detect_video_encoders(smoke_test=not args.no_encoder_smoke)
+    has_ecat = detect_ethercat_master()
+    plan = plan_resource_allocation(topo, has_ethercat=has_ecat, encoders=enc)
+    env_text = render_topology_env_text(plan, topo)
+
+    report: dict[str, Any] = {
+        "topology": topo,
+        "encoders": enc,
+        "plan": plan,
+        "recommended_env": env_text,
+        "written_to": None,
+    }
+    if args.benchmark:
+        report["benchmark"] = run_micro_benchmark(duration_sec=max(0.2, args.benchmark_sec))
+    if args.write_local:
+        dest = write_local_override(env_text, Path(args.write_local), repo_root=REPO_ROOT)
+        report["written_to"] = str(dest)
+
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        print(format_human_report(report))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

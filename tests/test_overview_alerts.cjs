@@ -312,6 +312,28 @@ test('telemetry humanizes intervention errors and exposes blocker action buttons
     assert.ok(doc.querySelector('[data-path="ros.intervention.peer_heartbeat_timeout_sec"]'));
     assert.ok(doc.querySelector('[data-path="ros.command_mux.hardware_ready_timeout_sec"]'));
     assert.ok(doc.getElementById('interventionResetInference'));
+
+    telemetry.renderStatus({
+      performance: {
+        psi: {available: true, cpu_some_avg10: 6.4, memory_some_avg10: 0.2, io_some_avg10: 1.5},
+        cpu: {sampled: true, core_count: 12, avg_pct: 28.5, peak_core: 9, peak_pct: 91.0, peak_iowait_pct: 2.0},
+        control: {samples: 120, last_ms: 1.25, max_ms: 4.8, slow_count: 0, recent_slow_count: 0, contention_count: 0, recent_contention_count: 0},
+        callbacks: {max_ms: 3.4, slow_count: 0, recent_slow_count: 0, latest_slow_name: '', latest_slow_ms: 0},
+        media: {active: true, backend: 'x264', encode_ms: 36.2, send_p99_ms: 58.4, overwritten: 2, skipped: 5},
+        recording: {active: true, queue_pct: 18.0, dropped: 0, export_state: ''},
+        bottleneck: {state: 'bottleneck', source: 'encode', label: '视频编码瓶颈', headline: '相机编码耗时 36.2 ms'},
+      },
+      ros: {state: 'running', domain_id: 13, command_mux: {source: 'vr', output_enabled: false}, topic_health: {}},
+      vr: {state: 'running', tracking: {}},
+      camera: {state: 'running'},
+    });
+    assert.equal(doc.getElementById('perfBottleneckBadge').textContent, '视频编码瓶颈');
+    assert.match(doc.getElementById('perfBottleneckBadge').className, /bad/);
+    assert.match(doc.getElementById('perfCpuPeak').textContent, /CPU 9 · 91\.0%/);
+    assert.equal(doc.getElementById('perfControlMs').textContent, '1.25 ms');
+    assert.match(doc.getElementById('perfEncodeMs').textContent, /36\.2 \/ 58\.4 ms/);
+    assert.match(doc.getElementById('perfCellEncode').className, /culprit-bad/);
+    assert.doesNotMatch(doc.getElementById('perfCellControl').className, /culprit/);
   } finally {
     global.document = prevDoc;
     global.window = prevWin;
