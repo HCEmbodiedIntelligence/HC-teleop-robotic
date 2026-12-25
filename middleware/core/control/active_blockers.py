@@ -4,6 +4,8 @@ from __future__ import annotations
 import time
 from typing import Any
 
+from ..diagnostic_logs import _is_routine_safety_stop
+
 
 _GROUP_LABELS = {
     "right_arm": "右臂",
@@ -267,8 +269,7 @@ def evaluate_active_blockers(
     # 6. Safety stop active
     if bool(status_payload.get("safety_stop_active")):
         reason = str(status_payload.get("safety_reason") or ros_status.get("safety_reason") or "").strip()
-        lower = reason.lower()
-        is_startup_lock = (not reason) or ("startup" in lower) or ("启动" in reason) or ("explicit resume" in lower)
+        is_startup_lock = (not reason) or _is_routine_safety_stop(reason)
         items.append(
             {
                 "code": "safety_stop_active",

@@ -60,10 +60,15 @@ _BRACKET_LEVEL_RE = re.compile(
     r'\[(?:DEBUG|INFO|WARN(?:ING)?|ERR(?:OR)?|FATAL|CRITICAL)\]', re.I
 )
 _MODULE_BRACKET_LEVEL_RE = re.compile(
-    r'\[[A-Za-z0-9_./ -]+[\s:]+(DEBUG|INFO|WARN(?:ING)?|ERR(?:OR)?|FATAL|CRITICAL|Debug|Info|Warn(?:ing)?|Err(?:or)?|Fatal|Critical)\s*\]'
+    r'\[[A-Za-z0-9_./ -]+(?:'
+    r':\s*(?P<colon_lvl>(?i:DEBUG|INFO|WARN(?:ING)?|ERR(?:OR)?|FATAL|CRITICAL))'
+    r'|\s+(?P<space_lvl>DEBUG|INFO|WARN(?:ING)?|ERR(?:OR)?|FATAL|CRITICAL|Debug|Info|Warn(?:ing)?|Err(?:or)?|Fatal|Critical)'
+    r')\s*\]'
 )
 _UNBRACKETED_EXC_RE = re.compile(
-    r'(?:^|\n)\s*(?:(WARNING|ERROR|CRITICAL):|(Traceback \(most recent call last\)|[A-Za-z_][A-Za-z0-9_]*(?:Error|Exception):))'
+    r'(?:^|\n)\s*'
+    r'(?:(?:\[?\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?\]?|\[\d{9,}\.\d+\])\s+)*'
+    r'(?:(WARNING|ERROR|CRITICAL):|(Traceback \(most recent call last\)|[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception):))'
 )
 _TERMINAL_DEDUP_SECONDS = 3.0
 _ROSOUT_LEVELS = {10: 'debug', 20: 'info', 30: 'warning', 40: 'error', 50: 'critical'}
@@ -724,7 +729,7 @@ class DiagnosticLogs:
         if raw_level is None:
             mod_match = _MODULE_BRACKET_LEVEL_RE.search(text)
             if mod_match:
-                raw_level = mod_match[1].lower()
+                raw_level = (mod_match.group('colon_lvl') or mod_match.group('space_lvl')).lower()
         if raw_level is None:
             exc_match = _UNBRACKETED_EXC_RE.search(text)
             if exc_match:

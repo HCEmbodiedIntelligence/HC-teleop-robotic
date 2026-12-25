@@ -4027,13 +4027,15 @@ async function init() {
   const resetSafetyBtn=$('#resetSafetyTuningDefaults');
   if(resetSafetyBtn)resetSafetyBtn.onclick=async()=>{
     try {
-      const selectedProfile=String($('#robotProfileSelect')?.value||config?.robot_profiles?.active||'').trim();
-      const defaultsUrl=selectedProfile
-        ?`/api/config/defaults?profile=${encodeURIComponent(selectedProfile)}`
+      const activeProfile=String(profilesData?.active||config?.robot_profiles?.active||'').trim();
+      const selectedProfile=String($('#robotProfileSelect')?.value||'').trim();
+      const targetProfile=activeProfile||selectedProfile;
+      const defaultsUrl=targetProfile
+        ?`/api/config/defaults?profile=${encodeURIComponent(targetProfile)}`
         :'/api/config/defaults';
       const resp=await api(defaultsUrl);
       const defaults=(resp?.defaults&&typeof resp.defaults==='object')?resp.defaults:{};
-      const resolvedProfile=String(resp?.profile_id||selectedProfile||'').trim();
+      const resolvedProfile=String(resp?.profile_id||targetProfile||'').trim();
       for(const [path,value] of Object.entries(defaults)){
         const input=document.querySelector(`[data-path="${path}"]`);
         if(!input)continue;
@@ -4041,7 +4043,10 @@ async function init() {
         else input.value=String(value);
       }
       const label=resolvedProfile?`机型 ${resolvedProfile} `:'';
-      toast(`已填入${label}默认值，请点击“保存并应用”生效`);
+      const mismatchHint=(selectedProfile&&activeProfile&&selectedProfile!==activeProfile)
+        ?`（下拉框所选 ${selectedProfile} 尚未应用，如需切换请先在上方应用机型）`
+        :'';
+      toast(`已填入当前生效${label}默认值，请点击“保存并应用”生效${mismatchHint}`);
     } catch(error){
       toast(`读取默认配置失败：${error.message}`,true);
     }

@@ -461,7 +461,7 @@ def test_ros_bridge_runner_early_joint_names_and_observable_fallbacks():
 
     class _FakeNode:
         def create_subscription(self, msg_type, topic, cb, qos, callback_group=None):
-            sub = SimpleNamespace(topic=topic, cb=cb)
+            sub = SimpleNamespace(topic=topic, cb=cb, qos=qos)
             created_subs.append(sub)
             return sub
 
@@ -493,11 +493,16 @@ def test_ros_bridge_runner_early_joint_names_and_observable_fallbacks():
     runner.telemetry_node = _FakeNode()
     runner._setup_telemetry_subscriptions(lambda _t: object, lambda _m: {})
 
-    # Fallback subscriptions must be tracked in subscription_names, trackers, and _timed_callback.
+    # Passive fallback subscriptions use BEST_EFFORT QoS and are NOT added to trackers
+    # so robots that do not publish them never get false no_data/low_rate health alerts.
+    from rclpy.qos import ReliabilityPolicy
+
     for fb_topic in ("/status/arms/drag", "/status/teleop"):
         assert fb_topic in runner.subscription_names
-        assert fb_topic in runner.trackers
+        assert fb_topic not in runner.trackers
         assert f"telemetry:{fb_topic}" in timed_names
+        fb_sub = next(s for s in created_subs if s.topic == fb_topic)
+        assert fb_sub.qos.reliability == ReliabilityPolicy.BEST_EFFORT
 
     # Joint names update immediately even when event_max_hz throttles websocket emission.
     obs_sub = next(s for s in created_subs if s.topic == "/observation/joint_states")
@@ -599,6 +604,13 @@ def test_diagnostic_logs_bracket_regex_precision_and_tail_seek_line_alignment(tm
         assert _level("[RTPS_QOS_CHECK Error] incompatible qos") == "error"
         assert _level("[HC-Middleware ERR] failed") == "error"
         assert _level("[HC-Adapters WARN] retrying") == "warning"
+        assert _level("[my_node WARN] jitter") == "warning"
+        assert _level("[camera: error] frame dropped") == "error"
+        assert _level("2026-12-25 12:00:00 ValueError: bad value") == "error"
+
+        # P2-1: recorder refreshes qos_observer after initial and deactivated idle_readers.
+        rec_src = (Path(__file__).resolve().parents[1] / "middleware/core/recording/ros_recording_executor.py").read_text(encoding="utf-8")
+        assert rec_src.count("qos_observer.refresh()") >= 3
 
         # P2-8: external active log tail seek (size - 65536) skips partial line and orphan traceback lines.
         big_log = ext_session / "big.log"

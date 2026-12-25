@@ -437,23 +437,54 @@ def test_process_policy_auto_env_cpuset_intersection_and_invalid_env(monkeypatch
     assert art_bounded.transcode_pool_cpus <= small_allowed
     assert rec_bounded.cpus <= small_allowed
 
-    # P3-7b: Invalid env specs do not raise ValueError; artifact_worker reserves EtherCAT cores {1, 4}.
+    # Invalid env specs safely fall through to topology/builtin defaults whether topology= is passed or not.
     monkeypatch.setenv("HC_DATASET_CPUS", "bogus-value")
     monkeypatch.setenv("HC_RECORDING_CPUS", "9-2")
     monkeypatch.setenv("HC_TRANSCODE_CPUS", "nope")
-    assert resolve_role_policy("dataset_projection", topology=topo_auto, online_cpus=twelve, allowed_cpus=twelve).cpus == frozenset()
-    assert resolve_role_policy("recording_writer", topology=topo_auto, online_cpus=twelve, allowed_cpus=twelve).cpus == frozenset()
-    assert resolve_role_policy("artifact_worker", topology=topo_auto, online_cpus=twelve, allowed_cpus=twelve).cpus == frozenset()
+    assert resolve_role_policy("dataset_projection", topology=topo_auto, online_cpus=twelve, allowed_cpus=twelve).cpus == frozenset({7})
+    assert resolve_role_policy("recording_reader_shared", topology=topo_auto, online_cpus=twelve, allowed_cpus=twelve).cpus == frozenset({7, 8, 9, 10, 11})
+    assert resolve_role_policy("recording_writer", topology=topo_auto, online_cpus=twelve, allowed_cpus=twelve).cpus == frozenset({8, 9, 10, 11})
+    assert resolve_role_policy("artifact_worker", topology=topo_auto, online_cpus=twelve, allowed_cpus=twelve).cpus == frozenset({11})
+
+    # Real runtime path (NO topology= passed): malformed env vars must NEVER raise ValueError.
+    monkeypatch.setenv("HC_DATASET_CPUS", "bad_spec")
+    monkeypatch.setenv("HC_RECORDING_CPUS", "bad_spec")
+    monkeypatch.setenv("HC_MEDIA_CPUS", "9-1")
+    monkeypatch.setenv("HC_TOPOLOGY_MIN_CORES", "not_int")
+    monkeypatch.setenv("HC_V23_CPU", "bad")
+    assert resolve_role_policy("dataset_projection", online_cpus=twelve, allowed_cpus=twelve).cpus == frozenset({7})
+    assert resolve_role_policy("recording_writer", online_cpus=twelve, allowed_cpus=twelve).cpus == frozenset({8, 9, 10, 11})
+    assert resolve_role_policy("solver_rt", online_cpus=twelve, allowed_cpus=twelve).cpus == frozenset({2})
+
+    # P2-5: artifact_worker must NOT fall back to core 11 outside HC_RECORDING_CPUS.
+    monkeypatch.delenv("HC_MEDIA_CPUS", raising=False)
+    monkeypatch.delenv("HC_TOPOLOGY_MIN_CORES", raising=False)
+    monkeypatch.delenv("HC_V23_CPU", raising=False)
+    monkeypatch.delenv("HC_DATASET_CPUS", raising=False)
+    monkeypatch.setenv("HC_TRANSCODE_CPUS", "auto")
+    monkeypatch.setenv("HC_RECORDING_CPUS", "7")
+    monkeypatch.setenv("HC_MEDIA_CPUS", "8-11")
+    art_empty_pool = resolve_role_policy("artifact_worker", online_cpus=twelve, allowed_cpus=twelve)
+    assert art_empty_pool.cpus == frozenset()
+    assert art_empty_pool.transcode_pool_cpus == frozenset()
+
+    # P2-5: explicit HC_DATASET_CPUS override on small host sets degraded=False.
+    monkeypatch.delenv("HC_TRANSCODE_CPUS", raising=False)
+    monkeypatch.delenv("HC_RECORDING_CPUS", raising=False)
+    monkeypatch.delenv("HC_MEDIA_CPUS", raising=False)
+    monkeypatch.setenv("HC_DATASET_CPUS", "2")
+    eight = set(range(8))
+    shared_small = resolve_role_policy("recording_reader_shared", online_cpus=eight, allowed_cpus=eight)
+    assert shared_small.cpus == frozenset({2})
+    assert shared_small.degraded is False
 
     monkeypatch.delenv("HC_DATASET_CPUS", raising=False)
-    monkeypatch.delenv("HC_RECORDING_CPUS", raising=False)
-    monkeypatch.delenv("HC_TRANSCODE_CPUS", raising=False)
     monkeypatch.setenv("HC_HAS_ETHERCAT_MASTER", "0")
     art_default = resolve_role_policy("artifact_worker", online_cpus=twelve, allowed_cpus=twelve)
     assert not (art_default.transcode_pool_cpus & {1, 2, 3, 4, 5, 6, 7})
 
 
-def test_summarize_runtime_performance_prefers_severity_and_reads_active_source():
+def test_summarize_runtime_performance_prefers_severity_and_reads_active_source(tmp_path: Path):
     now_ns = 100_000_000_000
     snap = summarize_runtime_performance(
         {
@@ -473,3 +504,54 @@ def test_summarize_runtime_performance_prefers_severity_and_reads_active_source(
     assert snap["control"]["last_ms"] == 11.5
     assert snap["bottleneck"]["source"] == "disk_io"
     assert snap["bottleneck"]["state"] == "bottleneck"
+
+    # P3-2: Recent slow entry is preferred over stale trailing entry when out of order.
+    recent_pick = summarize_runtime_performance(
+        {
+            "psi": {"available": True, "cpu_some_avg10": 0.0, "memory_some_avg10": 0.0, "io_some_avg10": 0.0},
+            "cpu": {"sampled": True, "core_count": 12, "avg_pct": 10.0, "peak_core": 1, "peak_pct": 20.0, "peak_iowait_pct": 0.0},
+        },
+        ros_status={
+            "slow_callbacks": [
+                {"name": "fresh_cb", "elapsed_ms": 62.0, "finished_ns": now_ns - 1_000_000_000},
+                {"name": "old_cb", "elapsed_ms": 22.0, "finished_ns": now_ns - 30_000_000_000},
+            ],
+            "slow_command_stages": [
+                {"source": "vr", "channel": "arm", "stamp_ns": now_ns - 500_000_000, "stages": {"ik": {"wall_ms": 17.0}, "total": {"wall_ms": 18.0}}},
+                {"source": "vr", "channel": "arm", "stamp_ns": now_ns - 30_000_000_000, "stages": {"stale": {"wall_ms": 11.0}, "total": {"wall_ms": 11.0}}},
+            ],
+        },
+        now_ns=now_ns,
+    )
+    assert recent_pick["callbacks"]["latest_slow_name"] == "fresh_cb"
+    assert recent_pick["control"]["latest_slow_stage"] == "ik"
+
+    # P3-2: Recording dropped counter is delta-windowed (not sticky for the entire session).
+    now_t = [100.0]
+    sampler = SystemPerformanceSampler(tmp_path / "no_proc", min_interval_sec=0.0, clock=lambda: now_t[0])
+    s1 = sampler.sample(recording_status={"recording": True, "dropped": 2})
+    r1 = summarize_runtime_performance(s1, recording_status={"recording": True, "dropped": 2}, now_ns=now_ns)
+    assert r1["bottleneck"]["source"] == "disk_io"
+    assert r1["recording"]["recent_dropped"] == 2
+
+    now_t[0] = 112.0  # 12s later with no new drops -> clears back to ok
+    s2 = sampler.sample(recording_status={"recording": True, "dropped": 2})
+    r2 = summarize_runtime_performance(s2, recording_status={"recording": True, "dropped": 2}, now_ns=now_ns)
+    assert r2["bottleneck"]["state"] == "ok"
+    assert r2["recording"]["recent_dropped"] == 0
+
+    # Immediate clear when recording stops.
+    s3 = sampler.sample(recording_status={"recording": True, "dropped": 5})
+    assert s3["recent_recording_drops"] == 3
+    s4 = sampler.sample(recording_status={"recording": False, "dropped": 5})
+    assert s4["recent_recording_drops"] == 0
+
+    # P3-6: 6-core / 12-thread topology emits a tight non-RT pool note.
+    sys_6p12t = tmp_path / "sys_6p12t"
+    sys_6p12t.mkdir()
+    (sys_6p12t / "online").write_text("0-11\n", encoding="utf-8")
+    for p_idx in range(6):
+        _write_sysfs_cpu(sys_6p12t, p_idx, core_id=p_idx, siblings=f"{p_idx},{p_idx + 6}", max_freq_khz=3_600_000)
+        _write_sysfs_cpu(sys_6p12t, p_idx + 6, core_id=p_idx, siblings=f"{p_idx},{p_idx + 6}", max_freq_khz=3_600_000)
+    plan_6p12t = ath.plan_resource_allocation(ath.detect_cpu_topology(sys_6p12t), has_ethercat=True)
+    assert any("share cores" in note or "8+ physical cores" in note for note in plan_6p12t["notes"])

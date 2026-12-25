@@ -393,6 +393,10 @@ def plan_resource_allocation(
     # Carve shared dataset & media pools outside the union of STD and X1L RT cores so one
     # local override file remains collision-free even if EtherCAT starts/stops later.
     x1l_support, dataset_pool, media_pool = _split_remaining(all_rt_reserved)
+    if bool(x1l_support & dataset_pool) or len(media_pool) <= 1:
+        plan_notes.append(
+            "Non-RT CPU pool is tight; support and dataset roles share cores and media pool is limited to remaining threads (8+ physical cores recommended for concurrent X1L control and heavy transcoding)."
+        )
     freed_non_ecat = (x1l_rt_set - std_rt_set) - std_rt_reserved
     std_support = (freed_non_ecat | x1l_support) - std_rt_reserved
     if not std_support:

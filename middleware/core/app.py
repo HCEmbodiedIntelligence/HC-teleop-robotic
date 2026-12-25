@@ -669,7 +669,7 @@ class MiddlewareRuntime:
             else {"recording": False, "enabled": False}
         )
         perf_summary = summarize_runtime_performance(
-            self._perf_sampler.sample(),
+            self._perf_sampler.sample(recording_status=recording_status),
             ros_status=ros_status,
             camera_status=camera_status,
             recording_status=recording_status,

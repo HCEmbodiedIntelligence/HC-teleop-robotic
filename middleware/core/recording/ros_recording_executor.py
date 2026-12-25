@@ -642,6 +642,11 @@ def _raw_recording_process(
             for item, source in idle_readers:
                 create_subscription(item, source, recording=False,
                                     warm=item['topic'] in warm_topics)
+            if qos_observer is not None:
+                try:
+                    qos_observer.refresh()
+                except Exception:
+                    pass
             capture_seen = False
             has_capture_subscriptions = False
             subscriptions_ready_event.clear()
@@ -650,6 +655,11 @@ def _raw_recording_process(
         for item, source in idle_readers:
             create_subscription(item, source, recording=False,
                                 warm=item['topic'] in warm_topics)
+        if qos_observer is not None:
+            try:
+                qos_observer.refresh()
+            except Exception:
+                pass
         import gc
 
         gc.collect()

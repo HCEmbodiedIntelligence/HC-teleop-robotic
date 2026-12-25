@@ -432,7 +432,7 @@ test('resetSafetyTuningDefaults restores active profile defaults instead of gene
       });
     }
     if (url === '/api/robot-profiles') {
-      return response({active: 'x1', profiles: [{id: 'x1', display_name: 'X1'}], standard_topics: {}});
+      return response({active: 'x1', profiles: [{id: 'x1', display_name: 'X1'}, {id: 'x1l', display_name: 'X1L'}], standard_topics: {}});
     }
     return response({state: 'stopped', logs: []});
   };
@@ -452,6 +452,16 @@ test('resetSafetyTuningDefaults restores active profile defaults instead of gene
     assert.equal(doc.querySelector('[data-path="ros.intervention.max_arm_velocity_rad_s"]').value, '2');
     assert.equal(doc.querySelector('[data-path="ros.command_mux.hardware_ready_timeout_sec"]').value, '2');
     assert.ok(defaultsUrls.some(u => u.includes('profile=x1')));
+
+    // Even when user changes #robotProfileSelect dropdown without activating it,
+    // resetSafetyTuningDefaults still fetches the ACTIVE profile ('x1'), not 'x1l'.
+    defaultsUrls.length = 0;
+    const sel = doc.getElementById('robotProfileSelect');
+    sel.value = 'x1l';
+    doc.getElementById('resetSafetyTuningDefaults').click();
+    await settle();
+    await settle();
+    assert.deepEqual(defaultsUrls, ['/api/config/defaults?profile=x1']);
 
     // Clearing a numeric field must raise a clear validation error instead of silently coercing "" to 0.
     const cfgUrl = 'file://' + path.join(__dirname, '../middleware/core/static/modules/config.js');

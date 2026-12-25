@@ -1,6 +1,7 @@
 """Lightweight Linux PSI, per-core CPU peak, and runtime stutter attribution sampler."""
 from __future__ import annotations
 
+from collections import deque
 from pathlib import Path
 import threading
 import time
@@ -81,6 +82,8 @@ class SystemPerformanceSampler:
         self._last_at = -1e9
         self._prev_cores: dict[int, tuple[int, int, int]] = {}
         self._cached: dict[str, Any] | None = None
+        self._prev_rec_dropped: int | None = None
+        self._recent_drop_events: deque[tuple[float, int]] = deque(maxlen=64)
 
     def _read_psi(self) -> dict[str, Any]:
         pressure_dir = self.proc_root / "pressure"
@@ -179,17 +182,42 @@ class SystemPerformanceSampler:
             "hot_cores": hot,
         }
 
-    def sample(self, *, force: bool = False) -> dict[str, Any]:
+    def sample(
+        self,
+        *,
+        force: bool = False,
+        recording_status: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         with self._lock:
             now = float(self._clock())
-            if not force and self._cached is not None and (now - self._last_at) < self.min_interval_sec:
-                return self._cached
-            snapshot = {
-                "psi": self._read_psi(),
-                "cpu": self._read_cpu_peaks(),
-            }
-            self._cached = snapshot
-            self._last_at = now
+            if force or self._cached is None or (now - self._last_at) >= self.min_interval_sec:
+                self._cached = {
+                    "psi": self._read_psi(),
+                    "cpu": self._read_cpu_peaks(),
+                }
+                self._last_at = now
+            snapshot = self._cached
+            if isinstance(recording_status, dict):
+                if not bool(recording_status.get("recording")):
+                    self._prev_rec_dropped = None
+                    self._recent_drop_events.clear()
+                    recent_drops = 0
+                else:
+                    cur = int(recording_status.get("dropped") or 0)
+                    if self._prev_rec_dropped is None or cur < self._prev_rec_dropped:
+                        self._recent_drop_events.clear()
+                        if cur > 0:
+                            self._recent_drop_events.append((now, cur))
+                    else:
+                        delta = cur - self._prev_rec_dropped
+                        if delta > 0:
+                            self._recent_drop_events.append((now, delta))
+                    self._prev_rec_dropped = cur
+                    window_sec = _RECENT_STALL_WINDOW_NS / 1e9
+                    while self._recent_drop_events and (now - self._recent_drop_events[0][0]) > window_sec:
+                        self._recent_drop_events.popleft()
+                    recent_drops = sum(count for _ts, count in self._recent_drop_events)
+                return {**snapshot, "recent_recording_drops": recent_drops}
             return snapshot
 
 
@@ -239,7 +267,11 @@ def _summarize_control_and_callbacks(
         if isinstance(item, dict)
         and (now_ns - int(item.get("stamp_ns") or 0)) <= _RECENT_STALL_WINDOW_NS
     ]
-    latest_stage = slow_stages[-1] if slow_stages and isinstance(slow_stages[-1], dict) else None
+    latest_stage = (
+        recent_slow_stages[-1]
+        if recent_slow_stages
+        else (slow_stages[-1] if slow_stages and isinstance(slow_stages[-1], dict) else None)
+    )
     latest_stage_ms = 0.0
     latest_stage_name = ""
     if latest_stage and isinstance(latest_stage.get("stages"), dict):
@@ -287,7 +319,11 @@ def _summarize_control_and_callbacks(
         if isinstance(item, dict)
         and (now_ns - int(item.get("finished_ns") or 0)) <= _RECENT_STALL_WINDOW_NS
     ]
-    latest_cb = slow_cbs[-1] if slow_cbs and isinstance(slow_cbs[-1], dict) else None
+    latest_cb = (
+        recent_slow_cbs[-1]
+        if recent_slow_cbs
+        else (slow_cbs[-1] if slow_cbs and isinstance(slow_cbs[-1], dict) else None)
+    )
     callback_summary = {
         "max_ms": round(max_cb_ms, 2),
         "max_name": max_cb_name,
@@ -368,6 +404,11 @@ def summarize_runtime_performance(
     control, callbacks = _summarize_control_and_callbacks(ros_status, now_ns=ref_ns)
     media = _summarize_media(camera_status)
     recording = _summarize_recording_io(recording_status)
+    if "recent_recording_drops" in (system_snapshot or {}):
+        recent_drops = int((system_snapshot or {}).get("recent_recording_drops") or 0)
+    else:
+        recent_drops = recording["dropped"] if recording["active"] else 0
+    recording["recent_dropped"] = recent_drops
 
     state = "ok"
     source = "none"
@@ -410,16 +451,16 @@ def summarize_runtime_performance(
         io_psi >= 15.0
         or peak_iowait >= 25.0
         or recording["queue_pct"] >= 70.0
-        or recording["dropped"] > 0
+        or recent_drops > 0
     ):
-        io_state = "bottleneck" if (io_psi >= 35.0 or recording["queue_pct"] >= 90.0 or recording["dropped"] > 0) else "warning"
+        io_state = "bottleneck" if (io_psi >= 35.0 or recording["queue_pct"] >= 90.0 or recent_drops > 0) else "warning"
         candidates.append((
             2 if io_state == "bottleneck" else 1,
             -2,
             io_state,
             "disk_io",
             "写盘 / 队列压力",
-            f"IO 压力 avg10={io_psi:.1f}% · iowait 峰值 {peak_iowait:.1f}% · 录制队列 {recording['queue_pct']:.1f}%（丢帧 {recording['dropped']}）",
+            f"IO 压力 avg10={io_psi:.1f}% · iowait 峰值 {peak_iowait:.1f}% · 录制队列 {recording['queue_pct']:.1f}%（近10s丢帧 {recent_drops} / 累计 {recording['dropped']}）",
         ))
     if media["active"] and (media["encode_ms"] >= 22.0 or media["send_p99_ms"] >= 35.0):
         m_state = "bottleneck" if (media["encode_ms"] >= 33.0 or media["send_p99_ms"] >= 55.0) else "warning"
@@ -483,7 +524,7 @@ def summarize_runtime_performance(
         ),
         "disk_io": (
             "bad"
-            if (io_psi >= 35.0 or recording["queue_pct"] >= 90.0 or recording["dropped"] > 0)
+            if (io_psi >= 35.0 or recording["queue_pct"] >= 90.0 or recent_drops > 0)
             else "warn"
             if (io_psi >= 15.0 or recording["queue_pct"] >= 70.0 or peak_iowait >= 25.0)
             else ""

@@ -349,23 +349,48 @@ class IsolatedRosBridge:
                             str(item.get("endpoint_kind") or ""),
                             str(item.get("event_type") or ""),
                         )
+                        cur_count = int(item.get("count") or item.get("total_count") or 0)
                         prev = merged_map.get(mkey)
-                        if prev is None or int(item.get("count") or item.get("total_count") or 0) >= int(
-                            prev.get("count") or prev.get("total_count") or 0
-                        ):
-                            merged_map[mkey] = dict(item)
+                        if prev is None:
+                            entry = dict(item)
+                            entry["count"] = cur_count
+                            merged_map[mkey] = entry
+                        else:
+                            prev["count"] = int(prev.get("count") or 0) + cur_count
+                            cur_first = item.get("first_seen")
+                            prev_first = prev.get("first_seen")
+                            if isinstance(cur_first, (int, float)) and cur_first > 0 and (
+                                not isinstance(prev_first, (int, float)) or prev_first <= 0 or cur_first < prev_first
+                            ):
+                                prev["first_seen"] = cur_first
+                            cur_last = item.get("last_seen")
+                            prev_last = prev.get("last_seen")
+                            if isinstance(cur_last, (int, float)) and (
+                                not isinstance(prev_last, (int, float)) or cur_last > prev_last
+                            ):
+                                prev["last_seen"] = cur_last
+                            prev_node = str(prev.get("node") or "").strip()
+                            cur_node = str(item.get("node") or "").strip()
+                            if cur_node:
+                                nodes = [n for n in prev_node.split(",") if n]
+                                if cur_node not in nodes:
+                                    nodes.append(cur_node)
+                                prev["node"] = ",".join(nodes)
                 merged_mismatches = list(merged_map.values())
-                result["qos_events"] = {
+                mismatch_total = sum(int(m.get("count") or 0) for m in merged_mismatches)
+                merged_qos = {
                     **local_qos,
                     **core_qos,
                     "active": bool(core_qos.get("active") or local_qos.get("active") or merged_mismatches),
                     "mismatches": merged_mismatches,
                     "mismatch_topics": len(merged_mismatches),
-                    "mismatch_total": int(core_qos.get("mismatch_total") or 0)
-                    + int(local_qos.get("mismatch_total") or 0),
-                    "total_events": int(core_qos.get("total_events") or 0)
-                    + int(local_qos.get("total_events") or 0),
+                    "mismatch_total": mismatch_total,
                 }
+                if "total_events" in core_qos or "total_events" in local_qos:
+                    merged_qos["total_events"] = mismatch_total
+                else:
+                    merged_qos.pop("total_events", None)
+                result["qos_events"] = merged_qos
         result["isolated_control_process"] = True
         if core.get("state") != "running":
             result.update(state=core.get("state", "starting"), error=core.get("error"))

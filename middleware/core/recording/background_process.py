@@ -33,8 +33,16 @@ def bundle_encode_cpus(job: dict) -> frozenset[int]:
         return frozenset()
     if os.environ.get('HC_TRANSCODE_CPUS', '').strip().lower() not in ('', 'auto'):
         return frozenset()
+    from tools.runtime.cpu_topology import parse_cpu_list
     from tools.runtime.process_policy import resolve_role_policy
 
+    rec_override = os.environ.get('HC_RECORDING_CPUS', '').strip().lower()
+    if rec_override and rec_override != 'auto':
+        try:
+            if not parse_cpu_list(rec_override):
+                return frozenset()
+        except ValueError:
+            return frozenset()
     try:
         policy = resolve_role_policy('artifact_worker', allowed_cpus=set(_artifact_cpus))
     except (OSError, ValueError):

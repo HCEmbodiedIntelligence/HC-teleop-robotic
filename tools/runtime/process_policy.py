@@ -70,11 +70,15 @@ def _is_disabled_spec(spec: str) -> bool:
     return spec.strip().lower() in {"off", "none", "false"}
 
 
-def _try_parse_cpu_list(spec: str) -> set[int]:
+def _parse_explicit_cpu_override(spec: str) -> set[int] | None:
+    text = spec.strip().lower()
+    if not text or text == "auto" or text in {"off", "none", "false"}:
+        return None
     try:
-        return parse_cpu_list(spec)
+        parsed = parse_cpu_list(text)
+        return parsed if parsed else None
     except ValueError:
-        return set()
+        return None
 
 
 def resolve_role_policy(
@@ -148,72 +152,113 @@ def resolve_role_policy(
 
     if role == "dataset_projection":
         if _is_disabled_spec(ds_env):
-            target: set[int] = set()
-        elif ds_env and ds_env != "auto":
-            target = _try_parse_cpu_list(ds_env)
+            return RolePolicy(
+                role=role,
+                cpus=frozenset(),
+                nice=-3,
+                degraded=False,
+                source_file=topo.source_file,
+            )
+        explicit_ds = _parse_explicit_cpu_override(ds_env)
+        if explicit_ds is not None:
+            effective = _safe_set(explicit_ds)
+            degraded = not bool(effective)
         elif enough_cores:
-            target = set(topo.dataset_cpus)
+            effective = _safe_set(set(topo.dataset_cpus))
+            degraded = False
         else:
-            target = set()
+            effective = frozenset()
+            degraded = True
         return RolePolicy(
             role=role,
-            cpus=_safe_set(target),
+            cpus=effective,
             nice=-3,
-            degraded=(not enough_cores and not (ds_env and ds_env not in {"auto", "off", "none", "false"})),
+            degraded=degraded,
             source_file=topo.source_file,
         )
 
     if role == "recording_reader_shared":
-        if _is_disabled_spec(ds_env):
-            target = set()
-        elif ds_env and ds_env != "auto":
-            target = _try_parse_cpu_list(ds_env) | set(topo.media_cpus)
-        elif enough_cores:
-            target = set(topo.dataset_cpus) | set(topo.media_cpus)
-        else:
-            target = set()
         reader_nice = _parse_int_env("HC_RECORDING_READER_NICE", topo.webrtc_nice, min_nice=-3, max_nice=0)
+        if _is_disabled_spec(ds_env):
+            return RolePolicy(
+                role=role,
+                cpus=frozenset(),
+                nice=reader_nice,
+                degraded=False,
+                source_file=topo.source_file,
+            )
+        explicit_ds = _parse_explicit_cpu_override(ds_env)
+        if explicit_ds is not None:
+            target = explicit_ds | (set(topo.media_cpus) if enough_cores else set())
+            effective = _safe_set(target)
+            degraded = not bool(effective)
+        elif enough_cores:
+            effective = _safe_set(set(topo.dataset_cpus) | set(topo.media_cpus))
+            degraded = False
+        else:
+            effective = frozenset()
+            degraded = True
         return RolePolicy(
             role=role,
-            cpus=_safe_set(target),
+            cpus=effective,
             nice=reader_nice,
-            degraded=not enough_cores,
+            degraded=degraded,
             source_file=topo.source_file,
         )
 
     if role == "recording_reader_media":
-        if _is_disabled_spec(rec_env):
-            target = set()
-        elif rec_env and rec_env != "auto":
-            target = _try_parse_cpu_list(rec_env)
-        elif enough_cores:
-            target = set(topo.recording_cpus)
-        else:
-            target = set()
         reader_nice = _parse_int_env("HC_RECORDING_READER_NICE", topo.webrtc_nice, min_nice=-3, max_nice=0)
+        if _is_disabled_spec(rec_env):
+            return RolePolicy(
+                role=role,
+                cpus=frozenset(),
+                nice=reader_nice,
+                degraded=False,
+                source_file=topo.source_file,
+            )
+        explicit_rec = _parse_explicit_cpu_override(rec_env)
+        if explicit_rec is not None:
+            effective = _safe_set(explicit_rec)
+            degraded = not bool(effective)
+        elif enough_cores:
+            effective = _safe_set(set(topo.recording_cpus))
+            degraded = False
+        else:
+            effective = frozenset()
+            degraded = True
         return RolePolicy(
             role=role,
-            cpus=_safe_set(target),
+            cpus=effective,
             nice=reader_nice,
-            degraded=not enough_cores,
+            degraded=degraded,
             source_file=topo.source_file,
         )
 
     if role == "recording_writer":
-        if _is_disabled_spec(rec_env):
-            target = set()
-        elif rec_env and rec_env != "auto":
-            target = _try_parse_cpu_list(rec_env)
-        elif enough_cores:
-            target = set(topo.recording_cpus)
-        else:
-            target = set()
         writer_nice = _parse_int_env("HC_RECORDING_NICE", topo.recording_nice, min_nice=0, max_nice=19)
+        if _is_disabled_spec(rec_env):
+            return RolePolicy(
+                role=role,
+                cpus=frozenset(),
+                nice=writer_nice,
+                degraded=False,
+                source_file=topo.source_file,
+            )
+        explicit_rec = _parse_explicit_cpu_override(rec_env)
+        if explicit_rec is not None:
+            effective = _safe_set(explicit_rec)
+            degraded = not bool(effective)
+        elif enough_cores:
+            effective = _safe_set(set(topo.recording_cpus))
+            degraded = False
+        else:
+            effective = frozenset()
+            degraded = True
         return RolePolicy(
             role=role,
-            cpus=_safe_set(target),
+            cpus=effective,
             nice=writer_nice,
-            degraded=not enough_cores,
+            degraded=degraded,
             source_file=topo.source_file,
         )
 
@@ -233,29 +278,46 @@ def resolve_role_policy(
             reserved.add(ecat_topo.marvin_rt_cpu)
             if ecat_topo.ecat_cpu is not None:
                 reserved.add(ecat_topo.ecat_cpu)
-        pool = (allowed & topo.recording_cpus & topo.media_cpus & topo.safe_system_cpus) - reserved
         if _is_disabled_spec(tr_env):
-            target = set()
-            pool = set()
-        elif tr_env and tr_env != "auto":
-            target = _try_parse_cpu_list(tr_env) & allowed
-            pool = target
-        elif enough_cores:
-            if pool:
-                target = {max(pool)}
-            elif 11 in allowed and 11 not in reserved:
-                target = {11}
-            else:
-                target = set()
-        else:
-            target = set()
-            pool = set()
+            return RolePolicy(
+                role=role,
+                cpus=frozenset(),
+                nice=10,
+                transcode_pool_cpus=frozenset(),
+                degraded=False,
+                source_file=topo.source_file,
+            )
+        explicit_tr = _parse_explicit_cpu_override(tr_env)
+        if explicit_tr is not None:
+            effective = _safe_set(explicit_tr)
+            return RolePolicy(
+                role=role,
+                cpus=effective,
+                nice=10,
+                transcode_pool_cpus=effective,
+                degraded=not bool(effective),
+                source_file=topo.source_file,
+            )
+        if enough_cores:
+            pool = (allowed & topo.recording_cpus & topo.media_cpus & topo.safe_system_cpus) - reserved
+            if not pool:
+                pool = (allowed & topo.recording_cpus & topo.safe_system_cpus) - reserved
+            target = {max(pool)} if pool else set()
+            effective = _safe_set(target)
+            return RolePolicy(
+                role=role,
+                cpus=effective,
+                nice=10,
+                transcode_pool_cpus=_safe_set(pool),
+                degraded=not bool(effective),
+                source_file=topo.source_file,
+            )
         return RolePolicy(
             role=role,
-            cpus=_safe_set(target),
+            cpus=frozenset(),
             nice=10,
-            transcode_pool_cpus=_safe_set(pool),
-            degraded=not enough_cores,
+            transcode_pool_cpus=frozenset(),
+            degraded=True,
             source_file=topo.source_file,
         )
 

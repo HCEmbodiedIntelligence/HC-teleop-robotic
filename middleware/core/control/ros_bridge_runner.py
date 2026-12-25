@@ -496,26 +496,34 @@ class RosBridgeRunner:
             )
             self.subscription_names.append("/vrdata")
 
-        # Only add fallback subscriptions if the active profile omitted them from ros.subscriptions.
-        if "/status/arms/drag" not in self.trackers or "/status/teleop" not in self.trackers:
+        # Passive fallback subscriptions for profiles omitting /status/arms/drag or /status/teleop.
+        # Do NOT register them in self.trackers (avoids false no_data/low_rate health alerts on
+        # robots that do not publish them), and use BEST_EFFORT + VOLATILE QoS so DDS never raises
+        # incompatible-QoS warnings against either RELIABLE or BEST_EFFORT publishers.
+        if (
+            "/status/arms/drag" not in self.subscription_names
+            or "/status/teleop" not in self.subscription_names
+        ):
             from std_msgs.msg import String
 
+            fallback_qos = QoSProfile(
+                depth=10,
+                history=HistoryPolicy.KEEP_LAST,
+                reliability=ReliabilityPolicy.BEST_EFFORT,
+                durability=DurabilityPolicy.VOLATILE,
+            )
             for fallback_topic, ingest_fn in (
                 ("/status/arms/drag", _ingest_drag_status),
                 ("/status/teleop", _ingest_teleop_caps),
             ):
-                if fallback_topic in self.trackers:
+                if fallback_topic in self.subscription_names:
                     continue
-                fb_tracker = TopicHealthTracker(fallback_topic, "std_msgs/msg/String")
-                self.trackers[fallback_topic] = fb_tracker
 
                 def _fallback_cb(
                     msg: Any,
                     *,
-                    _tracker: TopicHealthTracker = fb_tracker,
                     _ingest: Any = ingest_fn,
                 ) -> None:
-                    _tracker.record_message(time.monotonic())
                     _ingest(bridge, msg)
 
                 self.subscriptions.append(
@@ -523,7 +531,7 @@ class RosBridgeRunner:
                         String,
                         fallback_topic,
                         bridge._timed_callback("telemetry:" + fallback_topic, _fallback_cb),
-                        10,
+                        fallback_qos,
                         callback_group=bridge._telemetry_callback_group,
                     )
                 )

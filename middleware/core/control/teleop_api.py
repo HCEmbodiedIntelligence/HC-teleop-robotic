@@ -55,10 +55,17 @@ def register_teleop_routes(
         return web.json_response({"accepted": accepted}, status=202 if accepted else 429)
 
     async def emergency_stop(request: web.Request) -> web.Response:
-        data, err = await _read_json_object(request)
-        if err is not None:
-            return err
-        runtime._on_safety_event(str(data.get("reason", "dashboard emergency stop")))
+        # Safety stop must always execute even when a caller sends malformed or non-object JSON.
+        reason = "dashboard emergency stop"
+        try:
+            raw = await request.read()
+            if raw and raw.strip():
+                parsed = json.loads(raw.decode("utf-8"))
+                if isinstance(parsed, dict) and parsed.get("reason"):
+                    reason = str(parsed["reason"])
+        except Exception:
+            pass
+        runtime._on_safety_event(reason)
         return web.json_response({"accepted": True}, status=202)
 
     async def safety_resume(request: web.Request) -> web.Response:
@@ -144,7 +151,7 @@ def register_teleop_routes(
             proposed["ros"]["command_mux"]["source"] = source
 
             try:
-                accepted = bool(runtime.ros.set_control_source(source))
+                accepted = bool(await asyncio.to_thread(runtime.ros.set_control_source, source))
             except ValueError as exc:
                 return web.json_response(
                     {"accepted": False, "source": previous_source, "error": str(exc)},
@@ -175,27 +182,45 @@ def register_teleop_routes(
             try:
                 await asyncio.to_thread(store.save, proposed)
             except Exception as exc:
+                rolled_back = previous_source == source
                 if previous_source != source:
-                    runtime.config["ros"]["command_mux"]["source"] = previous_source
                     try:
-                        runtime.ros.set_control_source(previous_source)
-                        runtime.ros.publish(
-                            "/control/teleop/enabled",
-                            "std_msgs/msg/Bool",
-                            {"data": previous_source == "vr"},
+                        rolled_back = bool(
+                            await asyncio.to_thread(runtime.ros.set_control_source, previous_source)
                         )
-                        runtime.emit(
-                            envelope("control_source", "middleware", {"source": previous_source}),
-                            ["websocket"],
-                        )
-                        SafetyController.send_snapshot(runtime, source_override=previous_source)
                     except Exception:
-                        pass
+                        rolled_back = False
+                    if rolled_back:
+                        runtime.config["ros"]["command_mux"]["source"] = previous_source
+                        try:
+                            runtime.ros.publish(
+                                "/control/teleop/enabled",
+                                "std_msgs/msg/Bool",
+                                {"data": previous_source == "vr"},
+                            )
+                            runtime.emit(
+                                envelope("control_source", "middleware", {"source": previous_source}),
+                                ["websocket"],
+                            )
+                            SafetyController.send_snapshot(runtime, source_override=previous_source)
+                        except Exception:
+                            pass
+                if rolled_back:
+                    return web.json_response(
+                        {
+                            "accepted": False,
+                            "rolled_back": True,
+                            "source": previous_source,
+                            "error": f"控制源配置保存失败: {exc}",
+                        },
+                        status=500,
+                    )
                 return web.json_response(
                     {
                         "accepted": False,
-                        "source": previous_source,
-                        "error": f"控制源配置保存失败: {exc}",
+                        "rolled_back": False,
+                        "source": source,
+                        "error": f"控制源配置保存失败且回滚被拒绝，当前实时控制源仍为 {source}: {exc}",
                     },
                     status=500,
                 )
@@ -289,23 +314,30 @@ def register_teleop_routes(
             status_fn = getattr(recorder, "status", None)
             if callable(status_fn):
                 try:
-                    rec_status = status_fn() or {}
+                    rec_status = status_fn()
                 except Exception:
-                    rec_status = {}
-                if isinstance(rec_status, dict):
-                    export_state = str(rec_status.get("export_state") or "").strip().lower()
-                    corr = rec_status.get("corrections")
-                    corr_active = isinstance(corr, dict) and bool(corr.get("active"))
-                    if (
-                        rec_status.get("recording")
-                        or rec_status.get("writer_pid") is not None
-                        or export_state in {"exporting", "draining", "queued", "running"}
-                        or corr_active
-                    ):
-                        return web.json_response(
-                            {"ok": False, "error": "录制或后台导出尚未完成，请等待完成后再重启控制运行时"},
-                            status=409,
-                        )
+                    return web.json_response(
+                        {"ok": False, "error": "无法确认录制或后台导出状态，已拒绝重启控制进程"},
+                        status=409,
+                    )
+                if not isinstance(rec_status, dict):
+                    return web.json_response(
+                        {"ok": False, "error": "录制状态返回格式异常，已拒绝重启控制进程"},
+                        status=409,
+                    )
+                export_state = str(rec_status.get("export_state") or "").strip().lower()
+                corr = rec_status.get("corrections")
+                corr_active = isinstance(corr, dict) and bool(corr.get("active"))
+                if (
+                    rec_status.get("recording")
+                    or rec_status.get("writer_pid") is not None
+                    or export_state in {"exporting", "draining", "queued", "running"}
+                    or corr_active
+                ):
+                    return web.json_response(
+                        {"ok": False, "error": "录制或后台导出尚未完成，请等待完成后再重启控制运行时"},
+                        status=409,
+                    )
         player = getattr(runtime, "player", None)
         if player is not None and bool((player.status() or {}).get("is_active")):
             return web.json_response(

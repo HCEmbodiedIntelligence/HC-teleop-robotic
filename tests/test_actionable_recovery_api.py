@@ -585,17 +585,24 @@ def test_teleop_api_rejects_non_object_json_rejected_source_and_restart_conflict
         register_teleop_routes(app, store, runtime, simulation=None)
 
         async with TestClient(TestServer(app)) as client:
-            # P2-3: Non-object JSON bodies return 400 instead of 500 AttributeError.
+            # P2-3: Non-object JSON bodies return 400 on non-estop endpoints.
             for ep in (
                 "/api/teleop/clear_errors",
                 "/api/control/inference/reset",
                 "/api/teleop/source",
-                "/api/safety/stop",
                 "/api/safety/resume",
             ):
                 for raw in (b"[]", b'"str"', b"123", b"{bad"):
                     resp = await client.post(ep, data=raw, headers={"Content-Type": "application/json"})
                     assert resp.status == 400, f"{ep} with {raw!r} returned {resp.status}"
+
+            # P2-4: Emergency stop MUST still execute even with malformed or non-object bodies.
+            estop_events: list[str] = []
+            runtime._on_safety_event = estop_events.append
+            for raw in (b"[]", b"{bad", b"plain"):
+                resp = await client.post("/api/safety/stop", data=raw, headers={"Content-Type": "application/json"})
+                assert resp.status == 202
+            assert len(estop_events) == 3
 
             # P2-2: When set_control_source returns False, API returns 429 and mutates nothing.
             resp_rej = await client.post("/api/teleop/source", json={"source": "motion"})
@@ -606,7 +613,32 @@ def test_teleop_api_rejects_non_object_json_rejected_source_and_restart_conflict
             assert runtime.config["ros"]["command_mux"]["source"] == "vr"
             assert published == [] and saved_calls == []
 
-            # P2-4: HOLD ownership state and exporting/writer_pid recorder states block restart with 409.
+            # P2-4: When store.save fails AND rollback is rejected, keep runtime.config synced with live source.
+            def _fail_save_exc(_val):
+                raise OSError("disk read-only")
+
+            store.save = _fail_save_exc  # type: ignore[method-assign]
+            runtime.ros.allow_source = True
+            orig_set_src = runtime.ros.set_control_source
+
+            def _accept_forward_reject_rollback(src):
+                if src == "motion":
+                    source_calls.append(src)
+                    return True
+                source_calls.append(src)
+                return False
+
+            runtime.ros.set_control_source = _accept_forward_reject_rollback
+            resp_rb_fail = await client.post("/api/teleop/source", json={"source": "motion"})
+            assert resp_rb_fail.status == 500
+            rb_body = await resp_rb_fail.json()
+            assert rb_body["rolled_back"] is False
+            assert rb_body["source"] == "motion"
+            assert runtime.config["ros"]["command_mux"]["source"] == "motion"
+            runtime.ros.set_control_source = orig_set_src
+            store.save = lambda val: (saved_calls.append(val) or orig_save(val))  # type: ignore[method-assign]
+
+            # P2-4: HOLD ownership state, exporting/writer_pid, and failing recorder.status() fail closed (409).
             runtime.ros.ownership.state = "HOLD"
             assert (await client.post("/api/control/restart")).status == 409
             runtime.ros.ownership.state = "OFF"
@@ -614,6 +646,15 @@ def test_teleop_api_rejects_non_object_json_rejected_source_and_restart_conflict
             runtime.recorder = SimpleNamespace(
                 is_recording=lambda: False,
                 status=lambda: {"recording": False, "writer_pid": 4242, "export_state": "exporting"},
+            )
+            assert (await client.post("/api/control/restart")).status == 409
+
+            def _broken_rec_status():
+                raise RuntimeError("ipc broken")
+
+            runtime.recorder = SimpleNamespace(
+                is_recording=lambda: False,
+                status=_broken_rec_status,
             )
             assert (await client.post("/api/control/restart")).status == 409
 
@@ -639,7 +680,25 @@ def test_isolated_ros_bridge_forwards_top_level_qos_events_without_control_actor
     from middleware.core.control.control_proxies import IsolatedRosBridge
 
     proxy = IsolatedRosBridge.__new__(IsolatedRosBridge)
-    proxy._telemetry = SimpleNamespace(status=lambda: {"state": "running", "topic_health": {}})
+    proxy._telemetry = SimpleNamespace(
+        status=lambda: {
+            "state": "running",
+            "topic_health": {},
+            "qos_events": {
+                "active": True,
+                "mismatch_total": 3,
+                "mismatches": [
+                    {
+                        "node": "telemetry_node",
+                        "topic": "/observation/joint_states",
+                        "endpoint_kind": "subscription",
+                        "event_type": "INCOMPATIBLE_QOS",
+                        "count": 3,
+                    }
+                ],
+            },
+        }
+    )
     proxy._client = SimpleNamespace(
         snapshot=lambda: {
             "state": "running",
@@ -648,6 +707,7 @@ def test_isolated_ros_bridge_forwards_top_level_qos_events_without_control_actor
                 "mismatch_total": 2,
                 "mismatches": [
                     {
+                        "node": "control_node",
                         "topic": "/observation/joint_states",
                         "endpoint_kind": "subscription",
                         "event_type": "INCOMPATIBLE_QOS",
@@ -660,8 +720,35 @@ def test_isolated_ros_bridge_forwards_top_level_qos_events_without_control_actor
     snap = proxy.status()
     assert snap["qos_events"]["active"] is True
     assert len(snap["qos_events"]["mismatches"]) == 1
+    assert snap["qos_events"]["mismatches"][0]["count"] == 5
+    assert snap["qos_events"]["mismatch_total"] == 5
+    assert "total_events" not in snap["qos_events"]
     blockers = evaluate_active_blockers({"runtime_mode": "teleop", "ros": snap})
     assert any(item["code"] == "qos_mismatch" for item in blockers["items"])
+
+
+def test_active_blockers_does_not_downgrade_faults_containing_explicit_resume():
+    fault = evaluate_active_blockers(
+        {
+            "safety_stop_active": True,
+            "safety_reason": "control process exited; explicit resume required",
+            "ros": {"state": "running", "topic_health": {}},
+        }
+    )
+    assert fault["state"] == "blocked"
+    safety_item = next(i for i in fault["items"] if i["code"] == "safety_stop_active")
+    assert safety_item["severity"] == "blocked"
+
+    routine = evaluate_active_blockers(
+        {
+            "safety_stop_active": True,
+            "safety_reason": "loading control configuration; explicit resume required",
+            "ros": {"state": "running", "topic_health": {}},
+        }
+    )
+    assert routine["state"] == "warning"
+    routine_item = next(i for i in routine["items"] if i["code"] == "safety_stop_active")
+    assert routine_item["severity"] == "warning"
 
 
 def test_build_hardware_manifest_handles_corrupt_yaml_without_crashing(tmp_path: Path):
@@ -685,9 +772,9 @@ def test_resolve_safety_tuning_defaults_rejects_bool_and_caches_git_head(tmp_pat
     (bot_dir / "middleware.yaml").write_text(
         yaml.safe_dump(
             {
-                "vr": {"web_pose_hz": True},
+                "vr": {"web_pose_hz": 999},
                 "ros": {
-                    "command_mux": {"hardware_ready_timeout_sec": False},
+                    "command_mux": {"hardware_ready_timeout_sec": 0.001},
                     "intervention": {
                         "max_arm_velocity_rad_s": True,
                         "max_target_error_rad": float("nan"),
@@ -703,6 +790,7 @@ def test_resolve_safety_tuning_defaults_rejects_bool_and_caches_git_head(tmp_pat
     base_cfg = validate_config({"robot_profiles": {"root": str(custom_root), "active": "boolbot"}})
     res = cfg_mod.resolve_safety_tuning_defaults(base_cfg, tmp_path, profile_override="boolbot")
     assert res["defaults"]["vr.web_pose_hz"] == float(cfg_mod.ROBOT_MIDDLEWARE_DEFAULTS["vr"]["web_pose_hz"])
+    assert res["defaults"]["ros.command_mux.hardware_ready_timeout_sec"] == 0.5
     assert res["defaults"]["ros.intervention.max_arm_velocity_rad_s"] == 0.25
     assert res["defaults"]["ros.intervention.max_target_error_rad"] == 0.30
     assert res["defaults"]["ros.intervention.peer_heartbeat_timeout_sec"] == 1.0

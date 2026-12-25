@@ -1013,11 +1013,15 @@ def _git_head_signature(git_parent: Path) -> tuple[int, int] | None:
         return None
 
 
-def _finite_positive_float(val: Any) -> float | None:
+def _bounded_float(
+    val: Any, *, low: float, high: float | None = None
+) -> float | None:
     if isinstance(val, bool) or not isinstance(val, (int, float)):
         return None
     f = float(val)
-    if not math.isfinite(f) or f <= 0.0:
+    if not math.isfinite(f) or f < low:
+        return None
+    if high is not None and f > high:
         return None
     return f
 
@@ -1143,7 +1147,7 @@ def resolve_safety_tuning_defaults(
                         if isinstance(safety.get(k), bool):
                             defaults[f"safety.{k}"] = safety[k]
                     vr_cfg = mw.get("vr") or {}
-                    vr_hz = _finite_positive_float(vr_cfg.get("web_pose_hz")) if isinstance(vr_cfg, dict) else None
+                    vr_hz = _bounded_float(vr_cfg.get("web_pose_hz"), low=1.0, high=60.0) if isinstance(vr_cfg, dict) else None
                     if vr_hz is not None:
                         defaults["vr.web_pose_hz"] = vr_hz
                     ros_cfg = mw.get("ros") or {}
@@ -1151,7 +1155,7 @@ def resolve_safety_tuning_defaults(
                     if isinstance(mux_cfg, dict):
                         if isinstance(mux_cfg.get("source"), str) and mux_cfg["source"] in {"vr", "motion", "exoskeleton"}:
                             defaults["ros.command_mux.source"] = mux_cfg["source"]
-                        ready_to = _finite_positive_float(mux_cfg.get("hardware_ready_timeout_sec"))
+                        ready_to = _bounded_float(mux_cfg.get("hardware_ready_timeout_sec"), low=0.05, high=60.0)
                         if ready_to is not None:
                             defaults["ros.command_mux.hardware_ready_timeout_sec"] = ready_to
                     inter = ros_cfg.get("intervention") or {}
@@ -1159,19 +1163,17 @@ def resolve_safety_tuning_defaults(
                         for bkey in ("legacy_topics", "automatic_recording"):
                             if type(inter.get(bkey)) is bool:
                                 defaults[f"ros.intervention.{bkey}"] = inter[bkey]
-                        for fkey in (
-                            "first_point_jump_rad",
-                            "max_target_error_rad",
-                            "max_arm_velocity_rad_s",
-                            "max_arm_acceleration_rad_s2",
-                            "peer_heartbeat_timeout_sec",
-                        ):
-                            fval = _finite_positive_float(inter.get(fkey))
-                            if fval is None:
-                                continue
-                            if fkey == "peer_heartbeat_timeout_sec" and not (0.3 <= fval <= 5.0):
-                                continue
-                            defaults[f"ros.intervention.{fkey}"] = fval
+                        float_bounds = (
+                            ("first_point_jump_rad", 0.05, 6.2832),
+                            ("max_target_error_rad", 0.05, 6.2832),
+                            ("max_arm_velocity_rad_s", 0.05, 20.0),
+                            ("max_arm_acceleration_rad_s2", 0.1, 100.0),
+                            ("peer_heartbeat_timeout_sec", 0.3, 5.0),
+                        )
+                        for fkey, low, high in float_bounds:
+                            fval = _bounded_float(inter.get(fkey), low=low, high=high)
+                            if fval is not None:
+                                defaults[f"ros.intervention.{fkey}"] = fval
         except (OSError, UnicodeDecodeError, yaml.YAMLError):
             pass
 
