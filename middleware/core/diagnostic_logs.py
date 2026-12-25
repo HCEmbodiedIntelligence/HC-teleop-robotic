@@ -57,10 +57,10 @@ _NOISE_SUBSTRINGS = (
     'H264: extProfile =',
 )
 _BRACKET_LEVEL_RE = re.compile(
-    r'\[(?:DEBUG|INFO|WARN(?:ING)?|ERR(?:OR)?|FATAL|CRITICAL)\]', re.I
+    r'\[(?:DEBUG|INFO|WARN(?:ING)?|ERR(?:OR)?|FATAL|CRITICAL)(?:\]|:)', re.I
 )
 _MODULE_BRACKET_LEVEL_RE = re.compile(
-    r'\[[A-Za-z0-9_./ -]+(?:'
+    r'\[(?!(?i:0|no|zero|none|without)\s+(?i:err(?:or)?|warn(?:ing)?)\s*\])[A-Za-z0-9_./ -]+(?:'
     r':\s*(?P<colon_lvl>(?i:DEBUG|INFO|WARN(?:ING)?|ERR(?:OR)?|FATAL|CRITICAL))'
     r'|\s+(?P<space_lvl>DEBUG|INFO|WARN(?:ING)?|ERR(?:OR)?|FATAL|CRITICAL|Debug|Info|Warn(?:ing)?|Err(?:or)?|Fatal|Critical)'
     r')\s*\]'
@@ -68,7 +68,7 @@ _MODULE_BRACKET_LEVEL_RE = re.compile(
 _UNBRACKETED_EXC_RE = re.compile(
     r'(?:^|\n)\s*'
     r'(?:(?:\[?\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?\]?|\[\d{9,}\.\d+\])\s+)*'
-    r'(?:(WARNING|ERROR|CRITICAL):|(Traceback \(most recent call last\)|[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception):))'
+    r'(?:(WARN(?:ING)?|ERR(?:OR)?|FATAL|CRITICAL):|(Traceback \(most recent call last\)|(?:[a-z_][a-z0-9_]*\.)*[A-Z][A-Za-z0-9_]*(?:Error|Exception|Fault):))'
 )
 _TERMINAL_DEDUP_SECONDS = 3.0
 _ROSOUT_LEVELS = {10: 'debug', 20: 'info', 30: 'warning', 40: 'error', 50: 'critical'}
@@ -451,7 +451,9 @@ class DiagnosticLogs:
         self.journal = path / 'diagnostic_events.jsonl'
         self._queue = queue.Queue(maxsize=max(1, int(queue_size)))
         self._entries = deque(maxlen=self.max_entries)
-        self._protected_alerts = deque(maxlen=max(50, self.max_entries // 4))
+        protected_cap = max(50, self.max_entries // 4)
+        self._protected_errors = deque(maxlen=protected_cap)
+        self._protected_warnings = deque(maxlen=protected_cap)
         self._lock = threading.Lock()
         self._thread = None
         self._stop = threading.Event()
@@ -472,6 +474,17 @@ class DiagnosticLogs:
         self._next_catalog = 0.
         self._started_at = time.time()
         self._version = 0
+
+    @property
+    def _protected_alerts(self):
+        return [*self._protected_warnings, *self._protected_errors]
+
+    def _record_protected(self, entry):
+        rank = _LEVELS.get(entry.get('level'), 20)
+        if rank >= _LEVELS['error']:
+            self._protected_errors.append(entry)
+        elif rank >= _LEVELS['warning']:
+            self._protected_warnings.append(entry)
 
     @staticmethod
     def _session_id(path):
@@ -515,8 +528,7 @@ class DiagnosticLogs:
         with self._lock:
             self._entries.extend(recovered[-self.max_entries:])
             for item in recovered:
-                if _LEVELS.get(item.get('level'), 20) >= _LEVELS['warning']:
-                    self._protected_alerts.append(item)
+                self._record_protected(item)
             self._version += 1
         self._next_id = max((e['id'] for e in recovered), default=0) + 1
         self._seen = {e.get('event_key') for e in recovered if e.get('event_key')}
@@ -710,9 +722,19 @@ class DiagnosticLogs:
     def _raw_entry(self, text, file, line, raw_key=None, label=None):
         if not text or not text.strip():
             return []
-        if any(noise in text for noise in _NOISE_SUBSTRINGS):
+        if text.lstrip().startswith('[HC-DIAG '):
             return []
-        if '[HC-DIAG ' in text:
+        # Filter noisy lines individually so a multi-line real error mentioning a
+        # benign substring on one line is never silently discarded.
+        kept_lines = [
+            ln for ln in text.splitlines()
+            if not ln.lstrip().startswith('[HC-DIAG ')
+            and not any(noise in ln for noise in _NOISE_SUBSTRINGS)
+        ]
+        if not kept_lines:
+            return []
+        text = '\n'.join(kept_lines)
+        if not text.strip():
             return []
         # Structured control errors are also printed into middleware.log. Reuse
         # their original identity rather than count them twice.
@@ -798,14 +820,13 @@ class DiagnosticLogs:
         self._next_id += 1
         with self._lock:
             self._entries.append(entry)
-            if _LEVELS.get(entry.get('level'), 20) >= _LEVELS['warning']:
-                self._protected_alerts.append(entry)
+            self._record_protected(entry)
             if entry.get('event_key'):
                 self._seen.add(entry['event_key'])
             if len(self._seen) > self.max_entries * 2:
                 self._seen = {
                     e['event_key']
-                    for e in (*self._protected_alerts, *self._entries)
+                    for e in (*self._protected_warnings, *self._protected_errors, *self._entries)
                     if e.get('event_key')
                 }
             self._version += 1
@@ -865,10 +886,17 @@ class DiagnosticLogs:
                                 preexisting = stat.st_mtime < self._started_at
                         else:
                             start_offset = max(0, stat.st_size - self.max_bytes)
+                        need_align = 0 < start_offset < stat.st_size
+                        skip_orphan_cont = False
+                        if need_align:
+                            stream.seek(start_offset - 1)
+                            if stream.read(1) == b'\n':
+                                need_align = False
+                                skip_orphan_cont = True
                         state = {'inode': stat.st_ino, 'offset': start_offset,
                                  'line': 0, 'partial': b'', 'pending': [], 'pending_line': 1,
-                                 'preexisting': preexisting, 'align_line': start_offset > 0,
-                                 'skip_orphan_cont': False}
+                                 'preexisting': preexisting, 'align_line': need_align,
+                                 'skip_orphan_cont': skip_orphan_cont}
                         self._tails[path] = state
                     if state.get('align_line'):
                         if state['offset'] >= stat.st_size:
@@ -893,9 +921,12 @@ class DiagnosticLogs:
                     for raw in lines:
                         state['line'] += 1
                         text = raw.decode('utf-8', 'replace')[:16384]
-                        continuation = bool(text[:1].isspace() or text.startswith(('Traceback ', 'During handling', 'The above exception')))
+                        is_orphan_cont = bool(text[:1].isspace() or text.startswith(('During handling', 'The above exception')))
+                        # A fresh 'Traceback ' begins a new exception block and must never be
+                        # swallowed as an orphan continuation after mid-file seek alignment.
+                        continuation = bool(is_orphan_cont or text.startswith('Traceback '))
                         if state.get('skip_orphan_cont'):
-                            if continuation and not state['pending']:
+                            if is_orphan_cont and not state['pending']:
                                 continue
                             state['skip_orphan_cont'] = False
                         if state['pending'] and not continuation:
@@ -907,7 +938,9 @@ class DiagnosticLogs:
                             self._flush_raw(path, state, root, label)
                     if not chunk and state['pending']:
                         self._flush_raw(path, state, root, label)
-                    if state.get('preexisting') and not state['pending'] and state['offset'] >= stat.st_size:
+                    if state.get('preexisting') and state['offset'] >= stat.st_size:
+                        if state['pending']:
+                            self._flush_raw(path, state, root, label)
                         state['preexisting'] = False
             except OSError:
                 continue
@@ -1159,9 +1192,10 @@ class DiagnosticLogs:
                 'processing_failures': self.processing_failures if session == self.current_session_id else 0}
 
     def export(self, session=None):
+        max_export = self.max_entries + self._protected_errors.maxlen + self._protected_warnings.maxlen
         result = self.snapshot(session, limit=500, priority=False)
         rows, cursor = list(result['entries']), result['cursor']
-        while result['has_more'] and len(rows) < self.max_entries:
+        while result['has_more'] and len(rows) < max_export:
             result = self.snapshot(session, after=cursor, limit=500, priority=False)
             rows.extend(result['entries'])
             cursor = result['cursor']

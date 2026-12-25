@@ -37,6 +37,8 @@ class LogicalCpuInfo:
     is_primary_thread: bool
     max_freq_khz: int
     tier: str  # "P" or "E"
+    capacity_score: int = 0
+    capacity_source: str = "none"
 
 
 def _read_int(path: Path, default: int = 0) -> int:
@@ -87,26 +89,38 @@ def detect_cpu_topology(
             except (OSError, ValueError):
                 pass
         siblings = tuple(sorted(siblings_set))
-        freq = _read_int(cdir / "cpufreq" / "cpuinfo_max_freq", 0)
-        if freq <= 0:
-            freq = _read_int(cdir / "acpi_cppc" / "highest_perf", 0)
-        if freq <= 0:
-            freq = _read_int(cdir / "cpu_capacity", 0)
         raw_records.append(
             {
                 "cpu_id": cpu_id,
                 "package_id": pkg,
                 "core_id": core,
                 "siblings": siblings,
-                "max_freq_khz": freq,
+                "cpufreq_khz": _read_int(cdir / "cpufreq" / "cpuinfo_max_freq", 0),
+                "cppc_perf": _read_int(cdir / "acpi_cppc" / "highest_perf", 0),
+                "cpu_capacity": _read_int(cdir / "cpu_capacity", 0),
             }
         )
 
-    freqs = [r["max_freq_khz"] for r in raw_records if r["max_freq_khz"] > 0]
-    max_freq = max(freqs) if freqs else 0
-    min_freq = min(freqs) if freqs else 0
-    heterogeneous = bool(max_freq > 0 and min_freq > 0 and (max_freq / max(1, min_freq)) >= 1.12)
-    p_cutoff = int(max_freq * 0.88) if heterogeneous else 0
+    # Choose one homogeneous capacity metric across all online CPUs so different units
+    # (kHz vs CPPC perf vs normalized 1024 capacity) are never compared against each other.
+    capacity_source = "none"
+    for key, label in (
+        ("cpufreq_khz", "cpufreq"),
+        ("cppc_perf", "acpi_cppc"),
+        ("cpu_capacity", "cpu_capacity"),
+    ):
+        if raw_records and all(r[key] > 0 for r in raw_records):
+            capacity_source = label
+            metric_key = key
+            break
+    else:
+        metric_key = ""
+
+    scores = [r[metric_key] for r in raw_records if metric_key and r[metric_key] > 0]
+    max_score = max(scores) if scores else 0
+    min_score = min(scores) if scores else 0
+    heterogeneous = bool(max_score > 0 and min_score > 0 and (max_score / max(1, min_score)) >= 1.12)
+    p_cutoff = int(max_score * 0.88) if heterogeneous else 0
 
     logical: list[LogicalCpuInfo] = []
     physical_keys: set[tuple[int, int]] = set()
@@ -116,7 +130,8 @@ def detect_cpu_topology(
         if len(sibs) > 1:
             smt_detected = True
         physical_keys.add((rec["package_id"], sibs[0]))
-        tier = "P" if (not heterogeneous or rec["max_freq_khz"] >= p_cutoff) else "E"
+        score = rec[metric_key] if metric_key else 0
+        tier = "P" if (not heterogeneous or score >= p_cutoff) else "E"
         logical.append(
             LogicalCpuInfo(
                 cpu_id=rec["cpu_id"],
@@ -124,8 +139,10 @@ def detect_cpu_topology(
                 core_id=rec["core_id"],
                 siblings=sibs,
                 is_primary_thread=(rec["cpu_id"] == sibs[0]),
-                max_freq_khz=rec["max_freq_khz"],
+                max_freq_khz=rec["cpufreq_khz"],
                 tier=tier,
+                capacity_score=score,
+                capacity_source=capacity_source,
             )
         )
 
@@ -149,13 +166,14 @@ def _probe_pyav_encoder(codec_name: str) -> bool:
         import numpy as np
 
         ctx = av.CodecContext.create(codec_name, "w")
-        ctx.width = 64
-        ctx.height = 64
+        # 256x256 clears NVIDIA NVENC minimum hardware dimensions (~145x49).
+        ctx.width = 256
+        ctx.height = 256
         ctx.pix_fmt = "yuv420p"
         ctx.time_base = Fraction(1, 30)
-        ctx.bit_rate = 200_000
+        ctx.bit_rate = 500_000
         ctx.open()
-        frame = av.VideoFrame.from_ndarray(np.zeros((64, 64, 3), dtype=np.uint8), format="rgb24")
+        frame = av.VideoFrame.from_ndarray(np.zeros((256, 256, 3), dtype=np.uint8), format="rgb24")
         frame = frame.reformat(format="yuv420p")
         frame.pts = 0
         ctx.encode(frame)
@@ -245,12 +263,13 @@ def plan_resource_allocation(
     by_id = {int(c["cpu_id"]): c for c in cpus_raw}
     all_ids = sorted(by_id) if by_id else list(range(logical_count))
 
-    if logical_count < 4:
+    if logical_count < 6:
         only = set(all_ids)
         c0 = all_ids[0]
         return {
             "mode": "minimal_shared",
-            "warning": f"逻辑核心仅 {logical_count} 个，不足以做实时独占隔离，建议至少 6 核以上工控机",
+            "warning": f"逻辑核心仅 {logical_count} 个，不足以做实时独占隔离，建议至少 8 线程以上工控机",
+            "notes": [f"逻辑核心仅 {logical_count} 个，保持 HC_TOPOLOGY_MIN_CORES=12 使用共享调度而非独占绑核"],
             "env": {
                 "HC_TOPOLOGY_MIN_CORES": "12",
                 "HC_V23_CPU": str(c0),
@@ -283,23 +302,36 @@ def plan_resource_allocation(
     if len(primary_candidates) < 3:
         primary_candidates = [c for c in cpus_raw if int(c["cpu_id"]) != sys_cpu]
 
-    # Sort RT candidates: P-core first, higher freq first, lower cpu_id first (deterministic).
+    # Sort RT candidates: P-core first, higher capacity/freq first, lower cpu_id first (deterministic).
     rt_sorted = sorted(
         primary_candidates,
-        key=lambda c: (0 if c["tier"] == "P" else 1, -int(c["max_freq_khz"] or 0), int(c["cpu_id"])),
+        key=lambda c: (
+            0 if c["tier"] == "P" else 1,
+            -int(c.get("capacity_score") or c.get("max_freq_khz") or 0),
+            int(c["cpu_id"]),
+        ),
     )
 
     # Standard (non-EtherCAT) needs 3 RT physical cores: marvin, v23, control.
-    # EtherCAT (X1L / waist master) prefers CPU 1 only when CPU 1 is an independent physical core
-    # (not an SMT sibling of CPU 0's system/IRQ core); otherwise pick an independent physical P-core.
+    # EtherCAT (X1L / waist master) prefers CPU 1 only when CPU 1 is an independent physical P-core
+    # (not an SMT sibling of CPU 0's system/IRQ core and not an E-core on big.LITTLE SoCs).
     plan_notes: list[str] = []
-    if 1 in by_id and 1 != sys_cpu and 1 not in sys_sibs:
+    if (
+        1 in by_id
+        and 1 != sys_cpu
+        and 1 not in sys_sibs
+        and by_id[1].get("tier", "P") == "P"
+    ):
         ecat_cpu = 1
     else:
         ecat_cpu = int(rt_sorted[0]["cpu_id"])
         if 1 in sys_sibs:
             plan_notes.append(
                 f"逻辑核 1 与系统核 {sys_cpu} 共用同一物理核（超线程兄弟），X1L EtherCAT 独占池已自动避开核 1 并改选独立物理核 {ecat_cpu}"
+            )
+        elif 1 in by_id and by_id[1].get("tier", "P") != "P":
+            plan_notes.append(
+                f"逻辑核 1 为能效核（E-core），X1L EtherCAT 独占池已改选性能核 {ecat_cpu}"
             )
     non_ecat_rt = [c for c in rt_sorted if int(c["cpu_id"]) != ecat_cpu]
 
@@ -409,8 +441,13 @@ def plan_resource_allocation(
     rgb_threads = min(4, max(1, rec_cores // 2))
     depth_threads = min(2, max(1, rec_cores // 4))
 
+    min_cores_out = str(min(12, logical_count)) if logical_count >= 8 else "12"
+    if logical_count < 8:
+        plan_notes.append(
+            f"逻辑核心为 {logical_count} 个（少于 8），保持 HC_TOPOLOGY_MIN_CORES=12 以默认使用共享调度"
+        )
     env_map = {
-        "HC_TOPOLOGY_MIN_CORES": str(min(12, logical_count)),
+        "HC_TOPOLOGY_MIN_CORES": min_cores_out,
         "HC_V23_CPU": str(v23_cpu),
         "HC_CONTROL_CPU": str(ctrl_cpu),
         "HC_STD_MARVIN_RT_CPU": str(std_marvin),

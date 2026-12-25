@@ -147,8 +147,6 @@ def register_teleop_routes(
             ).strip().lower()
             if previous_source not in {"vr", "exoskeleton", "motion"}:
                 previous_source = "vr"
-            proposed = copy.deepcopy(store.value)
-            proposed["ros"]["command_mux"]["source"] = source
 
             try:
                 accepted = bool(await asyncio.to_thread(runtime.ros.set_control_source, source))
@@ -166,6 +164,11 @@ def register_teleop_routes(
                     },
                     status=429,
                 )
+
+            # Snapshot config *after* live switch succeeds so concurrent PUT /api/config
+            # updates during set_control_source are not overwritten by a stale copy.
+            proposed = copy.deepcopy(store.value)
+            proposed["ros"]["command_mux"]["source"] = source
 
             # 立即切换实时控制仲裁与头显状态，再完成配置落盘，避免磁盘写延迟阻塞切源响应。
             runtime.config["ros"]["command_mux"]["source"] = source
@@ -331,7 +334,7 @@ def register_teleop_routes(
                 if (
                     rec_status.get("recording")
                     or rec_status.get("writer_pid") is not None
-                    or export_state in {"exporting", "draining", "queued", "running"}
+                    or export_state in {"pending", "exporting", "draining", "queued", "running"}
                     or corr_active
                 ):
                     return web.json_response(

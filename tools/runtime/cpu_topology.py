@@ -188,6 +188,7 @@ def load_cpu_topology(
     repo_root: Path | None = None,
     *,
     has_ethercat_master: bool | None = None,
+    prefer_mode_specific: bool = False,
 ) -> CpuTopology:
     """Resolve effective CPU & RT scheduling topology from env + cpu_topology.env."""
     env_file = find_topology_env_file(repo_root)
@@ -259,56 +260,108 @@ def load_cpu_topology(
         ecat_cpu: int | None = _pick_valid_int(
             os.environ.get("HC_X1L_ECAT_CPU"), cfg.get("HC_X1L_ECAT_CPU"), default=1, min_val=0
         )
-        marvin_cpu = _pick_valid_int(
-            os.environ.get("HC_MARVIN_RT_CPU"),
-            cfg.get("HC_MARVIN_RT_CPU"),
-            os.environ.get("HC_X1L_MARVIN_RT_CPU"),
-            cfg.get("HC_X1L_MARVIN_RT_CPU"),
-            default=4,
-            min_val=0,
-        )
-        rt_excl = _pick_valid_cpu_set(
-            os.environ.get("HC_RT_EXCLUSIVE_CPUS"),
-            cfg.get("HC_RT_EXCLUSIVE_CPUS"),
-            os.environ.get("HC_X1L_RT_EXCLUSIVE_CPUS"),
-            cfg.get("HC_X1L_RT_EXCLUSIVE_CPUS"),
-            default="1-4",
-        )
-        support_cpus = _pick_valid_cpu_set(
-            os.environ.get("HC_SUPPORT_CPUS"),
-            os.environ.get("HC_X1_SUPPORT_CPUS"),
-            cfg.get("HC_SUPPORT_CPUS"),
-            cfg.get("HC_X1_SUPPORT_CPUS"),
-            os.environ.get("HC_X1L_SUPPORT_CPUS"),
-            cfg.get("HC_X1L_SUPPORT_CPUS"),
-            default="5-6",
-        )
+        if prefer_mode_specific:
+            marvin_cpu = _pick_valid_int(
+                os.environ.get("HC_X1L_MARVIN_RT_CPU"),
+                cfg.get("HC_X1L_MARVIN_RT_CPU"),
+                os.environ.get("HC_MARVIN_RT_CPU"),
+                cfg.get("HC_MARVIN_RT_CPU"),
+                default=4,
+                min_val=0,
+            )
+            rt_excl = _pick_valid_cpu_set(
+                os.environ.get("HC_X1L_RT_EXCLUSIVE_CPUS"),
+                cfg.get("HC_X1L_RT_EXCLUSIVE_CPUS"),
+                os.environ.get("HC_RT_EXCLUSIVE_CPUS"),
+                cfg.get("HC_RT_EXCLUSIVE_CPUS"),
+                default="1-4",
+            )
+            support_cpus = _pick_valid_cpu_set(
+                os.environ.get("HC_X1L_SUPPORT_CPUS"),
+                cfg.get("HC_X1L_SUPPORT_CPUS"),
+                os.environ.get("HC_SUPPORT_CPUS"),
+                os.environ.get("HC_X1_SUPPORT_CPUS"),
+                cfg.get("HC_SUPPORT_CPUS"),
+                cfg.get("HC_X1_SUPPORT_CPUS"),
+                default="5-6",
+            )
+        else:
+            marvin_cpu = _pick_valid_int(
+                os.environ.get("HC_MARVIN_RT_CPU"),
+                cfg.get("HC_MARVIN_RT_CPU"),
+                os.environ.get("HC_X1L_MARVIN_RT_CPU"),
+                cfg.get("HC_X1L_MARVIN_RT_CPU"),
+                default=4,
+                min_val=0,
+            )
+            rt_excl = _pick_valid_cpu_set(
+                os.environ.get("HC_RT_EXCLUSIVE_CPUS"),
+                cfg.get("HC_RT_EXCLUSIVE_CPUS"),
+                os.environ.get("HC_X1L_RT_EXCLUSIVE_CPUS"),
+                cfg.get("HC_X1L_RT_EXCLUSIVE_CPUS"),
+                default="1-4",
+            )
+            support_cpus = _pick_valid_cpu_set(
+                os.environ.get("HC_SUPPORT_CPUS"),
+                os.environ.get("HC_X1_SUPPORT_CPUS"),
+                cfg.get("HC_SUPPORT_CPUS"),
+                cfg.get("HC_X1_SUPPORT_CPUS"),
+                os.environ.get("HC_X1L_SUPPORT_CPUS"),
+                cfg.get("HC_X1L_SUPPORT_CPUS"),
+                default="5-6",
+            )
     else:
         ecat_cpu = None
-        marvin_cpu = _pick_valid_int(
-            os.environ.get("HC_MARVIN_RT_CPU"),
-            cfg.get("HC_MARVIN_RT_CPU"),
-            os.environ.get("HC_STD_MARVIN_RT_CPU"),
-            cfg.get("HC_STD_MARVIN_RT_CPU"),
-            default=1,
-            min_val=0,
-        )
-        rt_excl = _pick_valid_cpu_set(
-            os.environ.get("HC_RT_EXCLUSIVE_CPUS"),
-            cfg.get("HC_RT_EXCLUSIVE_CPUS"),
-            os.environ.get("HC_STD_RT_EXCLUSIVE_CPUS"),
-            cfg.get("HC_STD_RT_EXCLUSIVE_CPUS"),
-            default="1-3",
-        )
-        support_cpus = _pick_valid_cpu_set(
-            os.environ.get("HC_SUPPORT_CPUS"),
-            os.environ.get("HC_X1_SUPPORT_CPUS"),
-            cfg.get("HC_SUPPORT_CPUS"),
-            cfg.get("HC_X1_SUPPORT_CPUS"),
-            os.environ.get("HC_STD_SUPPORT_CPUS"),
-            cfg.get("HC_STD_SUPPORT_CPUS"),
-            default="4-6",
-        )
+        if prefer_mode_specific:
+            marvin_cpu = _pick_valid_int(
+                os.environ.get("HC_STD_MARVIN_RT_CPU"),
+                cfg.get("HC_STD_MARVIN_RT_CPU"),
+                os.environ.get("HC_MARVIN_RT_CPU"),
+                cfg.get("HC_MARVIN_RT_CPU"),
+                default=1,
+                min_val=0,
+            )
+            rt_excl = _pick_valid_cpu_set(
+                os.environ.get("HC_STD_RT_EXCLUSIVE_CPUS"),
+                cfg.get("HC_STD_RT_EXCLUSIVE_CPUS"),
+                os.environ.get("HC_RT_EXCLUSIVE_CPUS"),
+                cfg.get("HC_RT_EXCLUSIVE_CPUS"),
+                default="1-3",
+            )
+            support_cpus = _pick_valid_cpu_set(
+                os.environ.get("HC_STD_SUPPORT_CPUS"),
+                cfg.get("HC_STD_SUPPORT_CPUS"),
+                os.environ.get("HC_SUPPORT_CPUS"),
+                os.environ.get("HC_X1_SUPPORT_CPUS"),
+                cfg.get("HC_SUPPORT_CPUS"),
+                cfg.get("HC_X1_SUPPORT_CPUS"),
+                default="4-6",
+            )
+        else:
+            marvin_cpu = _pick_valid_int(
+                os.environ.get("HC_MARVIN_RT_CPU"),
+                cfg.get("HC_MARVIN_RT_CPU"),
+                os.environ.get("HC_STD_MARVIN_RT_CPU"),
+                cfg.get("HC_STD_MARVIN_RT_CPU"),
+                default=1,
+                min_val=0,
+            )
+            rt_excl = _pick_valid_cpu_set(
+                os.environ.get("HC_RT_EXCLUSIVE_CPUS"),
+                cfg.get("HC_RT_EXCLUSIVE_CPUS"),
+                os.environ.get("HC_STD_RT_EXCLUSIVE_CPUS"),
+                cfg.get("HC_STD_RT_EXCLUSIVE_CPUS"),
+                default="1-3",
+            )
+            support_cpus = _pick_valid_cpu_set(
+                os.environ.get("HC_SUPPORT_CPUS"),
+                os.environ.get("HC_X1_SUPPORT_CPUS"),
+                cfg.get("HC_SUPPORT_CPUS"),
+                cfg.get("HC_X1_SUPPORT_CPUS"),
+                os.environ.get("HC_STD_SUPPORT_CPUS"),
+                cfg.get("HC_STD_SUPPORT_CPUS"),
+                default="4-6",
+            )
 
     all_managed = rt_excl | support_cpus | dataset_cpus | media_cpus | safe_sys | {fence_cpu}
     sys_forbidden = (all_managed - safe_sys)

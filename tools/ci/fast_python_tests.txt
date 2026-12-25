@@ -10,6 +10,7 @@ tests/test_batch2_storage_and_profiles.py
 tests/test_batch3_frontend_and_sim.py
 tests/test_batch3_native_and_repo_contracts.py
 tests/test_branch_integration.py
+tests/test_bundle_scheduling.py
 tests/test_camera_api.py
 tests/test_camera_child_guard.py
 tests/test_camera_depth_display.py

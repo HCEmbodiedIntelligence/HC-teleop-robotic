@@ -550,3 +550,152 @@ test('alert center does not flicker or evict sticky blocked cards when 4+ blocke
   center.dispose();
   dom.window.close();
 });
+
+test('renderGlobalBlockers preserves identical DOM nodes across 1s ticks and shared lock blocks concurrent mutations', async () => {
+  const html = fs.readFileSync(path.join(__dirname, '../middleware/core/static/index.html'), 'utf8');
+  const dom = new JSDOM(html, {url: 'http://localhost/#overview'});
+  const doc = dom.window.document;
+  const telemetryUrl = 'file://' + path.join(__dirname, '../middleware/core/static/modules/telemetry.js') + '?audit=1';
+  const prevDoc = global.document;
+  const prevWin = global.window;
+  const prevFetch = global.fetch;
+  const prevCrypto = global.crypto;
+  const prevAlerts = global.TeleopAlerts;
+  const calls = [];
+  let releaseSecond = null;
+
+  global.document = doc;
+  global.window = dom.window;
+  global.TeleopAlerts = {syncBlockers: () => {}, setActionHandler: () => {}};
+  global.crypto = {getRandomValues: (arr) => { arr.fill(7); return arr; }};
+  global.fetch = async (url, opts) => {
+    calls.push({url, body: opts && opts.body ? JSON.parse(opts.body) : null});
+    if (url === '/api/control/ownership') {
+      return {ok: true, status: 200, text: async () => '{}', json: async () => ({session_id: 'sess-2', epoch: 9, state: 'FAULT'})};
+    }
+    if (url === '/api/control/intervention/recover') {
+      return {ok: false, status: 409, text: async () => 'stale session or epoch', json: async () => ({error: 'stale session or epoch'})};
+    }
+    if (url === '/api/safety/resume') {
+      await new Promise((resolve) => { releaseSecond = resolve; });
+      return {ok: true, status: 200, text: async () => '{}', json: async () => ({ok: true})};
+    }
+    return {ok: true, status: 200, text: async () => '{}', json: async () => ({})};
+  };
+
+  try {
+    const telemetry = await import(telemetryUrl);
+    const blockers = {
+      state: 'blocked',
+      headline: '需要复位',
+      items: [{
+        code: 'safety_stop_active',
+        severity: 'blocked',
+        subsystem: 'control',
+        title: '安全急停锁定中',
+        detail: '等待确认',
+        actions: [{id: 'resume_safety', label: '解除急停', primary: true}],
+      }],
+    };
+    telemetry.renderGlobalBlockers(blockers);
+    const btnBefore = doc.querySelector('#globalBlockerActions button[data-action-id="resume_safety"]');
+    const rowBefore = doc.querySelector('#globalBlockerDetails .global-blocker-item');
+    telemetry.renderGlobalBlockers(blockers);
+    const btnAfter = doc.querySelector('#globalBlockerActions button[data-action-id="resume_safety"]');
+    const rowAfter = doc.querySelector('#globalBlockerDetails .global-blocker-item');
+    assert.equal(btnBefore, btnAfter);
+    assert.equal(rowBefore, rowAfter);
+
+    // Triggering blocker action acquires shared lock and prevents concurrent intervention action.
+    const pendingResume = telemetry.executeBlockerAction('resume_safety');
+    assert.equal(btnAfter.disabled, true);
+    await telemetry.executeBlockerAction('reset_inference');
+    assert.equal(calls.filter(c => c.url === '/api/control/inference/reset').length, 0);
+    if (releaseSecond) releaseSecond();
+    await pendingResume;
+    assert.equal(btnAfter.disabled, false);
+
+    // Stale session or epoch must NOT silently retry recover against a new epoch.
+    telemetry.renderIntervention({session_id: 'sess-1', epoch: 1, state: 'FAULT', dagger_enabled: false, peers: {motion: true, teleop: true}}, {});
+    await telemetry.executeBlockerAction('recover_intervention');
+    assert.equal(calls.filter(c => c.url === '/api/control/intervention/recover').length, 1);
+    assert.ok(calls.some(c => c.url === '/api/control/ownership'));
+  } finally {
+    global.document = prevDoc;
+    global.window = prevWin;
+    global.fetch = prevFetch;
+    global.crypto = prevCrypto;
+    global.TeleopAlerts = prevAlerts;
+    dom.window.close();
+  }
+});
+
+test('alert center keeps unseen errors when sticky-full and suppresses paired blocker after log dismiss', async () => {
+  const dom = new JSDOM('<a data-page="logs"></a><div id="alertPopupStack"></div>', {url: 'http://localhost/#overview'});
+  const doc = dom.window.document;
+  Object.defineProperty(doc, 'hidden', {get: () => false});
+  const navLink = doc.querySelector('a');
+  const stack = doc.getElementById('alertPopupStack');
+  const timers = createMockTimers();
+  const center = createAlertCenter(stack, {
+    window: dom.window,
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout,
+    maxVisible: 3,
+  });
+
+  // Fill all 3 slots with sticky blocked cards.
+  center.syncBlockers({
+    state: 'blocked',
+    items: [
+      {code: 'b1', severity: 'blocked', subsystem: 'ros', title: 'B1', detail: 'd1'},
+      {code: 'b2', severity: 'blocked', subsystem: 'hardware', title: 'B2', detail: 'd2'},
+      {code: 'b3', severity: 'blocked', subsystem: 'control', title: 'B3', detail: 'd3'},
+    ],
+  });
+  assert.equal(center.size(), 3);
+
+  let phase = 1;
+  const origSetTimeout = global.setTimeout;
+  const origClearTimeout = global.clearTimeout;
+  global.setTimeout = timers.setTimeout;
+  global.clearTimeout = timers.clearTimeout;
+  let watcher;
+  try {
+    watcher = watchBadge(navLink, {
+      fetch: () => Promise.resolve(response(phase === 1
+        ? {session_id: 's1', summary: [{subsystem: 'middleware', recent_errors: 0, latest_error: {id: 1, message: 'old'}}]}
+        : {session_id: 's1', summary: [{subsystem: 'middleware', recent_errors: 1, latest_error: {id: 2, level: 'error', source: 'middleware', message: 'unseen critical fault'}}]}
+      )),
+      alertCenter: center,
+      interval: 5000,
+    });
+    await settle();
+    phase = 2;
+    timers.fireAll();
+    await settle();
+    // Capacity full -> not yet displayed, must NOT be permanently dropped.
+    assert.equal(center.size(), 3);
+    // Free one slot and poll again -> unseen error surfaces.
+    stack.querySelector('[data-alert-id="blocker:b1:ros"] .alert-popup-close').click();
+    timers.fireAll();
+    await settle();
+    const errCard = Array.from(stack.querySelectorAll('.alert-popup.error'))[0];
+    assert.ok(errCard);
+    assert.match(errCard.textContent, /unseen critical fault/);
+
+    // Dismissing the log error popup suppresses immediate paired blocker re-pop.
+    errCard.querySelector('.alert-popup-close').click();
+    center.syncBlockers({
+      state: 'warning',
+      items: [{code: 'recent_subsystem_error', severity: 'warning', subsystem: 'middleware', title: 'middleware 子系统近期有 1 条错误', detail: 'unseen critical fault'}],
+    });
+    assert.equal(stack.querySelectorAll('[data-alert-id="blocker:recent_subsystem_error:middleware"]').length, 0);
+  } finally {
+    if (watcher) watcher.dispose();
+    center.dispose();
+    global.setTimeout = origSetTimeout;
+    global.clearTimeout = origClearTimeout;
+    dom.window.close();
+  }
+});

@@ -530,6 +530,7 @@ class CommandDispatcher:
                 wall_ms=(finished[0] - started[0]) / 1e6,
                 cpu_ms=(finished[1] - started[1]) / 1e6,
             )
+            now_ns = time.time_ns()
             with bridge._callback_timing_lock:
                 for stage, elapsed in timing.items():
                     for key in (source + ":" + stage, source + ":" + channel + ":" + stage):
@@ -540,6 +541,7 @@ class CommandDispatcher:
                             samples=value["samples"] + 1,
                             last_ms=elapsed["wall_ms"],
                             last_cpu_ms=elapsed["cpu_ms"],
+                            last_stamp_ns=now_ns,
                             max_ms=max(value["max_ms"], elapsed["wall_ms"]),
                             max_cpu_ms=max(value["max_cpu_ms"], elapsed["cpu_ms"]),
                         )
@@ -548,7 +550,7 @@ class CommandDispatcher:
                         dict(
                             source=source,
                             channel=channel,
-                            stamp_ns=time.time_ns(),
+                            stamp_ns=now_ns,
                             stages=timing,
                         )
                     )

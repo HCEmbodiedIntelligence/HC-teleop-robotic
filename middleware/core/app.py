@@ -608,6 +608,12 @@ class MiddlewareRuntime:
             pass
         ros = self.ros
         obs_names = list(getattr(ros, "_latest_observed_joint_names", ()) or ()) if ros else []
+        obs_mono = getattr(ros, "_latest_observed_joints_mono", None) if ros else None
+        obs_age_s = (
+            max(0.0, time.monotonic() - float(obs_mono))
+            if isinstance(obs_mono, (int, float))
+            else None
+        )
         drag = getattr(ros, "_latest_drag_status", None) if ros else None
         caps = getattr(ros, "_latest_teleop_capabilities", None) if ros else None
         domain_id = self.config.get("ros", {}).get("domain_id")
@@ -616,6 +622,7 @@ class MiddlewareRuntime:
             expected_arm_joints=exp_arms,
             expected_waist_joints=exp_waist,
             observed_joint_names=obs_names,
+            observed_joint_age_s=obs_age_s,
             drag_status=drag,
             teleop_capabilities=caps,
             ros_domain_id=int(domain_id) if isinstance(domain_id, int) else None,

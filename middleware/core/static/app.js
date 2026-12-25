@@ -143,6 +143,7 @@ function setPath(object,path,value) {
 
 let simulationLastState = null;
 let datasetFormat = 'mcap';
+let controlMutationPending = false;
 function setConfig(value) { config = value; }
 function setProfilesData(value) { profilesData = value; }
 function setWs(value) { ws = value; }
@@ -151,6 +152,7 @@ function setDiscoveredTopics(value) { discoveredTopics = value; }
 function setLatestTopicHealth(value) { latestTopicHealth = value; }
 function setSimulationLastState(value) { simulationLastState = value; }
 function setDatasetFormat(value) { datasetFormat = value; }
+function setControlMutationPending(value) { controlMutationPending = Boolean(value); }
 
 // --- modules/api.js ---
 let authPromptPromise = null;
@@ -388,6 +390,18 @@ function messageState(info) {
   return ['正常',`${Number(info.hz||0).toFixed(1)} Hz`,'running'];
 }
 
+function isControlBusy() {
+  return controlMutationPending || interventionPending || blockerActionPending || safetyRequestPending;
+}
+
+function syncBlockerActionDisabled() {
+  if (typeof document?.querySelectorAll !== 'function') return;
+  const busy = isControlBusy();
+  for (const btn of $$('#globalBlockerActions button[data-action-id]')) {
+    btn.disabled = busy;
+  }
+}
+
 function renderIntervention(status,capture) {
   interventionStatus=status;
   interventionCapture=capture;
@@ -397,16 +411,19 @@ function renderIntervention(status,capture) {
   const supported=!needsRestart&&(status?.required_peers||['motion','teleop']).every(peer=>Boolean(status?.peers?.[peer]));
   const recording=status?.recording_enabled!==false;
   const captureReady=!dagger||!recording||Boolean(capture?.ready);
-  for(const button of $$('.source-switch button'))button.disabled=interventionPending||state!=='OFF';
+  const busy=isControlBusy();
+  for(const button of $$('.source-switch button'))button.disabled=busy||state!=='OFF';
   setText('#controlSourceHint',state==='OFF'?'选择普通控制源，或点击“开始模型控制”允许推理端下发动作。':
     dagger?'DAgger 已开启：右 Grip 接管，松开交还模型。':'模型控制已开启，DAgger 关闭：手柄不会抢占模型。');
   const homeButton=$('#interventionHome');
   const canHome=!needsRestart&&(state==='OFF'||(dagger&&state==='MANUAL'&&Boolean(status?.gripped)));
-  if(homeButton)homeButton.disabled=interventionPending||!canHome;
+  if(homeButton)homeButton.disabled=busy||!canHome;
+  const resetInfBtn=$('#interventionResetInference');
+  if(resetInfBtn)resetInfBtn.disabled=busy;
   const captureMode=$('#interventionCaptureMode');
   if(captureMode) {
     if(capture?.capture_mode)captureMode.value=capture.capture_mode;
-    captureMode.disabled=!recording||interventionPending||dagger;
+    captureMode.disabled=!recording||busy||dagger;
     renderInterventionCaptureHint();
   }
   const labels={OFF:'模型控制未开启',HOLD:'机器人已暂停',AUTO:'模型控制中',TAKEOVER:'正在接管',MANUAL:'手柄控制中',RETURNING:'等待模型控制授权',FAULT:'故障暂停',ESTOP:'急停暂停'};
@@ -439,8 +456,9 @@ function renderIntervention(status,capture) {
       recover:['FAULT','ESTOP'].includes(state)&&!(dagger&&status?.input_valid&&status?.gripped),
       disable:state!=='OFF',
     };
-    button.disabled=interventionPending||!allowed[action];
+    button.disabled=busy||!allowed[action];
   }
+  syncBlockerActionDisabled();
 }
 
 function humanizeInterventionError(message) {
@@ -493,15 +511,25 @@ async function postInterventionAction(actionName, extraBody = {}) {
       }),
     });
   };
-  const cached = (interventionStatus && typeof interventionStatus.epoch === 'number')
+  const hasValidCached = (
+    interventionStatus
+    && typeof interventionStatus.epoch === 'number'
+    && typeof interventionStatus.session_id === 'string'
+    && interventionStatus.session_id.length > 0
+  );
+  const current = hasValidCached
     ? interventionStatus
     : await api('/api/control/ownership');
   try {
-    return await send(cached);
+    return await send(current);
   } catch (err) {
-    if (cached === interventionStatus && /stale session or epoch/i.test(String(err?.message || ''))) {
-      const fresh = await api('/api/control/ownership');
-      return await send(fresh);
+    if (/stale session or epoch/i.test(String(err?.message || ''))) {
+      // Never silently retry a mutating control action against a new epoch.
+      try {
+        const fresh = await api('/api/control/ownership');
+        renderIntervention(fresh, fresh?.capture);
+      } catch (_) {}
+      throw new Error('控制会话或状态已变化，界面已刷新，请确认最新状态后再操作');
     }
     throw err;
   }
@@ -522,8 +550,10 @@ async function executeBlockerAction(actionId) {
     window.location.hash = '#topics';
     return;
   }
-  if (blockerActionPending) return;
+  if (isControlBusy()) return;
   blockerActionPending = true;
+  setControlMutationPending(true);
+  syncBlockerActionDisabled();
   try {
     if (actionId === 'resume_safety') {
       await api('/api/safety/resume', {
@@ -586,6 +616,8 @@ async function executeBlockerAction(actionId) {
     void refreshStatus().catch(() => {});
   } finally {
     blockerActionPending = false;
+    setControlMutationPending(false);
+    syncBlockerActionDisabled();
   }
 }
 
@@ -596,8 +628,11 @@ if (typeof globalThis !== 'undefined') {
 function bindInterventionControls() {
   const resetInfBtn = $('#interventionResetInference');
   if (resetInfBtn) resetInfBtn.onclick = async () => {
-    if (interventionPending) return;
+    if (isControlBusy()) return;
     interventionPending = true;
+    setControlMutationPending(true);
+    resetInfBtn.disabled = true;
+    syncBlockerActionDisabled();
     setText('#interventionError', '');
     try {
       // TODO(inference-reset): 待推理端订阅 /control/motion/reset 后实现端到端自动会话重置。
@@ -612,12 +647,15 @@ function bindInterventionControls() {
       toast(msg, true);
     } finally {
       interventionPending = false;
+      setControlMutationPending(false);
+      renderIntervention(interventionStatus, interventionCapture);
     }
   };
   const homeButton=$('#interventionHome');
   if(homeButton)homeButton.onclick=async()=>{
-    if(interventionPending||homeButton.disabled)return;
+    if(isControlBusy()||homeButton.disabled)return;
     interventionPending=true;
+    setControlMutationPending(true);
     setText('#interventionError','');
     renderIntervention(interventionStatus,interventionCapture);
     try {
@@ -626,14 +664,16 @@ function bindInterventionControls() {
       setText('#interventionError','回零未完成：'+error.message);
     } finally {
       interventionPending=false;
+      setControlMutationPending(false);
       renderIntervention(interventionStatus,interventionCapture);
     }
   };
   const captureMode=$('#interventionCaptureMode');
   if(captureMode)captureMode.onchange=renderInterventionCaptureHint;
   for(const button of $$('[data-intervention]'))button.onclick=async()=>{
-    if(interventionPending)return;
+    if(isControlBusy())return;
     interventionPending=true;
+    setControlMutationPending(true);
     setText('#interventionError','');
     renderIntervention(interventionStatus,interventionCapture);
     try {
@@ -652,6 +692,7 @@ function bindInterventionControls() {
       } catch(_) {}
     } finally {
       interventionPending=false;
+      setControlMutationPending(false);
       renderIntervention(interventionStatus,interventionCapture);
     }
   };
@@ -816,14 +857,15 @@ function renderSafetyButton(ros, replayWaiting = false) {
   const effectiveEnabled=typeof enabled==='boolean'?(enabled||handover):null;
   safetyOutputEnabled=ros?.state==='running'&&typeof effectiveEnabled==='boolean'?effectiveEnabled:null;
   safetyStatusReceivedAt=Date.now();
-  button.disabled=safetyRequestPending||safetyOutputEnabled===null;
+  const busy=isControlBusy();
+  button.disabled=busy||safetyOutputEnabled===null;
   button.textContent=safetyRequestPending?'正在处理…':safetyOutputEnabled===null?'急停状态未知':safetyOutputEnabled?'急停':replayWaiting?'恢复遥操作':'解除急停';
   button.className=safetyOutputEnabled===false?'primary':'danger';
   button.title='状态来自中间件命令输出开关，不代表实体硬件急停按钮状态';
 }
 
 async function toggleSafety() {
-  if(safetyRequestPending)return;
+  if(isControlBusy())return;
   if(safetyOutputEnabled===null||Date.now()-safetyStatusReceivedAt>3000) {
     renderSafetyButton({});
     try {renderStatus(await api('/api/status'));}catch(error){toast(error.message,true);}
@@ -831,6 +873,8 @@ async function toggleSafety() {
   }
   const resume=safetyOutputEnabled===false;
   safetyRequestPending=true;
+  setControlMutationPending(true);
+  syncBlockerActionDisabled();
   const button=$('#stopButton'); button.disabled=true; button.textContent='正在处理…';
   try {
     await api(resume?'/api/safety/resume':'/api/safety/stop',{
@@ -841,9 +885,14 @@ async function toggleSafety() {
     try {
       const status=await api('/api/status');
       safetyRequestPending=false;
+      setControlMutationPending(false);
       renderStatus(status);
     } catch(error) {
-      safetyRequestPending=false; renderSafetyButton({}); toast(error.message,true);
+      safetyRequestPending=false;
+      setControlMutationPending(false);
+      renderSafetyButton({});
+      syncBlockerActionDisabled();
+      toast(error.message,true);
     }
   }
 }
@@ -881,20 +930,28 @@ function renderGlobalBlockers(blockers) {
   const detailsEl = $('#globalBlockerDetails');
   if (detailsEl) {
     const visible = items.filter((item) => item && item.detail).slice(0, 4);
-    if (typeof document?.createElement === 'function' && typeof detailsEl.replaceChildren === 'function') {
-      detailsEl.replaceChildren(...visible.map((item) => {
-        const row = document.createElement('div');
-        const sev = item.severity === 'blocked' ? 'blocked' : item.severity === 'warning' ? 'warning' : 'info';
-        row.className = `global-blocker-item ${sev}`;
-        const dot = document.createElement('i');
-        dot.className = 'global-blocker-item-dot';
-        const text = document.createElement('span');
-        text.textContent = `${item.title || '系统提示'} · ${item.detail}`;
-        row.append(dot, text);
-        return row;
-      }));
-    } else {
-      detailsEl.textContent = visible.map((item) => `${item.title} · ${item.detail}`).join('；');
+    const detailsKey = JSON.stringify(visible.map((item) => [
+      item.severity === 'blocked' ? 'blocked' : item.severity === 'warning' ? 'warning' : 'info',
+      String(item.title || '系统提示'),
+      String(item.detail || ''),
+    ]));
+    if (!detailsEl.dataset || detailsEl.dataset.renderKey !== detailsKey) {
+      if (typeof document?.createElement === 'function' && typeof detailsEl.replaceChildren === 'function') {
+        detailsEl.replaceChildren(...visible.map((item) => {
+          const row = document.createElement('div');
+          const sev = item.severity === 'blocked' ? 'blocked' : item.severity === 'warning' ? 'warning' : 'info';
+          row.className = `global-blocker-item ${sev}`;
+          const dot = document.createElement('i');
+          dot.className = 'global-blocker-item-dot';
+          const text = document.createElement('span');
+          text.textContent = `${item.title || '系统提示'} · ${item.detail}`;
+          row.append(dot, text);
+          return row;
+        }));
+      } else {
+        detailsEl.textContent = visible.map((item) => `${item.title} · ${item.detail}`).join('；');
+      }
+      if (detailsEl.dataset) detailsEl.dataset.renderKey = detailsKey;
     }
   }
   const actionsWrap = $('#globalBlockerActions');
@@ -922,17 +979,28 @@ function renderGlobalBlockers(blockers) {
       }
       if (primaryActions.length >= 2) break;
     }
-    const buttons = primaryActions.map((act) => {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = act.primary ? 'global-blocker-action primary' : 'global-blocker-action';
-      btn.dataset.actionId = String(act.id);
-      btn.textContent = String(act.label);
-      btn.addEventListener('click', () => { void executeBlockerAction(String(act.id)); });
-      return btn;
-    });
-    if (logsBtn) buttons.push(logsBtn);
-    actionsWrap.replaceChildren(...buttons);
+    const actionsKey = JSON.stringify(primaryActions.map((act) => [
+      String(act.id),
+      String(act.label),
+      Boolean(act.primary),
+    ])) + `|logs:${logsBtn ? String(!logsBtn.hidden) : 'none'}`;
+    if (!actionsWrap.dataset || actionsWrap.dataset.renderKey !== actionsKey) {
+      const buttons = primaryActions.map((act) => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = act.primary ? 'global-blocker-action primary' : 'global-blocker-action';
+        btn.dataset.actionId = String(act.id);
+        btn.textContent = String(act.label);
+        btn.disabled = isControlBusy();
+        btn.addEventListener('click', () => { void executeBlockerAction(String(act.id)); });
+        return btn;
+      });
+      if (logsBtn) buttons.push(logsBtn);
+      actionsWrap.replaceChildren(...buttons);
+      if (actionsWrap.dataset) actionsWrap.dataset.renderKey = actionsKey;
+    } else {
+      syncBlockerActionDisabled();
+    }
   }
   globalThis.TeleopAlerts?.setActionHandler?.(executeBlockerAction);
   globalThis.TeleopAlerts?.syncBlockers?.(blockers);
@@ -4036,17 +4104,25 @@ async function init() {
       const resp=await api(defaultsUrl);
       const defaults=(resp?.defaults&&typeof resp.defaults==='object')?resp.defaults:{};
       const resolvedProfile=String(resp?.profile_id||targetProfile||'').trim();
+      const safetyPanel=$('#safetyTuningPanel');
       for(const [path,value] of Object.entries(defaults)){
-        const input=document.querySelector(`[data-path="${path}"]`);
+        if(path==='vr.web_pose_hz')continue;
+        const input=safetyPanel
+          ? safetyPanel.querySelector(`[data-path="${path}"]`)
+          : document.querySelector(`[data-path="${path}"]`);
         if(!input)continue;
         if(input.type==='checkbox')input.checked=Boolean(value);
         else input.value=String(value);
       }
       const label=resolvedProfile?`机型 ${resolvedProfile} `:'';
-      const mismatchHint=(selectedProfile&&activeProfile&&selectedProfile!==activeProfile)
-        ?`（下拉框所选 ${selectedProfile} 尚未应用，如需切换请先在上方应用机型）`
-        :'';
-      toast(`已填入当前生效${label}默认值，请点击“保存并应用”生效${mismatchHint}`);
+      if(!activeProfile){
+        toast(`已填入${label}默认安全与速率参数（尚未激活机型），请点击“保存并应用”生效`);
+      }else{
+        const mismatchHint=(selectedProfile&&selectedProfile!==activeProfile)
+          ?`（下拉框所选 ${selectedProfile} 尚未应用，如需切换请先在上方应用机型）`
+          :'';
+        toast(`已填入当前生效${label}默认值，请点击“保存并应用”生效${mismatchHint}`);
+      }
     } catch(error){
       toast(`读取默认配置失败：${error.message}`,true);
     }
@@ -4459,8 +4535,9 @@ async function init() {
   if($('#stopButton'))$('#stopButton').onclick=toggleSafety;
   let sourceSwitchPending=false;
   const setControlSource=async source=>{
-    if(sourceSwitchPending)return;
+    if(sourceSwitchPending||controlMutationPending)return;
     sourceSwitchPending=true;
+    setControlMutationPending(true);
     const buttons=$$('.source-switch button');
     const prevActive=buttons.find(b=>b.classList.contains('active'))?.dataset?.source||config?.ros?.command_mux?.source||'vr';
     for(const b of buttons)b.classList.toggle('active',b.dataset.source===source);
@@ -4475,6 +4552,7 @@ async function init() {
       void api('/api/status').then(renderStatus).catch(()=>{});
     }finally{
       sourceSwitchPending=false;
+      setControlMutationPending(false);
     }
   };
   if($('#sourceVr'))$('#sourceVr').onclick=()=>setControlSource('vr');

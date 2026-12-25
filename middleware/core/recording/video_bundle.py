@@ -433,7 +433,10 @@ def prepare(source, target, job, *, read_bytes_per_second=256*1024**2):
                                     height=height,
                                     encode_cpus=encode_cpus,
                                     thread_count=resolve_encode_thread_count(
-                                        'rgb', job, idle_pool=bool(encode_cpus),
+                                        'rgb',
+                                        job,
+                                        idle_pool=bool(encode_cpus),
+                                        cpu_count=(len(encode_cpus) if encode_cpus else None),
                                     ),
                                     abort_event=abort_event,
                                 )
@@ -476,7 +479,10 @@ def prepare(source, target, job, *, read_bytes_per_second=256*1024**2):
                                     height=height,
                                     encode_cpus=encode_cpus,
                                     thread_count=resolve_encode_thread_count(
-                                        'depth', job, idle_pool=bool(encode_cpus),
+                                        'depth',
+                                        job,
+                                        idle_pool=bool(encode_cpus),
+                                        cpu_count=(len(encode_cpus) if encode_cpus else None),
                                     ),
                                     abort_event=abort_event,
                                 )

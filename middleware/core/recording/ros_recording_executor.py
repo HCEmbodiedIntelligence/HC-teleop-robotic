@@ -207,7 +207,7 @@ def _raw_recording_process(
 
         role = "recording_reader_shared" if reader_group in {"small", "poses", "camera_meta"} else "recording_reader_media"
         policy = apply_process_role(role)
-        if not policy.applied_affinity:
+        if not policy.applied_affinity and not policy.disabled:
             _apply_recording_cpu_affinity()
     # A custom capture may explicitly select a raw program input. Only inferred
     # ordinary Servo items use accepted-command mirrors.
@@ -418,6 +418,8 @@ def _raw_recording_process(
         qos_observer = QosEventObserver([node])
         qos_observer.start()
 
+        deferred_destroy_subscriptions: list[Any] = []
+
         def destroy_subscription_safe(subscription: Any) -> None:
             nonlocal qos_observer
             if qos_observer is not None:
@@ -430,10 +432,16 @@ def _raw_recording_process(
                     )
                 if callable(getattr(qos_observer, "has_endpoint_handlers", None)) and qos_observer.has_endpoint_handlers(node, subscription):
                     _LOG.warning("Closing QoS observer because endpoint handlers remained attached")
+                    close_ok = False
                     try:
                         qos_observer.close()
+                        close_ok = not bool((qos_observer.status() or {}).get("thread_alive"))
                     except Exception as close_exc:
                         _LOG.warning("Failed to close QoS observer cleanly: %s", close_exc)
+                    if not close_ok:
+                        _LOG.warning("Deferring destroy_subscription because QoS observer is still active")
+                        deferred_destroy_subscriptions.append(subscription)
+                        return
                     qos_observer = None
             node.destroy_subscription(subscription)
 
@@ -584,6 +592,13 @@ def _raw_recording_process(
             # frozen capture that subscribed to the same topics with different QoS.
             has_capture_subscriptions = any(source not in idle_topics or mode == 'recording'
                                             for source, mode in subscription_modes.items())
+            # Move newly created incompatible-QoS handlers before discovery/preroll spin_once
+            # so initial mismatch events are captured by qos_observer instead of swallowed.
+            if qos_observer is not None:
+                try:
+                    qos_observer.refresh()
+                except Exception:
+                    pass
             # Wait briefly (up to 0.45s) for newly-added capture subscriptions that
             # already have active publishers to complete DDS discovery and receive a
             # first sample before opening the recording gate, then pre-fill SensorPreroll.
@@ -742,6 +757,12 @@ def _raw_recording_process(
             except Exception:
                 pass
         if node is not None:
+            for deferred_sub in deferred_destroy_subscriptions:
+                try:
+                    node.destroy_subscription(deferred_sub)
+                except Exception:
+                    pass
+            deferred_destroy_subscriptions.clear()
             try:
                 node.destroy_node()
             except Exception:

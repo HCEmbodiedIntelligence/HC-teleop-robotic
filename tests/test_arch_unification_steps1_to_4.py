@@ -521,6 +521,11 @@ def test_common_env_exports_auto_tune_encoder_thread_overrides(tmp_path):
         'HC_DEPTH_ENCODE_THREADS="2"\n',
         encoding="utf-8",
     )
+    clean_env = {
+        k: v for k, v in os.environ.items()
+        if not k.startswith("HC_")
+    }
+    clean_env["HC_CPU_TOPOLOGY_FILE"] = str(topo_file)
     res = subprocess.run(
         [
             "bash",
@@ -531,7 +536,7 @@ def test_common_env_exports_auto_tune_encoder_thread_overrides(tmp_path):
             "--",
             str(repo_root),
         ],
-        env={**os.environ, "HC_CPU_TOPOLOGY_FILE": str(topo_file)},
+        env=clean_env,
         capture_output=True,
         text=True,
         check=True,
@@ -549,9 +554,16 @@ def test_common_env_exports_auto_tune_encoder_thread_overrides(tmp_path):
 
 
 def test_process_policy_12_core_partitioning_and_small_host_degradation(monkeypatch):
-    monkeypatch.delenv("HC_RECORDING_CPUS", raising=False)
-    monkeypatch.delenv("HC_DATASET_CPUS", raising=False)
-    monkeypatch.delenv("HC_TRANSCODE_CPUS", raising=False)
+    monkeypatch.setattr("tools.runtime.cpu_topology.find_topology_env_file", lambda _r=None: None)
+    for var in (
+        "HC_CPU_TOPOLOGY_FILE", "HC_RECORDING_CPUS", "HC_DATASET_CPUS", "HC_TRANSCODE_CPUS",
+        "HC_MEDIA_CPUS", "HC_X1_MEDIA_CPUS", "HC_SUPPORT_CPUS", "HC_X1_SUPPORT_CPUS",
+        "HC_STD_SUPPORT_CPUS", "HC_X1L_SUPPORT_CPUS", "HC_RT_EXCLUSIVE_CPUS",
+        "HC_STD_RT_EXCLUSIVE_CPUS", "HC_X1L_RT_EXCLUSIVE_CPUS", "HC_MARVIN_RT_CPU",
+        "HC_STD_MARVIN_RT_CPU", "HC_X1L_MARVIN_RT_CPU", "HC_X1L_ECAT_CPU",
+        "HC_V23_CPU", "HC_CONTROL_CPU", "HC_TOPOLOGY_MIN_CORES", "HC_SAFE_SYSTEM_CPUS",
+    ):
+        monkeypatch.delenv(var, raising=False)
 
     topo_x1l = load_cpu_topology(has_ethercat_master=True)
     twelve = set(range(12))
@@ -608,9 +620,59 @@ def test_diagnostic_logs_bracket_regex_precision_and_tail_seek_line_alignment(tm
         assert _level("[camera: error] frame dropped") == "error"
         assert _level("2026-12-25 12:00:00 ValueError: bad value") == "error"
 
-        # P2-1: recorder refreshes qos_observer after initial and deactivated idle_readers.
+        # P2-1: recorder refreshes qos_observer after initial, capture creation (before spin), and deactivated idle_readers.
         rec_src = (Path(__file__).resolve().parents[1] / "middleware/core/recording/ros_recording_executor.py").read_text(encoding="utf-8")
-        assert rec_src.count("qos_observer.refresh()") >= 3
+        assert rec_src.count("qos_observer.refresh()") >= 4
+        # Behavioral check: activate_subscriptions calls refresh() BEFORE preroll spin_once.
+        act_body = rec_src.split("def activate_subscriptions()", 1)[1].split("def deactivate_capture_subscriptions()", 1)[0]
+        assert act_body.index("qos_observer.refresh()") < act_body.index("executor.spin_once")
+
+        # Behavioral QosEventObserver checks: detach closes _cb_iter; untracked waitable handler still runs.
+        from middleware.core.control.qos_event_observer import QosEventObserver
+        closed_flag = {"closed": False}
+
+        class _FakeIter:
+            def close(self):
+                closed_flag["closed"] = True
+
+        fake_exec = SimpleNamespace(_cb_iter=_FakeIter(), _cached_counts=(1, 1, 1))
+        fake_handler = Mock()
+        fake_handler.callback_group = SimpleNamespace(entities=set(), add_entity=lambda _e: None, remove_entity=lambda _e: None)
+        fake_owner = SimpleNamespace(waitables=[], add_waitable=lambda h: fake_owner.waitables.append(h))
+        fake_obs_node = SimpleNamespace(waitables=[fake_handler], remove_waitable=lambda h: fake_obs_node.waitables.remove(h))
+        fake_ep = SimpleNamespace(event_handlers=[fake_handler])
+        obs = QosEventObserver([])
+        obs._executor = fake_exec
+        obs._observer = fake_obs_node
+        obs._group = SimpleNamespace(entities=set(), add_entity=lambda _e: None, remove_entity=lambda _e: None)
+        obs._entries = [(fake_owner, fake_handler, fake_handler.callback_group)]
+        assert obs.detach_endpoint(fake_owner, fake_ep) == 1
+        assert closed_flag["closed"] is True
+        assert fake_exec._cb_iter is None
+        assert fake_exec._cached_counts is None
+
+        # Untracked waitable (e.g. /parameter_events) still invokes handler() in _run().
+        from rclpy.executors import TimeoutException
+        drained = {"called": 0}
+        def _fake_internal_handler():
+            drained["called"] += 1
+        _fake_internal_handler.exception = lambda: None
+        obs2 = QosEventObserver([])
+        obs2._entries = []
+        obs2._handler_meta = {}
+        seq = [(_fake_internal_handler, object(), None), TimeoutException()]
+        def _fake_wait(timeout_sec=0.0):
+            if not seq:
+                obs2._stop.set()
+                raise TimeoutException()
+            item = seq.pop(0)
+            if isinstance(item, Exception):
+                obs2._stop.set()
+                raise item
+            return item
+        obs2._executor = SimpleNamespace(wait_for_ready_callbacks=_fake_wait)
+        obs2._run()
+        assert drained["called"] == 1
 
         # P2-8: external active log tail seek (size - 65536) skips partial line and orphan traceback lines.
         big_log = ext_session / "big.log"

@@ -796,12 +796,20 @@ def test_resolve_safety_tuning_defaults_rejects_bool_and_caches_git_head(tmp_pat
     assert res["defaults"]["ros.intervention.peer_heartbeat_timeout_sec"] == 1.0
     assert res["defaults"]["ros.intervention.automatic_recording"] is True
 
-    # Git HEAD bytes cache avoids repeated git subprocess spawns.
-    repo_root = Path(__file__).resolve().parents[1]
-    mw_path = repo_root / "adapters" / "robots" / "x1" / "middleware.yaml"
+    # Git HEAD bytes cache avoids repeated git subprocess spawns (isolated temp repo for Docker portability).
+    git_repo = tmp_path / "git_cache_repo"
+    mw_dir = git_repo / "adapters" / "robots" / "x1"
+    mw_dir.mkdir(parents=True)
+    mw_path = mw_dir / "middleware.yaml"
+    mw_path.write_text("safety:\n  enabled: true\n", encoding="utf-8")
+    real_run = cfg_mod.subprocess.run
+    real_run(["git", "init", "-q"], cwd=git_repo, check=True)
+    real_run(["git", "config", "user.email", "test@example.com"], cwd=git_repo, check=True)
+    real_run(["git", "config", "user.name", "Test"], cwd=git_repo, check=True)
+    real_run(["git", "add", "adapters/robots/x1/middleware.yaml"], cwd=git_repo, check=True)
+    real_run(["git", "commit", "-q", "-m", "init"], cwd=git_repo, check=True)
     cfg_mod._GIT_HEAD_BYTES_CACHE.clear()
     calls = 0
-    real_run = cfg_mod.subprocess.run
 
     def _counting_run(*args, **kwargs):
         nonlocal calls
@@ -831,5 +839,270 @@ def test_static_assets_emit_no_cache_header(tmp_path: Path):
                 resp = await client.get("/static/modules/main.js?v=1")
                 assert resp.status == 200
                 assert resp.headers.get("Cache-Control") == "no-cache"
+
+    asyncio.run(exercise())
+
+
+def test_audit_regressions_logs_manifest_config_profiles_and_proxy(tmp_path: Path):
+    import os
+    import time
+    from unittest.mock import Mock
+    from middleware.core.config import ConfigError, ConfigStore, resolve_safety_tuning_defaults, validate_config
+    from middleware.core.control.control_proxies import IsolatedRosBridge
+    from middleware.core.diagnostic_logs import DiagnosticLogs
+    from middleware.core.robot.hardware_manifest import infer_manifest_from_observations
+    from middleware.core.robot.robot_profiles import RobotProfileError, RobotProfileManager
+
+    # P1-2 + P2-8 + P3-7b: dormant external log wake-up, Traceback preservation, preexisting clear,
+    # severity regex precision, separated protected errors/warnings, and non-truncating export.
+    project = tmp_path / "proj"
+    mw_dir = project / "runtime/middleware_logs/session_20261225_000000/middleware"
+    ext_root = tmp_path / "ext"
+    ext_sess = ext_root / "session_20261225_000000"
+    mw_dir.mkdir(parents=True)
+    ext_sess.mkdir(parents=True)
+    dormant_log = ext_sess / "dormant.log"
+    dormant_log.write_text("[INFO] old dormant line\n", encoding="utf-8")
+    old_ts = time.time() - 600.0
+    os.utime(dormant_log, (old_ts, old_ts))
+
+    svc = DiagnosticLogs(
+        project,
+        mw_dir,
+        max_entries=20,
+        poll_interval=0.02,
+        external_roots=[("hardware", ext_root)],
+    )
+    # Initial tail registers dormant log at EOF with align_line=False.
+    svc._tail()
+    state = svc._tails[dormant_log]
+    assert state["align_line"] is False
+    # Append brand-new error line when dormant log wakes up — must NOT be discarded.
+    with dormant_log.open("a", encoding="utf-8") as fh:
+        fh.write("[ERROR] fresh wake-up failure\n")
+    svc._tail()
+    svc._tail()  # second EOF read flushes pending single-line entry
+    snap = svc.snapshot(level="error")
+    assert any("fresh wake-up failure" in e["message"] for e in snap["entries"])
+
+    # Seek alignment preserves a brand-new Traceback (most recent call last) line.
+    tb_log = ext_sess / "tb.log"
+    tb_log.write_text(("  File \"orphan.py\", line 1\n" * 3000) + "Traceback (most recent call last):\n  File \"real.py\", line 9\nRuntimeError: boom\n", encoding="utf-8")
+    fresh_ts = time.time() + 1.0
+    os.utime(tb_log, (fresh_ts, fresh_ts))
+    svc._next_catalog = 0.0
+    svc._tail()
+    svc._tail()
+    snap_tb = svc.snapshot(level="error")
+    assert any("real.py" in e["message"] for e in snap_tb["entries"])
+    assert not any("orphan.py" in e["message"] for e in snap_tb["entries"])
+
+    # Active external log clears preexisting flag at EOF even with pending lines.
+    active_log = ext_sess / "active.log"
+    active_log.write_text("[INFO] startup note\n", encoding="utf-8")
+    os.utime(active_log, (time.time() - 10.0, time.time() - 10.0))
+    svc._next_catalog = 0.0
+    svc._tail()
+    assert svc._tails[active_log]["preexisting"] is False
+    with active_log.open("a", encoding="utf-8") as fh:
+        fh.write("WARN: live untimestamped warning\n")
+    svc._tail()
+    svc._tail()
+    assert any("live untimestamped warning" in e["message"] for e in svc.snapshot(level="warning")["entries"])
+
+    # Severity regex precision & line-scoped noise/HC-DIAG filtering.
+    def _lvl(line: str) -> str:
+        out = svc._raw_entry(line, "t.log", 1, f"k:{line}")
+        return out[0]["level"] if out else "filtered"
+
+    assert _lvl("[ERROR: bad state] failed") == "error"
+    assert _lvl("WARN: slow frame") == "warning"
+    assert _lvl("ERR: socket closed") == "error"
+    assert _lvl("FATAL: panic") == "critical"
+    assert _lvl("maxError: 0.012") == "info"
+    assert _lvl("positionError: 0.004") == "info"
+    assert _lvl("[0 Error]") == "info"
+    assert _lvl("[No Error]") == "info"
+    assert _lvl("NvMMLiteOpen\n[ERROR] real gpu fault") == "error"
+    assert _lvl("[HC-DIAG ERROR] echoed line") == "filtered"
+
+    # Warnings cannot evict protected errors, and export() keeps newest entries past max_entries.
+    svc._append(svc._normalize({"kind": "log", "source": "s", "payload": {"level": "error", "message": "critical keep me"}, "event_id": "keep_err"}))
+    for i in range(80):
+        svc._append(svc._normalize({"kind": "log", "source": "s", "payload": {"level": "warning", "message": f"warn {i}"}, "event_id": f"w_{i}"}))
+    assert any("critical keep me" in e["message"] for e in svc.snapshot(level="error")["entries"])
+    exported_lines = [line for line in svc.export().splitlines() if line.strip()]
+    assert any("warn 79" in line for line in exported_lines)
+    svc.close()
+
+    # P2-10: hardware_manifest arm enabled consistency, tighter partial mismatch, and joint TTL.
+    exp_arms = [f"Joint{i}_R" for i in range(1, 8)] + [f"Joint{i}_L" for i in range(1, 8)]
+    m_disabled = infer_manifest_from_observations(
+        active_profile_id="x1",
+        expected_arm_joints=exp_arms,
+        observed_joint_names=exp_arms,
+        drag_status={
+            "left": {"enabled": False, "control_enabled": True},
+            "right": {"enabled": True, "control_enabled": True},
+        },
+    )
+    assert m_disabled["controllable_groups"]["left_arm"] is False
+    assert m_disabled["controllable_groups"]["right_arm"] is True
+    # Complete single arm (7/14) passes; partial 3/14 triggers missing_expected_arm_joints.
+    m_single = infer_manifest_from_observations(
+        active_profile_id="x1",
+        expected_arm_joints=exp_arms,
+        observed_joint_names=exp_arms[:7],
+    )
+    assert m_single["profile_mismatch"] is None
+    m_partial = infer_manifest_from_observations(
+        active_profile_id="x1",
+        expected_arm_joints=exp_arms,
+        observed_joint_names=exp_arms[:3],
+    )
+    assert m_partial["profile_mismatch"]["kind"] == "missing_expected_arm_joints"
+    # Stale observations are flagged and cleared.
+    m_stale = infer_manifest_from_observations(
+        active_profile_id="x1",
+        expected_arm_joints=exp_arms,
+        observed_joint_names=exp_arms,
+        observed_joint_age_s=9.0,
+    )
+    assert m_stale["joint_observation_stale"] is True
+    assert m_stale["joint_names"] == []
+
+    # P3-3: IsolatedRosBridge.status preserves local_qos error/running/moved fields.
+    proxy = IsolatedRosBridge.__new__(IsolatedRosBridge)
+    proxy._client = Mock()
+    proxy._client.snapshot.return_value = {
+        "state": "running",
+        "qos_events": {
+            "enabled": False,
+            "running": False,
+            "moved": 0,
+            "moved_total": 0,
+            "restored": 0,
+            "error": "",
+            "mismatches": [],
+        },
+    }
+    proxy._qos_observer = Mock()
+    proxy._qos_observer.status.return_value = {
+        "enabled": True,
+        "running": True,
+        "moved": 2,
+        "moved_total": 2,
+        "restored": 0,
+        "error": "local qos err",
+        "mismatches": [{"topic": "/t", "endpoint_kind": "sub", "event_type": "INCOMPATIBLE", "count": 1}],
+    }
+    proxy._node_name = "test"
+    proxy._domain_id = 79
+    proxy._telemetry = Mock()
+    proxy._telemetry.status.return_value = {
+        "state": "running",
+        "topic_health": {},
+        "qos_events": proxy._qos_observer.status(),
+    }
+    proxy._client.snapshot.return_value = {
+        "state": "running",
+        "qos_events": {
+            "enabled": False,
+            "running": False,
+            "moved": 0,
+            "moved_total": 0,
+            "restored": 0,
+            "error": "",
+            "mismatches": [],
+        },
+    }
+    merged = proxy.status()
+    assert merged["qos_events"]["running"] is True
+    assert merged["qos_events"]["moved"] == 2
+    assert merged["qos_events"]["error"] == "local qos err"
+    assert merged["qos_events"]["mismatch_total"] == 1
+
+    # P3-2: apply_profile rejects non-dict middleware.yaml ([] / false), and defaults handle non-dict sections.
+    proot = tmp_path / "profiles"
+    bad_p = proot / "badlist"
+    bad_p.mkdir(parents=True)
+    (bad_p / "middleware.yaml").write_text("- not-a-dict\n", encoding="utf-8")
+    store = ConfigStore(tmp_path / "cfg.yaml")
+    with pytest.raises(ConfigError):
+        store.apply_profile({"robot_profiles": {"root": str(proot), "active": "badlist"}})
+    non_dict_res = resolve_safety_tuning_defaults(
+        validate_config({"robot_profiles": {"root": str(proot), "active": "badlist"}}),
+        tmp_path,
+        profile_override="badlist",
+    )
+    assert isinstance(non_dict_res["defaults"]["safety.enabled"], bool)
+
+    # P3-7a: get_profile_topics rejects symlink escaping profile root.
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    link_p = proot / "escape"
+    link_p.symlink_to(outside)
+    pstore = RobotProfileManager(proot)
+    with pytest.raises(RobotProfileError):
+        pstore.get_profile_topics("escape")
+
+
+def test_set_control_source_preserves_concurrent_config_and_rejects_pending_export(tmp_path: Path):
+    from unittest.mock import AsyncMock, Mock, patch
+    from middleware.core.app import create_app
+    from middleware.core.config import ConfigStore, validate_config
+
+    async def exercise():
+        store = ConfigStore(tmp_path / "cfg.yaml")
+        store.save(validate_config({"ros": {"enabled": False, "command_mux": {"source": "vr"}}, "vr": {"enabled": False}}))
+
+        # Simulate concurrent config edit happening INSIDE ros.set_control_source().
+        from types import SimpleNamespace
+        fake_ros = Mock()
+        fake_ros.ownership = SimpleNamespace(state="OFF", active=False)
+        fake_ros._latest_observed_joint_names = []
+        fake_ros._latest_observed_joints_mono = None
+        fake_ros._latest_drag_status = None
+        fake_ros._latest_teleop_capabilities = None
+        fake_ros.status.return_value = {"state": "running", "command_mux": {"source": "vr", "output_enabled": True}}
+
+        def _switch_with_concurrent_edit(src: str) -> bool:
+            store.value["camera"]["bitrate_mbps"] = 9.0
+            return True
+
+        fake_ros.set_control_source.side_effect = _switch_with_concurrent_edit
+        fake_rec = Mock()
+        fake_rec.is_recording.return_value = False
+        fake_rec.status.return_value = {"recording": False, "writer_pid": None, "export_state": "pending"}
+
+        captured = {}
+        real_init = MiddlewareRuntime.__init__
+
+        def _capture_init(self, *args, **kwargs):
+            real_init(self, *args, **kwargs)
+            captured["runtime"] = self
+
+        with patch.object(MiddlewareRuntime, "__init__", _capture_init), patch.object(
+            MiddlewareRuntime, "start", AsyncMock()
+        ), patch.object(MiddlewareRuntime, "stop", AsyncMock()):
+            app = create_app(store)
+            runtime = captured["runtime"]
+            runtime.ros = fake_ros
+            runtime.recorder = fake_rec
+            async with TestClient(TestServer(app)) as client:
+                resp = await client.post("/api/teleop/source", json={"source": "motion"})
+                assert resp.status == 202
+                assert store.value["ros"]["command_mux"]["source"] == "motion"
+                assert store.value["camera"]["bitrate_mbps"] == 9.0
+
+                # P3-7c: pending export rejects control restart with 409.
+                restart_resp = await client.post("/api/control/restart")
+                assert restart_resp.status == 409
+
+                # GET /api/hardware/manifest returns schema payload.
+                mf_resp = await client.get("/api/hardware/manifest")
+                assert mf_resp.status == 200
+                mf_data = await mf_resp.json()
+                assert mf_data["schema"] == "hc-hardware-manifest/v1"
 
     asyncio.run(exercise())

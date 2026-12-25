@@ -220,16 +220,23 @@ def test_stop_emits_only_one_safety_event_with_isolated_control_runtime():
     runtime._on_safety_event = lambda reason, **kwargs: runtime._safety_events.append((reason, kwargs))
     runtime._log = lambda *args, **kwargs: None
 
-    # Mock remaining optional cleanup attributes cleanly.
-    for attr in ('uploads', 'storage_uploads', 'simulation', 'diagnostics_service', 'dataset_worker'):
+    # Initialize every cleanup attribute referenced by MiddlewareRuntime._stop_after_intervention().
+    runtime.broadcaster = SimpleNamespace(stop=AsyncMock())
+    runtime._cameras_by_topic = {}
+    runtime.camera = None
+    runtime._record_commands = None
+    runtime.platform = None
+    for attr in (
+        'uploads',
+        'storage_uploads',
+        'simulation',
+        'diagnostics_service',
+        'dataset_worker',
+    ):
         setattr(runtime, attr, None)
     runtime._stop_after_intervention = MiddlewareRuntime._stop_after_intervention.__get__(runtime, MiddlewareRuntime)
-    # Test stop() emits exactly one safety event instead of two.
-    async def run():
-        try:
-            await MiddlewareRuntime.stop(runtime)
-        except Exception:
-            pass
-    asyncio.run(run())
+    # Test stop() completes cleanly without swallowed AttributeError and emits exactly one safety event.
+    asyncio.run(MiddlewareRuntime.stop(runtime))
+    runtime.broadcaster.stop.assert_awaited_once()
     assert len(runtime._safety_events) == 1
     assert runtime._safety_events[0][0] == 'middleware stopping; explicit resume required'

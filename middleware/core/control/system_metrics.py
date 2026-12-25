@@ -83,7 +83,7 @@ class SystemPerformanceSampler:
         self._prev_cores: dict[int, tuple[int, int, int]] = {}
         self._cached: dict[str, Any] | None = None
         self._prev_rec_dropped: int | None = None
-        self._recent_drop_events: deque[tuple[float, int]] = deque(maxlen=64)
+        self._recent_drop_events: deque[tuple[float, int]] = deque(maxlen=1024)
 
     def _read_psi(self) -> dict[str, Any]:
         pressure_dir = self.proc_root / "pressure"
@@ -211,7 +211,11 @@ class SystemPerformanceSampler:
                     else:
                         delta = cur - self._prev_rec_dropped
                         if delta > 0:
-                            self._recent_drop_events.append((now, delta))
+                            if self._recent_drop_events and (now - self._recent_drop_events[-1][0]) < 0.1:
+                                last_ts, last_cnt = self._recent_drop_events[-1]
+                                self._recent_drop_events[-1] = (last_ts, last_cnt + delta)
+                            else:
+                                self._recent_drop_events.append((now, delta))
                     self._prev_rec_dropped = cur
                     window_sec = _RECENT_STALL_WINDOW_NS / 1e9
                     while self._recent_drop_events and (now - self._recent_drop_events[0][0]) > window_sec:
@@ -251,9 +255,12 @@ def _summarize_control_and_callbacks(
             max_ms = cur_max
             max_source = key.split(":", 1)[0]
     if isinstance(primary_total, dict):
-        last_ms = float(primary_total.get("last_ms") or 0.0)
-    elif max_source and isinstance(stage_timings.get(f"{max_source}:total"), dict):
-        last_ms = float(stage_timings[f"{max_source}:total"].get("last_ms") or 0.0)
+        raw_last_ms = float(primary_total.get("last_ms") or 0.0)
+        stamp_ns = primary_total.get("last_stamp_ns")
+        if stamp_ns is None or (now_ns - int(stamp_ns or 0)) <= _RECENT_STALL_WINDOW_NS:
+            last_ms = raw_last_ms
+        else:
+            last_ms = 0.0
 
     recent_slow_stages = [
         item
@@ -342,7 +349,11 @@ def _summarize_media(camera_status: dict[str, Any] | None) -> dict[str, Any]:
         for s in (cam.get("streams") or [])
         if isinstance(s, dict) and s.get("state") not in {"disabled", "stopped"}
     ]
-    target = streams[0] if streams else cam
+    target = (
+        max(streams, key=lambda s: float(s.get("webrtc_encode_ms") or 0.0))
+        if streams
+        else cam
+    )
     encode_ms = max(
         (float(s.get("webrtc_encode_ms") or 0.0) for s in (streams or [target])),
         default=0.0,

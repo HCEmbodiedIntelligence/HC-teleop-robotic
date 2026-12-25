@@ -34,6 +34,7 @@ class RolePolicy:
     applied_affinity: bool = False
     applied_nice: bool = False
     degraded: bool = False
+    disabled: bool = False
     source_file: str = "<builtin>"
 
 
@@ -50,6 +51,35 @@ def _detect_online_cpus() -> set[int]:
         return online
     count = os.cpu_count() or 1
     return set(range(count))
+
+
+def _detect_cgroup_cpuset() -> set[int]:
+    """Read cgroup v2/v1 effective cpuset ceiling; empty means unrestricted beyond online CPUs."""
+    v2 = _read_cpu_file("/sys/fs/cgroup/cpuset.cpus.effective")
+    if v2:
+        return v2
+    try:
+        for line in Path("/proc/self/cgroup").read_text(encoding="utf-8", errors="replace").splitlines():
+            parts = line.split(":", 2)
+            if len(parts) != 3:
+                continue
+            _hid, controllers, rel_path = parts
+            if controllers == "" or "cpuset" in controllers.split(","):
+                rel = rel_path.lstrip("/")
+                if controllers == "":
+                    cand = Path("/sys/fs/cgroup") / rel / "cpuset.cpus.effective"
+                    parsed = _read_cpu_file(str(cand))
+                    if parsed:
+                        return parsed
+                else:
+                    for fname in ("cpuset.effective_cpus", "cpuset.cpus"):
+                        cand = Path("/sys/fs/cgroup/cpuset") / rel / fname
+                        parsed = _read_cpu_file(str(cand))
+                        if parsed:
+                            return parsed
+    except OSError:
+        pass
+    return _read_cpu_file("/sys/fs/cgroup/cpuset/cpuset.effective_cpus")
 
 
 def _clamp_nice(value: int, *, min_nice: int = -19, max_nice: int = 19) -> int:
@@ -87,6 +117,7 @@ def resolve_role_policy(
     topology: CpuTopology | None = None,
     online_cpus: set[int] | None = None,
     allowed_cpus: set[int] | None = None,
+    cpuset_cpus: set[int] | None = None,
     isolated_cpus: set[int] | None = None,
     repo_root: Path | None = None,
 ) -> RolePolicy:
@@ -106,6 +137,17 @@ def resolve_role_policy(
     else:
         allowed = set(online)
 
+    # Roles launched inside middleware/start.sh's taskset (e.g. HC_MEDIA_CPUS=8-11)
+    # must be able to escape the inherited affinity mask onto their dedicated cores,
+    # bounded only by online CPUs and any hard cgroup cpuset ceiling.
+    if cpuset_cpus is not None:
+        assignable = set(cpuset_cpus) & online if online else set(cpuset_cpus)
+    elif allowed_cpus is not None:
+        assignable = set(allowed)
+    else:
+        cgroup_set = _detect_cgroup_cpuset()
+        assignable = (online & cgroup_set) if cgroup_set else set(online)
+
     isolated = set(isolated_cpus) if isolated_cpus is not None else _read_cpu_file("/sys/devices/system/cpu/isolated")
     enough_cores = len(online) >= topo.min_cores
 
@@ -117,36 +159,39 @@ def resolve_role_policy(
     def _safe_set(cpus: set[int] | frozenset[int]) -> frozenset[int]:
         return frozenset(int(c) for c in cpus if int(c) in allowed and int(c) >= 0)
 
-    def _safe_online_set(cpus: set[int] | frozenset[int]) -> frozenset[int]:
-        return frozenset(int(c) for c in cpus if int(c) in online and int(c) >= 0)
+    def _safe_assignable_set(cpus: set[int] | frozenset[int]) -> frozenset[int]:
+        return frozenset(int(c) for c in cpus if int(c) in assignable and int(c) >= 0)
 
     if role == "control_rt":
         target = {topo.control_cpu} if enough_cores else set()
+        effective = _safe_assignable_set(target)
         return RolePolicy(
             role=role,
-            cpus=_safe_set(target),
+            cpus=effective,
             nice=_clamp_nice(topo.control_nice),
-            degraded=not enough_cores,
+            degraded=(not enough_cores) or (not bool(effective)),
             source_file=topo.source_file,
         )
 
     if role == "solver_rt":
         target = {topo.v23_cpu} if enough_cores else set()
+        effective = _safe_assignable_set(target)
         return RolePolicy(
             role=role,
-            cpus=_safe_set(target),
+            cpus=effective,
             nice=_clamp_nice(topo.v23_nice),
-            degraded=not enough_cores,
+            degraded=(not enough_cores) or (not bool(effective)),
             source_file=topo.source_file,
         )
 
     if role == "control_support":
         target = topo.support_cpus if enough_cores else set()
+        effective = _safe_assignable_set(target)
         return RolePolicy(
             role=role,
-            cpus=_safe_set(target),
+            cpus=effective,
             nice=0,
-            degraded=not enough_cores,
+            degraded=(not enough_cores) or (not bool(effective)),
             source_file=topo.source_file,
         )
 
@@ -157,15 +202,16 @@ def resolve_role_policy(
                 cpus=frozenset(),
                 nice=-3,
                 degraded=False,
+                disabled=True,
                 source_file=topo.source_file,
             )
         explicit_ds = _parse_explicit_cpu_override(ds_env)
         if explicit_ds is not None:
-            effective = _safe_set(explicit_ds)
+            effective = _safe_assignable_set(explicit_ds)
             degraded = not bool(effective)
         elif enough_cores:
-            effective = _safe_set(set(topo.dataset_cpus))
-            degraded = False
+            effective = _safe_assignable_set(set(topo.dataset_cpus))
+            degraded = not bool(effective)
         else:
             effective = frozenset()
             degraded = True
@@ -185,16 +231,17 @@ def resolve_role_policy(
                 cpus=frozenset(),
                 nice=reader_nice,
                 degraded=False,
+                disabled=True,
                 source_file=topo.source_file,
             )
         explicit_ds = _parse_explicit_cpu_override(ds_env)
         if explicit_ds is not None:
             target = explicit_ds | (set(topo.media_cpus) if enough_cores else set())
-            effective = _safe_set(target)
+            effective = _safe_assignable_set(target)
             degraded = not bool(effective)
         elif enough_cores:
-            effective = _safe_set(set(topo.dataset_cpus) | set(topo.media_cpus))
-            degraded = False
+            effective = _safe_assignable_set(set(topo.dataset_cpus) | set(topo.media_cpus))
+            degraded = not bool(effective)
         else:
             effective = frozenset()
             degraded = True
@@ -214,6 +261,7 @@ def resolve_role_policy(
                 cpus=frozenset(),
                 nice=reader_nice,
                 degraded=False,
+                disabled=True,
                 source_file=topo.source_file,
             )
         explicit_rec = _parse_explicit_cpu_override(rec_env)
@@ -222,7 +270,7 @@ def resolve_role_policy(
             degraded = not bool(effective)
         elif enough_cores:
             effective = _safe_set(set(topo.recording_cpus))
-            degraded = False
+            degraded = not bool(effective)
         else:
             effective = frozenset()
             degraded = True
@@ -242,6 +290,7 @@ def resolve_role_policy(
                 cpus=frozenset(),
                 nice=writer_nice,
                 degraded=False,
+                disabled=True,
                 source_file=topo.source_file,
             )
         explicit_rec = _parse_explicit_cpu_override(rec_env)
@@ -250,7 +299,7 @@ def resolve_role_policy(
             degraded = not bool(effective)
         elif enough_cores:
             effective = _safe_set(set(topo.recording_cpus))
-            degraded = False
+            degraded = not bool(effective)
         else:
             effective = frozenset()
             degraded = True
@@ -272,7 +321,11 @@ def resolve_role_policy(
         if topo.ecat_cpu is not None:
             reserved.add(topo.ecat_cpu)
         if topology is None and not topo.has_ethercat_master:
-            ecat_topo = load_cpu_topology(repo_root, has_ethercat_master=True)
+            ecat_topo = load_cpu_topology(
+                repo_root,
+                has_ethercat_master=True,
+                prefer_mode_specific=True,
+            )
             reserved.update(ecat_topo.rt_exclusive_cpus)
             reserved.update(ecat_topo.support_cpus)
             reserved.add(ecat_topo.marvin_rt_cpu)
@@ -285,6 +338,7 @@ def resolve_role_policy(
                 nice=10,
                 transcode_pool_cpus=frozenset(),
                 degraded=False,
+                disabled=True,
                 source_file=topo.source_file,
             )
         explicit_tr = _parse_explicit_cpu_override(tr_env)
@@ -324,12 +378,12 @@ def resolve_role_policy(
     # role == "qos_observer": escape single-core isolated RT affinity if pinned there.
     target = set()
     if len(allowed) == 1 and isolated and allowed <= isolated:
-        non_iso = online - isolated
+        non_iso = assignable - isolated
         if non_iso:
             target = non_iso
     return RolePolicy(
         role=role,
-        cpus=_safe_online_set(target),
+        cpus=_safe_assignable_set(target),
         nice=None,
         degraded=not enough_cores,
         source_file=topo.source_file,
@@ -347,12 +401,13 @@ def apply_process_role(
     policy = resolve_role_policy(role, repo_root=repo_root)
     did_affinity = False
     did_nice = False
+    degraded = policy.degraded
     if apply_affinity and policy.cpus and hasattr(os, "sched_setaffinity"):
         try:
             os.sched_setaffinity(0, set(policy.cpus))
             did_affinity = True
         except OSError:
-            pass
+            degraded = True
     if apply_nice and policy.nice is not None and hasattr(os, "setpriority") and hasattr(os, "PRIO_PROCESS"):
         try:
             os.setpriority(os.PRIO_PROCESS, 0, int(policy.nice))
@@ -366,6 +421,7 @@ def apply_process_role(
         transcode_pool_cpus=policy.transcode_pool_cpus,
         applied_affinity=did_affinity,
         applied_nice=did_nice,
-        degraded=policy.degraded,
+        degraded=degraded,
+        disabled=policy.disabled,
         source_file=policy.source_file,
     )

@@ -182,6 +182,26 @@ class QosEventObserver:
                 for entry_owner, handler, _ in self._entries
             )
 
+    def _reset_executor_iterator_locked(self):
+        """Close any suspended CachedWaitSetExecutor generator while holding _exec_lock."""
+        if self._executor is None:
+            return
+        cb_iter = getattr(self._executor, '_cb_iter', None)
+        if cb_iter is not None:
+            try:
+                cb_iter.close()
+            except Exception:
+                pass
+            try:
+                self._executor._cb_iter = None
+            except Exception:
+                pass
+        if hasattr(self._executor, '_cached_counts'):
+            try:
+                self._executor._cached_counts = None
+            except Exception:
+                pass
+
     def detach_endpoint(self, owner, endpoint):
         """Restore moved QoS waitables to owner before destroying endpoint."""
         handlers = set(getattr(endpoint, 'event_handlers', ()) or ())
@@ -196,6 +216,7 @@ class QosEventObserver:
                     kept.append(entry)
                     continue
                 with self._exec_lock:
+                    self._reset_executor_iterator_locked()
                     if self._observer is not None and handler in tuple(self._observer.waitables):
                         self._observer.remove_waitable(handler)
                     _discard_group_entity(self._group, handler)
@@ -272,11 +293,12 @@ class QosEventObserver:
                         with self._exec_lock:
                             handler, entity, _ = self._executor.wait_for_ready_callbacks(timeout_sec=0.)
                             found_meta = self._handler_meta.get(entity) if entity is not None else None
-                            if entity is not None and found_meta is None:
-                                continue
                             meta = dict(found_meta) if found_meta else None
-                            handler()
-                            failure = handler.exception()
+                        # Always execute handler() even for untracked internal waitables
+                        # (e.g. ROS 2 Humble's /parameter_events publisher QoSEventHandler)
+                        # so _executor_event and _pending_tasks are properly drained.
+                        handler()
+                        failure = handler.exception()
                     except TimeoutException:
                         break
                     if failure is not None:
@@ -303,6 +325,7 @@ class QosEventObserver:
             for owner, handler, original_group in reversed(self._entries):
                 try:
                     with self._exec_lock:
+                        self._reset_executor_iterator_locked()
                         if self._observer is not None and handler in tuple(self._observer.waitables):
                             self._observer.remove_waitable(handler)
                         # A diagnostic executor may have selected a task just before

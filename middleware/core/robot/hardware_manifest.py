@@ -60,17 +60,31 @@ def _detect_profile_mismatch(
     if expected_arm_joints and observed_joint_names:
         obs_set = set(observed_joint_names)
         missing_arms = [j for j in expected_arm_joints if j not in obs_set]
-        matched_arms = len(expected_arm_joints) - len(missing_arms)
-        if missing_arms and matched_arms < min(3, len(expected_arm_joints)):
-            return {
-                "kind": "missing_expected_arm_joints",
-                "expected_profile": profile,
-                "missing_joints": missing_arms[:14],
-                "message": (
-                    f"实机关节反馈缺少配置 {profile} 期望的 {len(missing_arms)} 个手臂关节，"
-                    f"例如 {', '.join(missing_arms[:4])}"
-                ),
-            }
+        if missing_arms:
+            left_group = [j for j in expected_arm_joints if j.endswith("_L") or "left" in j.lower()]
+            right_group = [j for j in expected_arm_joints if j.endswith("_R") or "right" in j.lower()]
+            complete_arm = (
+                (bool(left_group) and all(j in obs_set for j in left_group))
+                or (bool(right_group) and all(j in obs_set for j in right_group))
+            )
+            matched_arms = len(expected_arm_joints) - len(missing_arms)
+            # Allow full single-arm bringup/debugging when an entire side group is present;
+            # flag partial/wrong-robot observations (e.g. only 3/14 joints matching).
+            enough_partial = (
+                complete_arm
+                if (left_group or right_group)
+                else matched_arms >= max(1, (len(expected_arm_joints) + 1) // 2)
+            )
+            if not enough_partial:
+                return {
+                    "kind": "missing_expected_arm_joints",
+                    "expected_profile": profile,
+                    "missing_joints": missing_arms[:14],
+                    "message": (
+                        f"实机关节反馈缺少配置 {profile} 期望的 {len(missing_arms)} 个手臂关节，"
+                        f"例如 {', '.join(missing_arms[:4])}"
+                    ),
+                }
     return None
 
 
@@ -83,9 +97,15 @@ def infer_manifest_from_observations(
     drag_status: dict[str, Any] | None = None,
     teleop_capabilities: dict[str, Any] | None = None,
     ros_domain_id: int | None = None,
+    observed_joint_age_s: float | None = None,
+    max_joint_age_s: float = 5.0,
 ) -> dict[str, Any]:
     """Synthesize live hardware status from real joint_states, drag_status, and teleop topics."""
-    obs_joints = list(dict.fromkeys(str(n) for n in observed_joint_names if n))
+    joints_stale = (
+        observed_joint_age_s is not None
+        and float(observed_joint_age_s) > float(max_joint_age_s)
+    )
+    obs_joints = [] if joints_stale else list(dict.fromkeys(str(n) for n in observed_joint_names if n))
     exp_arms = [str(n) for n in expected_arm_joints if n]
     exp_waist = [str(n) for n in expected_waist_joints if n]
 
@@ -97,11 +117,13 @@ def infer_manifest_from_observations(
         left_obj = drag_status.get("left")
         right_obj = drag_status.get("right")
         if isinstance(left_obj, dict) and isinstance(left_obj.get("control_enabled"), bool):
-            controllable["left_arm"] = left_obj["control_enabled"]
-            enabled["left_arm"] = bool(left_obj.get("enabled", True))
+            l_en = bool(left_obj.get("enabled", True))
+            enabled["left_arm"] = l_en
+            controllable["left_arm"] = l_en and left_obj["control_enabled"]
         if isinstance(right_obj, dict) and isinstance(right_obj.get("control_enabled"), bool):
-            controllable["right_arm"] = right_obj["control_enabled"]
-            enabled["right_arm"] = bool(right_obj.get("enabled", True))
+            r_en = bool(right_obj.get("enabled", True))
+            enabled["right_arm"] = r_en
+            controllable["right_arm"] = r_en and right_obj["control_enabled"]
         if isinstance(drag_status.get("waist_control_enabled"), bool):
             w_en = bool(drag_status.get("waist_enabled", True))
             enabled["waist"] = w_en
@@ -138,6 +160,7 @@ def infer_manifest_from_observations(
         "enabled_groups": enabled,
         "controllable_groups": controllable,
         "joint_names": obs_joints,
+        "joint_observation_stale": joints_stale,
         "profile_mismatch": mismatch,
         "updated_at": time.time(),
     }

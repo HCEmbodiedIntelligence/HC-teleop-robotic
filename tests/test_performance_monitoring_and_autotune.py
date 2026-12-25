@@ -282,11 +282,19 @@ def test_auto_tune_hybrid_smt_topology_and_safe_local_override(tmp_path: Path, m
     ).is_file():
         assert find_topology_env_file(fake_repo) == local_ov
 
-    # Verify gitignore ignores runtime/cpu_topology.local.env in real repo.
+    # Verify gitignore ignores runtime/cpu_topology.local.env using an isolated temp repo
+    # (avoids Docker safe.directory failures against the outer checkout).
     repo_root = Path(__file__).resolve().parents[1]
+    gi_repo = tmp_path / "gi_repo"
+    gi_repo.mkdir()
+    (gi_repo / ".gitignore").write_text(
+        (repo_root / ".gitignore").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "init", "-q"], cwd=gi_repo, check=True)
     res = subprocess.run(
         ["git", "check-ignore", "-q", "runtime/cpu_topology.local.env"],
-        cwd=repo_root,
+        cwd=gi_repo,
         check=False,
     )
     assert res.returncode == 0
@@ -418,6 +426,15 @@ def test_process_policy_auto_env_cpuset_intersection_and_invalid_env(monkeypatch
 
     twelve = set(range(12))
     monkeypatch.delenv("HC_CPU_TOPOLOGY_FILE", raising=False)
+    for var in (
+        "HC_SUPPORT_CPUS", "HC_X1_SUPPORT_CPUS", "HC_STD_SUPPORT_CPUS", "HC_X1L_SUPPORT_CPUS",
+        "HC_MEDIA_CPUS", "HC_X1_MEDIA_CPUS", "HC_SAFE_SYSTEM_CPUS", "HC_RT_EXCLUSIVE_CPUS",
+        "HC_STD_RT_EXCLUSIVE_CPUS", "HC_X1L_RT_EXCLUSIVE_CPUS", "HC_MARVIN_RT_CPU",
+        "HC_STD_MARVIN_RT_CPU", "HC_X1L_MARVIN_RT_CPU", "HC_X1L_ECAT_CPU",
+        "HC_V23_CPU", "HC_CONTROL_CPU", "HC_TOPOLOGY_MIN_CORES",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setattr("tools.runtime.cpu_topology.find_topology_env_file", lambda _r=None: None)
     monkeypatch.setenv("HC_DATASET_CPUS", "auto")
     monkeypatch.delenv("HC_RECORDING_CPUS", raising=False)
     monkeypatch.delenv("HC_TRANSCODE_CPUS", raising=False)
@@ -555,3 +572,207 @@ def test_summarize_runtime_performance_prefers_severity_and_reads_active_source(
         _write_sysfs_cpu(sys_6p12t, p_idx + 6, core_id=p_idx, siblings=f"{p_idx},{p_idx + 6}", max_freq_khz=3_600_000)
     plan_6p12t = ath.plan_resource_allocation(ath.detect_cpu_topology(sys_6p12t), has_ethercat=True)
     assert any("share cores" in note or "8+ physical cores" in note for note in plan_6p12t["notes"])
+
+
+def test_audit_regressions_cpu_escape_autotune_and_metrics(tmp_path: Path, monkeypatch):
+    from tools.runtime.cpu_topology import load_cpu_topology
+    from tools.runtime.process_policy import apply_process_role, resolve_role_policy
+    from middleware.core.recording import video_bundle as vb
+
+    monkeypatch.setattr("tools.runtime.cpu_topology.find_topology_env_file", lambda _r=None: None)
+    for var in (
+        "HC_CPU_TOPOLOGY_FILE", "HC_SUPPORT_CPUS", "HC_X1_SUPPORT_CPUS", "HC_STD_SUPPORT_CPUS",
+        "HC_X1L_SUPPORT_CPUS", "HC_MEDIA_CPUS", "HC_X1_MEDIA_CPUS", "HC_SAFE_SYSTEM_CPUS",
+        "HC_RT_EXCLUSIVE_CPUS", "HC_STD_RT_EXCLUSIVE_CPUS", "HC_X1L_RT_EXCLUSIVE_CPUS",
+        "HC_MARVIN_RT_CPU", "HC_STD_MARVIN_RT_CPU", "HC_X1L_MARVIN_RT_CPU", "HC_X1L_ECAT_CPU",
+        "HC_V23_CPU", "HC_CONTROL_CPU", "HC_TOPOLOGY_MIN_CORES", "HC_RECORDING_CPUS",
+        "HC_DATASET_CPUS", "HC_TRANSCODE_CPUS", "HC_HAS_ETHERCAT_MASTER",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    # P1-1: Dedicated escape roles break out of inherited taskset (e.g. HC_MEDIA_CPUS=8-11)
+    # when cgroup cpuset allows online cores.
+    twelve = set(range(12))
+    monkeypatch.setattr("tools.runtime.process_policy._detect_online_cpus", lambda: set(twelve))
+    monkeypatch.setattr("tools.runtime.process_policy._detect_cgroup_cpuset", lambda: set(twelve))
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _pid: {8, 9, 10, 11}, raising=False)
+    ds_escape = resolve_role_policy("dataset_projection")
+    assert ds_escape.cpus == frozenset({7})
+    assert ds_escape.degraded is False
+    shared_escape = resolve_role_policy("recording_reader_shared")
+    assert shared_escape.cpus == frozenset({7, 8, 9, 10, 11})
+    assert shared_escape.degraded is False
+    ctrl_escape = resolve_role_policy("control_rt")
+    assert ctrl_escape.cpus == frozenset({3})
+    assert ctrl_escape.degraded is False
+    # Media-bounded writer remains inside inherited taskset {8,9,10,11}.
+    writer_bounded = resolve_role_policy("recording_writer")
+    assert writer_bounded.cpus == frozenset({8, 9, 10, 11})
+
+    # P2-3: HC_DATASET_CPUS=off sets explicit disabled=True.
+    monkeypatch.setenv("HC_DATASET_CPUS", "off")
+    ds_off = resolve_role_policy("recording_reader_shared")
+    assert ds_off.disabled is True
+    assert ds_off.cpus == frozenset()
+    assert ds_off.degraded is False
+    monkeypatch.delenv("HC_DATASET_CPUS", raising=False)
+
+    # P2-4: artifact_worker reserves custom HC_X1L_* cores even when generic STD vars are exported.
+    monkeypatch.setenv("HC_HAS_ETHERCAT_MASTER", "0")
+    monkeypatch.setenv("HC_MARVIN_RT_CPU", "1")
+    monkeypatch.setenv("HC_RT_EXCLUSIVE_CPUS", "1-3")
+    monkeypatch.setenv("HC_SUPPORT_CPUS", "4-6")
+    monkeypatch.setenv("HC_X1L_MARVIN_RT_CPU", "9")
+    monkeypatch.setenv("HC_X1L_RT_EXCLUSIVE_CPUS", "1,2,3,9")
+    monkeypatch.setenv("HC_X1L_SUPPORT_CPUS", "5,6")
+    monkeypatch.setenv("HC_MEDIA_CPUS", "8-11")
+    monkeypatch.setenv("HC_RECORDING_CPUS", "8-11")
+    monkeypatch.setenv("HC_SAFE_SYSTEM_CPUS", "0,8-11")
+    art_x1l = resolve_role_policy("artifact_worker")
+    assert 9 not in art_x1l.transcode_pool_cpus
+    assert art_x1l.transcode_pool_cpus == frozenset({8, 10, 11})
+
+    # Unmocked real apply_process_role test when host has >= 2 cores.
+    monkeypatch.undo()
+    real_aff = os.sched_getaffinity(0) if hasattr(os, "sched_getaffinity") else set()
+    if len(real_aff) >= 2:
+        try:
+            max_c = max(real_aff)
+            min_c = min(real_aff)
+            os.sched_setaffinity(0, {max_c})
+            monkeypatch.setenv("HC_DATASET_CPUS", str(min_c))
+            monkeypatch.setattr("tools.runtime.cpu_topology.find_topology_env_file", lambda _r=None: None)
+            applied = apply_process_role("dataset_projection", apply_nice=False)
+            assert applied.applied_affinity is True
+            assert applied.cpus == frozenset({min_c})
+            assert os.sched_getaffinity(0) == {min_c}
+        finally:
+            os.sched_setaffinity(0, real_aff)
+
+    # P2-1: video_bundle resolve_encode_thread_count receives transcode pool width, not 1-core affinity.
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _pid: {11}, raising=False)
+    monkeypatch.setenv("HC_VIDEO_ENCODE_THREADS", "3")
+    assert vb.resolve_encode_thread_count("rgb", idle_pool=True, cpu_count=4) == 3
+
+    # P3-1: common_env.sh tolerates non-integer HC_TOPOLOGY_MIN_CORES under set -euo pipefail.
+    repo_root = Path(__file__).resolve().parents[1]
+    sh_res = subprocess.run(
+        [
+            "bash",
+            "-c",
+            'set -euo pipefail; source "$1/tools/runtime/common_env.sh"; hc_load_cpu_topology "$1"; echo "$HC_TOPOLOGY_MIN_CORES"',
+            "--",
+            str(repo_root),
+        ],
+        env={**os.environ, "HC_TOPOLOGY_MIN_CORES": "not_a_number"},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert sh_res.stdout.strip().splitlines()[-1] == "12"
+
+    # P2-5 + P3-6: auto_tune_hardware probes at >=256x256, skips E-core CPU 1 for EtherCAT,
+    # keeps homogeneous capacity units, and keeps HC_TOPOLOGY_MIN_CORES=12 on 4C/4T.
+    sys_big_little = tmp_path / "sys_bl"
+    sys_big_little.mkdir()
+    (sys_big_little / "online").write_text("0-7\n", encoding="utf-8")
+    # CPU 0-3 E-cores (1.8 GHz), CPU 4-7 P-cores (3.2 GHz) — e.g. big.LITTLE SoC.
+    for cid in range(4):
+        _write_sysfs_cpu(sys_big_little, cid, core_id=cid, siblings=f"{cid}", max_freq_khz=1_800_000)
+    for cid in range(4, 8):
+        _write_sysfs_cpu(sys_big_little, cid, core_id=cid, siblings=f"{cid}", max_freq_khz=3_200_000)
+    bl_topo = ath.detect_cpu_topology(sys_big_little)
+    bl_plan = ath.plan_resource_allocation(bl_topo, has_ethercat=True)
+    assert int(bl_plan["env"]["HC_X1L_ECAT_CPU"]) in {4, 5, 6, 7}
+    assert any("E-core" in note or "能效核" in note for note in bl_plan["notes"])
+
+    # Do not mix cpuinfo_max_freq with cpu_capacity across CPUs.
+    sys_mixed = tmp_path / "sys_mixed"
+    sys_mixed.mkdir()
+    (sys_mixed / "online").write_text("0-1\n", encoding="utf-8")
+    _write_sysfs_cpu(sys_mixed, 0, core_id=0, siblings="0", max_freq_khz=3_000_000)
+    c1 = sys_mixed / "cpu1"
+    (c1 / "topology").mkdir(parents=True)
+    (c1 / "topology" / "physical_package_id").write_text("0\n", encoding="utf-8")
+    (c1 / "topology" / "core_id").write_text("1\n", encoding="utf-8")
+    (c1 / "topology" / "thread_siblings_list").write_text("1\n", encoding="utf-8")
+    (c1 / "cpu_capacity").write_text("512\n", encoding="utf-8")
+    mixed_topo = ath.detect_cpu_topology(sys_mixed)
+    assert mixed_topo["heterogeneous"] is False
+    assert all(c["capacity_source"] == "none" for c in mixed_topo["cpus"])
+
+    # 4C/4T stays in minimal_shared with HC_TOPOLOGY_MIN_CORES=12.
+    sys_4t = tmp_path / "sys_4t"
+    sys_4t.mkdir()
+    (sys_4t / "online").write_text("0-3\n", encoding="utf-8")
+    for cid in range(4):
+        _write_sysfs_cpu(sys_4t, cid, core_id=cid, siblings=f"{cid}", max_freq_khz=3_000_000)
+    plan_4t = ath.plan_resource_allocation(ath.detect_cpu_topology(sys_4t), has_ethercat=False)
+    assert plan_4t["mode"] == "minimal_shared"
+    assert plan_4t["env"]["HC_TOPOLOGY_MIN_CORES"] == "12"
+
+    # PyAV probe uses >=256x256 dimensions for h264_nvenc compatibility.
+    import sys as _sys
+    import types
+    probed_dims = []
+
+    class _DimCtx:
+        def __init__(self):
+            self.width = 0
+            self.height = 0
+            self.time_base = None
+            self.options = {}
+
+        def open(self):
+            probed_dims.append((self.width, self.height))
+
+        def encode(self, _f):
+            return []
+
+    class _DimFrame:
+        pts = 0
+        def reformat(self, format=None):
+            return self
+
+    monkeypatch.setitem(
+        _sys.modules,
+        "av",
+        types.SimpleNamespace(
+            CodecContext=types.SimpleNamespace(create=lambda _c, _m: _DimCtx()),
+            VideoFrame=types.SimpleNamespace(from_ndarray=lambda _a, format=None: _DimFrame()),
+        ),
+    )
+    assert ath._probe_pyav_encoder("h264_nvenc") is True
+    assert probed_dims == [(256, 256)]
+
+    # P2-6 + P3-5: stale control.last_ms expires, idle source does not bleed, peak stream sets backend,
+    # and >64 drop events in 10s are all counted.
+    now_ns = 100_000_000_000
+    stale_ctrl = summarize_runtime_performance(
+        {"psi": {"available": True}, "cpu": {"sampled": True}},
+        ros_status={
+            "command_mux": {"active_source": "motion"},
+            "command_stage_timings": {
+                "vr:total": {"samples": 5, "last_ms": 22.0, "max_ms": 22.0, "last_stamp_ns": now_ns - 1_000_000_000},
+                "motion:total": {"samples": 5, "last_ms": 25.0, "max_ms": 25.0, "last_stamp_ns": now_ns - 20_000_000_000},
+            },
+        },
+        camera_status={
+            "state": "running",
+            "streams": [
+                {"state": "running", "encoder_backend_actual": "x264", "webrtc_encode_ms": 2.0},
+                {"state": "running", "encoder_backend_actual": "nvenc", "webrtc_encode_ms": 15.0},
+            ],
+        },
+        now_ns=now_ns,
+    )
+    assert stale_ctrl["control"]["last_ms"] == 0.0
+    assert stale_ctrl["bottleneck"]["state"] == "ok"
+    assert stale_ctrl["media"]["backend"] == "nvenc"
+
+    t_box = [50.0]
+    drop_sampler = SystemPerformanceSampler(tmp_path / "no_proc2", min_interval_sec=0.0, clock=lambda: t_box[0])
+    for i in range(1, 101):
+        t_box[0] = 50.0 + i * 0.05  # 20 Hz polling over 5s (100 samples > old maxlen=64)
+        s = drop_sampler.sample(recording_status={"recording": True, "dropped": i})
+    assert s["recent_recording_drops"] == 100

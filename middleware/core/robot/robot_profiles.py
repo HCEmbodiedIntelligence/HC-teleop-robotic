@@ -683,6 +683,8 @@ class RobotProfileManager:
 
     def get_profile_topics(self, profile_id: str) -> dict[str, str]:
         profile_dir = (self.root / validate_profile_id(profile_id)).resolve()
+        if profile_dir.parent != self.root or not profile_dir.is_dir():
+            raise RobotProfileError(f"robot profile not found: {profile_id}")
         arm_teleop = profile_dir / "arm_teleop.yaml"
         if arm_teleop.is_file():
             with arm_teleop.open("r", encoding="utf-8") as stream:

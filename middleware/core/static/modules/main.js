@@ -3,10 +3,12 @@ import {
   $$,
   DEFAULT_TOPIC_DESCRIPTIONS,
   config,
+  controlMutationPending,
   datasetFormat,
   discoveredTopics,
   profilesData,
   setConfig,
+  setControlMutationPending,
   setDatasetFormat,
   setProfilesData,
   setText,
@@ -174,17 +176,25 @@ export async function init() {
       const resp=await api(defaultsUrl);
       const defaults=(resp?.defaults&&typeof resp.defaults==='object')?resp.defaults:{};
       const resolvedProfile=String(resp?.profile_id||targetProfile||'').trim();
+      const safetyPanel=$('#safetyTuningPanel');
       for(const [path,value] of Object.entries(defaults)){
-        const input=document.querySelector(`[data-path="${path}"]`);
+        if(path==='vr.web_pose_hz')continue;
+        const input=safetyPanel
+          ? safetyPanel.querySelector(`[data-path="${path}"]`)
+          : document.querySelector(`[data-path="${path}"]`);
         if(!input)continue;
         if(input.type==='checkbox')input.checked=Boolean(value);
         else input.value=String(value);
       }
       const label=resolvedProfile?`机型 ${resolvedProfile} `:'';
-      const mismatchHint=(selectedProfile&&activeProfile&&selectedProfile!==activeProfile)
-        ?`（下拉框所选 ${selectedProfile} 尚未应用，如需切换请先在上方应用机型）`
-        :'';
-      toast(`已填入当前生效${label}默认值，请点击“保存并应用”生效${mismatchHint}`);
+      if(!activeProfile){
+        toast(`已填入${label}默认安全与速率参数（尚未激活机型），请点击“保存并应用”生效`);
+      }else{
+        const mismatchHint=(selectedProfile&&selectedProfile!==activeProfile)
+          ?`（下拉框所选 ${selectedProfile} 尚未应用，如需切换请先在上方应用机型）`
+          :'';
+        toast(`已填入当前生效${label}默认值，请点击“保存并应用”生效${mismatchHint}`);
+      }
     } catch(error){
       toast(`读取默认配置失败：${error.message}`,true);
     }
@@ -597,8 +607,9 @@ export async function init() {
   if($('#stopButton'))$('#stopButton').onclick=toggleSafety;
   let sourceSwitchPending=false;
   const setControlSource=async source=>{
-    if(sourceSwitchPending)return;
+    if(sourceSwitchPending||controlMutationPending)return;
     sourceSwitchPending=true;
+    setControlMutationPending(true);
     const buttons=$$('.source-switch button');
     const prevActive=buttons.find(b=>b.classList.contains('active'))?.dataset?.source||config?.ros?.command_mux?.source||'vr';
     for(const b of buttons)b.classList.toggle('active',b.dataset.source===source);
@@ -613,6 +624,7 @@ export async function init() {
       void api('/api/status').then(renderStatus).catch(()=>{});
     }finally{
       sourceSwitchPending=false;
+      setControlMutationPending(false);
     }
   };
   if($('#sourceVr'))$('#sourceVr').onclick=()=>setControlSource('vr');

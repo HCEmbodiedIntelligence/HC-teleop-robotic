@@ -421,13 +421,13 @@ class RosBridgeRunner:
                 if topic == "/observation/joint_states":
                     names = getattr(message, "name", None)
                     if names is not None:
-                        raw_names = list(names)
-                        if raw_names and raw_names != getattr(
-                            bridge, "_latest_observed_joint_names", None
-                        ):
-                            bridge._latest_observed_joint_names = [
-                                str(n) for n in raw_names if n
-                            ]
+                        filtered_names = [str(n) for n in names if n]
+                        if filtered_names:
+                            bridge._latest_observed_joints_mono = now
+                            if filtered_names != getattr(
+                                bridge, "_latest_observed_joint_names", None
+                            ):
+                                bridge._latest_observed_joint_names = filtered_names
                 elif topic == "/status/arms/drag":
                     _ingest_drag_status(bridge, message)
                 elif topic == "/status/teleop":

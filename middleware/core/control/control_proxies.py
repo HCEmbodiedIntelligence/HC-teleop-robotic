@@ -378,9 +378,26 @@ class IsolatedRosBridge:
                                 prev["node"] = ",".join(nodes)
                 merged_mismatches = list(merged_map.values())
                 mismatch_total = sum(int(m.get("count") or 0) for m in merged_mismatches)
+                merged_error = "; ".join(
+                    dict.fromkeys(
+                        part
+                        for part in (
+                            str(local_qos.get("error") or "").strip(),
+                            str(core_qos.get("error") or "").strip(),
+                        )
+                        if part
+                    )
+                )
                 merged_qos = {
                     **local_qos,
                     **core_qos,
+                    "enabled": bool(local_qos.get("enabled") or core_qos.get("enabled")),
+                    "running": bool(local_qos.get("running") or core_qos.get("running")),
+                    "thread_alive": bool(local_qos.get("thread_alive") or core_qos.get("thread_alive")),
+                    "moved": int(local_qos.get("moved") or 0) + int(core_qos.get("moved") or 0),
+                    "moved_total": int(local_qos.get("moved_total") or 0) + int(core_qos.get("moved_total") or 0),
+                    "restored": int(local_qos.get("restored") or 0) + int(core_qos.get("restored") or 0),
+                    "error": merged_error,
                     "active": bool(core_qos.get("active") or local_qos.get("active") or merged_mismatches),
                     "mismatches": merged_mismatches,
                     "mismatch_topics": len(merged_mismatches),
@@ -445,6 +462,7 @@ class IsolatedRosBridge:
     _TELEMETRY_READONLY_ATTRS = frozenset(
         {
             "_latest_observed_joint_names",
+            "_latest_observed_joints_mono",
             "_latest_drag_status",
             "_latest_teleop_capabilities",
         }

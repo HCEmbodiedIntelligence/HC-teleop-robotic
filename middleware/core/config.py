@@ -1142,24 +1142,28 @@ def resolve_safety_tuning_defaults(
                     raw_bytes = mw_path.read_bytes()
                 mw = yaml.safe_load(raw_bytes.decode("utf-8")) if raw_bytes else None
                 if isinstance(mw, dict):
-                    safety = mw.get("safety") or {}
+                    raw_safety = mw.get("safety")
+                    safety = raw_safety if isinstance(raw_safety, dict) else {}
                     for k in ("enabled", "stop_on_startup"):
                         if isinstance(safety.get(k), bool):
                             defaults[f"safety.{k}"] = safety[k]
-                    vr_cfg = mw.get("vr") or {}
-                    vr_hz = _bounded_float(vr_cfg.get("web_pose_hz"), low=1.0, high=60.0) if isinstance(vr_cfg, dict) else None
+                    raw_vr = mw.get("vr")
+                    vr_cfg = raw_vr if isinstance(raw_vr, dict) else {}
+                    vr_hz = _bounded_float(vr_cfg.get("web_pose_hz"), low=1.0, high=60.0)
                     if vr_hz is not None:
                         defaults["vr.web_pose_hz"] = vr_hz
-                    ros_cfg = mw.get("ros") or {}
-                    mux_cfg = ros_cfg.get("command_mux") or {}
-                    if isinstance(mux_cfg, dict):
-                        if isinstance(mux_cfg.get("source"), str) and mux_cfg["source"] in {"vr", "motion", "exoskeleton"}:
-                            defaults["ros.command_mux.source"] = mux_cfg["source"]
-                        ready_to = _bounded_float(mux_cfg.get("hardware_ready_timeout_sec"), low=0.05, high=60.0)
-                        if ready_to is not None:
-                            defaults["ros.command_mux.hardware_ready_timeout_sec"] = ready_to
-                    inter = ros_cfg.get("intervention") or {}
-                    if isinstance(inter, dict):
+                    raw_ros = mw.get("ros")
+                    ros_cfg = raw_ros if isinstance(raw_ros, dict) else {}
+                    raw_mux = ros_cfg.get("command_mux")
+                    mux_cfg = raw_mux if isinstance(raw_mux, dict) else {}
+                    if isinstance(mux_cfg.get("source"), str) and mux_cfg["source"] in {"vr", "motion", "exoskeleton"}:
+                        defaults["ros.command_mux.source"] = mux_cfg["source"]
+                    ready_to = _bounded_float(mux_cfg.get("hardware_ready_timeout_sec"), low=0.05, high=60.0)
+                    if ready_to is not None:
+                        defaults["ros.command_mux.hardware_ready_timeout_sec"] = ready_to
+                    raw_inter = ros_cfg.get("intervention")
+                    inter = raw_inter if isinstance(raw_inter, dict) else {}
+                    if inter:
                         for bkey in ("legacy_topics", "automatic_recording"):
                             if type(inter.get(bkey)) is bool:
                                 defaults[f"ros.intervention.{bkey}"] = inter[bkey]
@@ -1285,7 +1289,10 @@ class ConfigStore:
         if path is None or not path.is_file():
             return validated
         try:
-            robot = validate_robot_middleware(yaml.safe_load(path.read_text(encoding="utf-8")) or {})
+            loaded_robot = yaml.safe_load(path.read_text(encoding="utf-8"))
+            if loaded_robot is None:
+                loaded_robot = {}
+            robot = validate_robot_middleware(loaded_robot)
         except (OSError, yaml.YAMLError, ValueError) as exc:
             raise ConfigError(f"unable to read robot middleware {path}: {exc}") from exc
         # Replace each robot-owned field, including complete lists and camera

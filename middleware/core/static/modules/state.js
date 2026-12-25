@@ -140,6 +140,7 @@ export function setPath(object,path,value) {
 
 export let simulationLastState = null;
 export let datasetFormat = 'mcap';
+export let controlMutationPending = false;
 export function setConfig(value) { config = value; }
 export function setProfilesData(value) { profilesData = value; }
 export function setWs(value) { ws = value; }
@@ -148,3 +149,4 @@ export function setDiscoveredTopics(value) { discoveredTopics = value; }
 export function setLatestTopicHealth(value) { latestTopicHealth = value; }
 export function setSimulationLastState(value) { simulationLastState = value; }
 export function setDatasetFormat(value) { datasetFormat = value; }
+export function setControlMutationPending(value) { controlMutationPending = Boolean(value); }

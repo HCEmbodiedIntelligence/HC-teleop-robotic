@@ -1178,73 +1178,79 @@ tbody tr:hover { background: #fafafa; }
   .pipeline-stage:last-child,.perf-cell:last-child { grid-column:auto; }
 }
 
-/* Compact first-screen layout for Status Monitor so Model Control & DAgger stays above the fold. */
-main { padding: 62px 18px 24px; }
-main > header { min-height: 34px; margin-bottom: 8px; }
-.eyebrow { margin-bottom: 1px; font-size: 10px; line-height: 1.2; }
-h1 { font-size: 18px; line-height: 1.25; }
-#stopButton { min-height: 30px; padding: 4px 12px; }
-#toast { right: auto; left: calc(50% + 112px); transform: translate(-50%, 10px); }
-#toast.show { transform: translate(-50%, 0); }
-#overview .metrics { gap: 8px; margin-bottom: 8px; }
-#overview .metrics article { padding: 8px 12px; }
-#overview .metrics label { font-size: 11px; line-height: 1.25; }
-#overview .metrics strong { font-size: 19px; line-height: 1.2; margin: 3px 0 4px; }
-#overview .metrics article > span { padding-top: 4px; font-size: 11px; line-height: 1.25; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-#overview .panel { padding: 9px 12px; }
-#overview .panel-title { margin: -9px -12px 8px; padding: 6px 12px; min-height: 36px; gap: 12px; }
-#overview .panel-title h2 { font-size: 14px; line-height: 1.25; }
-#overview .panel-title p { margin-top: 1px; font-size: 11px; line-height: 1.3; }
-#overview .control-pipeline-panel { margin-bottom: 8px; }
-#overview .pipeline-diagnosis { min-height: 24px; padding: 4px 9px; margin-bottom: 6px; font-size: 11px; }
-#overview .control-pipeline { gap: 6px; }
-#overview .pipeline-stage { padding: 6px 9px; gap: 7px; }
-#overview .pipeline-index { width: 18px; height: 18px; flex-basis: 18px; font-size: 10px; }
-#overview .pipeline-stage label { margin-bottom: 1px; font-size: 10px; }
-#overview .pipeline-stage strong { font-size: 14px; line-height: 1.2; }
-#overview .pipeline-stage small { margin-top: 1px; font-size: 10px; }
-#overview .pipeline-footnote { margin: 4px 0 0; font-size: 10px; line-height: 1.25; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-#overview .grid { gap: 8px; }
-#overview .source-panel, #overview .system-panel { min-height: 0; }
-#overview .source-switch { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
-#overview .source-switch button { padding: 6px 9px; gap: 2px; min-height: 0; border-radius: 5px; }
-#overview .source-switch button strong { font-size: 13px; line-height: 1.25; }
-#overview .source-switch button small { font-size: 10px; line-height: 1.25; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
-#overview .monitor-stats { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 5px; margin-top: 6px; }
-#overview .monitor-stats div { padding: 5px 7px; }
-#overview .monitor-stats div:last-child { grid-column: span 2; }
-#overview .monitor-stats dt { font-size: 10px; margin-bottom: 1px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-#overview .monitor-stats dd { font-size: 11px; line-height: 1.3; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-#overview .monitor-stats code { font-size: 10px; }
-#overview .health-grid { gap: 5px; }
-#overview .health-grid > div { padding: 5px 9px; min-width: 0; }
-#overview .health-grid label { margin: 0 0 1px; font-size: 10px; }
-#overview .health-grid strong { font-size: 13px; line-height: 1.2; }
-#overview .health-grid small { margin-top: 1px; font-size: 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* Shared camera metadata controls across all viewport widths. */
 .health-cell-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 1px; }
-#overview .health-cell-head label { margin: 0; }
 .camera-detail-toggle { min-height: 0; padding: 0 6px; font-size: 10px; line-height: 1.45; border-radius: 4px; color: #1677ff; border-color: #d9d9d9; background: #fff; }
 .camera-detail-toggle:hover { border-color: #4096ff; background: #e6f4ff; }
 .camera-meta-detail-box { margin-top: 5px; padding: 6px 8px; border-radius: 5px; border: 1px solid #f0f0f0; background: #fafafa; color: #595959; font-size: 11px; line-height: 1.4; overflow-wrap: anywhere; }
-#overview .tracking.compact { margin-top: 6px; gap: 5px; }
-#overview .tracking.compact div { padding: 5px 9px; font-size: 12px; }
-#overview .teleop-state-line { margin-top: 6px; gap: 14px; font-size: 11px; }
-#overview .intervention-meta-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 14px; margin-bottom: 7px; }
-#overview .intervention-capture-label { flex: 0 0 250px; margin: 0; font-size: 11px; }
-#overview .intervention-capture-label select { margin-top: 3px; padding: 4px 8px; min-height: 28px; font-size: 12px; }
-#overview .intervention-status-copy { flex: 1 1 300px; min-width: 0; display: grid; gap: 2px; }
-#overview .intervention-status-copy p { margin: 0; line-height: 1.35; }
-#overview .intervention-status-copy .form-help { border-left: 0; padding-left: 0; font-size: 11px; }
-#overview #interventionReadiness { color: var(--text); font-size: 12px; font-weight: 500; }
-#overview #interventionError:empty { display: none; }
-#overview .intervention-actions { display: flex; flex-wrap: wrap; gap: 7px; }
-#overview .intervention-actions button { min-height: 29px; padding: 4px 10px; font-size: 12px; }
+
+/* Compact first-screen layout for desktop Status Monitor so Model Control & DAgger stays above the fold. */
+@media (min-width: 901px) {
+  main { padding: 62px 18px 24px; }
+  main > header { min-height: 34px; margin-bottom: 8px; }
+  .eyebrow { margin-bottom: 1px; font-size: 10px; line-height: 1.2; }
+  h1 { font-size: 18px; line-height: 1.25; }
+  #stopButton { min-height: 30px; padding: 4px 12px; }
+  #toast { right: auto; left: calc(50% + 112px); transform: translate(-50%, 10px); }
+  #toast.show { transform: translate(-50%, 0); }
+  #overview .metrics { gap: 8px; margin-bottom: 8px; }
+  #overview .metrics article { padding: 8px 12px; }
+  #overview .metrics label { font-size: 11px; line-height: 1.25; }
+  #overview .metrics strong { font-size: 19px; line-height: 1.2; margin: 3px 0 4px; }
+  #overview .metrics article > span { padding-top: 4px; font-size: 11px; line-height: 1.25; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #overview .panel { padding: 9px 12px; }
+  #overview .panel-title { margin: -9px -12px 8px; padding: 6px 12px; min-height: 36px; gap: 12px; }
+  #overview .panel-title h2 { font-size: 14px; line-height: 1.25; }
+  #overview .panel-title p { margin-top: 1px; font-size: 11px; line-height: 1.3; }
+  #overview .control-pipeline-panel { margin-bottom: 8px; }
+  #overview .pipeline-diagnosis { min-height: 24px; padding: 4px 9px; margin-bottom: 6px; font-size: 11px; }
+  #overview .control-pipeline { gap: 6px; }
+  #overview .pipeline-stage { padding: 6px 9px; gap: 7px; }
+  #overview .pipeline-index { width: 18px; height: 18px; flex-basis: 18px; font-size: 10px; }
+  #overview .pipeline-stage label { margin-bottom: 1px; font-size: 10px; }
+  #overview .pipeline-stage strong { font-size: 14px; line-height: 1.2; }
+  #overview .pipeline-stage small { margin-top: 1px; font-size: 10px; }
+  #overview .pipeline-footnote { margin: 4px 0 0; font-size: 10px; line-height: 1.25; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #overview .grid { gap: 8px; }
+  #overview .source-panel, #overview .system-panel { min-height: 0; }
+  #overview .source-switch { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+  #overview .source-switch button { padding: 6px 9px; gap: 2px; min-height: 0; border-radius: 5px; }
+  #overview .source-switch button strong { font-size: 13px; line-height: 1.25; }
+  #overview .source-switch button small { font-size: 10px; line-height: 1.25; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+  #overview .monitor-stats { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 5px; margin-top: 6px; }
+  #overview .monitor-stats div { padding: 5px 7px; }
+  #overview .monitor-stats div:last-child { grid-column: span 2; }
+  #overview .monitor-stats dt { font-size: 10px; margin-bottom: 1px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #overview .monitor-stats dd { font-size: 11px; line-height: 1.3; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #overview .monitor-stats code { font-size: 10px; }
+  #overview .health-grid { gap: 5px; }
+  #overview .health-grid > div { padding: 5px 9px; min-width: 0; }
+  #overview .health-grid label { margin: 0 0 1px; font-size: 10px; }
+  #overview .health-grid strong { font-size: 13px; line-height: 1.2; }
+  #overview .health-grid small { margin-top: 1px; font-size: 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #overview .health-cell-head label { margin: 0; }
+  #overview .tracking.compact { margin-top: 6px; gap: 5px; }
+  #overview .tracking.compact div { padding: 5px 9px; font-size: 12px; }
+  #overview .teleop-state-line { margin-top: 6px; gap: 14px; font-size: 11px; }
+  #overview .intervention-meta-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 14px; margin-bottom: 7px; }
+  #overview .intervention-capture-label { flex: 0 0 250px; margin: 0; font-size: 11px; }
+  #overview .intervention-capture-label select { margin-top: 3px; padding: 4px 8px; min-height: 28px; font-size: 12px; }
+  #overview .intervention-status-copy { flex: 1 1 300px; min-width: 0; display: grid; gap: 2px; }
+  #overview .intervention-status-copy p { margin: 0; line-height: 1.35; }
+  #overview .intervention-status-copy .form-help { border-left: 0; padding-left: 0; font-size: 11px; }
+  #overview #interventionReadiness { color: var(--text); font-size: 12px; font-weight: 500; }
+  #overview #interventionError:empty { display: none; }
+  #overview .intervention-actions { display: flex; flex-wrap: wrap; gap: 7px; }
+  #overview .intervention-actions button { min-height: 29px; padding: 4px 10px; font-size: 12px; }
+}
 @media (max-width:1100px) {
   #overview .monitor-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   #overview .monitor-stats div:last-child { grid-column: auto; }
 }
 @media (max-width:900px) {
-  #toast { left: 50%; }
+  /* Keep toast below the fixed topbar so it never overlaps .alert-popup-stack at the bottom. */
+  #toast { top: 64px; bottom: auto; left: 50%; right: auto; transform: translate(-50%, -10px); }
+  #toast.show { transform: translate(-50%, 0); }
 }
 @media (max-width:700px) {
   #overview .source-switch { grid-template-columns: minmax(0, 1fr); }

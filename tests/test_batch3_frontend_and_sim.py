@@ -99,7 +99,7 @@ def _load_sim_node_isolated():
 class FrontendModuleArchitectureTests(unittest.TestCase):
     def test_index_loads_es_module_entrypoint_and_bundle_is_in_sync(self):
         html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
-        self.assertIn('<script type="module" src="/static/modules/main.js?v=1"></script>', html)
+        self.assertRegex(html, r'<script type="module" src="/static/modules/main\.js\?v=[^"]+"></script>')
         self.assertNotIn('/static/app.js', html)
 
         expected_modules = [

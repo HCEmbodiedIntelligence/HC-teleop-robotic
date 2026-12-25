@@ -1001,8 +1001,21 @@
     const warnAutoDismissMs = options.warnAutoDismissMs == null ? 9000 : options.warnAutoDismissMs;
     const cards = new Map();
     const dismissedKeys = new Set();
+    const dismissedSubsystems = new Map();
+    const maxDismissedKeys = 256;
     const levelLabels = {blocked: '阻塞', critical: '严重', error: '报错', warning: '告警'};
     const severityRank = {warning: 1, error: 2, critical: 3, blocked: 3};
+
+    function rememberDismissed(key) {
+      if (!key) return;
+      if (dismissedKeys.has(key)) dismissedKeys.delete(key);
+      dismissedKeys.add(key);
+      while (dismissedKeys.size > maxDismissedKeys) {
+        const oldest = dismissedKeys.values().next().value;
+        if (oldest === undefined) break;
+        dismissedKeys.delete(oldest);
+      }
+    }
 
     function el(tag, className, text) {
       const node = doc.createElement(tag);
@@ -1035,7 +1048,12 @@
       cancelCardTimer(record);
       cards.delete(id);
       if (record.node && record.node.parentNode) record.node.remove();
-      if (markDismissed && record.fingerprint) dismissedKeys.add(record.fingerprint);
+      if (markDismissed && record.fingerprint) {
+        rememberDismissed(record.fingerprint);
+        if (record.source === 'log' && record.subsystem && (record.level === 'error' || record.level === 'critical')) {
+          dismissedSubsystems.set(record.subsystem, String(record.detail || record.title || ''));
+        }
+      }
     }
 
     function evictIfNeeded(incomingLevel) {
@@ -1135,6 +1153,8 @@
         source: source || 'log',
         createdAt: Date.now(),
         subsystem: subsystem || '',
+        detail: String(detail || ''),
+        title: String(title || ''),
         autoDismissMs: sticky ? 0 : (normLevel === 'warning' ? warnAutoDismissMs : 0),
         paused: false,
         timer: null,
@@ -1166,6 +1186,13 @@
             if (existing.source === 'log' && existing.subsystem === sub && (existing.level === 'error' || existing.level === 'critical')) {
               return;
             }
+          }
+          if (dismissedSubsystems.has(sub)) {
+            const suppressedDetail = dismissedSubsystems.get(sub);
+            if (!suppressedDetail || detail.includes(suppressedDetail) || suppressedDetail.includes(detail)) {
+              return;
+            }
+            dismissedSubsystems.delete(sub);
           }
         }
         const itemActions = Array.isArray(item.actions) ? item.actions : [];
@@ -1207,10 +1234,14 @@
         : (cleaned || '请切换至运行日志页查看详情');
       const sub = String(entry.subsystem || 'middleware');
       if (sev === 'error' || sev === 'critical') {
+        dismissedSubsystems.delete(sub);
         removeCard(`blocker:recent_subsystem_error:${sub}`, false);
       }
       const id = `log:${sub}:${explained ? explained.groupKey : (entry.kind || sev)}`;
       const fp = `${id}:${entry.id || ''}`;
+      if (dismissedKeys.has(fp)) return false;
+      const existing = cards.get(id);
+      if (existing && existing.fingerprint === fp) return false;
       return showCard({
         id,
         fingerprint: fp,
@@ -1224,13 +1255,30 @@
       });
     }
 
+    function isLogEntryBlockedByCapacity(entry) {
+      if (!entry) return false;
+      const lvl = levelOf(entry);
+      const sev = (lvl === 'critical' || lvl === 'fatal') ? 'critical' : lvl === 'error' ? 'error' : '';
+      if (!sev) return false;
+      const explained = explainEntry(entry);
+      const sub = String(entry.subsystem || 'middleware');
+      const id = `log:${sub}:${explained ? explained.groupKey : (entry.kind || sev)}`;
+      const fp = `${id}:${entry.id || ''}`;
+      if (dismissedKeys.has(fp)) return false;
+      const existing = cards.get(id);
+      if (existing && existing.fingerprint === fp) return false;
+      return cards.size >= maxVisible;
+    }
+
     return {
       syncBlockers,
       pushLogEntry,
+      isLogEntryBlockedByCapacity,
       setActionHandler,
       clear() {
         for (const id of Array.from(cards.keys())) removeCard(id, false);
         dismissedKeys.clear();
+        dismissedSubsystems.clear();
       },
       size: () => cards.size,
       dispose() {
@@ -1279,9 +1327,14 @@
         const cutoff = clearedCutoffForSubsystem(sub, cleared);
         const prevErr = seenErrorIds.get(sub) || 0;
         if (err && errId > prevErr) {
-          seenErrorIds.set(sub, errId);
           const errEntry = {level: 'error', subsystem: sub, ...err};
-          if (alertCenter && !isEntryFocusCleared(errEntry, cleared)) alertCenter.pushLogEntry(errEntry);
+          if (alertCenter && !isEntryFocusCleared(errEntry, cleared)) {
+            const shown = alertCenter.pushLogEntry(errEntry);
+            const capacityBlocked = !shown && Boolean(alertCenter.isLogEntryBlockedByCapacity?.(errEntry));
+            if (!capacityBlocked) seenErrorIds.set(sub, errId);
+          } else {
+            seenErrorIds.set(sub, errId);
+          }
         }
         const prevWarn = seenWarningIds.get(sub) || 0;
         if (warn && warnId > prevWarn) {

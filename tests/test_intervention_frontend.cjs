@@ -164,9 +164,12 @@ test('API failure remains visible and refreshes authority',async()=>{
   assert.equal(p.buttons.start_model.disabled,false);
 });
 
-test('stale cached epoch retries once cleanly after refreshing ownership',async()=>{
+test('stale cached epoch refuses silent retry, refreshes ownership, and alerts operator',async()=>{
   const p=page();
-  // Simulate backend epoch advancing externally without a prior render.
+  // Seed a non-empty cached session_id so the cached status is used, then advance backend epoch externally.
+  p.state.session_id='session-1';
+  p.state.epoch=1;
+  p.render();
   p.state.epoch=2;
   let attempts=0;
   p.setPost(async({body})=>{
@@ -180,7 +183,7 @@ test('stale cached epoch retries once cleanly after refreshing ownership',async(
     return {ok:true,json:async()=>({ownership:structuredClone(p.state),capture:null})};
   });
   await p.buttons.start_model.onclick();
-  assert.equal(attempts,2);
-  assert.equal(p.state.state,'AUTO');
-  assert.equal(p.get('#interventionError').textContent,'');
+  assert.equal(attempts,1);
+  assert.equal(p.state.state,'OFF');
+  assert.match(p.get('#interventionError').textContent,/状态已变化|刷新/);
 });
