@@ -238,7 +238,8 @@ def test_isolated_ros_bridge_forwards_telemetry_readonly_attributes(tmp_path: Pa
     assert "OVERCURRENT" in codes["arm_driver_fault"]["detail"]
 
 
-def test_resolve_safety_tuning_defaults_is_profile_aware():
+def test_resolve_safety_tuning_defaults_is_profile_aware(tmp_path: Path):
+    import yaml
     from middleware.core.config import resolve_safety_tuning_defaults
 
     repo_root = Path(__file__).resolve().parents[1]
@@ -263,6 +264,83 @@ def test_resolve_safety_tuning_defaults_is_profile_aware():
     assert realman_res["defaults"]["ros.intervention.max_arm_velocity_rad_s"] == 0.25
     assert realman_res["defaults"]["ros.command_mux.hardware_ready_timeout_sec"] == 0.5
     assert realman_res["defaults"]["ros.intervention.automatic_recording"] is True
+
+    # Custom untracked profile preserves initial factory middleware.yaml in .middleware.defaults.yaml
+    # so "restore defaults" returns the original value even after saving edits via ConfigStore.save().
+    custom_root = tmp_path / "robots"
+    bot_dir = custom_root / "custom_bot"
+    bot_dir.mkdir(parents=True)
+    mw_file = bot_dir / "middleware.yaml"
+    mw_file.write_text(
+        yaml.safe_dump({"ros": {"intervention": {"max_arm_velocity_rad_s": 0.85}}}, sort_keys=False),
+        encoding="utf-8",
+    )
+    cfg_path = tmp_path / "config.yaml"
+    store = ConfigStore(cfg_path)
+    loaded = store.load()
+    loaded["robot_profiles"] = {"root": str(custom_root), "active": "custom_bot"}
+    loaded = store.save(loaded)
+    loaded["ros"]["intervention"]["max_arm_velocity_rad_s"] = 1.75
+    store.save(loaded)
+    assert (bot_dir / ".middleware.defaults.yaml").is_file()
+    restored = resolve_safety_tuning_defaults(store.value, cfg_path.parent, profile_override="custom_bot")
+    assert restored["defaults"]["ros.intervention.max_arm_velocity_rad_s"] == 0.85
+
+
+def test_set_control_source_rolls_back_live_state_when_save_fails(tmp_path: Path):
+    async def exercise():
+        source_calls: list[str] = []
+        published: list[tuple[str, dict]] = []
+        emitted: list[dict] = []
+
+        class _FakeRos:
+            def __init__(self):
+                self.ownership = SimpleNamespace(active=False)
+
+            def status(self):
+                return {
+                    "state": "running",
+                    "command_mux": {"source": source_calls[-1] if source_calls else "vr"},
+                }
+
+            def set_control_source(self, src):
+                source_calls.append(src)
+                return True
+
+            def publish(self, topic, _msg_type, data):
+                published.append((topic, data))
+                return True
+
+        cfg_path = tmp_path / "config.yaml"
+        store = ConfigStore(cfg_path)
+        store.save(validate_config({"ros": {"command_mux": {"source": "vr"}}}))
+        runtime = SimpleNamespace(
+            config=validate_config({"ros": {"command_mux": {"source": "vr"}}}),
+            ros=_FakeRos(),
+            vr=None,
+            emit=lambda ev, _outs: emitted.append(ev),
+        )
+        app = web.Application()
+        register_teleop_routes(app, store, runtime)
+
+        def _fail_save(_val):
+            raise OSError("disk full")
+
+        store.save = _fail_save  # type: ignore[method-assign]
+
+        async with TestClient(TestServer(app)) as client:
+            resp = await client.post("/api/teleop/source", json={"source": "motion"})
+            assert resp.status == 500
+            body = await resp.json()
+            assert body["accepted"] is False
+            assert body["source"] == "vr"
+            assert "disk full" in body["error"]
+            assert runtime.config["ros"]["command_mux"]["source"] == "vr"
+            assert source_calls == ["motion", "vr"]
+            assert published[-1] == ("/control/teleop/enabled", {"data": True})
+            assert emitted[-1]["payload"]["source"] == "vr"
+
+    asyncio.run(exercise())
 
 
 def test_active_blockers_suppresses_non_vr_source_warning_across_active_ownership_states():

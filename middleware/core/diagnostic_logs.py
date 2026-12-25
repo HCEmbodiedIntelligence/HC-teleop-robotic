@@ -1045,11 +1045,17 @@ class DiagnosticLogs:
             source['errors'] += rank >= _LEVELS['error']
             source['warnings'] += _LEVELS['warning'] <= rank < _LEVELS['error']
             if rank >= _LEVELS['error'] and (group['latest_error'] is None or entry['id'] > group['latest_error']['id']):
-                group['latest_error'] = {key: entry.get(key) for key in ('id', 'time', 'source', 'message', 'kind')}
+                group['latest_error'] = {
+                    **{key: entry.get(key) for key in ('id', 'time', 'source', 'message', 'kind', 'level')},
+                    'subsystem': name,
+                }
                 group['latest_error']['message'] = _text(entry['message'], 600)
             elif (_LEVELS['warning'] <= rank < _LEVELS['error']
                   and (group['latest_warning'] is None or entry['id'] > group['latest_warning']['id'])):
-                group['latest_warning'] = {key: entry.get(key) for key in ('id', 'time', 'source', 'message', 'kind')}
+                group['latest_warning'] = {
+                    **{key: entry.get(key) for key in ('id', 'time', 'source', 'message', 'kind', 'level')},
+                    'subsystem': name,
+                }
                 group['latest_warning']['message'] = _text(entry['message'], 600)
         for group in groups.values():
             latest = group['latest_error']

@@ -431,7 +431,7 @@ def summarize_runtime_performance(
             else "bad"
             if (peak_pct >= 98.0 or cpu_psi >= 45.0)
             else "warn"
-            if (peak_pct >= 90.0 or cpu_psi >= 20.0)
+            if (peak_pct >= 92.0 or cpu_psi >= 25.0)
             else ""
         ),
         "control": (

@@ -5,6 +5,7 @@ import ipaddress
 import math
 import os
 import re
+import subprocess
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -969,30 +970,38 @@ def validate_config(config: dict[str, Any]) -> dict[str, Any]:
     return value
 
 
-_BUILTIN_PROFILE_SAFETY_DEFAULTS: dict[str, dict[str, Any]] = {
-    "x1": {
-        "vr.web_pose_hz": 10.0,
-        "ros.command_mux.hardware_ready_timeout_sec": 2.0,
-        "ros.intervention.legacy_topics": True,
-        "ros.intervention.automatic_recording": False,
-        "ros.intervention.first_point_jump_rad": 0.5,
-        "ros.intervention.max_target_error_rad": 0.3,
-        "ros.intervention.max_arm_velocity_rad_s": 2.0,
-        "ros.intervention.max_arm_acceleration_rad_s2": 3.0,
-        "ros.intervention.peer_heartbeat_timeout_sec": 1.0,
-    },
-    "x1l": {
-        "vr.web_pose_hz": 10.0,
-        "ros.command_mux.hardware_ready_timeout_sec": 0.5,
-        "ros.intervention.legacy_topics": True,
-        "ros.intervention.automatic_recording": True,
-        "ros.intervention.first_point_jump_rad": 0.5,
-        "ros.intervention.max_target_error_rad": 0.3,
-        "ros.intervention.max_arm_velocity_rad_s": 2.0,
-        "ros.intervention.max_arm_acceleration_rad_s2": 3.0,
-        "ros.intervention.peer_heartbeat_timeout_sec": 1.0,
-    },
-}
+def _read_git_head_bytes(path: Path) -> bytes | None:
+    resolved = path.resolve()
+    git_parent: Path | None = None
+    for parent in resolved.parents:
+        if (parent / ".git").exists():
+            git_parent = parent
+            break
+    if git_parent is None:
+        return None
+    try:
+        top_proc = subprocess.run(
+            ["git", "-C", str(git_parent), "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            check=False,
+        )
+        if top_proc.returncode != 0:
+            return None
+        toplevel = Path(top_proc.stdout.strip()).resolve()
+        rel_posix = resolved.relative_to(toplevel).as_posix()
+        show_proc = subprocess.run(
+            ["git", "-C", str(toplevel), "show", f"HEAD:{rel_posix}"],
+            capture_output=True,
+            timeout=1.5,
+            check=False,
+        )
+        if show_proc.returncode == 0 and show_proc.stdout:
+            return show_proc.stdout
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    return None
 
 
 def resolve_safety_tuning_defaults(
@@ -1019,7 +1028,6 @@ def resolve_safety_tuning_defaults(
                 active_id = ""
         else:
             active_id = ""
-    pid_lower = active_id.lower()
 
     defaults: dict[str, Any] = {
         "safety.enabled": bool(DEFAULT_CONFIG["safety"]["enabled"]),
@@ -1052,15 +1060,19 @@ def resolve_safety_tuning_defaults(
         ),
     }
 
-    if pid_lower in _BUILTIN_PROFILE_SAFETY_DEFAULTS:
-        defaults.update(_BUILTIN_PROFILE_SAFETY_DEFAULTS[pid_lower])
-    elif active_id:
+    if active_id:
         try:
             proot = selected_profile_root(config, config_dir).resolve()
             candidate_dir = (proot / active_id).resolve()
             mw_path = candidate_dir / "middleware.yaml"
-            if candidate_dir.parent == proot and mw_path.is_file():
-                mw = yaml.safe_load(mw_path.read_text(encoding="utf-8")) or {}
+            snapshot_path = candidate_dir / ".middleware.defaults.yaml"
+            if candidate_dir.parent == proot:
+                raw_bytes = _read_git_head_bytes(mw_path)
+                if raw_bytes is None and snapshot_path.is_file():
+                    raw_bytes = snapshot_path.read_bytes()
+                elif raw_bytes is None and mw_path.is_file():
+                    raw_bytes = mw_path.read_bytes()
+                mw = yaml.safe_load(raw_bytes.decode("utf-8")) if raw_bytes else None
                 if isinstance(mw, dict):
                     safety = mw.get("safety") or {}
                     for k in ("enabled", "stop_on_startup"):
@@ -1088,7 +1100,7 @@ def resolve_safety_tuning_defaults(
                     ):
                         if isinstance(inter.get(fkey), (int, float)):
                             defaults[f"ros.intervention.{fkey}"] = float(inter[fkey])
-        except (OSError, yaml.YAMLError):
+        except (OSError, UnicodeDecodeError, yaml.YAMLError):
             pass
 
     return {"profile_id": active_id, "defaults": defaults}
@@ -1236,6 +1248,9 @@ class ConfigStore:
         if package_exists:
             robot = validate_robot_middleware(_robot_middleware_fields(validated))
             if not switching:
+                defaults_snapshot = path.parent / ".middleware.defaults.yaml"
+                if not defaults_snapshot.is_file() and _read_git_head_bytes(path) is None:
+                    payloads[defaults_snapshot] = path.read_bytes()
                 payloads[path] = yaml.safe_dump(robot, allow_unicode=True, sort_keys=False).encode("utf-8")
             for section, defaults in ROBOT_MIDDLEWARE_DEFAULTS.items():
                 for key in defaults:

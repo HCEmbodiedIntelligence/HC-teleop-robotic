@@ -123,7 +123,7 @@ class QosEventObserver:
                 owner.remove_waitable(handler)
                 self._entries.append((owner, handler, original_group))
                 ev_type = getattr(handler.event_type, 'name', str(handler.event_type))
-                self._handler_meta[handler] = {
+                meta = {
                     'node': node_name,
                     'topic': topic,
                     'endpoint_kind': kind,
@@ -132,6 +132,7 @@ class QosEventObserver:
                 handler.callback_group = self._group
                 self._group.add_entity(handler)
                 with self._exec_lock:
+                    self._handler_meta[handler] = meta
                     self._observer.add_waitable(handler)
                 attached += 1
         self._update(moved=len(self._entries), moved_total=self._state['moved_total'] + attached)
@@ -150,15 +151,14 @@ class QosEventObserver:
                 if entry_owner is not owner or handler not in handlers:
                     kept.append(entry)
                     continue
-                if self._observer is not None:
-                    with self._exec_lock:
-                        if handler in tuple(self._observer.waitables):
-                            self._observer.remove_waitable(handler)
-                handler._executor_event = False
-                handler.callback_group = original_group
-                if handler not in tuple(owner.waitables):
-                    owner.add_waitable(handler)
-                self._handler_meta.pop(handler, None)
+                with self._exec_lock:
+                    if self._observer is not None and handler in tuple(self._observer.waitables):
+                        self._observer.remove_waitable(handler)
+                    handler._executor_event = False
+                    handler.callback_group = original_group
+                    if handler not in tuple(owner.waitables):
+                        owner.add_waitable(handler)
+                    self._handler_meta.pop(handler, None)
                 detached += 1
             if detached:
                 self._entries = kept
@@ -175,10 +175,13 @@ class QosEventObserver:
                 moved += self._attach_owner_handlers(owner)
             return moved
 
-    def _record_mismatch(self, entity):
-        meta = self._handler_meta.get(entity)
+    def _record_mismatch(self, entity, meta=None):
+        if meta is None:
+            with self._exec_lock:
+                found = self._handler_meta.get(entity)
+                meta = dict(found) if found else None
         if not meta:
-            meta = {'node': '', 'topic': '', 'endpoint_kind': 'unknown', 'event_type': 'INCOMPATIBLE_QOS'}
+            return False
         key = (meta['topic'], meta['endpoint_kind'], meta['event_type'])
         now_wall = time.time()
         now_mono = time.monotonic()
@@ -202,6 +205,7 @@ class QosEventObserver:
                 callback(dict(rec))
             except Exception:
                 pass
+        return True
 
     def _run(self):
         try:
@@ -221,13 +225,18 @@ class QosEventObserver:
                     try:
                         with self._exec_lock:
                             handler, entity, _ = self._executor.wait_for_ready_callbacks(timeout_sec=0.)
+                            found_meta = self._handler_meta.get(entity) if entity is not None else None
+                            if entity is not None and found_meta is None:
+                                continue
+                            meta = dict(found_meta) if found_meta else None
+                            handler()
+                            failure = handler.exception()
                     except TimeoutException:
                         break
-                    handler()
-                    failure = handler.exception()
                     if failure is not None:
                         raise failure
-                    self._record_mismatch(entity)
+                    if meta is not None:
+                        self._record_mismatch(entity, meta=meta)
                 self._stop.wait(.1)
         except (ExternalShutdownException, ShutdownException):
             pass
@@ -247,15 +256,17 @@ class QosEventObserver:
             remaining = []
             for owner, handler, original_group in reversed(self._entries):
                 try:
-                    if self._observer is not None and handler in tuple(self._observer.waitables):
-                        self._observer.remove_waitable(handler)
-                    # A diagnostic executor may have selected a task just before
-                    # shutdown/failure. It is no longer executing here; leave
-                    # the original executor able to take that native event.
-                    handler._executor_event = False
-                    handler.callback_group = original_group
-                    if handler not in tuple(owner.waitables):
-                        owner.add_waitable(handler)
+                    with self._exec_lock:
+                        if self._observer is not None and handler in tuple(self._observer.waitables):
+                            self._observer.remove_waitable(handler)
+                        # A diagnostic executor may have selected a task just before
+                        # shutdown/failure. It is no longer executing here; leave
+                        # the original executor able to take that native event.
+                        handler._executor_event = False
+                        handler.callback_group = original_group
+                        if handler not in tuple(owner.waitables):
+                            owner.add_waitable(handler)
+                        self._handler_meta.pop(handler, None)
                 except Exception as exc:
                     remaining.append((owner, handler, original_group))
                     self._update(error='QoS handler restore failed: '+str(exc))

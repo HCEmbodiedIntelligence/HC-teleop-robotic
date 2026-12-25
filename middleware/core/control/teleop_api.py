@@ -107,6 +107,18 @@ def register_teleop_routes(
         if runtime.ros.ownership.active:
             raise web.HTTPConflict(text="人工干预会话正在管理控制来源")
 
+        ros_mux = (runtime.ros.status() or {}).get("command_mux") or {}
+        previous_source = str(
+            ros_mux.get("source")
+            or runtime.config.get("ros", {}).get("command_mux", {}).get("source")
+            or store.value.get("ros", {}).get("command_mux", {}).get("source")
+            or "vr"
+        ).strip().lower()
+        if previous_source not in {"vr", "exoskeleton", "motion"}:
+            previous_source = "vr"
+        proposed = copy.deepcopy(store.value)
+        proposed["ros"]["command_mux"]["source"] = source
+
         # 立即切换实时控制仲裁与头显状态，再完成配置落盘，避免磁盘写延迟阻塞切源响应。
         runtime.config["ros"]["command_mux"]["source"] = source
         accepted = runtime.ros.set_control_source(source)
@@ -120,9 +132,33 @@ def register_teleop_routes(
             ["websocket"],
         )
         SafetyController.send_snapshot(runtime, source_override=source)
-        proposed = copy.deepcopy(store.value)
-        proposed["ros"]["command_mux"]["source"] = source
-        await asyncio.to_thread(store.save, proposed)
+        try:
+            await asyncio.to_thread(store.save, proposed)
+        except Exception as exc:
+            if previous_source != source:
+                runtime.config["ros"]["command_mux"]["source"] = previous_source
+                try:
+                    runtime.ros.set_control_source(previous_source)
+                    runtime.ros.publish(
+                        "/control/teleop/enabled",
+                        "std_msgs/msg/Bool",
+                        {"data": previous_source == "vr"},
+                    )
+                    runtime.emit(
+                        envelope("control_source", "middleware", {"source": previous_source}),
+                        ["websocket"],
+                    )
+                    SafetyController.send_snapshot(runtime, source_override=previous_source)
+                except Exception:
+                    pass
+            return web.json_response(
+                {
+                    "accepted": False,
+                    "source": previous_source,
+                    "error": f"控制源配置保存失败: {exc}",
+                },
+                status=500,
+            )
         return web.json_response(
             {"accepted": accepted, "source": source},
             status=202 if accepted else 429,

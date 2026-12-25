@@ -89,28 +89,50 @@ def _exit_with_parent():
         os._exit(1)
 
 
+def _ensure_min_nice(target_nice: int = 10) -> None:
+    if os.name != 'posix':
+        return
+    try:
+        cur = os.nice(0)
+        if cur < target_nice:
+            os.nice(target_nice - cur)
+    except OSError:
+        pass
+
+
+def _init_artifact_worker_scheduling(
+    *,
+    process_name: str | None = None,
+    online_path: str = '/sys/devices/system/cpu/online',
+) -> None:
+    global _artifact_cpus
+    if os.name != 'posix':
+        return
+    try:
+        from pathlib import Path
+        from tools.runtime.cpu_topology import load_cpu_topology, parse_cpu_list
+        from tools.runtime.process_policy import apply_process_role
+
+        online = parse_cpu_list(Path(online_path).read_text(encoding='utf-8'))
+        topo = load_cpu_topology()
+        proc_name = mp.current_process().name if process_name is None else process_name
+        # Save the inherited mask before pinning the reader. Never grant
+        # encoders CPUs excluded by taskset or the launcher's cpuset.
+        if proc_name == 'hc-artifact-worker' and len(online) >= topo.min_cores and hasattr(os, 'sched_getaffinity'):
+            _artifact_cpus = frozenset(os.sched_getaffinity(0)) & online
+        policy = apply_process_role('artifact_worker')
+        if not policy.applied_nice:
+            _ensure_min_nice(10)
+    except (OSError, ValueError):
+        _ensure_min_nice(10)
+
+
 def _serve(connection, stop):
-    global _stop_requested, _artifact_cpus
+    global _stop_requested
     _stop_requested = stop
     if os.name == 'posix':
         os.setsid()
-        try:
-            from pathlib import Path
-            from .mcap_writer_worker import _parse_cpu_list
-            from tools.runtime.process_policy import apply_process_role
-
-            online = _parse_cpu_list(
-                Path('/sys/devices/system/cpu/online').read_text(encoding='utf-8')
-            )
-            # Save the inherited mask before pinning the reader. Never grant
-            # encoders CPUs excluded by taskset or the launcher's cpuset.
-            if mp.current_process().name == 'hc-artifact-worker' and len(online) >= 12:
-                _artifact_cpus = frozenset(os.sched_getaffinity(0)) & online
-            policy = apply_process_role('artifact_worker')
-            if not policy.applied_nice:
-                os.nice(10)
-        except (OSError, ValueError):
-            os.nice(10)
+        _init_artifact_worker_scheduling()
     os.environ.update(background_environment())
     threading.Thread(target=_exit_with_parent, name='parent-watch', daemon=True).start()
     try:

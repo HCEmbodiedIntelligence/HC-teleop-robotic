@@ -106,11 +106,26 @@ test('watchBadge ignores baseline history, pops up new translated errors, and re
     id: 11, level: 'error', source: 'vr_gateway', subsystem: 'middleware',
     kind: 'vr_input_fault', time: '2026-12-24T07:01:00.000Z', message: 'no VR pose data for 645 ms',
   };
+  const newWarn = {
+    id: 12, source: 'hardware/upper_body',
+    kind: 'control_clip', time: '2026-12-24T07:02:00.000Z', message: 'velocity clipped',
+  };
+  const clearedWarn = {
+    id: 5, source: 'control/v23_solver',
+    kind: 'control_clip', time: '2026-12-24T07:02:00.000Z', message: 'old cleared warning',
+  };
 
   let phase = 1;
   const pollPayload = () => phase === 1
-    ? {session_id: 's1', summary: [{subsystem: 'middleware', recent_errors: 0, latest_error: oldErr}]}
-    : {session_id: 's1', summary: [{subsystem: 'middleware', recent_errors: 1, latest_error: newErr}]};
+    ? {session_id: 's1', summary: [
+        {subsystem: 'middleware', recent_errors: 0, latest_error: oldErr},
+        {subsystem: 'control', recent_errors: 0, latest_warning: {id: 2, source: 'control/v23_solver', message: 'init'}},
+      ]}
+    : {session_id: 's1', summary: [
+        {subsystem: 'middleware', recent_errors: 1, latest_error: newErr},
+        {subsystem: 'hardware', recent_errors: 0, latest_warning: newWarn},
+        {subsystem: 'control', recent_errors: 0, latest_warning: clearedWarn},
+      ]};
 
   const origSetTimeout = global.setTimeout;
   const origClearTimeout = global.clearTimeout;
@@ -118,6 +133,7 @@ test('watchBadge ignores baseline history, pops up new translated errors, and re
   global.clearTimeout = timers.clearTimeout;
   let watcher;
   try {
+    dom.window.localStorage.setItem('hc_diag_cleared_v1:s1', JSON.stringify({allBeforeId: 0, bySubsystem: {control: 8}}));
     watcher = watchBadge(navLink, {fetch: () => Promise.resolve(response(pollPayload())), alertCenter: center, interval: 5000});
     await settle();
     assert.equal(center.size(), 0);
@@ -132,22 +148,25 @@ test('watchBadge ignores baseline history, pops up new translated errors, and re
     phase = 2;
     timers.fireAll();
     await settle();
-    assert.equal(center.size(), 1);
+    assert.equal(center.size(), 2);
     const card = stack.querySelector('.alert-popup.error');
     assert.ok(card);
     assert.match(card.querySelector('.alert-popup-title').textContent, /VR 位姿数据断流/);
+    const warnCards = stack.querySelectorAll('.alert-popup.warning');
+    assert.equal(warnCards.length, 1);
+    assert.match(warnCards[0].textContent, /速度限幅已截断/);
 
     // Subsequent identical blocker sync must not add back a redundant warning popup.
     center.syncBlockers({
       state: 'warning',
       items: [{code: 'recent_subsystem_error', severity: 'warning', subsystem: 'middleware', title: 'middleware 子系统近期有 1 条错误', detail: 'no VR pose data'}],
     });
-    assert.equal(center.size(), 1);
+    assert.equal(center.size(), 2);
 
     // Clicking "查看运行日志" routes to #logs and closes popup.
     card.querySelector('.alert-popup-actions button').click();
     assert.equal(dom.window.location.hash, '#logs');
-    assert.equal(center.size(), 0);
+    assert.equal(center.size(), 1);
   } finally {
     if (watcher) watcher.dispose();
     center.dispose();
@@ -439,6 +458,28 @@ test('resetSafetyTuningDefaults restores active profile defaults instead of gene
     assert.throws(() => cfgMod.collectConfig(), /数值配置项.*不能为空/);
     domainInput.value = '0';
     assert.equal(cfgMod.collectConfig().ros.domain_id, 0);
+
+    // Failed source switch + failed status refresh must revert optimistic .active state.
+    const vrBtn = doc.getElementById('sourceVr');
+    const motionBtn = doc.getElementById('sourceMotion');
+    vrBtn.classList.add('active');
+    motionBtn.classList.remove('active');
+    const savedFetch = global.fetch;
+    global.fetch = async (url) => {
+      if (url === '/api/teleop/source') {
+        return {ok: false, status: 500, text: async () => 'disk full', json: async () => ({error: 'disk full'})};
+      }
+      if (url === '/api/status') {
+        throw new Error('network down');
+      }
+      return savedFetch(url);
+    };
+    motionBtn.click();
+    await settle();
+    await settle();
+    assert.equal(vrBtn.classList.contains('active'), true);
+    assert.equal(motionBtn.classList.contains('active'), false);
+    global.fetch = savedFetch;
   } finally {
     for (const id of intervals) clearInterval(id);
     global.setInterval = prevSetInterval;

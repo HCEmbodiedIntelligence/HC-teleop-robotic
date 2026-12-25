@@ -66,7 +66,7 @@ def _detect_profile_mismatch(
                 "expected_profile": profile,
                 "missing_joints": missing_arms[:14],
                 "message": (
-                    f"实机关节反馈缺少配置 {profile} 期望的 {len(missing_arms)} 个手臂关节"
+                    f"实机关节反馈缺少配置 {profile} 期望的 {len(missing_arms)} 个手臂关节，"
                     f"例如 {', '.join(missing_arms[:4])}"
                 ),
             }

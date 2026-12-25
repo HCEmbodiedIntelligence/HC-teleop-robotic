@@ -60,3 +60,6 @@ adapters/core/cpp/build/
 # Standalone jog panel build artifacts
 /dist/
 /build_jog_panel/
+
+# Auto-preserved initial factory middleware defaults for custom/untracked profiles
+.middleware.defaults.yaml

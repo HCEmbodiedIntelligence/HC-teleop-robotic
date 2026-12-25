@@ -4448,8 +4448,12 @@ async function init() {
   }
 
   if($('#stopButton'))$('#stopButton').onclick=toggleSafety;
+  let sourceSwitchPending=false;
   const setControlSource=async source=>{
+    if(sourceSwitchPending)return;
+    sourceSwitchPending=true;
     const buttons=$$('.source-switch button');
+    const prevActive=buttons.find(b=>b.classList.contains('active'))?.dataset?.source||config?.ros?.command_mux?.source||'vr';
     for(const b of buttons)b.classList.toggle('active',b.dataset.source===source);
     try {
       const label=source==='motion'?'Move / Servo':source==='exoskeleton'?'外骨骼':'VR / IK';
@@ -4457,8 +4461,11 @@ async function init() {
       toast(`控制源已切换为 ${label}`);
       void api('/api/status').then(renderStatus).catch(()=>{});
     }catch(error){
+      for(const b of buttons)b.classList.toggle('active',b.dataset.source===prevActive);
       toast(error.message,true);
       void api('/api/status').then(renderStatus).catch(()=>{});
+    }finally{
+      sourceSwitchPending=false;
     }
   };
   if($('#sourceVr'))$('#sourceVr').onclick=()=>setControlSource('vr');

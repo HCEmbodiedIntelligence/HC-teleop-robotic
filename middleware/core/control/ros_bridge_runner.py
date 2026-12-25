@@ -418,7 +418,17 @@ class RosBridgeRunner:
             ) -> None:
                 now = time.monotonic()
                 tracker.record_message(now)
-                if topic == "/status/arms/drag":
+                if topic == "/observation/joint_states":
+                    names = getattr(message, "name", None)
+                    if names is not None:
+                        raw_names = list(names)
+                        if raw_names and raw_names != getattr(
+                            bridge, "_latest_observed_joint_names", None
+                        ):
+                            bridge._latest_observed_joint_names = [
+                                str(n) for n in raw_names if n
+                            ]
+                elif topic == "/status/arms/drag":
                     _ingest_drag_status(bridge, message)
                 elif topic == "/status/teleop":
                     _ingest_teleop_caps(bridge, message)
@@ -441,8 +451,6 @@ class RosBridgeRunner:
                         )
                     except Exception:
                         payload = {}
-                if topic == "/observation/joint_states" and isinstance(payload.get("name"), list):
-                    bridge._latest_observed_joint_names = list(payload["name"])
                 event = envelope(
                     "ros_message",
                     "ros2",
@@ -492,26 +500,34 @@ class RosBridgeRunner:
         if "/status/arms/drag" not in self.trackers or "/status/teleop" not in self.trackers:
             from std_msgs.msg import String
 
-            if "/status/arms/drag" not in self.trackers:
+            for fallback_topic, ingest_fn in (
+                ("/status/arms/drag", _ingest_drag_status),
+                ("/status/teleop", _ingest_teleop_caps),
+            ):
+                if fallback_topic in self.trackers:
+                    continue
+                fb_tracker = TopicHealthTracker(fallback_topic, "std_msgs/msg/String")
+                self.trackers[fallback_topic] = fb_tracker
+
+                def _fallback_cb(
+                    msg: Any,
+                    *,
+                    _tracker: TopicHealthTracker = fb_tracker,
+                    _ingest: Any = ingest_fn,
+                ) -> None:
+                    _tracker.record_message(time.monotonic())
+                    _ingest(bridge, msg)
+
                 self.subscriptions.append(
                     self.telemetry_node.create_subscription(
                         String,
-                        "/status/arms/drag",
-                        lambda msg: _ingest_drag_status(bridge, msg),
+                        fallback_topic,
+                        bridge._timed_callback("telemetry:" + fallback_topic, _fallback_cb),
                         10,
                         callback_group=bridge._telemetry_callback_group,
                     )
                 )
-            if "/status/teleop" not in self.trackers:
-                self.subscriptions.append(
-                    self.telemetry_node.create_subscription(
-                        String,
-                        "/status/teleop",
-                        lambda msg: _ingest_teleop_caps(bridge, msg),
-                        10,
-                        callback_group=bridge._telemetry_callback_group,
-                    )
-                )
+                self.subscription_names.append(fallback_topic)
 
         if bridge.config.get("rosout_diagnostics", True):
             try:

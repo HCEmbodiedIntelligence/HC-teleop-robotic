@@ -721,7 +721,7 @@
         const eid = Number(g && g.latest_error && g.latest_error.id) || 0;
         const wid = Number(g && g.latest_warning && g.latest_warning.id) || 0;
         if (eid > maxId) maxId = eid;
-        if (!targetSubsystem && wid > maxId) maxId = wid;
+        if (wid > maxId) maxId = wid;
       });
       return maxId;
     }
@@ -1269,15 +1269,18 @@
           seenWarningIds.set(sub, warnId);
           return;
         }
+        const cutoff = clearedCutoffForSubsystem(sub, cleared);
         const prevErr = seenErrorIds.get(sub) || 0;
         if (err && errId > prevErr) {
           seenErrorIds.set(sub, errId);
-          if (alertCenter && !isEntryFocusCleared(err, cleared)) alertCenter.pushLogEntry(err);
+          const errEntry = {level: 'error', subsystem: sub, ...err};
+          if (alertCenter && !isEntryFocusCleared(errEntry, cleared)) alertCenter.pushLogEntry(errEntry);
         }
         const prevWarn = seenWarningIds.get(sub) || 0;
         if (warn && warnId > prevWarn) {
           seenWarningIds.set(sub, warnId);
-          if (alertCenter) alertCenter.pushLogEntry(warn);
+          const warnEntry = {level: 'warning', subsystem: sub, ...warn};
+          if (alertCenter && !(cutoff > 0 && warnId <= cutoff)) alertCenter.pushLogEntry(warnEntry);
         }
       });
       baselineReady = true;

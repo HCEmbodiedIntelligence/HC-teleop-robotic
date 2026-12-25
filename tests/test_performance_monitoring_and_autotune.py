@@ -157,6 +157,26 @@ def test_summarize_runtime_performance_attributes_all_bottleneck_classes():
     assert io_stall["tones"]["disk_io"] == "bad"
     assert enc_stall["tones"]["encode"] == "warn"
 
+    # CPU tone thresholds stay aligned 1-for-1 with bottleneck header thresholds (92% / PSI 25%).
+    cpu_91 = summarize_runtime_performance(
+        {
+            "psi": {**base_sys["psi"], "cpu_some_avg10": 10.0},
+            "cpu": {**base_sys["cpu"], "peak_pct": 91.0},
+        },
+        now_ns=now_ns,
+    )
+    assert cpu_91["bottleneck"]["state"] == "ok"
+    assert cpu_91["tones"]["cpu"] == ""
+    cpu_92 = summarize_runtime_performance(
+        {
+            "psi": {**base_sys["psi"], "cpu_some_avg10": 10.0},
+            "cpu": {**base_sys["cpu"], "peak_pct": 92.5},
+        },
+        now_ns=now_ns,
+    )
+    assert cpu_92["bottleneck"]["state"] == "warning"
+    assert cpu_92["tones"]["cpu"] == "warn"
+
 
 def test_runtime_status_includes_performance_block(tmp_path: Path):
     runtime = MiddlewareRuntime(validate_config({}), tmp_path)
@@ -308,3 +328,25 @@ def test_auto_tune_8_core_activates_policy_and_has_no_mode_switch_overlap(tmp_pa
         art_pol = resolve_role_policy("artifact_worker", topology=loaded, online_cpus=online_8, allowed_cpus=online_8)
         assert art_pol.degraded is False
         assert bool(art_pol.transcode_pool_cpus)
+
+    # Runtime background_process._init_artifact_worker_scheduling honors topo.min_cores=8.
+    from middleware.core.recording import background_process as bg
+
+    monkeypatch.delenv("HC_TRANSCODE_CPUS", raising=False)
+    monkeypatch.setattr(bg, "_artifact_cpus", frozenset(), raising=False)
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _pid: set(range(8)), raising=False)
+    monkeypatch.setattr("tools.runtime.process_policy.apply_process_role", lambda role, **_kw: resolve_role_policy(role, online_cpus=online_8, allowed_cpus=online_8))
+    monkeypatch.setattr(bg, "_ensure_min_nice", lambda _target=10: None)
+    bg._init_artifact_worker_scheduling(
+        process_name="hc-artifact-worker",
+        online_path=str(sys_cpu / "online"),
+    )
+    assert bg._artifact_cpus == frozenset(range(8))
+    assert bool(bg.bundle_encode_cpus({"local_robot": {"profile_id": "x1l"}}))
+
+    # _ensure_min_nice must not add +10 when current nice is already >= target.
+    monkeypatch.undo()
+    nice_calls: list[int] = []
+    monkeypatch.setattr(os, "nice", lambda inc: (nice_calls.append(inc) or 12))
+    bg._ensure_min_nice(10)
+    assert nice_calls == [0]

@@ -250,11 +250,17 @@ def test_qos_event_observer_refresh_and_on_mismatch_reporting(monkeypatch):
 
         assert obs.refresh() == 1
         assert late_handler.callback is orig_cb
-        obs._record_mismatch(late_handler)
+        assert obs._record_mismatch(late_handler) is True
         assert len(reported) == 1
         assert reported[0]["topic"] == "/observation/joint_states"
         assert reported[0]["endpoint_kind"] == "subscription"
         assert obs.status()["mismatch_total"] == 1
+
+        # After detach_endpoint, stale callbacks must not fabricate blank 'unknown' mismatch rows.
+        assert obs.detach_endpoint(owner, sub) == 1
+        assert obs._record_mismatch(late_handler) is False
+        assert obs.status()["mismatch_total"] == 1
+        assert len(obs.status()["mismatches"]) == 1
     finally:
         obs.close()
 
@@ -358,6 +364,16 @@ def test_hardware_manifest_observation_inference_and_mismatch_detection():
     assert ok["profile_mismatch"] is None
     assert ok["controllable_groups"]["waist"] is False
 
+    # Missing expected arm joints message includes proper Chinese punctuation before 例如.
+    missing = infer_manifest_from_observations(
+        active_profile_id="custom",
+        expected_arm_joints=[f"J{i}" for i in range(1, 7)],
+        observed_joint_names=["Other1"],
+    )
+    assert missing["profile_mismatch"] is not None
+    assert missing["profile_mismatch"]["kind"] == "missing_expected_arm_joints"
+    assert "关节，例如" in missing["profile_mismatch"]["message"]
+
 
 # ── Step 3: Self-Contained Per-Model Profiles & Single-Subscription Wiring ──
 
@@ -434,6 +450,60 @@ def test_ros_bridge_runner_ingests_drag_and_teleop_without_duplicate_subscriptio
     # Malformed payloads are ignored cleanly without clobbering existing telemetry.
     _ingest_drag_status(bridge, SimpleNamespace(data="not-json"))
     assert bridge._latest_drag_status["any_fault"] is True
+
+
+def test_ros_bridge_runner_early_joint_names_and_observable_fallbacks():
+    from middleware.core.control.ros_bridge_runner import RosBridgeRunner
+
+    pytest.importorskip("rclpy")
+    created_subs = []
+    timed_names = []
+
+    class _FakeNode:
+        def create_subscription(self, msg_type, topic, cb, qos, callback_group=None):
+            sub = SimpleNamespace(topic=topic, cb=cb)
+            created_subs.append(sub)
+            return sub
+
+    bridge = SimpleNamespace(
+        _control_actor_mode=False,
+        _telemetry_callback_group=None,
+        _latest_observed_joint_names=[],
+        _latest_drag_status=None,
+        _latest_teleop_capabilities=None,
+        on_frame=None,
+        camera_topics=set(),
+        config={
+            "rosout_diagnostics": False,
+            "subscriptions": [
+                {
+                    "topic": "/observation/joint_states",
+                    "type": "sensor_msgs/msg/JointState",
+                    "enabled": True,
+                    "outputs": ["websocket"],
+                    "event_max_hz": 0.001,
+                }
+            ],
+        },
+        _timed_callback=lambda name, fn: (timed_names.append(name) or fn),
+        on_event=lambda *_args, **_kwargs: None,
+        _count_telemetry_message=lambda: None,
+    )
+    runner = RosBridgeRunner(bridge)
+    runner.telemetry_node = _FakeNode()
+    runner._setup_telemetry_subscriptions(lambda _t: object, lambda _m: {})
+
+    # Fallback subscriptions must be tracked in subscription_names, trackers, and _timed_callback.
+    for fb_topic in ("/status/arms/drag", "/status/teleop"):
+        assert fb_topic in runner.subscription_names
+        assert fb_topic in runner.trackers
+        assert f"telemetry:{fb_topic}" in timed_names
+
+    # Joint names update immediately even when event_max_hz throttles websocket emission.
+    obs_sub = next(s for s in created_subs if s.topic == "/observation/joint_states")
+    obs_sub.cb(SimpleNamespace(name=["Joint1_R", "Joint2_R"]))
+    obs_sub.cb(SimpleNamespace(name=["JGJ_Joint", "QGJ_Joint", "YGJ_Joint", "QG_Joint"]))
+    assert bridge._latest_observed_joint_names == ["JGJ_Joint", "QGJ_Joint", "YGJ_Joint", "QG_Joint"]
 
 
 def test_common_env_exports_auto_tune_encoder_thread_overrides(tmp_path):
