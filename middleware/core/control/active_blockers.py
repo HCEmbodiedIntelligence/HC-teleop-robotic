@@ -248,16 +248,17 @@ def evaluate_active_blockers(
     own_state = str(ownership.get("state") or "").upper() if isinstance(ownership, dict) else ""
     if own_state in {"FAULT", "ESTOP"}:
         own_reason = str(ownership.get("reason") or "推理或人工接管链路异常暂停").strip()
+        # TODO(inference-reset): 待推理端订阅 /control/motion/reset 后将 reset_inference 升级为闭环动作。
         items.append(
             {
                 "code": "intervention_fault",
                 "severity": "blocked",
                 "title": "模型控制或接管已暂停锁定",
-                "detail": f"{own_reason}。请确认现场安全后点击故障复位或重置推理会话。",
+                "detail": f"{own_reason}。请确认现场安全后点击故障复位；推理端自动重置待接入。",
                 "subsystem": "control",
                 "actions": [
                     {"id": "recover_intervention", "label": "故障复位", "primary": True},
-                    {"id": "reset_inference", "label": "重置推理会话"},
+                    {"id": "reset_inference", "label": "重置推理（待推理端支持）"},
                     {"id": "clear_arms", "label": "机械臂清错"},
                 ],
             }

@@ -28,10 +28,20 @@ def ordinary_x1l_capture(
     metadata: dict[str, Any] | None,
     recording_topics: Any = None,
 ) -> bool:
-    """Return True when ordinary capture enables recorder-side NaN-waist completion."""
-    from ..robot.profile_capabilities import uses_recorder_action_completion
-
-    return uses_recorder_action_completion(metadata, recording_topics)
+    """Return True when recording an ordinary X1L session with obs & action joints."""
+    if not isinstance(metadata, dict):
+        return False
+    profile = metadata.get("profile_id") or metadata.get("robot_name")
+    if profile != "x1l" or metadata.get("capture_mode"):
+        return False
+    if recording_topics is not None:
+        topics_set = set(recording_topics)
+        if (ACTION_TOPIC, JOINT_TYPE) not in topics_set or (
+            OBSERVATION_TOPIC,
+            JOINT_TYPE,
+        ) not in topics_set:
+            return False
+    return True
 
 
 def _event_sort_stamp_ns(event: dict[str, Any]) -> int:

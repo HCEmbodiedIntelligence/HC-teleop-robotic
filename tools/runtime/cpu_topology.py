@@ -22,11 +22,26 @@ def parse_cpu_list(spec: str) -> set[int]:
         if "-" in part:
             a_str, b_str = part.split("-", 1)
             a, b = int(a_str), int(b_str)
-            if a <= b:
-                cpus.update(range(a, b + 1))
+            if b < a:
+                raise ValueError(f"invalid cpu range: {part}")
+            cpus.update(range(a, b + 1))
         else:
             cpus.add(int(part))
     return cpus
+
+
+def available_cpu_count(cpu_count: int | None = None) -> int:
+    """Return process-usable logical CPU count, honoring sched_getaffinity before os.cpu_count."""
+    if cpu_count is not None:
+        return max(1, int(cpu_count))
+    if hasattr(os, "sched_getaffinity"):
+        try:
+            affinity = os.sched_getaffinity(0)
+            if affinity:
+                return max(1, len(affinity))
+        except OSError:
+            pass
+    return max(1, int(os.cpu_count() or 2))
 
 
 def format_cpu_set(cpus: set[int]) -> str:

@@ -27,25 +27,9 @@ from .mcap_schema_inspect import (
     _get_msg_def,
     _ordinary_capture,
 )
+from tools.runtime.cpu_topology import parse_cpu_list as _parse_cpu_list
 from .recording_cdr import write_string
 from .x1_recording import ordinary_x1_capture
-
-
-def _parse_cpu_list(text: str) -> set[int]:
-    cpus: set[int] = set()
-    for part in str(text).split(","):
-        part = part.strip()
-        if not part:
-            continue
-        if "-" in part:
-            start_s, end_s = part.split("-", 1)
-            start, end = int(start_s), int(end_s)
-            if end < start:
-                raise ValueError(f"invalid cpu range: {part}")
-            cpus.update(range(start, end + 1))
-        else:
-            cpus.add(int(part))
-    return cpus
 
 
 def _resolve_recording_cpu_affinity(
@@ -481,13 +465,9 @@ def _mcap_writer_process(
         else None
     )
     from .x1l_recording_action import X1lRecordingActionBuffer, ordinary_x1l_capture
-    from ..robot.profile_capabilities import resolve_action_completion_joint_order
 
     x1l_action_buffer = (
-        X1lRecordingActionBuffer(
-            joint_order=resolve_action_completion_joint_order(metadata),
-            synthesize_silent_holds=False,
-        )
+        X1lRecordingActionBuffer(synthesize_silent_holds=False)
         if label_buffer is None and ordinary_x1l_capture(metadata, recording_topics)
         else None
     )

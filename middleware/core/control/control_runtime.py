@@ -42,9 +42,7 @@ class ControlRuntime:
             if not root.is_absolute():
                 root = self.config_path.parent / root
             profile = root.resolve() / self.profile_id
-            from adapters.core.profile_inheritance import load_profile_yaml
-
-            arm = load_profile_yaml(profile / "arm_teleop.yaml")
+            arm = yaml.safe_load((profile / "arm_teleop.yaml").read_text())
             backend = arm.get("control", {}).get("backend", "v23")
             if backend != "v23":
                 raise ValueError(f"网页自动重启尚不支持 {backend} 后端；请使用 HC_MANAGED_CONTROL=0 手动启动入口")

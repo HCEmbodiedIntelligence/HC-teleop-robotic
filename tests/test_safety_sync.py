@@ -167,10 +167,17 @@ def test_vr_initiated_resume_in_vr_mode_emits_udp_safety_resume():
         vr=Mock(),
         emit=Mock(),
     )
-    assert MiddlewareRuntime._on_safety_resume(runtime, 'VR controller A button pressed') is True
+    assert MiddlewareRuntime._on_safety_resume(runtime, 'VR controller A button pressed', origin='vr') is True
     emit_event, emit_outputs = runtime.emit.call_args.args
     assert emit_event['kind'] == 'safety_resume'
     assert emit_outputs == ['websocket', 'udp']
+
+    # Reason prefix 'VR ' from dashboard origin must NOT emit UDP safety_resume.
+    runtime.emit.reset_mock()
+    runtime._safety_reason = 'stopped'
+    assert MiddlewareRuntime._on_safety_resume(runtime, 'VR label from dashboard', origin='dashboard') is True
+    _, dash_outputs = runtime.emit.call_args.args
+    assert dash_outputs == ['websocket']
 
 
 def test_snapshot_skips_sending_to_stale_address_without_connected_peer():

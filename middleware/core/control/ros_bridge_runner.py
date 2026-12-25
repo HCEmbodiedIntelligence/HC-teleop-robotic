@@ -1,6 +1,7 @@
 """RosBridge 后台 ROS 2 运行循环（节点/执行器创建、订阅接线、自旋与安全回收）。"""
 from __future__ import annotations
 
+import json
 import math
 import os
 import threading
@@ -10,6 +11,32 @@ from typing import Any
 
 from ..protocol import envelope
 from .topic_health import TopicHealthTracker
+
+
+def _ingest_drag_status(bridge: Any, message: Any) -> None:
+    try:
+        parsed = json.loads(getattr(message, "data", "") or "")
+        if isinstance(parsed, dict):
+            bridge._latest_drag_status = parsed
+    except (ValueError, TypeError):
+        pass
+
+
+def _ingest_teleop_caps(bridge: Any, message: Any) -> None:
+    try:
+        parsed = json.loads(getattr(message, "data", "") or "")
+    except (ValueError, TypeError):
+        return
+    if not isinstance(parsed, dict):
+        return
+    gc = parsed.get("generic_controller")
+    caps = (
+        parsed.get("hardware_capabilities")
+        or (gc.get("hardware_capabilities") if isinstance(gc, dict) else None)
+        or (gc.get("hardware_group_enabled") if isinstance(gc, dict) else None)
+    )
+    if isinstance(caps, dict):
+        bridge._latest_teleop_capabilities = caps
 
 
 def _telemetry_message_payload(
@@ -391,6 +418,10 @@ class RosBridgeRunner:
             ) -> None:
                 now = time.monotonic()
                 tracker.record_message(now)
+                if topic == "/status/arms/drag":
+                    _ingest_drag_status(bridge, message)
+                elif topic == "/status/teleop":
+                    _ingest_teleop_caps(bridge, message)
                 if bridge.on_frame is not None and is_webrtc_color:
                     try:
                         bridge.on_frame(topic, message)
@@ -457,71 +488,30 @@ class RosBridgeRunner:
             )
             self.subscription_names.append("/vrdata")
 
-        try:
+        # Only add fallback subscriptions if the active profile omitted them from ros.subscriptions.
+        if "/status/arms/drag" not in self.trackers or "/status/teleop" not in self.trackers:
             from std_msgs.msg import String
-            from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
-            from ..robot.hardware_manifest import MANIFEST_TOPIC, parse_hardware_manifest
-            import json as _json
 
-            def _on_manifest(message: Any) -> None:
-                parsed = parse_hardware_manifest(getattr(message, "data", ""))
-                if parsed is not None:
-                    bridge._explicit_hardware_manifest = parsed
-
-            def _on_drag_status(message: Any) -> None:
-                try:
-                    data = _json.loads(getattr(message, "data", ""))
-                except (ValueError, TypeError):
-                    return
-                if isinstance(data, dict):
-                    bridge._latest_drag_status = data
-
-            def _on_teleop_caps(message: Any) -> None:
-                try:
-                    data = _json.loads(getattr(message, "data", ""))
-                except (ValueError, TypeError):
-                    return
-                if isinstance(data, dict):
-                    caps = (data.get("hardware_capabilities")
-                            or (data.get("control") or {}).get("hardware_capabilities"))
-                    if isinstance(caps, dict):
-                        bridge._latest_teleop_capabilities = caps
-
-            manifest_qos = QoSProfile(
-                depth=1,
-                history=HistoryPolicy.KEEP_LAST,
-                reliability=ReliabilityPolicy.RELIABLE,
-                durability=DurabilityPolicy.TRANSIENT_LOCAL,
-            )
-            self.subscriptions.append(
-                self.telemetry_node.create_subscription(
-                    String,
-                    MANIFEST_TOPIC,
-                    _on_manifest,
-                    manifest_qos,
-                    callback_group=bridge._telemetry_callback_group,
+            if "/status/arms/drag" not in self.trackers:
+                self.subscriptions.append(
+                    self.telemetry_node.create_subscription(
+                        String,
+                        "/status/arms/drag",
+                        lambda msg: _ingest_drag_status(bridge, msg),
+                        10,
+                        callback_group=bridge._telemetry_callback_group,
+                    )
                 )
-            )
-            self.subscriptions.append(
-                self.telemetry_node.create_subscription(
-                    String,
-                    "/status/arms/drag",
-                    _on_drag_status,
-                    10,
-                    callback_group=bridge._telemetry_callback_group,
+            if "/status/teleop" not in self.trackers:
+                self.subscriptions.append(
+                    self.telemetry_node.create_subscription(
+                        String,
+                        "/status/teleop",
+                        lambda msg: _ingest_teleop_caps(bridge, msg),
+                        10,
+                        callback_group=bridge._telemetry_callback_group,
+                    )
                 )
-            )
-            self.subscriptions.append(
-                self.telemetry_node.create_subscription(
-                    String,
-                    "/status/teleop",
-                    _on_teleop_caps,
-                    10,
-                    callback_group=bridge._telemetry_callback_group,
-                )
-            )
-        except Exception:
-            pass
 
         if bridge.config.get("rosout_diagnostics", True):
             try:

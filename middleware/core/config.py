@@ -969,13 +969,40 @@ def validate_config(config: dict[str, Any]) -> dict[str, Any]:
     return value
 
 
+_BUILTIN_PROFILE_SAFETY_DEFAULTS: dict[str, dict[str, Any]] = {
+    "x1": {
+        "vr.web_pose_hz": 10.0,
+        "ros.command_mux.hardware_ready_timeout_sec": 2.0,
+        "ros.intervention.legacy_topics": True,
+        "ros.intervention.automatic_recording": False,
+        "ros.intervention.first_point_jump_rad": 0.5,
+        "ros.intervention.max_target_error_rad": 0.3,
+        "ros.intervention.max_arm_velocity_rad_s": 2.0,
+        "ros.intervention.max_arm_acceleration_rad_s2": 3.0,
+        "ros.intervention.peer_heartbeat_timeout_sec": 1.0,
+    },
+    "x1l": {
+        "vr.web_pose_hz": 10.0,
+        "ros.command_mux.hardware_ready_timeout_sec": 0.5,
+        "ros.intervention.legacy_topics": True,
+        "ros.intervention.automatic_recording": True,
+        "ros.intervention.first_point_jump_rad": 0.5,
+        "ros.intervention.max_target_error_rad": 0.3,
+        "ros.intervention.max_arm_velocity_rad_s": 2.0,
+        "ros.intervention.max_arm_acceleration_rad_s2": 3.0,
+        "ros.intervention.peer_heartbeat_timeout_sec": 1.0,
+    },
+}
+
+
 def resolve_safety_tuning_defaults(
     config: dict[str, Any],
     config_dir: Path,
     *,
     profile_override: str | None = None,
 ) -> dict[str, Any]:
-    """Resolve factory safety, mux, and DAgger tuning defaults for the active robot profile."""
+    """Resolve factory safety, mux, and DAgger tuning defaults for one independent robot profile."""
+    from .robot.robot_api import selected_profile_root
     from .robot.robot_profiles import RobotProfileError, validate_profile_id
 
     if profile_override is not None:
@@ -1025,55 +1052,44 @@ def resolve_safety_tuning_defaults(
         ),
     }
 
-    is_humanoid_v23 = pid_lower in {"x1", "x1l"}
-    try:
-        from .robot.robot_api import selected_profile_root
-
-        proot = selected_profile_root(config, config_dir).resolve()
-        pdir: Path | None = None
-        if active_id:
+    if pid_lower in _BUILTIN_PROFILE_SAFETY_DEFAULTS:
+        defaults.update(_BUILTIN_PROFILE_SAFETY_DEFAULTS[pid_lower])
+    elif active_id:
+        try:
+            proot = selected_profile_root(config, config_dir).resolve()
             candidate_dir = (proot / active_id).resolve()
-            if candidate_dir.parent == proot:
-                pdir = candidate_dir
-        if not is_humanoid_v23 and pdir is not None:
-            for candidate in ("overlay.yaml", "middleware.yaml"):
-                cpath = pdir / candidate
-                if cpath.is_file() and "_base_hc_humanoid" in cpath.read_text(encoding="utf-8", errors="replace"):
-                    is_humanoid_v23 = True
-                    break
-        base_mw_path = proot / "_base_hc_humanoid" / "base_middleware.yaml"
-        if is_humanoid_v23 and base_mw_path.is_file():
-            base_mw = yaml.safe_load(base_mw_path.read_text(encoding="utf-8")) or {}
-            base_inter = (base_mw.get("ros") or {}).get("intervention") or {}
-            for key in (
-                "legacy_topics",
-                "first_point_jump_rad",
-                "max_target_error_rad",
-                "max_arm_velocity_rad_s",
-                "max_arm_acceleration_rad_s2",
-                "peer_heartbeat_timeout_sec",
-            ):
-                if key in base_inter:
-                    defaults[f"ros.intervention.{key}"] = base_inter[key]
-            base_vr = base_mw.get("vr") or {}
-            if "web_pose_hz" in base_vr:
-                defaults["vr.web_pose_hz"] = float(base_vr["web_pose_hz"])
-    except Exception:
-        pass
-
-    if is_humanoid_v23:
-        defaults["ros.intervention.legacy_topics"] = True
-        defaults["ros.intervention.max_arm_velocity_rad_s"] = float(
-            defaults["ros.intervention.max_arm_velocity_rad_s"]
-            if float(defaults["ros.intervention.max_arm_velocity_rad_s"]) >= 1.0
-            else 2.0
-        )
-    if pid_lower == "x1":
-        defaults["ros.command_mux.hardware_ready_timeout_sec"] = 2.0
-        defaults["ros.intervention.automatic_recording"] = False
-    elif pid_lower == "x1l":
-        defaults["ros.command_mux.hardware_ready_timeout_sec"] = 0.5
-        defaults["ros.intervention.automatic_recording"] = True
+            mw_path = candidate_dir / "middleware.yaml"
+            if candidate_dir.parent == proot and mw_path.is_file():
+                mw = yaml.safe_load(mw_path.read_text(encoding="utf-8")) or {}
+                if isinstance(mw, dict):
+                    safety = mw.get("safety") or {}
+                    for k in ("enabled", "stop_on_startup"):
+                        if isinstance(safety.get(k), bool):
+                            defaults[f"safety.{k}"] = safety[k]
+                    vr_cfg = mw.get("vr") or {}
+                    if isinstance(vr_cfg.get("web_pose_hz"), (int, float)):
+                        defaults["vr.web_pose_hz"] = float(vr_cfg["web_pose_hz"])
+                    ros_cfg = mw.get("ros") or {}
+                    mux_cfg = ros_cfg.get("command_mux") or {}
+                    if isinstance(mux_cfg.get("source"), str) and mux_cfg["source"] in {"vr", "motion", "exoskeleton"}:
+                        defaults["ros.command_mux.source"] = mux_cfg["source"]
+                    if isinstance(mux_cfg.get("hardware_ready_timeout_sec"), (int, float)):
+                        defaults["ros.command_mux.hardware_ready_timeout_sec"] = float(mux_cfg["hardware_ready_timeout_sec"])
+                    inter = ros_cfg.get("intervention") or {}
+                    for bkey in ("legacy_topics", "automatic_recording"):
+                        if isinstance(inter.get(bkey), bool):
+                            defaults[f"ros.intervention.{bkey}"] = inter[bkey]
+                    for fkey in (
+                        "first_point_jump_rad",
+                        "max_target_error_rad",
+                        "max_arm_velocity_rad_s",
+                        "max_arm_acceleration_rad_s2",
+                        "peer_heartbeat_timeout_sec",
+                    ):
+                        if isinstance(inter.get(fkey), (int, float)):
+                            defaults[f"ros.intervention.{fkey}"] = float(inter[fkey])
+        except (OSError, yaml.YAMLError):
+            pass
 
     return {"profile_id": active_id, "defaults": defaults}
 
@@ -1183,9 +1199,7 @@ class ConfigStore:
         if path is None or not path.is_file():
             return validated
         try:
-            from adapters.core.profile_inheritance import load_profile_yaml
-
-            robot = validate_robot_middleware(load_profile_yaml(path))
+            robot = validate_robot_middleware(yaml.safe_load(path.read_text(encoding="utf-8")) or {})
         except (OSError, yaml.YAMLError, ValueError) as exc:
             raise ConfigError(f"unable to read robot middleware {path}: {exc}") from exc
         # Replace each robot-owned field, including complete lists and camera

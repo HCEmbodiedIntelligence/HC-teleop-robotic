@@ -140,6 +140,10 @@ hc_load_cpu_topology() {
   local _ov_x1_cam_nice="${HC_X1_CAMERA_NICE-__UNSET__}"
   local _ov_webrtc_nice="${HC_WEBRTC_NICE-__UNSET__}"
   local _ov_rec_nice="${HC_RECORDING_NICE-__UNSET__}"
+  local _ov_min_cores="${HC_TOPOLOGY_MIN_CORES-__UNSET__}"
+  local _ov_x1l_ecat="${HC_X1L_ECAT_CPU-__UNSET__}"
+  local _ov_vid_threads="${HC_VIDEO_ENCODE_THREADS-__UNSET__}"
+  local _ov_dep_threads="${HC_DEPTH_ENCODE_THREADS-__UNSET__}"
 
   local topo_file=""
   if topo_file="$(hc_find_cpu_topology_file "${root}")"; then
@@ -213,7 +217,15 @@ hc_load_cpu_topology() {
   [[ "${HC_X1_CAMERA_NICE}" == "__UNSET__" ]] && HC_X1_CAMERA_NICE="${HC_CAMERA_NICE}"
   [[ "${_ov_webrtc_nice}" != "__UNSET__" ]] && HC_WEBRTC_NICE="${_ov_webrtc_nice}" || HC_WEBRTC_NICE="${HC_WEBRTC_NICE:--2}"
   [[ "${_ov_rec_nice}" != "__UNSET__" ]] && HC_RECORDING_NICE="${_ov_rec_nice}" || HC_RECORDING_NICE="${HC_RECORDING_NICE:-5}"
+  [[ "${_ov_min_cores}" != "__UNSET__" ]] && HC_TOPOLOGY_MIN_CORES="${_ov_min_cores}" || HC_TOPOLOGY_MIN_CORES="${HC_TOPOLOGY_MIN_CORES:-12}"
+  [[ "${_ov_x1l_ecat}" != "__UNSET__" ]] && HC_X1L_ECAT_CPU="${_ov_x1l_ecat}"
+  [[ "${_ov_vid_threads}" != "__UNSET__" ]] && HC_VIDEO_ENCODE_THREADS="${_ov_vid_threads}"
+  [[ "${_ov_dep_threads}" != "__UNSET__" ]] && HC_DEPTH_ENCODE_THREADS="${_ov_dep_threads}"
 
+  export HC_TOPOLOGY_MIN_CORES
+  [[ -n "${HC_X1L_ECAT_CPU:-}" ]] && export HC_X1L_ECAT_CPU
+  [[ -n "${HC_VIDEO_ENCODE_THREADS:-}" ]] && export HC_VIDEO_ENCODE_THREADS
+  [[ -n "${HC_DEPTH_ENCODE_THREADS:-}" ]] && export HC_DEPTH_ENCODE_THREADS
   export HC_FENCE_DAEMON_CPU="${HC_FENCE_DAEMON_CPU:-0}"
   export HC_SAFE_SYSTEM_CPUS="${HC_SAFE_SYSTEM_CPUS:-0,8-11}"
   export HC_V23_CPU HC_CONTROL_CPU HC_MARVIN_RT_CPU HC_RT_EXCLUSIVE_CPUS

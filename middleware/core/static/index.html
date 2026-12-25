@@ -86,7 +86,8 @@
             <button data-intervention="hold" disabled>暂停机器人</button>
             <button id="interventionHome" disabled>回零</button>
             <button data-intervention="recover" disabled>故障复位</button>
-            <button type="button" id="interventionResetInference" title="通知推理端清空超时暂停并重建基线，无需重启推理脚本">重置推理</button>
+            <!-- TODO(inference-reset): 待推理机客户端订阅 /control/motion/reset 并回传确认后去掉待支持提示 -->
+            <button type="button" id="interventionResetInference" title="TODO 待推理端接入 /control/motion/reset 订阅后自动重置会话；当前仍需在推理机重启推理客户端">重置推理 · 待推理端支持</button>
             <button data-intervention="disable" disabled>结束模型控制，切回 VR</button>
           </div>
         </article>

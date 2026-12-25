@@ -158,6 +158,34 @@ export function humanizeInterventionError(message) {
   return raw;
 }
 
+async function postInterventionAction(actionName, extraBody = {}) {
+  const send = async (status) => {
+    // getRandomValues also works on the LAN HTTP origins used by the Dashboard.
+    const requestId = Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('');
+    return api('/api/control/intervention/' + actionName, {
+      method: 'POST',
+      body: JSON.stringify({
+        request_id: requestId,
+        session_id: status.session_id,
+        ...extraBody,
+        expected_epoch: status.epoch,
+      }),
+    });
+  };
+  const cached = (interventionStatus && typeof interventionStatus.epoch === 'number')
+    ? interventionStatus
+    : await api('/api/control/ownership');
+  try {
+    return await send(cached);
+  } catch (err) {
+    if (cached === interventionStatus && /stale session or epoch/i.test(String(err?.message || ''))) {
+      const fresh = await api('/api/control/ownership');
+      return await send(fresh);
+    }
+    throw err;
+  }
+}
+
 let blockerActionPending = false;
 export async function executeBlockerAction(actionId) {
   if (actionId === 'open_logs') {
@@ -182,7 +210,7 @@ export async function executeBlockerAction(actionId) {
         body: JSON.stringify({reason: 'dashboard blocker resume'}),
       });
       toast('已请求解除急停，正在刷新状态');
-      await refreshStatus();
+      void refreshStatus().catch(() => {});
       return;
     }
     if (actionId === 'clear_arms') {
@@ -194,7 +222,7 @@ export async function executeBlockerAction(actionId) {
         body: JSON.stringify({side: 'both'}),
       });
       toast(res.message || '已下发机械臂清错指令');
-      await refreshStatus();
+      void refreshStatus().catch(() => {});
       return;
     }
     if (actionId === 'switch_source_vr') {
@@ -203,28 +231,24 @@ export async function executeBlockerAction(actionId) {
         body: JSON.stringify({source: 'vr'}),
       });
       toast('已请求切回 VR 控制源');
-      await refreshStatus();
+      void refreshStatus().catch(() => {});
       return;
     }
     if (actionId === 'recover_intervention') {
-      const status = await api('/api/control/ownership');
-      const requestId = Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('');
-      const result = await api('/api/control/intervention/recover', {
-        method: 'POST',
-        body: JSON.stringify({request_id: requestId, session_id: status.session_id, expected_epoch: status.epoch}),
-      });
+      const result = await postInterventionAction('recover');
       renderIntervention(result.ownership, result.capture);
       toast('已执行故障复位');
-      await refreshStatus();
+      void refreshStatus().catch(() => {});
       return;
     }
     if (actionId === 'reset_inference') {
+      // TODO(inference-reset): 待推理端订阅 /control/motion/reset 后实现端到端自动会话重置。
       const res = await api('/api/control/inference/reset', {
         method: 'POST',
         body: JSON.stringify({reason: 'dashboard blocker reset'}),
       });
-      toast(res.message || '已发送推理会话重置信号');
-      await refreshStatus();
+      toast(res.message || '已发布重置请求，待推理端支持自动重置');
+      void refreshStatus().catch(() => {});
       return;
     }
     if (actionId === 'restart_control') {
@@ -233,12 +257,12 @@ export async function executeBlockerAction(actionId) {
       }
       const res = await api('/api/control/restart', {method: 'POST'});
       toast(res.message || '控制进程已重启');
-      await refreshStatus();
+      void refreshStatus().catch(() => {});
       return;
     }
   } catch (error) {
     toast(humanizeInterventionError(error.message), true);
-    await refreshStatus().catch(() => {});
+    void refreshStatus().catch(() => {});
   } finally {
     blockerActionPending = false;
   }
@@ -255,11 +279,12 @@ export function bindInterventionControls() {
     interventionPending = true;
     setText('#interventionError', '');
     try {
+      // TODO(inference-reset): 待推理端订阅 /control/motion/reset 后实现端到端自动会话重置。
       const res = await api('/api/control/inference/reset', {
         method: 'POST',
         body: JSON.stringify({reason: 'dashboard intervention panel reset'}),
       });
-      toast(res.message || '已发送推理会话重置信号');
+      toast(res.message || '已发布重置请求，待推理端支持自动重置');
     } catch (error) {
       const msg = humanizeInterventionError(error.message);
       setText('#interventionError', '重置失败：' + msg);
@@ -291,13 +316,10 @@ export function bindInterventionControls() {
     setText('#interventionError','');
     renderIntervention(interventionStatus,interventionCapture);
     try {
-      const status=await api('/api/control/ownership');
-      // getRandomValues also works on the LAN HTTP origins used by the Dashboard.
-      const requestId=Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,'0')).join('');
-      const result=await api('/api/control/intervention/'+button.dataset.intervention, {
-        method:'POST', body:JSON.stringify({request_id:requestId, session_id:status.session_id,
-                                          ...(button.dataset.intervention==='enable_dagger'?{capture_mode:captureMode?.value||'corrections_only'}:{}),
-                                          expected_epoch:status.epoch})});
+      const extra = button.dataset.intervention==='enable_dagger'
+        ? {capture_mode:captureMode?.value||'corrections_only'}
+        : {};
+      const result=await postInterventionAction(button.dataset.intervention, extra);
       renderIntervention(result.ownership,result.capture);
     } catch(error) {
       const friendly=humanizeInterventionError(error.message);
@@ -619,6 +641,7 @@ export function renderPerformanceMonitor(perf) {
   const cb = perf.callbacks || {};
   const media = perf.media || {};
   const rec = perf.recording || {};
+  const tones = perf.tones || {};
 
   const setCellTone = (selector, tone, sourceKey) => {
     const el = $(selector);
@@ -643,11 +666,7 @@ export function renderPerformanceMonitor(perf) {
       ? `均值 ${Number(cpu.avg_pct || 0).toFixed(1)}% · PSI cpu ${cpuPsi.toFixed(1)}% / mem ${memPsi.toFixed(1)}%`
       : `均值 ${Number(cpu.avg_pct || 0).toFixed(1)}% · PSI 未开启`
   );
-  setCellTone(
-    '#perfCellCpu',
-    !cpu.sampled ? 'idle' : (peakPct >= 98 || cpuPsi >= 45) ? 'bad' : (peakPct >= 90 || cpuPsi >= 20) ? 'warn' : '',
-    'cpu_core'
-  );
+  setCellTone('#perfCellCpu', tones.cpu ?? (!cpu.sampled ? 'idle' : ''), 'cpu_core');
 
   const ctrlLast = Number(ctrl.last_ms || 0);
   const ctrlMax = Number(ctrl.max_ms || 0);
@@ -655,23 +674,13 @@ export function renderPerformanceMonitor(perf) {
   const ctrlContention = Number(ctrl.contention_count || 0);
   setText('#perfControlMs', Number(ctrl.samples || 0) > 0 ? `${ctrlLast.toFixed(2)} ms` : '0.00 ms');
   setText('#perfControlMeta', `峰值 ${ctrlMax.toFixed(1)} ms · 慢帧 ${ctrlSlow} · 锁竞争 ${ctrlContention}`);
-  setCellTone(
-    '#perfCellControl',
-    (ctrlLast >= 15 || Number(ctrl.recent_contention_count || 0) > 0) ? 'bad'
-      : (ctrlLast >= 10 || Number(ctrl.recent_slow_count || 0) > 0) ? 'warn' : '',
-    'control'
-  );
+  setCellTone('#perfCellControl', tones.control || '', 'control');
 
   const cbMax = Number(cb.max_ms || 0);
   const cbSlow = Number(cb.slow_count || 0);
-  const cbRecent = Number(cb.recent_slow_count || 0);
   setText('#perfCallbackMs', `峰值 ${cbMax.toFixed(1)} ms`);
   setText('#perfCallbackMeta', cb.latest_slow_name ? `慢回调 ${cbSlow} · ${cb.latest_slow_name}` : `慢回调 ${cbSlow} · 无阻塞`);
-  setCellTone(
-    '#perfCellCallback',
-    (cbRecent > 0 && Number(cb.latest_slow_ms || 0) >= 50) ? 'bad' : cbRecent > 0 ? 'warn' : '',
-    'callback'
-  );
+  setCellTone('#perfCellCallback', tones.callback || '', 'callback');
 
   const encMs = Number(media.encode_ms || 0);
   const p99Ms = Number(media.send_p99_ms || 0);
@@ -682,11 +691,7 @@ export function renderPerformanceMonitor(perf) {
       ? `后端 ${media.backend || '--'} · 覆盖 ${media.overwritten || 0} · 跳帧 ${media.skipped || 0}`
       : '头显视频流未激活'
   );
-  setCellTone(
-    '#perfCellEncode',
-    !media.active ? 'idle' : (encMs >= 33 || p99Ms >= 55) ? 'bad' : (encMs >= 22 || p99Ms >= 35) ? 'warn' : '',
-    'encode'
-  );
+  setCellTone('#perfCellEncode', tones.encode ?? (!media.active ? 'idle' : ''), 'encode');
 
   const ioPsi = Number(psi.io_some_avg10 || 0);
   const qPct = Number(rec.queue_pct || 0);
@@ -696,12 +701,7 @@ export function renderPerformanceMonitor(perf) {
     '#perfIoMeta',
     `iowait ${Number(cpu.peak_iowait_pct || 0).toFixed(1)}% · 丢帧 ${dropped}${rec.export_state ? ' · 导出 ' + rec.export_state : ''}`
   );
-  setCellTone(
-    '#perfCellIo',
-    (ioPsi >= 35 || qPct >= 90 || dropped > 0) ? 'bad'
-      : (ioPsi >= 15 || qPct >= 70 || Number(cpu.peak_iowait_pct || 0) >= 25) ? 'warn' : '',
-    'disk_io'
-  );
+  setCellTone('#perfCellIo', tones.disk_io || '', 'disk_io');
 }
 
 export function renderStatus(data) {

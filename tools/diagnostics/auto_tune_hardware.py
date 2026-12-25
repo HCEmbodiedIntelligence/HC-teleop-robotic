@@ -237,7 +237,6 @@ def plan_resource_allocation(
     topology: dict[str, Any],
     *,
     has_ethercat: bool = False,
-    encoders: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Plan grouped CPU pools (system, realtime, support, dataset, media/recording) from hardware topology."""
     cpus_raw = topology.get("cpus") or []
@@ -269,7 +268,6 @@ def plan_resource_allocation(
                 "HC_VIDEO_ENCODE_THREADS": "1",
                 "HC_DEPTH_ENCODE_THREADS": "1",
             },
-            "recommended_camera_backend": (encoders or {}).get("recommended_camera_backend", "x264"),
         }
 
     # Group physical cores: prefer P-cores with higher max_freq_khz for RT, excluding CPU 0's physical core.
@@ -413,7 +411,6 @@ def plan_resource_allocation(
         "has_ethercat": has_ethercat,
         "active_rt_cpus": sorted(active_rt_set),
         "media_pool_count": len(media_pool),
-        "recommended_camera_backend": (encoders or {}).get("recommended_camera_backend", "x264"),
         "notes": plan_notes,
         "env": env_map,
     }
@@ -608,7 +605,7 @@ def main(argv: list[str] | None = None) -> int:
     topo = detect_cpu_topology()
     enc = detect_video_encoders(smoke_test=not args.no_encoder_smoke)
     has_ecat = detect_ethercat_master()
-    plan = plan_resource_allocation(topo, has_ethercat=has_ecat, encoders=enc)
+    plan = plan_resource_allocation(topo, has_ethercat=has_ecat)
     env_text = render_topology_env_text(plan, topo)
 
     report: dict[str, Any] = {

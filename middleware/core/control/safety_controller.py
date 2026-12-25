@@ -338,7 +338,13 @@ class SafetyController:
         return runtime.vr.while_platform_slot_free(apply)
 
     @staticmethod
-    def resume(runtime: Any, reason: str, *, expected_fence: Any = None) -> bool:
+    def resume(
+        runtime: Any,
+        reason: str,
+        *,
+        expected_fence: Any = None,
+        origin: str = "dashboard",
+    ) -> bool:
         if getattr(runtime, "_stopping", False) or runtime.ros is None:
             return False
         control_runtime = getattr(runtime, "control_runtime", None)
@@ -351,7 +357,8 @@ class SafetyController:
                 "control configuration is not ready; resume rejected", force=True
             )
             return False
-        if str(reason or "").startswith("VR "):
+        from_vr = origin == "vr"
+        if from_vr:
             denied_vr = SafetyController.runtime_vr_denied_reason(runtime)
             if denied_vr:
                 if getattr(runtime, "vr", None) is not None:
@@ -410,7 +417,6 @@ class SafetyController:
             if runtime.player is not None:
                 runtime.player.acknowledge_reset()
             denied_vr = SafetyController.runtime_vr_denied_reason(runtime)
-            from_vr = str(reason or "").startswith("VR ")
             # 仅 VR 端主动发起的恢复才回传 UDP safety_resume，网页端解除急停不得自动解除 VR 急停。
             outputs = ["websocket", "udp"] if (from_vr and not denied_vr) else ["websocket"]
             runtime.emit(
@@ -447,9 +453,11 @@ class SafetyController:
         return True
 
     @staticmethod
-    def dispatch_resume(runtime: Any, reason: str) -> None:
+    def dispatch_resume(
+        runtime: Any, reason: str, *, origin: str = "dashboard"
+    ) -> None:
         if getattr(runtime.ros, "isolated_control_process", False) is not True:
-            runtime._on_safety_resume(reason)
+            runtime._on_safety_resume(reason, origin=origin)
             return
         fence = runtime.ros.authorization_fence()
         if runtime._stopping or runtime._control_commands is None:
@@ -459,7 +467,7 @@ class SafetyController:
             return
         try:
             future = runtime._control_commands.submit(
-                runtime._on_safety_resume, reason, expected_fence=fence
+                runtime._on_safety_resume, reason, expected_fence=fence, origin=origin
             )
         except RuntimeError:
             runtime._control_command_slots.release()

@@ -47,6 +47,8 @@ def test_active_blockers_surfaces_arm_fault_and_intervention_fault_with_actions(
         "reset_inference",
         "clear_arms",
     ]
+    reset_action = next(a for a in by_code["intervention_fault"]["actions"] if a["id"] == "reset_inference")
+    assert "待推理端支持" in reset_action["label"]
     assert [a["id"] for a in by_code["safety_stop_active"]["actions"]] == [
         "resume_safety",
         "clear_arms",
@@ -126,6 +128,9 @@ def test_recovery_endpoints_clear_errors_reset_inference_and_restart(tmp_path: P
 
             ok_reset = await client.post("/api/control/inference/reset", json={"reason": "manual"})
             assert ok_reset.status == 202
+            reset_body = await ok_reset.json()
+            assert reset_body["pending_peer_support"] is True
+            assert "TODO" in reset_body["message"]
             assert commands[-1]["op"] == "reset_inference"
             payload = json.loads(commands[-1]["cmd_json"])
             assert payload["action"] == "reset_session"
@@ -206,26 +211,19 @@ def test_isolated_ros_bridge_forwards_telemetry_readonly_attributes(tmp_path: Pa
 
     bare = IsolatedRosBridge.__new__(IsolatedRosBridge)
     assert bare._latest_drag_status is None
-    assert bare._explicit_hardware_manifest is None
     with pytest.raises(AttributeError):
         _ = bare._nonexistent_private_attr
 
     proxy = IsolatedRosBridge.__new__(IsolatedRosBridge)
     proxy._telemetry = SimpleNamespace(
-        _latest_observed_joint_names=["Joint1_R", "Joint2_R"],
+        _latest_observed_joint_names=["Joint1_R", "Joint2_R", "leg_1", "leg_2", "zhi"],
         _latest_drag_status={
             "supported": True,
             "robot_connected": True,
             "any_fault": True,
-            "right": {"has_error": True, "err_code": 9, "err_label": "OVERCURRENT"},
+            "right": {"has_error": True, "err_code": 9, "err_label": "OVERCURRENT", "control_enabled": True},
         },
         _latest_teleop_capabilities={"waist": False, "right_arm": True},
-        _explicit_hardware_manifest={
-            "schema": "hc-hardware-manifest/v1",
-            "source": "explicit_manifest",
-            "robot_model": "x1",
-            "controllable_groups": {"right_arm": True, "left_arm": False},
-        },
         status=lambda: {"state": "running", "topic_health": {}},
     )
     proxy._client = SimpleNamespace(snapshot=lambda: {"state": "running"})
@@ -233,7 +231,8 @@ def test_isolated_ros_bridge_forwards_telemetry_readonly_attributes(tmp_path: Pa
     runtime = MiddlewareRuntime(validate_config({}), tmp_path)
     runtime.ros = proxy  # type: ignore[assignment]
     snap = runtime.status()
-    assert snap["hardware_manifest"]["source"] == "explicit_manifest"
+    assert snap["hardware_manifest"]["source"] == "drag_status"
+    assert snap["hardware_manifest"]["robot_model"] == "x1"
     codes = {item["code"]: item for item in snap["active_blockers"]["items"]}
     assert "arm_driver_fault" in codes
     assert "OVERCURRENT" in codes["arm_driver_fault"]["detail"]

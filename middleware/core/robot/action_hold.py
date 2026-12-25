@@ -121,9 +121,7 @@ def load_profile_action_schema(
     cached = _PROFILE_SCHEMA_CACHE.get(key)
     if cached is not None:
         return cached
-    from adapters.core.profile_inheritance import load_profile_yaml
-
-    teleop = load_profile_yaml(teleop_path)
+    teleop = yaml.safe_load(teleop_path.read_text(encoding="utf-8")) or {}
     result = (
         profile_action_joints(teleop),
         frozenset(profile_arm_joints(teleop)),

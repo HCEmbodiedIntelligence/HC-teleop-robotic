@@ -508,8 +508,8 @@ class MiddlewareRuntime:
     def _dispatch_recording(self, operation: Any) -> None:
         self.recording_controller.dispatch(operation)
 
-    def _dispatch_safety_resume(self, reason: str) -> None:
-        SafetyController.dispatch_resume(self, reason)
+    def _dispatch_safety_resume(self, reason: str, *, origin: str = "dashboard") -> None:
+        SafetyController.dispatch_resume(self, reason, origin=origin)
 
     def _handle_vr_record_start(self) -> None:
         self.recording_controller.vr_start()
@@ -540,8 +540,16 @@ class MiddlewareRuntime:
             self, reason, force=force, cause_event_id=cause_event_id
         )
 
-    def _on_safety_resume(self, reason: str, *, expected_fence: Any = None) -> bool:
-        return SafetyController.resume(self, reason, expected_fence=expected_fence)
+    def _on_safety_resume(
+        self,
+        reason: str,
+        *,
+        expected_fence: Any = None,
+        origin: str = "dashboard",
+    ) -> bool:
+        return SafetyController.resume(
+            self, reason, expected_fence=expected_fence, origin=origin
+        )
 
     def _on_replay_state(self, event_type: str, status: dict[str, Any]) -> None:
         self.emit(
@@ -582,20 +590,19 @@ class MiddlewareRuntime:
                 if cached is not None and cached[0] == cache_key:
                     exp_arms, exp_waist = list(cached[1]), list(cached[2])
                 else:
-                    from adapters.core.profile_inheritance import load_profile_yaml
+                    import yaml
 
-                    teleop = load_profile_yaml(teleop_path)
+                    teleop = yaml.safe_load(teleop_path.read_text(encoding="utf-8")) or {}
                     for side in ("right", "left"):
                         exp_arms.extend((teleop.get("arms", {}).get(side) or {}).get("joint_names") or ())
                     exp_waist.extend((teleop.get("body") or {}).get("waist_joint_names") or ())
                     self._manifest_yaml_cache = (cache_key, list(exp_arms), list(exp_waist))
-        except Exception:
+        except (OSError, ValueError, TypeError, AttributeError):
             pass
         ros = self.ros
         obs_names = list(getattr(ros, "_latest_observed_joint_names", ()) or ()) if ros else []
         drag = getattr(ros, "_latest_drag_status", None) if ros else None
         caps = getattr(ros, "_latest_teleop_capabilities", None) if ros else None
-        explicit = getattr(ros, "_explicit_hardware_manifest", None) if ros else None
         domain_id = self.config.get("ros", {}).get("domain_id")
         return infer_manifest_from_observations(
             active_profile_id=active_id,
@@ -604,7 +611,6 @@ class MiddlewareRuntime:
             observed_joint_names=obs_names,
             drag_status=drag,
             teleop_capabilities=caps,
-            explicit_manifest=explicit,
             ros_domain_id=int(domain_id) if isinstance(domain_id, int) else None,
         )
 

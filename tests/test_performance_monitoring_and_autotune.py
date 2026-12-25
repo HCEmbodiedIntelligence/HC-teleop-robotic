@@ -106,6 +106,7 @@ def test_summarize_runtime_performance_attributes_all_bottleneck_classes():
     healthy = summarize_runtime_performance(base_sys, now_ns=now_ns)
     assert healthy["bottleneck"]["state"] == "ok"
     assert healthy["bottleneck"]["source"] == "none"
+    assert healthy["tones"] == {"cpu": "", "control": "", "callback": "", "encode": "idle", "disk_io": ""}
 
     ctrl_stall = summarize_runtime_performance(
         base_sys,
@@ -151,6 +152,10 @@ def test_summarize_runtime_performance_attributes_all_bottleneck_classes():
     )
     assert enc_stall["bottleneck"]["source"] == "encode"
     assert enc_stall["bottleneck"]["state"] == "warning"
+    assert ctrl_stall["tones"]["control"] == "bad"
+    assert cb_stall["tones"]["callback"] == "warn"
+    assert io_stall["tones"]["disk_io"] == "bad"
+    assert enc_stall["tones"]["encode"] == "warn"
 
 
 def test_runtime_status_includes_performance_block(tmp_path: Path):
@@ -194,7 +199,7 @@ def test_auto_tune_hybrid_smt_topology_and_safe_local_override(tmp_path: Path, m
     assert topo["p_cores"] == [0, 1, 2, 3, 4, 5, 6, 7]
     assert topo["e_cores"] == [8, 9, 10, 11]
 
-    plan = ath.plan_resource_allocation(topo, has_ethercat=False, encoders={"recommended_camera_backend": "nvenc"})
+    plan = ath.plan_resource_allocation(topo, has_ethercat=False)
     env = plan["env"]
     # RT cores must be distinct primary threads of P-cores (2, 4, 6), never sharing SMT siblings!
     rt_cpus = {int(env["HC_STD_MARVIN_RT_CPU"]), int(env["HC_V23_CPU"]), int(env["HC_CONTROL_CPU"])}

@@ -400,9 +400,7 @@ def load_joint_groups(config, config_dir):
         api = RobotApiProfile(directory)
         return {group: [api.joints[n]['public_name'] for n in names]
                 for group, names in api.groups.items() if group != 'whole_body'}
-    from adapters.core.profile_inheritance import load_profile_yaml
-
-    adapter = load_profile_yaml(directory / 'arm_teleop.yaml')
+    adapter = yaml.safe_load((directory / 'arm_teleop.yaml').read_text())
     groups = {f'{side}_arm': list(arm['joint_names']) for side, arm in adapter['arms'].items()}
     waist = adapter.get('body', {}).get('waist_joint_names', [])
     if waist:

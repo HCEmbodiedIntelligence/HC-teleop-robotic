@@ -248,10 +248,6 @@ class RobotProfileManager:
         if teleop_path.is_file():
             try:
                 teleop_data = _load_yaml(teleop_path.read_bytes())
-                if isinstance(teleop_data, dict) and "extends" in teleop_data:
-                    from adapters.core.profile_inheritance import load_profile_yaml
-
-                    teleop_data = load_profile_yaml(teleop_path, robots_root=self.root)
                 if isinstance(teleop_data, dict) and isinstance(
                     teleop_data.get("arms"), (dict, list)
                 ):
@@ -689,9 +685,8 @@ class RobotProfileManager:
         profile_dir = (self.root / validate_profile_id(profile_id)).resolve()
         arm_teleop = profile_dir / "arm_teleop.yaml"
         if arm_teleop.is_file():
-            from adapters.core.profile_inheritance import load_profile_yaml
-
-            cfg = load_profile_yaml(arm_teleop, robots_root=self.root) or {}
+            with arm_teleop.open("r", encoding="utf-8") as stream:
+                cfg = yaml.safe_load(stream) or {}
             control = cfg.get("control", {})
             body = cfg.get("body", {})
             return {

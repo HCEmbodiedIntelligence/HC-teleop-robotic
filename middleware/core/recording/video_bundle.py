@@ -18,6 +18,7 @@ except ImportError:  # pragma: no cover - non-POSIX fallback
 
 from humanoid_upload.bundle import checksum
 from humanoid_upload.common import atomic_json, canonical, read_json, Limiter, UploadError
+from tools.runtime.cpu_topology import available_cpu_count
 
 from .background_process import bundle_encode_cpus, configure_bundle_encoder
 
@@ -27,20 +28,6 @@ DEPTH_MKV_PIX_FMT = 'gray16le'
 _PNG_SIGNATURE = b'\x89PNG\r\n\x1a\n'
 _EXPORT_LOCK_NAME = '.export.lock'
 _STREAM_QUEUE_MAXSIZE = 16
-
-
-def available_cpu_count(cpu_count: int | None = None) -> int:
-    """Return process-usable logical CPU count, honoring sched_getaffinity before os.cpu_count."""
-    if cpu_count is not None:
-        return max(1, int(cpu_count))
-    if hasattr(os, 'sched_getaffinity'):
-        try:
-            affinity = os.sched_getaffinity(0)
-            if affinity:
-                return max(1, len(affinity))
-        except OSError:
-            pass
-    return max(1, int(os.cpu_count() or 2))
 
 
 def resolve_encode_thread_count(

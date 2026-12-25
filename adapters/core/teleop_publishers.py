@@ -323,18 +323,6 @@ def publish_status(node: Any, now: float, feedback_fresh: bool) -> None:
                     {"right": True, "left": True, "waist": True},
                 )
             ),
-            "hardware_capabilities": {
-                "right_arm": bool(
-                    getattr(node, "hardware_group_enabled", {}).get("right", True)
-                ),
-                "left_arm": bool(
-                    getattr(node, "hardware_group_enabled", {}).get("left", True)
-                ),
-                "waist": bool(
-                    getattr(node, "hardware_group_enabled", {}).get("waist", True)
-                ),
-                "source": str(getattr(node, "_hw_cap_source", "default")),
-            },
             "emits_measured_arm_holds": node.backend == "v23",
         },
         "control_tick_timing": getattr(node, "control_tick_metrics", None),

@@ -15,6 +15,7 @@ from middleware.core.recording.lerobot_export_streams import (
     LEGACY_CAPTURE_CAMERA_MAX_AGE_NS,
 )
 from middleware.core.recording.recording_time import JOINT_TIMESTAMP_POLICY, NSEC
+from tools.runtime.cpu_topology import available_cpu_count as _available_cpu_count
 
 
 def _normalize_json_value(value: Any) -> Any:
@@ -24,20 +25,6 @@ def _normalize_json_value(value: Any) -> Any:
     if isinstance(value, (list, tuple)):
         return [_normalize_json_value(item) for item in value]
     return value
-
-
-def _available_cpu_count(cpu_count: int | None = None) -> int:
-    """Return process-usable logical CPU count, honoring sched_getaffinity before os.cpu_count."""
-    if cpu_count is not None:
-        return max(1, int(cpu_count))
-    if hasattr(os, "sched_getaffinity"):
-        try:
-            affinity = os.sched_getaffinity(0)
-            if affinity:
-                return max(1, len(affinity))
-        except OSError:
-            pass
-    return max(1, int(os.cpu_count() or 2))
 
 
 def resolve_export_video_threads(cpu_count: int | None = None) -> int:

@@ -61,10 +61,13 @@ def register_teleop_routes(
         reason = str(data.get("reason", "dashboard safety resume"))
         accepted = (
             await asyncio.to_thread(
-                runtime._on_safety_resume, reason, expected_fence=fence
+                runtime._on_safety_resume,
+                reason,
+                expected_fence=fence,
+                origin="dashboard",
             )
             if isolated
-            else runtime._on_safety_resume(reason)
+            else runtime._on_safety_resume(reason, origin="dashboard")
         )
         return web.json_response({"accepted": accepted}, status=202 if accepted else 409)
 
@@ -104,9 +107,7 @@ def register_teleop_routes(
         if runtime.ros.ownership.active:
             raise web.HTTPConflict(text="人工干预会话正在管理控制来源")
 
-        proposed = copy.deepcopy(store.value)
-        proposed["ros"]["command_mux"]["source"] = source
-        await asyncio.to_thread(store.save, proposed)
+        # 立即切换实时控制仲裁与头显状态，再完成配置落盘，避免磁盘写延迟阻塞切源响应。
         runtime.config["ros"]["command_mux"]["source"] = source
         accepted = runtime.ros.set_control_source(source)
         runtime.ros.publish(
@@ -119,6 +120,9 @@ def register_teleop_routes(
             ["websocket"],
         )
         SafetyController.send_snapshot(runtime, source_override=source)
+        proposed = copy.deepcopy(store.value)
+        proposed["ros"]["command_mux"]["source"] = source
+        await asyncio.to_thread(store.save, proposed)
         return web.json_response(
             {"accepted": accepted, "source": source},
             status=202 if accepted else 429,
@@ -160,9 +164,10 @@ def register_teleop_routes(
         )
 
     async def reset_inference_session(request: web.Request) -> web.Response:
+        # TODO(inference-reset): 待推理机 RoboOrchardLab hc_tj_async_client.py 订阅 /control/motion/reset 并回传确认后升级为完整闭环。
         if runtime.ros is None or runtime.ros.status().get("state") != "running":
             return web.json_response(
-                {"accepted": False, "error": "ROS 控制桥未运行，无法重置推理会话"},
+                {"accepted": False, "error": "ROS 控制桥未运行，无法发送推理重置信号"},
                 status=503,
             )
         submit_fn = getattr(runtime.ros, "submit_jog_command", None)
@@ -191,9 +196,10 @@ def register_teleop_routes(
         return web.json_response(
             {
                 "accepted": accepted,
+                "pending_peer_support": True,
                 "topic": "/control/motion/reset",
                 "message": (
-                    "已发送推理会话重置信号 /control/motion/reset。若推理端仍处于旧版本未响应，请在推理机重启客户端。"
+                    "已向 /control/motion/reset 发送重置信号（TODO 待推理端接入订阅后自动生效；当前请先在推理机重启推理客户端）。"
                     if accepted
                     else "重置信号未被接收，请检查控制状态"
                 ),

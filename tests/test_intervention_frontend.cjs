@@ -163,3 +163,24 @@ test('API failure remains visible and refreshes authority',async()=>{
   assert.equal(p.state.state,'OFF');
   assert.equal(p.buttons.start_model.disabled,false);
 });
+
+test('stale cached epoch retries once cleanly after refreshing ownership',async()=>{
+  const p=page();
+  // Simulate backend epoch advancing externally without a prior render.
+  p.state.epoch=2;
+  let attempts=0;
+  p.setPost(async({body})=>{
+    attempts++;
+    if(body.expected_epoch!==p.state.epoch){
+      return {ok:false,status:409,text:async()=>'stale session or epoch'};
+    }
+    p.state.epoch++;
+    p.state.state='AUTO';
+    p.state.session_id='session-2';
+    return {ok:true,json:async()=>({ownership:structuredClone(p.state),capture:null})};
+  });
+  await p.buttons.start_model.onclick();
+  assert.equal(attempts,2);
+  assert.equal(p.state.state,'AUTO');
+  assert.equal(p.get('#interventionError').textContent,'');
+});

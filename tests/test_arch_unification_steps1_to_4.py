@@ -4,6 +4,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import subprocess
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,27 +13,13 @@ from unittest.mock import Mock
 import pytest
 import yaml
 
-from adapters.core.profile_inheritance import (
-    ROBOTS_ROOT,
-    check_profile_overlay_sync,
-    load_profile_yaml,
-)
 from middleware.core.active_blockers import evaluate_active_blockers
 from middleware.core.diagnostic_logs import DiagnosticLogs
-from middleware.core.robot.hardware_manifest import (
-    infer_manifest_from_observations,
-    parse_hardware_manifest,
-)
-from middleware.core.robot.profile_capabilities import (
-    allows_parallel_bundle_transcode,
-    resolve_action_completion_joint_order,
-    uses_action_label_provenance,
-    uses_normal_recording_priority,
-    uses_recorder_action_completion,
-    uses_v23_legacy_intervention_topics,
-)
+from middleware.core.robot.hardware_manifest import infer_manifest_from_observations
 from tools.runtime.cpu_topology import load_cpu_topology
 from tools.runtime.process_policy import resolve_role_policy
+
+ROBOTS_ROOT = Path(__file__).resolve().parents[1] / "adapters" / "robots"
 
 
 def _wait_for(service: DiagnosticLogs, predicate, timeout: float = 5.0):
@@ -342,37 +329,23 @@ def test_evaluate_active_blockers_priorities():
     assert len(qos_items) == 1 and qos_items[0]["severity"] == "blocked"
 
 
-# ── Step 2: Hardware Self-Description Manifest ──────────────────────────────
+# ── Step 2: Live Hardware Observation Manifest ──────────────────────────────
 
 
-def test_hardware_manifest_parse_and_mismatch_detection():
-    raw = json.dumps(
-        {
-            "schema": "hc-hardware-manifest/v1",
-            "robot_model": "x1l",
-            "domain_id": 0,
-            "enabled_groups": {"right_arm": True, "left_arm": True, "waist": True},
-            "controllable_groups": {"right_arm": True, "left_arm": True, "waist": False},
-            "joint_names": ["Joint1_R", "JGJ_Joint", "QGJ_Joint", "YGJ_Joint", "QG_Joint"],
-            "kinematic_limits": {"Joint1_R": {"lower": -1.5, "upper": 1.5, "max_velocity": 2.0}},
-        }
-    )
-    parsed = parse_hardware_manifest(raw)
-    assert parsed is not None
-    assert parsed["robot_model"] == "x1l"
-    assert parsed["controllable_groups"]["waist"] is False
-    assert parsed["kinematic_limits"]["Joint1_R"]["max_velocity"] == 2.0
-
-    # Active profile expects x1 (leg_1, leg_2, zhi) while live manifest is x1l.
+def test_hardware_manifest_observation_inference_and_mismatch_detection():
+    # Active profile expects x1 (leg_1, leg_2, zhi) while observed hardware joints match x1l.
     synth = infer_manifest_from_observations(
         active_profile_id="x1",
         expected_arm_joints=["Joint1_R"],
         expected_waist_joints=["leg_1", "leg_2", "zhi"],
         observed_joint_names=["Joint1_R", "JGJ_Joint", "QGJ_Joint", "YGJ_Joint", "QG_Joint"],
-        explicit_manifest=parsed,
+        teleop_capabilities={"waist": False, "right": True, "source": "teleop_status"},
     )
+    assert synth["robot_model"] == "x1l"
     assert synth["profile_mismatch"] is not None
     assert synth["profile_mismatch"]["observed_model"] == "x1l"
+    assert synth["controllable_groups"]["right_arm"] is True
+    assert synth["controllable_groups"]["waist"] is False
 
     # Matching profile has zero mismatch.
     ok = infer_manifest_from_observations(
@@ -386,128 +359,115 @@ def test_hardware_manifest_parse_and_mismatch_detection():
     assert ok["controllable_groups"]["waist"] is False
 
 
-# ── Step 3: Shared Base Config, Overlays & Capability Flags ─────────────────
+# ── Step 3: Self-Contained Per-Model Profiles & Single-Subscription Wiring ──
 
 
-def test_x1_and_x1l_overlays_in_sync_and_thin_profile_inheritance(tmp_path):
-    assert check_profile_overlay_sync(ROBOTS_ROOT / "x1") == []
-    assert check_profile_overlay_sync(ROBOTS_ROOT / "x1l") == []
-
-    # Simulate a brand-new thin robot profile (e.g. x1s) living outside adapters/robots.
-    thin_dir = tmp_path / "x1s"
-    thin_dir.mkdir()
-    thin_teleop = thin_dir / "arm_teleop.yaml"
-    thin_teleop.write_text(
-        yaml.safe_dump(
-            {
-                "extends": "_base_hc_humanoid/base_arm_teleop.yaml",
-                "robot": {"urdf_path": "urdf/x1s.urdf"},
-                "capabilities": {
-                    "action_label_provenance": False,
-                    "recorder_action_completion": True,
-                    "normal_recording_priority": True,
-                    "parallel_bundle_transcode": True,
-                    "v23_legacy_intervention_topics": True,
-                    "action_completion_joint_order": ["Joint1_R", "Joint1_L", "Waist_1"],
-                },
-            },
-            sort_keys=False,
-        ),
-        encoding="utf-8",
-    )
-    loaded = load_profile_yaml(thin_teleop)
-    assert "extends" not in loaded
-    assert loaded["robot"]["urdf_path"] == "urdf/x1s.urdf"
-    assert "arms" in loaded and "right" in loaded["arms"]
-
-    # Capability flags drive behavior without hardcoding 'x1' or 'x1l'.
-    cfg = {"active_profile_dir": str(thin_dir), "isolated_control_process": True}
-    assert uses_action_label_provenance(cfg) is False
-    assert uses_recorder_action_completion(
-        {"profile_id": "x1s", "capabilities_json": json.dumps(loaded["capabilities"])}
-    ) is True
-    assert resolve_action_completion_joint_order(
-        {"profile_id": "x1s", "capabilities_json": json.dumps(loaded["capabilities"])}
-    ) == ("Joint1_R", "Joint1_L", "Waist_1")
-    assert uses_normal_recording_priority(cfg) is True
-    assert allows_parallel_bundle_transcode({"local_robot": {"profile_id": "x1"}}) is True
-    assert allows_parallel_bundle_transcode({"local_robot": {"profile_id": "x1l"}}) is True
-    assert uses_v23_legacy_intervention_topics(loaded, "x1s") is True
-
-
-def test_robot_profile_manager_hides_underscore_base_dirs_and_supports_thin_consumers(tmp_path):
+def test_robot_profiles_are_independent_and_self_contained(tmp_path):
     from middleware.core.robot.robot_profiles import RobotProfileManager
-    from tools.runtime.simulation_viewer import load_profile as load_sim_viewer_profile
+
+    assert not (ROBOTS_ROOT / "_base_hc_humanoid").exists()
+    for pid in ("x1", "x1l"):
+        pdir = ROBOTS_ROOT / pid
+        assert not (pdir / "overlay.yaml").exists()
+        teleop = yaml.safe_load((pdir / "arm_teleop.yaml").read_text(encoding="utf-8"))
+        mw = yaml.safe_load((pdir / "middleware.yaml").read_text(encoding="utf-8"))
+        assert "extends" not in teleop
+        assert "extends" not in mw
+        assert "arms" in teleop and "right" in teleop["arms"]
+        assert "ros" in mw and "subscriptions" in mw["ros"]
 
     builtin_mgr = RobotProfileManager(ROBOTS_ROOT)
     builtin_list = builtin_mgr.list()
     builtin_ids = [item["id"] for item in builtin_list]
-    assert "_base_hc_humanoid" not in builtin_ids
+    assert "x1" in builtin_ids and "x1l" in builtin_ids
     assert all(not pid.startswith("_") for pid in builtin_ids)
     assert all(item.get("schema") != "invalid" for item in builtin_list)
 
+    # Verify underscore-prefixed internal directories are ignored by RobotProfileManager.list().
     custom_root = tmp_path / "robots"
-    base_dir = custom_root / "_base_custom"
-    base_dir.mkdir(parents=True)
-    (base_dir / "base_teleop.yaml").write_text(
+    (custom_root / "_scratch_internal").mkdir(parents=True)
+    (custom_root / "_scratch_internal" / "arm_teleop.yaml").write_text("broken: true\n", encoding="utf-8")
+    bot = custom_root / "custom_bot"
+    (bot / "urdf").mkdir(parents=True)
+    (bot / "urdf" / "bot.urdf").write_text(
+        '<robot name="custom_bot"><link name="base_link"/><link name="ee_r"/>'
+        '<joint name="j1" type="revolute"><parent link="base_link"/><child link="ee_r"/>'
+        '<axis xyz="0 0 1"/><limit lower="-1.5" upper="1.5" effort="10" velocity="2"/></joint></robot>',
+        encoding="utf-8",
+    )
+    (bot / "arm_teleop.yaml").write_text(
         yaml.safe_dump(
             {
-                "robot": {
-                    "urdf_path": "urdf/thin.urdf",
-                    "base_link": "base_link",
-                    "initial_joints": {"j1": 0.42},
-                },
-                "control": {
-                    "backend": "v23",
-                    "rate_hz": 100.0,
-                    "command_topic": "/control/vr/joint_states",
-                    "solver_topic": "/custom/solver/joint_targets",
-                },
-                "arms": {
-                    "right": {
-                        "vr_controller": "right",
-                        "ee_link": "ee_r",
-                        "joint_names": ["j1"],
-                    }
-                },
+                "robot": {"urdf_path": "urdf/bot.urdf", "base_link": "base_link", "initial_joints": {"j1": 0.2}},
+                "control": {"backend": "v23", "rate_hz": 100.0, "command_topic": "/control/vr/joint_states"},
+                "arms": {"right": {"vr_controller": "right", "ee_link": "ee_r", "joint_names": ["j1"]}},
             },
             sort_keys=False,
         ),
         encoding="utf-8",
     )
-
-    thin_bot = custom_root / "thin_bot"
-    (thin_bot / "urdf").mkdir(parents=True)
-    (thin_bot / "urdf" / "thin.urdf").write_text(
-        '<robot name="thin_bot">'
-        '<link name="base_link"/><link name="ee_r"/>'
-        '<joint name="j1" type="revolute"><parent link="base_link"/><child link="ee_r"/>'
-        '<axis xyz="0 0 1"/><limit lower="-1.5" upper="1.5" effort="10" velocity="2"/></joint>'
-        "</robot>",
-        encoding="utf-8",
-    )
-    (thin_bot / "arm_teleop.yaml").write_text(
-        yaml.safe_dump({"extends": "_base_custom/base_teleop.yaml"}, sort_keys=False),
-        encoding="utf-8",
-    )
-
     custom_mgr = RobotProfileManager(custom_root)
-    listed = custom_mgr.list()
-    assert [item["id"] for item in listed] == ["thin_bot"]
-    assert listed[0].get("schema") != "invalid"
+    assert [item["id"] for item in custom_mgr.list()] == ["custom_bot"]
 
-    topics = custom_mgr.get_profile_topics("thin_bot")
-    assert topics["solver_state"] == "/custom/solver/joint_targets"
 
-    sim_pid, sim_cfg, sim_urdf = load_sim_viewer_profile(thin_bot)
-    assert sim_pid == "thin_bot"
-    assert sim_urdf == (thin_bot / "urdf" / "thin.urdf").resolve()
-    assert sim_cfg["robot"]["initial_joints"]["j1"] == 0.42
+def test_ros_bridge_runner_ingests_drag_and_teleop_without_duplicate_subscriptions():
+    from middleware.core.control.ros_bridge_runner import _ingest_drag_status, _ingest_teleop_caps
 
-    from adapters.v23.src.controller_v2_3 import ControllerV23
+    bridge = SimpleNamespace(_latest_drag_status=None, _latest_teleop_capabilities=None)
+    _ingest_drag_status(bridge, SimpleNamespace(data='{"any_fault": true, "right": {"has_error": true}}'))
+    _ingest_teleop_caps(
+        bridge,
+        SimpleNamespace(
+            data='{"enabled": true, "generic_controller": {"hardware_group_enabled": {"right": true, "left": false, "waist": false}}}'
+        ),
+    )
+    assert bridge._latest_drag_status == {"any_fault": True, "right": {"has_error": True}}
+    assert bridge._latest_teleop_capabilities == {"right": True, "left": False, "waist": False}
 
-    solver = ControllerV23(thin_bot / "controller_v23.yml")
-    assert solver.joints_init == {"j1": 0.42}
+    synth = infer_manifest_from_observations(
+        active_profile_id="x1",
+        teleop_capabilities=bridge._latest_teleop_capabilities,
+    )
+    assert synth["controllable_groups"] == {"right_arm": True, "left_arm": False, "waist": False}
+    assert "enabled" not in synth["controllable_groups"]
+
+    # Malformed payloads are ignored cleanly without clobbering existing telemetry.
+    _ingest_drag_status(bridge, SimpleNamespace(data="not-json"))
+    assert bridge._latest_drag_status["any_fault"] is True
+
+
+def test_common_env_exports_auto_tune_encoder_thread_overrides(tmp_path):
+    repo_root = Path(__file__).resolve().parents[1]
+    topo_file = tmp_path / "cpu_topology.local.env"
+    topo_file.write_text(
+        'HC_TOPOLOGY_MIN_CORES="8"\n'
+        'HC_X1L_ECAT_CPU="2"\n'
+        'HC_VIDEO_ENCODE_THREADS="3"\n'
+        'HC_DEPTH_ENCODE_THREADS="2"\n',
+        encoding="utf-8",
+    )
+    res = subprocess.run(
+        [
+            "bash",
+            "-c",
+            'source "$1/tools/runtime/common_env.sh" && hc_load_cpu_topology && '
+            'python3 -c \'import json, os; print(json.dumps({k: os.environ.get(k) for k in '
+            '("HC_TOPOLOGY_MIN_CORES","HC_X1L_ECAT_CPU","HC_VIDEO_ENCODE_THREADS","HC_DEPTH_ENCODE_THREADS")}))\'',
+            "--",
+            str(repo_root),
+        ],
+        env={**os.environ, "HC_CPU_TOPOLOGY_FILE": str(topo_file)},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    exported = json.loads(res.stdout.strip().splitlines()[-1])
+    assert exported == {
+        "HC_TOPOLOGY_MIN_CORES": "8",
+        "HC_X1L_ECAT_CPU": "2",
+        "HC_VIDEO_ENCODE_THREADS": "3",
+        "HC_DEPTH_ENCODE_THREADS": "2",
+    }
 
 
 # ── Step 4: Unified Declarative Process Scheduling Policy ───────────────────

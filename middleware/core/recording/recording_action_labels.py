@@ -40,9 +40,7 @@ def action_label_policy(config):
     from ..control.legacy_control import LegacyTopicControl
     import yaml
     try:
-        from adapters.core.profile_inheritance import load_profile_yaml
-
-        profile = load_profile_yaml(Path(config['legacy_control_profile']) / 'arm_teleop.yaml')
+        profile = yaml.safe_load((Path(config['legacy_control_profile'])/'arm_teleop.yaml').read_text())
         physical = [name for side in ('right', 'left') for name in profile['arms'][side]['joint_names']]
         physical += profile['body'].get('waist_joint_names', []) + profile['body'].get('neck_joint_names', [])
     except (OSError, KeyError, TypeError, yaml.YAMLError):

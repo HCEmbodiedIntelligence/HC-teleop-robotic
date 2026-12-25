@@ -25,10 +25,11 @@ _artifact_cpus: frozenset[int] = frozenset()
 
 
 def bundle_encode_cpus(job: dict) -> frozenset[int]:
-    """Auto-mode encoders for capable profiles may share unused capacity on the recording pool."""
-    from ..robot.profile_capabilities import allows_parallel_bundle_transcode
-
-    if not _artifact_cpus or not allows_parallel_bundle_transcode(job):
+    """Auto-mode encoders for humanoid profiles may share unused capacity on the recording pool."""
+    profile_id = str(
+        (job.get('local_robot') or {}).get('profile_id') or job.get('profile_id') or ''
+    ).strip().lower()
+    if not _artifact_cpus or profile_id not in {'x1', 'x1l'}:
         return frozenset()
     if os.environ.get('HC_TRANSCODE_CPUS', '').strip().lower() not in ('', 'auto'):
         return frozenset()

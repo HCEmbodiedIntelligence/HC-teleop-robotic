@@ -424,6 +424,48 @@ def summarize_runtime_performance(
         core_txt = f"CPU {peak_core}" if peak_core is not None else "单核"
         headline = f"{core_txt} 占用达 {peak_pct:.1f}% · CPU 竞争压力 avg10={cpu_psi:.1f}%"
 
+    tones = {
+        "cpu": (
+            "idle"
+            if not cpu.get("sampled")
+            else "bad"
+            if (peak_pct >= 98.0 or cpu_psi >= 45.0)
+            else "warn"
+            if (peak_pct >= 90.0 or cpu_psi >= 20.0)
+            else ""
+        ),
+        "control": (
+            "bad"
+            if (control["last_ms"] >= 15.0 or control["recent_contention_count"] > 0)
+            else "warn"
+            if (control["last_ms"] >= 10.0 or control["recent_slow_count"] > 0)
+            else ""
+        ),
+        "callback": (
+            "bad"
+            if (callbacks["recent_slow_count"] > 0 and callbacks["latest_slow_ms"] >= 50.0)
+            else "warn"
+            if callbacks["recent_slow_count"] > 0
+            else ""
+        ),
+        "encode": (
+            "idle"
+            if not media["active"]
+            else "bad"
+            if (media["encode_ms"] >= 33.0 or media["send_p99_ms"] >= 55.0)
+            else "warn"
+            if (media["encode_ms"] >= 22.0 or media["send_p99_ms"] >= 35.0)
+            else ""
+        ),
+        "disk_io": (
+            "bad"
+            if (io_psi >= 35.0 or recording["queue_pct"] >= 90.0 or recording["dropped"] > 0)
+            else "warn"
+            if (io_psi >= 15.0 or recording["queue_pct"] >= 70.0 or peak_iowait >= 25.0)
+            else ""
+        ),
+    }
+
     return {
         "psi": psi,
         "cpu": cpu,
@@ -431,6 +473,7 @@ def summarize_runtime_performance(
         "callbacks": callbacks,
         "media": media,
         "recording": recording,
+        "tones": tones,
         "bottleneck": {
             "state": state,
             "source": source,

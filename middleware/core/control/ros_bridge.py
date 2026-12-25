@@ -407,6 +407,7 @@ class RosBridge:
                 ("/control/arms/clear_errors", "std_msgs/msg/String", {"data": cmd_json}),
             )
         if op == "reset_inference":
+            # TODO(inference-reset): 待推理机客户端订阅 /control/motion/reset 并回传确认消息。
             cmd_json = payload.get("cmd_json")
             if not isinstance(cmd_json, str) or not cmd_json.strip():
                 return False

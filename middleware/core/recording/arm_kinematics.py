@@ -320,9 +320,7 @@ def load_arm_kinematics_config(config: dict[str, Any], config_dir: Path) -> dict
     teleop_path = directory / "arm_teleop.yaml"
     if not teleop_path.is_file():
         return {}
-    from adapters.core.profile_inheritance import load_profile_yaml
-
-    teleop = load_profile_yaml(teleop_path)
+    teleop = yaml.safe_load(teleop_path.read_text())
     urdf_rel = (teleop.get("robot") or {}).get("urdf_path")
     arms = teleop.get("arms") or {}
     if not urdf_rel or not arms:

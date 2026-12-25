@@ -93,18 +93,7 @@ def _generation(shared: Any) -> int:
         return int(shared.value)
 
 
-def _parse_cpu_list(text: str) -> set[int]:
-    cpus: set[int] = set()
-    for part in str(text).split(","):
-        part = part.strip()
-        if not part:
-            continue
-        if "-" in part:
-            start, end = (int(item) for item in part.split("-", 1))
-            cpus.update(range(start, end + 1))
-        else:
-            cpus.add(int(part))
-    return cpus
+from tools.runtime.cpu_topology import parse_cpu_list as _parse_cpu_list
 
 
 def _resolve_support_cpus(

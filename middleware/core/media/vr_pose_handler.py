@@ -26,7 +26,6 @@ class VrPoseHandler:
         denied_reason: str,
         *,
         force: bool = False,
-        event_kind: str = "safety_stop",
     ) -> None:
         vr = getattr(self._runtime, "vr", None)
         if vr is None:
@@ -36,7 +35,7 @@ class VrPoseHandler:
             return
         vr.send_event(
             envelope(
-                event_kind,
+                "safety_stop",
                 "middleware",
                 {
                     "reason": denied_reason,
@@ -85,7 +84,7 @@ class VrPoseHandler:
         self.last_a_held = a_held
 
         if a_down and denied_reason:
-            self._send_denied_notice(denied_reason, force=True, event_kind="safety_stop")
+            self._send_denied_notice(denied_reason, force=True)
             return
 
         ros = self._runtime.ros
@@ -98,7 +97,7 @@ class VrPoseHandler:
                 if input_mode == "hand"
                 else "VR controller A button pressed"
             )
-            self._runtime._dispatch_safety_resume(reason)
+            self._runtime._dispatch_safety_resume(reason, origin="vr")
 
     def _handle_mark_gesture(
         self,

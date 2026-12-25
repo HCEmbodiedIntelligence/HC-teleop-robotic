@@ -760,9 +760,10 @@ class RosRecordingExecutor:
         self._process: Any = None
         groups = recording_reader_groups(config, self.subscriptions)
         self._isolated_readers = groups[0][0] != 'all'
-        from ..robot.profile_capabilities import uses_normal_recording_priority
-
-        self._normal_priority = uses_normal_recording_priority(config)
+        legacy_profile_name = Path(config.get('legacy_control_profile') or '').name
+        self._normal_priority = (
+            legacy_profile_name in {'x1', 'x1l'} and isolated_control_process_enabled(config)
+        )
         self._workers = []
         for index, (name, items) in enumerate(groups):
             self._workers.append(dict(name=name, subscriptions=items, process=None, status={},

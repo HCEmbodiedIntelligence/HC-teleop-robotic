@@ -164,37 +164,21 @@ export async function init() {
   });
   const resetSafetyBtn=$('#resetSafetyTuningDefaults');
   if(resetSafetyBtn)resetSafetyBtn.onclick=async()=>{
-    const activeProfile=String(config?.robot_profiles?.active||'').trim();
-    const pid=activeProfile.toLowerCase();
-    const isHumanoid=pid==='x1'||pid==='x1l';
-    let defaults={
-      'safety.enabled':true,
-      'safety.stop_on_startup':true,
-      'vr.web_pose_hz':10,
-      'ros.command_mux.source':'vr',
-      'ros.command_mux.hardware_ready_timeout_sec':pid==='x1'?2.0:0.5,
-      'ros.intervention.legacy_topics':isHumanoid,
-      'ros.intervention.automatic_recording':pid==='x1'?false:true,
-      'ros.intervention.first_point_jump_rad':0.5,
-      'ros.intervention.max_target_error_rad':0.3,
-      'ros.intervention.max_arm_velocity_rad_s':isHumanoid?2.0:0.25,
-      'ros.intervention.max_arm_acceleration_rad_s2':3.0,
-      'ros.intervention.peer_heartbeat_timeout_sec':1.0,
-    };
-    let resolvedProfile=activeProfile;
     try {
       const resp=await api('/api/config/defaults');
-      if(resp?.defaults&&typeof resp.defaults==='object')defaults=resp.defaults;
-      if(resp?.profile_id)resolvedProfile=String(resp.profile_id);
-    } catch(_){}
-    for(const [path,value] of Object.entries(defaults)){
-      const input=document.querySelector(`[data-path="${path}"]`);
-      if(!input)continue;
-      if(input.type==='checkbox')input.checked=Boolean(value);
-      else input.value=String(value);
+      const defaults=(resp?.defaults&&typeof resp.defaults==='object')?resp.defaults:{};
+      const resolvedProfile=String(resp?.profile_id||config?.robot_profiles?.active||'').trim();
+      for(const [path,value] of Object.entries(defaults)){
+        const input=document.querySelector(`[data-path="${path}"]`);
+        if(!input)continue;
+        if(input.type==='checkbox')input.checked=Boolean(value);
+        else input.value=String(value);
+      }
+      const label=resolvedProfile?`机型 ${resolvedProfile} `:'';
+      toast(`已填入${label}默认值，请点击“保存并应用”生效`);
+    } catch(error){
+      toast(`读取默认配置失败：${error.message}`,true);
     }
-    const label=resolvedProfile?`机型 ${resolvedProfile} `:'';
-    toast(`已填入${label}默认值，请点击“保存并应用”生效`);
   };
   $('#cameraStreamCards')?.addEventListener('change',renderCameraCompatibilityHint);
   $('[data-path="camera.fec.enabled"]')?.addEventListener('change',renderCameraCompatibilityHint);
@@ -603,12 +587,17 @@ export async function init() {
 
   if($('#stopButton'))$('#stopButton').onclick=toggleSafety;
   const setControlSource=async source=>{
+    const buttons=$$('.source-switch button');
+    for(const b of buttons)b.classList.toggle('active',b.dataset.source===source);
     try {
       const label=source==='motion'?'Move / Servo':source==='exoskeleton'?'外骨骼':'VR / IK';
       await api('/api/teleop/source',{method:'POST',body:JSON.stringify({source})});
-      renderStatus(await api('/api/status'));
       toast(`控制源已切换为 ${label}`);
-    }catch(error){toast(error.message,true);}
+      void api('/api/status').then(renderStatus).catch(()=>{});
+    }catch(error){
+      toast(error.message,true);
+      void api('/api/status').then(renderStatus).catch(()=>{});
+    }
   };
   if($('#sourceVr'))$('#sourceVr').onclick=()=>setControlSource('vr');
   if($('#sourceMotion'))$('#sourceMotion').onclick=()=>setControlSource('motion');
