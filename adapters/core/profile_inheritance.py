@@ -28,15 +28,11 @@ def _resolve_extends_target(ref: str, current_dir: Path, robots_root: Path) -> P
     ref_path = Path(ref)
     if ref_path.is_absolute():
         return ref_path
-    local = (current_dir / ref_path).resolve()
-    if local.is_file():
-        return local
-    shared = (robots_root / ref_path).resolve()
-    if shared.is_file():
-        return shared
-    # Also support bare relative paths such as `_base_hc_humanoid/base_arm_teleop.yaml`
-    # when a profile directory was copied to a temp folder in tests.
-    return local
+    for base_dir in (current_dir, current_dir.parent, robots_root, ROBOTS_ROOT):
+        candidate = (base_dir / ref_path).resolve()
+        if candidate.is_file():
+            return candidate
+    return (current_dir / ref_path).resolve()
 
 
 def _load_yaml_with_extends(

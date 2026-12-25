@@ -435,6 +435,81 @@ def test_x1_and_x1l_overlays_in_sync_and_thin_profile_inheritance(tmp_path):
     assert uses_v23_legacy_intervention_topics(loaded, "x1s") is True
 
 
+def test_robot_profile_manager_hides_underscore_base_dirs_and_supports_thin_consumers(tmp_path):
+    from middleware.core.robot.robot_profiles import RobotProfileManager
+    from tools.runtime.simulation_viewer import load_profile as load_sim_viewer_profile
+
+    builtin_mgr = RobotProfileManager(ROBOTS_ROOT)
+    builtin_list = builtin_mgr.list()
+    builtin_ids = [item["id"] for item in builtin_list]
+    assert "_base_hc_humanoid" not in builtin_ids
+    assert all(not pid.startswith("_") for pid in builtin_ids)
+    assert all(item.get("schema") != "invalid" for item in builtin_list)
+
+    custom_root = tmp_path / "robots"
+    base_dir = custom_root / "_base_custom"
+    base_dir.mkdir(parents=True)
+    (base_dir / "base_teleop.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "robot": {
+                    "urdf_path": "urdf/thin.urdf",
+                    "base_link": "base_link",
+                    "initial_joints": {"j1": 0.42},
+                },
+                "control": {
+                    "backend": "v23",
+                    "rate_hz": 100.0,
+                    "command_topic": "/control/vr/joint_states",
+                    "solver_topic": "/custom/solver/joint_targets",
+                },
+                "arms": {
+                    "right": {
+                        "vr_controller": "right",
+                        "ee_link": "ee_r",
+                        "joint_names": ["j1"],
+                    }
+                },
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+
+    thin_bot = custom_root / "thin_bot"
+    (thin_bot / "urdf").mkdir(parents=True)
+    (thin_bot / "urdf" / "thin.urdf").write_text(
+        '<robot name="thin_bot">'
+        '<link name="base_link"/><link name="ee_r"/>'
+        '<joint name="j1" type="revolute"><parent link="base_link"/><child link="ee_r"/>'
+        '<axis xyz="0 0 1"/><limit lower="-1.5" upper="1.5" effort="10" velocity="2"/></joint>'
+        "</robot>",
+        encoding="utf-8",
+    )
+    (thin_bot / "arm_teleop.yaml").write_text(
+        yaml.safe_dump({"extends": "_base_custom/base_teleop.yaml"}, sort_keys=False),
+        encoding="utf-8",
+    )
+
+    custom_mgr = RobotProfileManager(custom_root)
+    listed = custom_mgr.list()
+    assert [item["id"] for item in listed] == ["thin_bot"]
+    assert listed[0].get("schema") != "invalid"
+
+    topics = custom_mgr.get_profile_topics("thin_bot")
+    assert topics["solver_state"] == "/custom/solver/joint_targets"
+
+    sim_pid, sim_cfg, sim_urdf = load_sim_viewer_profile(thin_bot)
+    assert sim_pid == "thin_bot"
+    assert sim_urdf == (thin_bot / "urdf" / "thin.urdf").resolve()
+    assert sim_cfg["robot"]["initial_joints"]["j1"] == 0.42
+
+    from adapters.v23.src.controller_v2_3 import ControllerV23
+
+    solver = ControllerV23(thin_bot / "controller_v23.yml")
+    assert solver.joints_init == {"j1": 0.42}
+
+
 # ── Step 4: Unified Declarative Process Scheduling Policy ───────────────────
 
 

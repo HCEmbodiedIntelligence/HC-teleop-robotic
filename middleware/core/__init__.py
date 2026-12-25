@@ -22,6 +22,7 @@ __version__ = "0.1.0"
 
 _SUBPACKAGE_MODULES: dict[str, str] = {
     # control
+    "active_blockers": "control",
     "control_clock": "control",
     "control_ownership": "control",
     "control_process": "control",
@@ -35,6 +36,7 @@ _SUBPACKAGE_MODULES: dict[str, str] = {
     "grip_targets": "control",
     "motion_grips": "control",
     "servo_j": "control",
+    "system_metrics": "control",
     # media
     "camera": "media",
     "camera_metadata": "media",

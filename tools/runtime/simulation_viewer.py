@@ -12,6 +12,8 @@ import threading
 import time
 
 PROJECT = Path(__file__).resolve().parents[2]
+if str(PROJECT) not in sys.path:
+    sys.path.insert(0, str(PROJECT))
 sys.path.insert(0, str(PROJECT / 'simulation'))
 
 
@@ -116,7 +118,12 @@ def load_profile(path):
     config_path = next((path / name for name in ('arm_teleop.yaml', 'vr_configs.yml') if (path / name).is_file()), None)
     if config_path is None:
         raise ValueError(f'no arm_teleop.yaml or vr_configs.yml in {path}')
-    config = yaml.safe_load(config_path.read_text())
+    if config_path.name == 'arm_teleop.yaml':
+        from adapters.core.profile_inheritance import load_profile_yaml
+
+        config = load_profile_yaml(config_path) or {}
+    else:
+        config = yaml.safe_load(config_path.read_text()) or {}
     urdf = config.get('urdf_path') or config.get('robot', {}).get('urdf_path')
     if not urdf:
         raise ValueError('profile has no urdf_path')

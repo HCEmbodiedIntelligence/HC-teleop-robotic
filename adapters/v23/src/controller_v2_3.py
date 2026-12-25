@@ -96,8 +96,9 @@ class ControllerV23:
             arm_teleop_file = self.config_path.parent / "arm_teleop.yaml"
             if arm_teleop_file.exists():
                 try:
-                    with arm_teleop_file.open("r", encoding="utf-8") as stream:
-                        arm_cfg = yaml.safe_load(stream)
+                    from adapters.core.profile_inheritance import load_profile_yaml
+
+                    arm_cfg = load_profile_yaml(arm_teleop_file) or {}
                     initial_map = arm_cfg.get("robot", {}).get("initial_joints", {})
                     if isinstance(initial_map, dict):
                         self.joints_init = {

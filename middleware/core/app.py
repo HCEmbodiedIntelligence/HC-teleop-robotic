@@ -33,12 +33,12 @@ from .config import (
     resolve_server_security,
     validate_config,
 )
+from .control.active_blockers import evaluate_active_blockers
 from .control.intervention_api import register_intervention_routes
 from .control.ros_bridge import RosBridge
 from .control.safety_controller import SafetyController
+from .control.system_metrics import SystemPerformanceSampler, summarize_runtime_performance
 from .control.teleop_api import register_teleop_routes
-from .active_blockers import evaluate_active_blockers
-from .system_metrics import SystemPerformanceSampler, summarize_runtime_performance
 from .robot.hardware_manifest import infer_manifest_from_observations
 from .diagnostic_logs import DiagnosticLogHandler, DiagnosticLogs, register_log_routes
 from .media.camera_api import build_camera_services, register_camera_routes

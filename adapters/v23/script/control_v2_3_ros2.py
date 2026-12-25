@@ -135,9 +135,10 @@ class ControllerNode(Node):
                        durability=DurabilityPolicy.TRANSIENT_LOCAL),
         )
         self.intervention = None
-        import yaml
+        from adapters.core.profile_inheritance import load_profile_yaml
+
         teleop_file = Path(config_path).resolve().parent / 'arm_teleop.yaml'
-        teleop_config = (yaml.safe_load(teleop_file.read_text()) or {}) if teleop_file.is_file() else {}
+        teleop_config = (load_profile_yaml(teleop_file) or {}) if teleop_file.is_file() else {}
         if teleop_config.get('control', {}).get('legacy_intervention', False):
             from adapters.core.v23_intervention import V23Intervention
             self.intervention = V23Intervention(self, teleop_config.get('grippers'))
