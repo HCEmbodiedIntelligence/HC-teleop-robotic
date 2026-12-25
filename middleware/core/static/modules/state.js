@@ -131,7 +131,10 @@ export function getPath(object,path) {
 export function setPath(object,path,value) {
   const keys=path.split('.');
   const last=keys.pop();
-  const target=keys.reduce((value,key)=>value[key],object);
+  const target=keys.reduce((acc,key)=>{
+    if (!acc[key] || typeof acc[key] !== 'object') acc[key] = {};
+    return acc[key];
+  },object);
   target[last]=value;
 }
 

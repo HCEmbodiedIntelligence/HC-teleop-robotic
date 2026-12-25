@@ -135,6 +135,8 @@ class MiddlewareRuntime:
         self.session_profile_metadata: dict[str, str] = {}
         self.control_runtime = None
         self._control_watch_task = None
+        self._manifest_yaml_cache: tuple[tuple[str, int, int], list[str], list[str]] | None = None
+        self._diag_summary_cache: tuple[tuple[int, int], list[dict[str, Any]]] | None = None
 
         # 领域协作者（组合替代上帝类）
         self.vr_pose_handler = VrPoseHandler(self)
@@ -571,12 +573,19 @@ class MiddlewareRuntime:
             pdir = selected_profile(self.config, self.config_dir)
             teleop_path = pdir / "arm_teleop.yaml"
             if teleop_path.is_file():
-                from adapters.core.profile_inheritance import load_profile_yaml
+                stat = teleop_path.stat()
+                cache_key = (str(teleop_path), stat.st_mtime_ns, stat.st_size)
+                cached = self._manifest_yaml_cache
+                if cached is not None and cached[0] == cache_key:
+                    exp_arms, exp_waist = list(cached[1]), list(cached[2])
+                else:
+                    from adapters.core.profile_inheritance import load_profile_yaml
 
-                teleop = load_profile_yaml(teleop_path)
-                for side in ("right", "left"):
-                    exp_arms.extend((teleop.get("arms", {}).get(side) or {}).get("joint_names") or ())
-                exp_waist.extend((teleop.get("body") or {}).get("waist_joint_names") or ())
+                    teleop = load_profile_yaml(teleop_path)
+                    for side in ("right", "left"):
+                        exp_arms.extend((teleop.get("arms", {}).get(side) or {}).get("joint_names") or ())
+                    exp_waist.extend((teleop.get("body") or {}).get("waist_joint_names") or ())
+                    self._manifest_yaml_cache = (cache_key, list(exp_arms), list(exp_waist))
         except Exception:
             pass
         ros = self.ros
@@ -621,12 +630,21 @@ class MiddlewareRuntime:
         diag_summary = None
         if diagnostics is not None:
             try:
-                with diagnostics._lock:
-                    merged = {e["id"]: e for e in diagnostics._protected_alerts}
-                    for e in diagnostics._entries:
-                        merged[e["id"]] = e
-                    entries = [merged[k] for k in sorted(merged)]
-                diag_summary = diagnostics._summary(entries)
+                now_bucket = int(time.time() // 5)
+                diag_version = getattr(diagnostics, "_version", None)
+                cache_key = (diag_version, now_bucket) if diag_version is not None else None
+                cached_summary = self._diag_summary_cache
+                if cache_key is not None and cached_summary is not None and cached_summary[0] == cache_key:
+                    diag_summary = cached_summary[1]
+                else:
+                    with diagnostics._lock:
+                        merged = {e["id"]: e for e in diagnostics._protected_alerts}
+                        for e in diagnostics._entries:
+                            merged[e["id"]] = e
+                        entries = [merged[k] for k in sorted(merged)]
+                    diag_summary = diagnostics._summary(entries)
+                    if cache_key is not None:
+                        self._diag_summary_cache = (cache_key, diag_summary)
             except Exception:
                 diag_summary = None
         payload = {
@@ -662,7 +680,10 @@ class MiddlewareRuntime:
             ),
         }
         payload["active_blockers"] = evaluate_active_blockers(
-            payload, diagnostics_summary=diag_summary, hardware_manifest=manifest
+            payload,
+            diagnostics_summary=diag_summary,
+            hardware_manifest=manifest,
+            drag_status=getattr(self.ros, "_latest_drag_status", None) if self.ros else None,
         )
         return payload
 
@@ -1001,7 +1022,7 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
     app[AUTH_TOKEN_PROVIDER_KEY] = get_expected_token
     static_dir = Path(__file__).parent / "static"
     status_executor = ThreadPoolExecutor(
-        max_workers=2, thread_name_prefix="status-query"
+        max_workers=4, thread_name_prefix="status-query"
     )
 
     async def _read_runtime_status() -> dict[str, Any]:
@@ -1144,10 +1165,10 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
             heartbeat=20, max_msg_size=1024 * 1024, compress=False
         )
         await ws.prepare(request)
-        runtime.websockets.add(ws)
-        await ws.send_json(
-            envelope("connected", "middleware", await _read_runtime_status())
-        )
+        initial_status = await _read_runtime_status()
+        await ws.send_json(envelope("connected", "middleware", initial_status))
+        if not ws.closed:
+            runtime.websockets.add(ws)
         jog_base_moving = False
         jog_last_base_mono = 0.0
 

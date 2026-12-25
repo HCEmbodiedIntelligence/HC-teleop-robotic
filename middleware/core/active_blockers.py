@@ -67,11 +67,34 @@ def _intervention_active(status_payload: dict[str, Any]) -> bool:
     return bool(ownership.get("dagger_enabled") or state in {"AUTO", "MANUAL_OVERRIDE", "RETURN_HOLD"})
 
 
+def _arm_fault_summary(drag_status: dict[str, Any] | None) -> str:
+    if not isinstance(drag_status, dict):
+        return ""
+    if drag_status.get("supported") is False:
+        return ""
+    reasons: list[str] = []
+    if drag_status.get("robot_connected") is False:
+        reasons.append("机械臂控制器未连接")
+    for side, label in (("left", "左臂"), ("right", "右臂")):
+        sub = drag_status.get(side)
+        if not isinstance(sub, dict):
+            continue
+        if sub.get("has_error"):
+            err_label = str(sub.get("err_label") or f"错误码 {sub.get('err_code') or '未知'}").strip()
+            reasons.append(f"{label}故障: {err_label}")
+        elif sub.get("control_enabled", True) and sub.get("mode_ok") is False:
+            reasons.append(f"{label}控制模式异常")
+    if not reasons and drag_status.get("any_fault"):
+        reasons.append(str(drag_status.get("last_error") or "机械臂存在故障").strip())
+    return "；".join(reasons)
+
+
 def evaluate_active_blockers(
     status_payload: dict[str, Any],
     *,
     diagnostics_summary: list[dict[str, Any]] | None = None,
     hardware_manifest: dict[str, Any] | None = None,
+    drag_status: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compute a prioritized, human-readable list of active blockers for UI and CLI."""
     items: list[dict[str, Any]] = []
@@ -92,6 +115,10 @@ def evaluate_active_blockers(
                 "title": "控制层启动失败",
                 "detail": err,
                 "subsystem": "control",
+                "actions": [
+                    {"id": "restart_control", "label": "重启控制进程", "primary": True},
+                    {"id": "open_logs", "label": "查看日志"},
+                ],
             }
         )
 
@@ -105,6 +132,10 @@ def evaluate_active_blockers(
                 "title": "机型配置与实机硬件不匹配",
                 "detail": str(mismatch["message"]),
                 "subsystem": "hardware",
+                "actions": [
+                    {"id": "open_config", "label": "打开系统配置", "primary": True},
+                    {"id": "open_logs", "label": "查看日志"},
+                ],
             }
         )
     elif isinstance(mismatch, str) and mismatch.strip():
@@ -115,6 +146,27 @@ def evaluate_active_blockers(
                 "title": "机型配置与实机硬件不匹配",
                 "detail": mismatch.strip(),
                 "subsystem": "hardware",
+                "actions": [
+                    {"id": "open_config", "label": "打开系统配置", "primary": True},
+                    {"id": "open_logs", "label": "查看日志"},
+                ],
+            }
+        )
+
+    # 2.5 Arm driver fault from live /status/arms/drag
+    arm_fault = _arm_fault_summary(drag_status)
+    if arm_fault:
+        items.append(
+            {
+                "code": "arm_driver_fault",
+                "severity": "blocked",
+                "title": "机械臂驱动报错",
+                "detail": f"{arm_fault}。请确认实体急停已旋出后再点击清错。",
+                "subsystem": "hardware",
+                "actions": [
+                    {"id": "clear_arms", "label": "机械臂清错", "primary": True},
+                    {"id": "open_logs", "label": "查看日志"},
+                ],
             }
         )
 
@@ -133,6 +185,10 @@ def evaluate_active_blockers(
                 "subsystem": "ros",
                 "count": len(qos_mismatches),
                 "mismatches": qos_mismatches[:12],
+                "actions": [
+                    {"id": "open_logs", "label": "查看日志", "primary": True},
+                    {"id": "open_topics", "label": "检查话题配置"},
+                ],
             }
         )
 
@@ -158,6 +214,10 @@ def evaluate_active_blockers(
                     f"ROS_DOMAIN_ID={domain_id} 是否一致以及 FastDDS 网卡配置"
                 ),
                 "subsystem": "hardware",
+                "actions": [
+                    {"id": "open_config", "label": "检查 ROS 域", "primary": True},
+                    {"id": "open_logs", "label": "查看日志"},
+                ],
             }
         )
 
@@ -175,6 +235,29 @@ def evaluate_active_blockers(
                 "title": "检测到时钟域偏差",
                 "detail": f"话题 {', '.join(sorted(skewed_topics)[:4])} 时间戳偏差超限，请检查设备时钟同步",
                 "subsystem": "ros",
+                "actions": [
+                    {"id": "open_logs", "label": "查看日志", "primary": True},
+                ],
+            }
+        )
+
+    # 5.5 Intervention FAULT/ESTOP latch
+    ownership = ros_status.get("ownership") or {}
+    own_state = str(ownership.get("state") or "").upper() if isinstance(ownership, dict) else ""
+    if own_state in {"FAULT", "ESTOP"}:
+        own_reason = str(ownership.get("reason") or "推理或人工接管链路异常暂停").strip()
+        items.append(
+            {
+                "code": "intervention_fault",
+                "severity": "blocked",
+                "title": "模型控制或接管已暂停锁定",
+                "detail": f"{own_reason}。请确认现场安全后点击故障复位或重置推理会话。",
+                "subsystem": "control",
+                "actions": [
+                    {"id": "recover_intervention", "label": "故障复位", "primary": True},
+                    {"id": "reset_inference", "label": "重置推理会话"},
+                    {"id": "clear_arms", "label": "机械臂清错"},
+                ],
             }
         )
 
@@ -190,6 +273,10 @@ def evaluate_active_blockers(
                 "title": "安全急停锁定中",
                 "detail": reason or "解除急停前机器人不会运动，请在确认现场安全后恢复控制",
                 "subsystem": "control",
+                "actions": [
+                    {"id": "resume_safety", "label": "解除急停", "primary": True},
+                    {"id": "clear_arms", "label": "机械臂清错"},
+                ],
             }
         )
 
@@ -209,6 +296,9 @@ def evaluate_active_blockers(
                 "title": f"当前控制源为 {active_source}",
                 "detail": "当前控制源不是 VR，手柄操作不会驱动机器人",
                 "subsystem": "control",
+                "actions": [
+                    {"id": "switch_source_vr", "label": "切回 VR 控制", "primary": True},
+                ],
             }
         )
 
@@ -246,6 +336,9 @@ def evaluate_active_blockers(
             continue
         latest = group.get("latest_error") or {}
         latest_msg = str(latest.get("message") or "").strip().splitlines()[0][:200] if isinstance(latest, dict) else ""
+        recent_actions = [{"id": "open_logs", "label": "查看日志", "primary": True}]
+        if sub == "hardware":
+            recent_actions.append({"id": "clear_arms", "label": "机械臂清错"})
         items.append(
             {
                 "code": "recent_subsystem_error",
@@ -253,6 +346,7 @@ def evaluate_active_blockers(
                 "title": f"{sub} 子系统近期有 {recent_errors} 条错误",
                 "detail": latest_msg or "请切换至运行日志页查看详情",
                 "subsystem": sub,
+                "actions": recent_actions,
             }
         )
 

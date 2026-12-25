@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import json
+import time
 from typing import Any
 
 from aiohttp import web
@@ -118,10 +120,118 @@ def register_teleop_routes(
             status=202 if accepted else 429,
         )
 
+    async def clear_arm_errors(request: web.Request) -> web.Response:
+        if runtime.ros is None or runtime.ros.status().get("state") != "running":
+            return web.json_response(
+                {"accepted": False, "error": "ROS 控制桥未运行，无法执行机械臂清错"},
+                status=503,
+            )
+        submit_fn = getattr(runtime.ros, "submit_jog_command", None)
+        if not callable(submit_fn):
+            return web.json_response(
+                {"accepted": False, "error": "当前控制桥未启用机械臂清错接口"},
+                status=503,
+            )
+        try:
+            data = await request.json() if request.can_read_body else {}
+        except (ValueError, TypeError):
+            data = {}
+        side = str((data or {}).get("side") or "both").strip().lower()
+        if side not in {"both", "left", "right"}:
+            return web.json_response(
+                {"accepted": False, "error": "side 参数仅支持 both、left 或 right"},
+                status=400,
+            )
+        cmd_json = json.dumps({"side": side}, ensure_ascii=False, separators=(",", ":"))
+        accepted = bool(
+            await asyncio.to_thread(submit_fn, {"op": "clear_arms", "cmd_json": cmd_json})
+        )
+        return web.json_response(
+            {
+                "accepted": accepted,
+                "side": side,
+                "message": "已下发机械臂清错指令，请确认现场急停已旋出" if accepted else "清错指令未被接收，请检查控制状态",
+            },
+            status=202 if accepted else 409,
+        )
+
+    async def reset_inference_session(request: web.Request) -> web.Response:
+        if runtime.ros is None or runtime.ros.status().get("state") != "running":
+            return web.json_response(
+                {"accepted": False, "error": "ROS 控制桥未运行，无法重置推理会话"},
+                status=503,
+            )
+        submit_fn = getattr(runtime.ros, "submit_jog_command", None)
+        if not callable(submit_fn):
+            return web.json_response(
+                {"accepted": False, "error": "当前控制桥未启用推理会话重置接口"},
+                status=503,
+            )
+        try:
+            data = await request.json() if request.can_read_body else {}
+        except (ValueError, TypeError):
+            data = {}
+        reason = str((data or {}).get("reason") or "dashboard inference reset").strip()[:200]
+        cmd_json = json.dumps(
+            {
+                "action": "reset_session",
+                "reason": reason,
+                "stamp_ns": time.time_ns(),
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        accepted = bool(
+            await asyncio.to_thread(submit_fn, {"op": "reset_inference", "cmd_json": cmd_json})
+        )
+        return web.json_response(
+            {
+                "accepted": accepted,
+                "topic": "/control/motion/reset",
+                "message": (
+                    "已发送推理会话重置信号 /control/motion/reset。若推理端仍处于旧版本未响应，请在推理机重启客户端。"
+                    if accepted
+                    else "重置信号未被接收，请检查控制状态"
+                ),
+            },
+            status=202 if accepted else 409,
+        )
+
+    async def restart_control_runtime(_request: web.Request) -> web.Response:
+        if runtime.recorder is not None and runtime.recorder.is_recording():
+            return web.json_response(
+                {"ok": False, "error": "请先停止当前录制，再重启控制进程"},
+                status=409,
+            )
+        ctrl = getattr(runtime, "control_runtime", None)
+        if ctrl is None or not getattr(ctrl, "enabled", False):
+            return web.json_response(
+                {
+                    "ok": False,
+                    "error": "当前为非托管模式，请在机器人终端手动重启启动脚本",
+                    "control_runtime": ctrl.status() if ctrl else {"state": "unmanaged"},
+                },
+                status=409,
+            )
+        await runtime.restart(copy.deepcopy(store.value))
+        status = ctrl.status()
+        ok = status.get("state") == "running"
+        return web.json_response(
+            {
+                "ok": ok,
+                "control_runtime": status,
+                "message": "控制进程已重启，请人工确认安全后解除急停" if ok else (status.get("error") or "控制进程重启失败"),
+            },
+            status=200 if ok else 503,
+        )
+
     app.router.add_get("/api/ros/topics", get_topics)
     app.router.add_post("/api/ros/publish", publish)
     app.router.add_post("/api/safety/stop", emergency_stop)
     app.router.add_post("/api/safety/resume", safety_resume)
     app.router.add_post("/api/teleop/home", teleop_home)
+    app.router.add_post("/api/teleop/clear_errors", clear_arm_errors)
     app.router.add_post("/api/teleop/source", set_control_source)
+    app.router.add_post("/api/control/inference/reset", reset_inference_session)
+    app.router.add_post("/api/control/restart", restart_control_runtime)
 

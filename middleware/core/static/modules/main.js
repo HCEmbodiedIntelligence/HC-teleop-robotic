@@ -161,9 +161,33 @@ export async function init() {
       renderConfig();
       notifyConfigApplied(result,'配置已保存');
     }catch(error){toast(error.message,true);}
+  });
+  const resetSafetyBtn=$('#resetSafetyTuningDefaults');
+  if(resetSafetyBtn)resetSafetyBtn.onclick=()=>{
+    const defaults={
+      'safety.enabled':true,
+      'safety.stop_on_startup':true,
+      'vr.web_pose_hz':10,
+      'ros.command_mux.source':'vr',
+      'ros.command_mux.hardware_ready_timeout_sec':0.5,
+      'ros.intervention.legacy_topics':false,
+      'ros.intervention.automatic_recording':true,
+      'ros.intervention.first_point_jump_rad':0.5,
+      'ros.intervention.max_target_error_rad':0.3,
+      'ros.intervention.max_arm_velocity_rad_s':0.25,
+      'ros.intervention.max_arm_acceleration_rad_s2':3.0,
+      'ros.intervention.peer_heartbeat_timeout_sec':1.0,
+    };
+    for(const [path,value] of Object.entries(defaults)){
+      const input=document.querySelector(`[data-path="${path}"]`);
+      if(!input)continue;
+      if(input.type==='checkbox')input.checked=Boolean(value);
+      else input.value=String(value);
+    }
+    toast('已填入默认值，请点击“保存并应用”生效');
+  };
   $('#cameraStreamCards')?.addEventListener('change',renderCameraCompatibilityHint);
   $('[data-path="camera.fec.enabled"]')?.addEventListener('change',renderCameraCompatibilityHint);
-  });
   $('#saveCameras').onclick=()=>configAction(async()=>{
     try {
       const result=await api('/api/config',{method:'PUT',body:JSON.stringify(collectConfig())});

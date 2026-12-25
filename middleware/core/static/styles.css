@@ -150,6 +150,11 @@ header{display:flex;
   background:#1677ff}
 .global-blocker-item.warning .global-blocker-item-dot{background:#faad14}
 .global-blocker-item.blocked .global-blocker-item-dot{background:#ff4d4f}
+.global-blocker-actions{display:flex;
+  align-items:center;
+  gap:6px;
+  flex-wrap:wrap;
+  flex:none}
 .global-blocker-action{flex:none;
   font-size:12px;
   padding:5px 10px;
@@ -226,6 +231,7 @@ header{display:flex;
   display:flex;
   align-items:center;
   justify-content:flex-end;
+  flex-wrap:wrap;
   gap:6px}
 .alert-popup-actions button{min-height:24px;
   padding:2px 9px;

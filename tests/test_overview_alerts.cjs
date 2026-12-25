@@ -222,3 +222,100 @@ test('modules/telemetry.js wires global blocker banner and compact camera summar
     dom.window.close();
   }
 });
+
+test('alert center renders blocker action buttons and invokes action handler', () => {
+  const dom = new JSDOM('<div id="alertPopupStack"></div>', {url: 'http://localhost/#overview'});
+  const timers = createMockTimers();
+  const stack = dom.window.document.getElementById('alertPopupStack');
+  const invoked = [];
+  const center = createAlertCenter(stack, {
+    window: dom.window,
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout,
+    onAction: (actionId, ctx) => invoked.push({actionId, ctx}),
+  });
+  center.syncBlockers({
+    state: 'blocked',
+    updated_at: 1798098798,
+    items: [{
+      code: 'arm_driver_fault',
+      severity: 'blocked',
+      subsystem: 'hardware',
+      title: '机械臂驱动报错',
+      detail: '右臂故障',
+      actions: [
+        {id: 'clear_arms', label: '机械臂清错', primary: true},
+        {id: 'open_logs', label: '查看日志'},
+      ],
+    }],
+  });
+  const btns = stack.querySelectorAll('.alert-popup-actions button');
+  assert.equal(btns.length, 2);
+  assert.equal(btns[0].textContent, '机械臂清错');
+  btns[0].click();
+  assert.equal(invoked.length, 1);
+  assert.equal(invoked[0].actionId, 'clear_arms');
+  assert.equal(invoked[0].ctx.subsystem, 'hardware');
+  btns[1].click();
+  assert.equal(dom.window.location.hash, '#logs');
+  assert.equal(center.size(), 0);
+  center.dispose();
+  dom.window.close();
+});
+
+test('telemetry humanizes intervention errors and exposes blocker action buttons on banner', async () => {
+  const html = fs.readFileSync(path.join(__dirname, '../middleware/core/static/index.html'), 'utf8');
+  const dom = new JSDOM(html, {url: 'http://localhost/#overview'});
+  const doc = dom.window.document;
+  const appUrl = 'file://' + path.join(__dirname, '../middleware/core/static/modules/telemetry.js');
+  const prevDoc = global.document;
+  const prevWin = global.window;
+  const prevAlerts = global.TeleopAlerts;
+  const synced = [];
+  let handlerSet = null;
+  global.document = doc;
+  global.window = dom.window;
+  global.TeleopAlerts = {
+    syncBlockers: b => synced.push(b),
+    setActionHandler: fn => { handlerSet = fn; },
+  };
+  try {
+    const telemetry = await import(appUrl);
+    telemetry.renderStatus({
+      safety_stop_active: true,
+      active_blockers: {
+        state: 'blocked',
+        headline: '模型控制或接管已暂停锁定',
+        items: [{
+          code: 'intervention_fault',
+          severity: 'blocked',
+          subsystem: 'control',
+          title: '模型控制或接管已暂停锁定',
+          detail: 'timeout',
+          actions: [
+            {id: 'recover_intervention', label: '故障复位', primary: true},
+            {id: 'reset_inference', label: '重置推理会话'},
+          ],
+        }],
+      },
+      ros: {state: 'running', domain_id: 13, command_mux: {source: 'vr', output_enabled: false}, topic_health: {}},
+      vr: {state: 'running', tracking: {}},
+      camera: {state: 'disabled'},
+    });
+    assert.equal(typeof handlerSet, 'function');
+    const actionBtns = doc.querySelectorAll('#globalBlockerActions button[data-action-id]');
+    assert.equal(actionBtns.length, 2);
+    assert.equal(actionBtns[0].dataset.actionId, 'recover_intervention');
+    assert.equal(actionBtns[1].dataset.actionId, 'reset_inference');
+    assert.match(telemetry.humanizeInterventionError('feedback or control participants are not ready'), /解除急停/);
+    assert.ok(doc.getElementById('resetSafetyTuningDefaults'));
+    assert.ok(doc.querySelector('[data-path="ros.intervention.peer_heartbeat_timeout_sec"]'));
+    assert.ok(doc.querySelector('[data-path="ros.command_mux.hardware_ready_timeout_sec"]'));
+    assert.ok(doc.getElementById('interventionResetInference'));
+  } finally {
+    global.document = prevDoc;
+    global.window = prevWin;
+    global.TeleopAlerts = prevAlerts;
+    dom.window.close();
+  }
+});

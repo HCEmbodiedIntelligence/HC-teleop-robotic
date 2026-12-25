@@ -406,6 +406,20 @@ class RosBridge:
                 "publish",
                 ("/control/arms/clear_errors", "std_msgs/msg/String", {"data": cmd_json}),
             )
+        if op == "reset_inference":
+            cmd_json = payload.get("cmd_json")
+            if not isinstance(cmd_json, str) or not cmd_json.strip():
+                return False
+            try:
+                parsed = json.loads(cmd_json)
+            except ValueError:
+                return False
+            if not isinstance(parsed, dict):
+                return False
+            return self._enqueue(
+                "publish",
+                ("/control/motion/reset", "std_msgs/msg/String", {"data": cmd_json}),
+            )
         if op == "drag":
             cmd_json = payload.get("cmd_json")
             if not isinstance(cmd_json, str) or not cmd_json.strip():

@@ -1055,7 +1055,12 @@
       }
     }
 
-    function showCard({id, fingerprint, level, title, detail, time, source, sticky}) {
+    let onAction = typeof options.onAction === 'function' ? options.onAction : null;
+    function setActionHandler(handler) {
+      onAction = typeof handler === 'function' ? handler : null;
+    }
+
+    function showCard({id, fingerprint, level, title, detail, time, source, subsystem, sticky, actions: cardActions}) {
       const normLevel = Object.hasOwn(levelLabels, level) ? level : 'warning';
       const fp = fingerprint || `${id}:${normLevel}:${title}:${detail}`;
       if (dismissedKeys.has(fp)) return false;
@@ -1086,13 +1091,34 @@
       if (bodyText) node.append(el('p', 'alert-popup-detail', bodyText));
 
       const actions = el('div', 'alert-popup-actions');
-      const logsBtn = el('button', '', '查看运行日志');
-      logsBtn.type = 'button';
-      logsBtn.addEventListener('click', () => {
-        removeCard(id, true);
-        openLogs();
-      });
-      actions.append(logsBtn);
+      const items = Array.isArray(cardActions) ? cardActions.filter(a => a && a.id && a.label).slice(0, 3) : [];
+      if (items.length && (onAction || typeof global.TeleopBlockerAction === 'function')) {
+        items.forEach(act => {
+          const btn = el('button', act.primary ? 'primary' : '', String(act.label));
+          btn.type = 'button';
+          btn.dataset.actionId = String(act.id);
+          btn.addEventListener('click', () => {
+            if (act.id === 'open_logs') {
+              removeCard(id, true);
+              openLogs();
+              return;
+            }
+            const handler = onAction || global.TeleopBlockerAction;
+            if (typeof handler === 'function') {
+              void Promise.resolve(handler(String(act.id), {id, source, subsystem: subsystem || ''}));
+            }
+          });
+          actions.append(btn);
+        });
+      } else {
+        const logsBtn = el('button', '', '查看运行日志');
+        logsBtn.type = 'button';
+        logsBtn.addEventListener('click', () => {
+          removeCard(id, true);
+          openLogs();
+        });
+        actions.append(logsBtn);
+      }
       node.append(actions);
 
       const record = {
@@ -1101,7 +1127,7 @@
         level: normLevel,
         source: source || 'log',
         createdAt: Date.now(),
-        subsystem: arguments[0].subsystem || '',
+        subsystem: subsystem || '',
         autoDismissMs: sticky ? 0 : (normLevel === 'warning' ? warnAutoDismissMs : 0),
         paused: false,
         timer: null,
@@ -1135,7 +1161,8 @@
             }
           }
         }
-        const fp = `${id}:${sev}:${title}:${detail}`;
+        const itemActions = Array.isArray(item.actions) ? item.actions : [];
+        const fp = `${id}:${sev}:${title}:${detail}:${itemActions.map(a => a && a.id || '').join(',')}`;
         activeIds.add(id);
         activeFingerprints.add(fp);
         showCard({
@@ -1148,6 +1175,7 @@
           source: 'blocker',
           subsystem: sub,
           sticky: sev === 'blocked',
+          actions: itemActions,
         });
       });
       for (const [id, record] of Array.from(cards.entries())) {
@@ -1192,6 +1220,7 @@
     return {
       syncBlockers,
       pushLogEntry,
+      setActionHandler,
       clear() {
         for (const id of Array.from(cards.keys())) removeCard(id, false);
         dismissedKeys.clear();

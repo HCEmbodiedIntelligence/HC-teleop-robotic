@@ -134,7 +134,10 @@ function getPath(object,path) {
 function setPath(object,path,value) {
   const keys=path.split('.');
   const last=keys.pop();
-  const target=keys.reduce((value,key)=>value[key],object);
+  const target=keys.reduce((acc,key)=>{
+    if (!acc[key] || typeof acc[key] !== 'object') acc[key] = {};
+    return acc[key];
+  },object);
   target[last]=value;
 }
 
@@ -440,7 +443,152 @@ function renderIntervention(status,capture) {
   }
 }
 
+function humanizeInterventionError(message) {
+  const raw = String(message || '').trim();
+  if (!raw) return '操作未完成，请稍后重试';
+  if (/feedback or control participants are not ready/i.test(raw)) {
+    if (safetyOutputEnabled === false) {
+      return '安全急停仍处于锁定状态，请先点击“解除急停”后再开始模型控制';
+    }
+    return '控制反馈或参与节点未就绪，请检查 HC_X1 关节反馈、控制后端与急停状态';
+  }
+  if (/capture, feedback or control participants are not ready/i.test(raw)) {
+    if (safetyOutputEnabled === false) {
+      return '安全急停仍处于锁定状态，请先点击“解除急停”，再确认反馈与录制就绪';
+    }
+    return '录制准备、关节反馈或参与节点未就绪，请检查控制状态后重试';
+  }
+  if (/fault conditions have not cleared/i.test(raw)) {
+    return '底层故障条件尚未解除，请先解除急停或执行机械臂清错后再复位';
+  }
+  if (/start model control before enabling dagger/i.test(raw)) {
+    return '请先点击“开始模型控制”，再开启 DAgger';
+  }
+  if (/release the active manual grip before starting/i.test(raw)) {
+    return '请先松开右 Grip，再启动模型控制';
+  }
+  if (/start requires hold and completed preparation/i.test(raw)) {
+    return '请等待当前准备工作完成且机器人处于暂停状态后再启动';
+  }
+  if (/stop replay before/i.test(raw)) {
+    return '请先停止当前数据集回放，再切换模型控制或 DAgger';
+  }
+  if (/dagger requires control participants/i.test(raw)) {
+    return 'DAgger 所需的控制节点尚未全部上线，请检查控制进程与推理端';
+  }
+  return raw;
+}
+
+let blockerActionPending = false;
+async function executeBlockerAction(actionId) {
+  if (actionId === 'open_logs') {
+    window.location.hash = '#logs';
+    window.TeleopDiagnosticLogs?.panel?.refresh?.();
+    return;
+  }
+  if (actionId === 'open_config') {
+    window.location.hash = '#config';
+    return;
+  }
+  if (actionId === 'open_topics') {
+    window.location.hash = '#topics';
+    return;
+  }
+  if (blockerActionPending) return;
+  blockerActionPending = true;
+  try {
+    if (actionId === 'resume_safety') {
+      await api('/api/safety/resume', {
+        method: 'POST',
+        body: JSON.stringify({reason: 'dashboard blocker resume'}),
+      });
+      toast('已请求解除急停，正在刷新状态');
+      await refreshStatus();
+      return;
+    }
+    if (actionId === 'clear_arms') {
+      if (typeof window.confirm === 'function' && !window.confirm('请确认机器人周围安全且实体急停已旋出。确定执行双臂清错吗？')) {
+        return;
+      }
+      const res = await api('/api/teleop/clear_errors', {
+        method: 'POST',
+        body: JSON.stringify({side: 'both'}),
+      });
+      toast(res.message || '已下发机械臂清错指令');
+      await refreshStatus();
+      return;
+    }
+    if (actionId === 'switch_source_vr') {
+      await api('/api/teleop/source', {
+        method: 'POST',
+        body: JSON.stringify({source: 'vr'}),
+      });
+      toast('已请求切回 VR 控制源');
+      await refreshStatus();
+      return;
+    }
+    if (actionId === 'recover_intervention') {
+      const status = await api('/api/control/ownership');
+      const requestId = Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('');
+      const result = await api('/api/control/intervention/recover', {
+        method: 'POST',
+        body: JSON.stringify({request_id: requestId, session_id: status.session_id, expected_epoch: status.epoch}),
+      });
+      renderIntervention(result.ownership, result.capture);
+      toast('已执行故障复位');
+      await refreshStatus();
+      return;
+    }
+    if (actionId === 'reset_inference') {
+      const res = await api('/api/control/inference/reset', {
+        method: 'POST',
+        body: JSON.stringify({reason: 'dashboard blocker reset'}),
+      });
+      toast(res.message || '已发送推理会话重置信号');
+      await refreshStatus();
+      return;
+    }
+    if (actionId === 'restart_control') {
+      if (typeof window.confirm === 'function' && !window.confirm('确认重启托管控制进程？重启完成后需人工解除急停。')) {
+        return;
+      }
+      const res = await api('/api/control/restart', {method: 'POST'});
+      toast(res.message || '控制进程已重启');
+      await refreshStatus();
+      return;
+    }
+  } catch (error) {
+    toast(humanizeInterventionError(error.message), true);
+    await refreshStatus().catch(() => {});
+  } finally {
+    blockerActionPending = false;
+  }
+}
+
+if (typeof globalThis !== 'undefined') {
+  globalThis.TeleopBlockerAction = executeBlockerAction;
+}
+
 function bindInterventionControls() {
+  const resetInfBtn = $('#interventionResetInference');
+  if (resetInfBtn) resetInfBtn.onclick = async () => {
+    if (interventionPending) return;
+    interventionPending = true;
+    setText('#interventionError', '');
+    try {
+      const res = await api('/api/control/inference/reset', {
+        method: 'POST',
+        body: JSON.stringify({reason: 'dashboard intervention panel reset'}),
+      });
+      toast(res.message || '已发送推理会话重置信号');
+    } catch (error) {
+      const msg = humanizeInterventionError(error.message);
+      setText('#interventionError', '重置失败：' + msg);
+      toast(msg, true);
+    } finally {
+      interventionPending = false;
+    }
+  };
   const homeButton=$('#interventionHome');
   if(homeButton)homeButton.onclick=async()=>{
     if(interventionPending||homeButton.disabled)return;
@@ -473,8 +621,9 @@ function bindInterventionControls() {
                                           expected_epoch:status.epoch})});
       renderIntervention(result.ownership,result.capture);
     } catch(error) {
-      setText('#interventionError','操作未完成：'+error.message);
-      toast(error.message,true);
+      const friendly=humanizeInterventionError(error.message);
+      setText('#interventionError','操作未完成：'+friendly);
+      toast(friendly,true);
       try {
         const status=await api('/api/control/ownership');
         renderIntervention(status,status.capture);
@@ -726,6 +875,7 @@ function renderGlobalBlockers(blockers) {
       detailsEl.textContent = visible.map((item) => `${item.title} · ${item.detail}`).join('；');
     }
   }
+  const actionsWrap = $('#globalBlockerActions');
   const logsBtn = $('#globalBlockerLogsBtn');
   if (logsBtn) {
     logsBtn.hidden = state === 'ready';
@@ -737,6 +887,32 @@ function renderGlobalBlockers(blockers) {
       });
     }
   }
+  if (actionsWrap && typeof document?.createElement === 'function' && typeof actionsWrap.replaceChildren === 'function') {
+    const primaryActions = [];
+    const seenIds = new Set();
+    for (const item of items) {
+      if (!item || (item.severity !== 'blocked' && item.severity !== 'warning')) continue;
+      for (const act of (Array.isArray(item.actions) ? item.actions : [])) {
+        if (!act || !act.id || !act.label || act.id === 'open_logs' || seenIds.has(act.id)) continue;
+        seenIds.add(act.id);
+        primaryActions.push(act);
+        if (primaryActions.length >= 2) break;
+      }
+      if (primaryActions.length >= 2) break;
+    }
+    const buttons = primaryActions.map((act) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = act.primary ? 'global-blocker-action primary' : 'global-blocker-action';
+      btn.dataset.actionId = String(act.id);
+      btn.textContent = String(act.label);
+      btn.addEventListener('click', () => { void executeBlockerAction(String(act.id)); });
+      return btn;
+    });
+    if (logsBtn) buttons.push(logsBtn);
+    actionsWrap.replaceChildren(...buttons);
+  }
+  globalThis.TeleopAlerts?.setActionHandler?.(executeBlockerAction);
   globalThis.TeleopAlerts?.syncBlockers?.(blockers);
 }
 
@@ -3721,9 +3897,33 @@ async function init() {
       renderConfig();
       notifyConfigApplied(result,'配置已保存');
     }catch(error){toast(error.message,true);}
+  });
+  const resetSafetyBtn=$('#resetSafetyTuningDefaults');
+  if(resetSafetyBtn)resetSafetyBtn.onclick=()=>{
+    const defaults={
+      'safety.enabled':true,
+      'safety.stop_on_startup':true,
+      'vr.web_pose_hz':10,
+      'ros.command_mux.source':'vr',
+      'ros.command_mux.hardware_ready_timeout_sec':0.5,
+      'ros.intervention.legacy_topics':false,
+      'ros.intervention.automatic_recording':true,
+      'ros.intervention.first_point_jump_rad':0.5,
+      'ros.intervention.max_target_error_rad':0.3,
+      'ros.intervention.max_arm_velocity_rad_s':0.25,
+      'ros.intervention.max_arm_acceleration_rad_s2':3.0,
+      'ros.intervention.peer_heartbeat_timeout_sec':1.0,
+    };
+    for(const [path,value] of Object.entries(defaults)){
+      const input=document.querySelector(`[data-path="${path}"]`);
+      if(!input)continue;
+      if(input.type==='checkbox')input.checked=Boolean(value);
+      else input.value=String(value);
+    }
+    toast('已填入默认值，请点击“保存并应用”生效');
+  };
   $('#cameraStreamCards')?.addEventListener('change',renderCameraCompatibilityHint);
   $('[data-path="camera.fec.enabled"]')?.addEventListener('change',renderCameraCompatibilityHint);
-  });
   $('#saveCameras').onclick=()=>configAction(async()=>{
     try {
       const result=await api('/api/config',{method:'PUT',body:JSON.stringify(collectConfig())});

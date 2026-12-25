@@ -467,6 +467,7 @@ class DiagnosticLogs:
         self._tail_paths = []
         self._next_catalog = 0.
         self._started_at = time.time()
+        self._version = 0
 
     @staticmethod
     def _session_id(path):
@@ -512,6 +513,7 @@ class DiagnosticLogs:
             for item in recovered:
                 if _LEVELS.get(item.get('level'), 20) >= _LEVELS['warning']:
                     self._protected_alerts.append(item)
+            self._version += 1
         self._next_id = max((e['id'] for e in recovered), default=0) + 1
         self._seen = {e.get('event_key') for e in recovered if e.get('event_key')}
         self._thread = threading.Thread(target=self._run, name='diagnostic-log-worker', daemon=True)
@@ -802,6 +804,7 @@ class DiagnosticLogs:
                     for e in (*self._protected_alerts, *self._entries)
                     if e.get('event_key')
                 }
+            self._version += 1
         self._echo_to_terminal(entry)
         if persist:
             self._write(entry)

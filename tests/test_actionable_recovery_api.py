@@ -1,0 +1,167 @@
+"""Tests for actionable blockers, recovery endpoints, and status caching."""
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
+
+from middleware.core.active_blockers import evaluate_active_blockers
+from middleware.core.app import MiddlewareRuntime
+from middleware.core.config import ConfigStore, validate_config
+from middleware.core.control.ros_bridge import RosBridge
+from middleware.core.control.teleop_api import register_teleop_routes
+
+
+def test_active_blockers_surfaces_arm_fault_and_intervention_fault_with_actions():
+    result = evaluate_active_blockers(
+        {
+            "runtime_mode": "teleop",
+            "safety_stop_active": True,
+            "safety_reason": "middleware startup",
+            "ros": {
+                "state": "running",
+                "ownership": {"state": "FAULT", "reason": "feedback paused"},
+                "topic_health": {},
+            },
+        },
+        drag_status={
+            "supported": True,
+            "robot_connected": True,
+            "any_fault": True,
+            "right": {"has_error": True, "err_code": 7, "err_label": "SERVO_ERR"},
+        },
+    )
+    assert result["state"] == "blocked"
+    by_code = {item["code"]: item for item in result["items"]}
+    assert "arm_driver_fault" in by_code
+    assert [a["id"] for a in by_code["arm_driver_fault"]["actions"]] == ["clear_arms", "open_logs"]
+    assert "intervention_fault" in by_code
+    assert [a["id"] for a in by_code["intervention_fault"]["actions"]] == [
+        "recover_intervention",
+        "reset_inference",
+        "clear_arms",
+    ]
+    assert [a["id"] for a in by_code["safety_stop_active"]["actions"]] == [
+        "resume_safety",
+        "clear_arms",
+    ]
+
+
+def test_ros_bridge_submit_jog_command_reset_inference():
+    bridge = RosBridge(validate_config({})["ros"], on_event=lambda *_a, **_kw: None)
+    enqueued: list[tuple[str, tuple]] = []
+    bridge._enqueue = lambda kind, payload: (enqueued.append((kind, payload)) or True)  # type: ignore[method-assign]
+
+    assert bridge.submit_jog_command({"op": "reset_inference", "cmd_json": "not-json"}) is False
+    assert bridge.submit_jog_command({"op": "reset_inference", "cmd_json": "[]"}) is False
+    assert enqueued == []
+
+    body = json.dumps({"action": "reset_session", "reason": "timeout"})
+    assert bridge.submit_jog_command({"op": "reset_inference", "cmd_json": body}) is True
+    assert enqueued == [
+        ("publish", ("/control/motion/reset", "std_msgs/msg/String", {"data": body}))
+    ]
+
+
+def test_recovery_endpoints_clear_errors_reset_inference_and_restart(tmp_path: Path):
+    async def exercise():
+        commands: list[dict] = []
+        restarted: list[dict] = []
+
+        class _FakeRos:
+            def status(self):
+                return {"state": "running"}
+
+            def submit_jog_command(self, payload):
+                commands.append(payload)
+                return True
+
+        class _FakeCtrl:
+            def __init__(self):
+                self.enabled = False
+                self._state = "unmanaged"
+
+            def status(self):
+                return {"state": self._state}
+
+        class _FakeRuntime:
+            def __init__(self):
+                self.ros = _FakeRos()
+                self.recorder = None
+                self.control_runtime = _FakeCtrl()
+
+            async def restart(self, cfg):
+                restarted.append(cfg)
+                self.control_runtime._state = "running"
+
+        cfg_path = tmp_path / "config.yaml"
+        store = ConfigStore(cfg_path)
+        store.save(validate_config({}))
+        runtime = _FakeRuntime()
+        app = web.Application()
+        register_teleop_routes(app, store, runtime)
+
+        async with TestClient(TestServer(app)) as client:
+            bad = await client.post("/api/teleop/clear_errors", json={"side": "invalid"})
+            assert bad.status == 400
+
+            ok_clear = await client.post("/api/teleop/clear_errors", json={"side": "right"})
+            assert ok_clear.status == 202
+            assert commands[-1]["op"] == "clear_arms"
+            assert json.loads(commands[-1]["cmd_json"]) == {"side": "right"}
+
+            ok_reset = await client.post("/api/control/inference/reset", json={"reason": "manual"})
+            assert ok_reset.status == 202
+            assert commands[-1]["op"] == "reset_inference"
+            payload = json.loads(commands[-1]["cmd_json"])
+            assert payload["action"] == "reset_session"
+            assert payload["reason"] == "manual"
+
+            unmanaged = await client.post("/api/control/restart")
+            assert unmanaged.status == 409
+
+            runtime.control_runtime.enabled = True
+            runtime.recorder = SimpleNamespace(is_recording=lambda: True)
+            recording = await client.post("/api/control/restart")
+            assert recording.status == 409
+
+            runtime.recorder = SimpleNamespace(is_recording=lambda: False)
+            restarted_resp = await client.post("/api/control/restart")
+            assert restarted_resp.status == 200
+            assert len(restarted) == 1
+
+    asyncio.run(exercise())
+
+
+def test_runtime_status_caches_diagnostic_summary_and_invalidates_on_version(tmp_path: Path):
+    import threading
+
+    calls = 0
+
+    class _FakeDiagnostics:
+        def __init__(self):
+            self._lock = threading.Lock()
+            self._protected_alerts = []
+            self._entries = [{"id": 1, "level": "error", "subsystem": "hardware", "message": "boom", "source": "s"}]
+            self._version = 1
+
+        def _summary(self, entries):
+            nonlocal calls
+            calls += 1
+            return [{"subsystem": "hardware", "recent_errors": len(entries), "latest_error": entries[-1]}]
+
+    runtime = MiddlewareRuntime(validate_config({}), tmp_path)
+    diag = _FakeDiagnostics()
+    runtime.diagnostics = diag  # type: ignore[attr-defined]
+
+    runtime.status()
+    runtime.status()
+    assert calls == 1
+
+    diag._version = 2
+    runtime.status()
+    assert calls == 2

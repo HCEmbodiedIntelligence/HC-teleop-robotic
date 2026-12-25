@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>HC Teleop Middleware</title>
-  <link rel="stylesheet" href="/static/styles.css?v=34-overview-alerts">
+  <link rel="stylesheet" href="/static/styles.css?v=35-actionable-ui">
   <link rel="stylesheet" href="/static/diagnostic_logs.css?v=4-compact">
   <link rel="stylesheet" href="/static/storage_panel.css?v=3">
 </head>
@@ -41,7 +41,9 @@
           <div id="globalBlockerDetails" class="global-blocker-details"></div>
         </div>
       </div>
-      <button type="button" id="globalBlockerLogsBtn" class="global-blocker-action" hidden>查看运行日志</button>
+      <div id="globalBlockerActions" class="global-blocker-actions">
+        <button type="button" id="globalBlockerLogsBtn" class="global-blocker-action" hidden>查看运行日志</button>
+      </div>
     </div>
 
     <section class="page" id="overview">
@@ -84,6 +86,7 @@
             <button data-intervention="hold" disabled>暂停机器人</button>
             <button id="interventionHome" disabled>回零</button>
             <button data-intervention="recover" disabled>故障复位</button>
+            <button type="button" id="interventionResetInference" title="通知推理端清空超时暂停并重建基线，无需重启推理脚本">重置推理</button>
             <button data-intervention="disable" disabled>结束模型控制，切回 VR</button>
           </div>
         </article>
@@ -365,7 +368,31 @@
           <label>ROS 2 节点名称<input data-path="ros.node_name" placeholder="hc_teleop_middleware"></label>
         </div>
         <label class="toggle"><input type="checkbox" data-path="vr.enabled"><span></span>启用 VR UDP 网关</label>
-        <div class="form-grid"><label>VR 数据接收端口<input type="number" data-path="vr.pose_port"><small>接收头显发送的位姿、按键和摇杆数据</small></label><label>VR 手势接收端口<input type="number" data-path="vr.hand_port"><small>接收头显 26 关节手势追踪 PICH 数据（0 为关闭）</small></label><label>VR 自动发现端口<input type="number" data-path="vr.discovery_port"><small>响应头显在局域网内查找中间件的广播</small></label><label>VR 转发地址<input data-path="vr.outbound_host" placeholder="留空则使用已发现 VR"><small>留空时自动使用最近发送数据的头显 IP</small></label><label>VR 数据发送端口<input type="number" data-path="vr.outbound_port"><small>将机器人状态和控制反馈发送回头显</small></label><label>失联超时 (ms)<input type="number" data-path="vr.pose_timeout_ms"></label></div>
+        <div class="form-grid"><label>VR 数据接收端口<input type="number" data-path="vr.pose_port"><small>接收头显发送的位姿、按键和摇杆数据</small></label><label>VR 手势接收端口<input type="number" data-path="vr.hand_port"><small>接收头显 26 关节手势追踪 PICH 数据（0 为关闭）</small></label><label>VR 自动发现端口<input type="number" data-path="vr.discovery_port"><small>响应头显在局域网内查找中间件的广播</small></label><label>VR 转发地址<input data-path="vr.outbound_host" placeholder="留空则使用已发现 VR"><small>留空时自动使用最近发送数据的头显 IP</small></label><label>VR 数据发送端口<input type="number" data-path="vr.outbound_port"><small>将机器人状态和控制反馈发送回头显</small></label><label>失联超时 (ms)<input type="number" min="50" data-path="vr.pose_timeout_ms"></label><label>网页姿态刷新频率 (Hz)<input type="number" min="1" max="60" step="1" data-path="vr.web_pose_hz"><small>仅影响网页可视化，不改变控制频率</small></label></div>
+      </article>
+      <article class="panel" id="safetyTuningPanel">
+        <div class="panel-title">
+          <div>
+            <h2>安全联锁、控制源与 DAgger 阈值</h2>
+            <p>以下参数保存后会自动重载网关并重启托管控制进程；完成后需人工解除急停。</p>
+          </div>
+          <button type="button" id="resetSafetyTuningDefaults">恢复默认值</button>
+        </div>
+        <div class="form-grid">
+          <label class="toggle"><input type="checkbox" data-path="safety.enabled"><span></span>启用软件安全联锁</label>
+          <label class="toggle"><input type="checkbox" data-path="safety.stop_on_startup"><span></span>启动时默认进入安全急停锁定</label>
+          <label class="toggle"><input type="checkbox" data-path="ros.intervention.legacy_topics"><span></span>兼容旧版模型控制话题</label>
+          <label class="toggle"><input type="checkbox" data-path="ros.intervention.automatic_recording"><span></span>DAgger 接管自动创建录制</label>
+        </div>
+        <div class="form-grid" style="margin-top:12px;">
+          <label>默认控制源<select data-path="ros.command_mux.source"><option value="vr">VR / IK</option><option value="motion">Move / Servo（模型/程序）</option><option value="exoskeleton">外骨骼</option></select></label>
+          <label>硬件就绪超时 (s)<input type="number" min="0.05" step="0.05" data-path="ros.command_mux.hardware_ready_timeout_sec"><small>超过此时长未收到就绪心跳则停止转发</small></label>
+          <label>推理首点跳变上限 (rad)<input type="number" min="0.05" step="0.05" data-path="ros.intervention.first_point_jump_rad"></label>
+          <label>目标跟踪误差上限 (rad)<input type="number" min="0.05" step="0.05" data-path="ros.intervention.max_target_error_rad"></label>
+          <label>机械臂最大角速度 (rad/s)<input type="number" min="0.05" step="0.05" data-path="ros.intervention.max_arm_velocity_rad_s"></label>
+          <label>机械臂最大角加速度 (rad/s²)<input type="number" min="0.1" step="0.1" data-path="ros.intervention.max_arm_acceleration_rad_s2"></label>
+          <label>节点心跳超时 (s)<input type="number" min="0.3" max="5" step="0.1" data-path="ros.intervention.peer_heartbeat_timeout_sec"><small>允许范围 0.3 到 5.0 秒，过小容易误触发暂停</small></label>
+        </div>
       </article>
     </section>
 
@@ -866,7 +893,7 @@
 
   <div id="alertPopupStack" class="alert-popup-stack" aria-live="polite" aria-label="实时异常提醒"></div>
   <script src="/static/storage_panel.js?v=10"></script>
-  <script src="/static/diagnostic_logs.js?v=8-alerts"></script>
+  <script src="/static/diagnostic_logs.js?v=9-actions"></script>
   <script type="module" src="/static/modules/main.js?v=1"></script>
 </body>
 </html>
