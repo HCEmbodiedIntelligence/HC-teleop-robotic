@@ -805,3 +805,93 @@ def test_hardware_manifest_allows_single_arm_debug_but_blocks_wrong_profile():
     )
     assert wrong["profile_mismatch"] is not None
     assert wrong["profile_mismatch"]["kind"] == "missing_expected_arm_joints"
+
+
+def test_round2_qos_observer_holds_exec_lock_during_handler_and_passive_joint_fallback():
+    import threading
+
+    pytest.importorskip("rclpy")
+    from rclpy.executors import TimeoutException
+    from middleware.core.control.qos_event_observer import QosEventObserver
+    from middleware.core.control.ros_bridge_runner import RosBridgeRunner, _ingest_drag_status, _ingest_teleop_caps
+
+    # 1. P2-2: QosEventObserver._run() holds _exec_lock across handler() and handler.exception()
+    # so detach_endpoint() cannot race with an executing native handle callback.
+    obs = QosEventObserver([])
+    lock_states: list[bool] = []
+
+    def _checked_handler():
+        # Attempt non-blocking acquire from another thread to verify _exec_lock is held.
+        acquired_other = []
+        def _probe():
+            got = obs._exec_lock.acquire(blocking=False)
+            if got:
+                obs._exec_lock.release()
+            acquired_other.append(got)
+        t = threading.Thread(target=_probe)
+        t.start()
+        t.join(timeout=2.0)
+        lock_states.append(acquired_other == [False])
+
+    _checked_handler.exception = lambda: None
+    seq = [(_checked_handler, object(), None), TimeoutException()]
+
+    def _wait_once(timeout_sec=0.0):
+        item = seq.pop(0)
+        if isinstance(item, Exception):
+            obs._stop.set()
+            raise item
+        return item
+
+    obs._executor = SimpleNamespace(wait_for_ready_callbacks=_wait_once)
+    obs._run()
+    assert lock_states == [True]
+
+    # 2. P2-10: RosBridgeRunner._setup_telemetry_subscriptions attaches passive fallback subscription
+    # for /observation/joint_states even when configured with outputs: [] / enabled: false,
+    # and _ingest_drag_status / _ingest_teleop_caps stamp monotonic arrival times.
+    created_subs: list[tuple[str, Any]] = []
+
+    class _FakeTelNode:
+        def create_subscription(self, _msg_cls, topic, cb, _qos, callback_group=None):
+            created_subs.append((topic, cb))
+            return SimpleNamespace(topic_name=topic)
+
+    fake_bridge = SimpleNamespace(
+        _control_actor_mode=False,
+        config={
+            "rosout_diagnostics": False,
+            "subscriptions": [
+                {
+                    "topic": "/observation/joint_states",
+                    "type": "sensor_msgs/msg/JointState",
+                    "enabled": False,
+                    "outputs": [],
+                }
+            ],
+        },
+        on_frame=None,
+        camera_topics=set(),
+        _telemetry_callback_group=object(),
+        _timed_callback=lambda _name, fn: fn,
+        _latest_observed_joint_names=[],
+        _latest_observed_joints_mono=None,
+        _latest_drag_status=None,
+        _latest_drag_status_mono=None,
+        _latest_teleop_capabilities=None,
+        _latest_teleop_capabilities_mono=None,
+    )
+    sess = RosBridgeRunner(fake_bridge)
+    sess.telemetry_node = _FakeTelNode()
+    sess._setup_telemetry_subscriptions(Mock(), Mock())
+    joint_cbs = [cb for topic, cb in created_subs if topic == "/observation/joint_states"]
+    assert len(joint_cbs) == 1
+    assert "/observation/joint_states" not in sess.trackers
+    joint_cbs[0](SimpleNamespace(name=["Joint1_R", "", "Joint2_R"]))
+    assert fake_bridge._latest_observed_joint_names == ["Joint1_R", "Joint2_R"]
+    assert isinstance(fake_bridge._latest_observed_joints_mono, float)
+
+    _ingest_drag_status(fake_bridge, SimpleNamespace(data='{"left": {"enabled": false, "control_enabled": false}}'))
+    _ingest_teleop_caps(fake_bridge, SimpleNamespace(data='{"hardware_capabilities": {"left": true}}'))
+    assert isinstance(fake_bridge._latest_drag_status_mono, float)
+    assert isinstance(fake_bridge._latest_teleop_capabilities_mono, float)

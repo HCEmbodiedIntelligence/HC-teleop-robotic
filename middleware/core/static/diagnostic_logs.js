@@ -1051,7 +1051,12 @@
       if (markDismissed && record.fingerprint) {
         rememberDismissed(record.fingerprint);
         if (record.source === 'log' && record.subsystem && (record.level === 'error' || record.level === 'critical')) {
-          dismissedSubsystems.set(record.subsystem, String(record.detail || record.title || ''));
+          dismissedSubsystems.set(record.subsystem, {
+            entryId: Number(record.entryId) || 0,
+            rawLine: String(record.rawLine || ''),
+            cleanedLine: String(record.cleanedLine || ''),
+            detail: String(record.detail || record.title || ''),
+          });
         }
       }
     }
@@ -1085,7 +1090,7 @@
       onAction = typeof handler === 'function' ? handler : null;
     }
 
-    function showCard({id, fingerprint, level, title, detail, time, source, subsystem, sticky, actions: cardActions}) {
+    function showCard({id, fingerprint, level, title, detail, time, source, subsystem, sticky, actions: cardActions, entryId, rawLine, cleanedLine}) {
       const normLevel = Object.hasOwn(levelLabels, level) ? level : 'warning';
       const fp = fingerprint || `${id}:${normLevel}:${title}:${detail}`;
       if (dismissedKeys.has(fp)) return false;
@@ -1094,6 +1099,10 @@
       if (existing) removeCard(id, false);
       evictIfNeeded(normLevel);
       if (cards.size >= maxVisible) return false;
+      if ((source || 'log') === 'log' && subsystem && (normLevel === 'error' || normLevel === 'critical')) {
+        dismissedSubsystems.delete(subsystem);
+        removeCard(`blocker:recent_subsystem_error:${subsystem}`, false);
+      }
 
       const node = el('div', `alert-popup ${normLevel}`);
       node.setAttribute('role', normLevel === 'warning' ? 'status' : 'alert');
@@ -1119,18 +1128,22 @@
       const items = Array.isArray(cardActions) ? cardActions.filter(a => a && a.id && a.label).slice(0, 3) : [];
       if (items.length && (onAction || typeof global.TeleopBlockerAction === 'function')) {
         items.forEach(act => {
+          const actId = String(act.id);
           const btn = el('button', act.primary ? 'primary' : '', String(act.label));
           btn.type = 'button';
-          btn.dataset.actionId = String(act.id);
+          btn.dataset.actionId = actId;
+          if (!['open_logs', 'open_config', 'open_topics'].includes(actId) && typeof global.TeleopIsControlBusy === 'function') {
+            btn.disabled = Boolean(global.TeleopIsControlBusy());
+          }
           btn.addEventListener('click', () => {
-            if (act.id === 'open_logs') {
+            if (actId === 'open_logs') {
               removeCard(id, true);
               openLogs();
               return;
             }
             const handler = onAction || global.TeleopBlockerAction;
             if (typeof handler === 'function') {
-              void Promise.resolve(handler(String(act.id), {id, source, subsystem: subsystem || ''}));
+              void Promise.resolve(handler(actId, {id, source, subsystem: subsystem || ''}));
             }
           });
           actions.append(btn);
@@ -1155,6 +1168,9 @@
         subsystem: subsystem || '',
         detail: String(detail || ''),
         title: String(title || ''),
+        entryId: Number(entryId) || 0,
+        rawLine: String(rawLine || ''),
+        cleanedLine: String(cleanedLine || ''),
         autoDismissMs: sticky ? 0 : (normLevel === 'warning' ? warnAutoDismissMs : 0),
         paused: false,
         timer: null,
@@ -1188,11 +1204,24 @@
             }
           }
           if (dismissedSubsystems.has(sub)) {
-            const suppressedDetail = dismissedSubsystems.get(sub);
-            if (!suppressedDetail || detail.includes(suppressedDetail) || suppressedDetail.includes(detail)) {
+            const sup = dismissedSubsystems.get(sub);
+            if (!sup || typeof sup !== 'object') {
               return;
             }
-            dismissedSubsystems.delete(sub);
+            const itemErrId = Number(item.latest_error_id) || 0;
+            const supId = Number(sup.entryId) || 0;
+            if (itemErrId > 0 && supId > 0) {
+              if (itemErrId <= supId) {
+                return;
+              }
+              dismissedSubsystems.delete(sub);
+            } else {
+              const candidates = [sup.rawLine, sup.cleanedLine, sup.detail].filter(Boolean);
+              if (!candidates.length || candidates.some(c => detail.includes(c) || c.includes(detail))) {
+                return;
+              }
+              dismissedSubsystems.delete(sub);
+            }
           }
         }
         const itemActions = Array.isArray(item.actions) ? item.actions : [];
@@ -1233,15 +1262,13 @@
         ? (explained.hint || cleaned)
         : (cleaned || '请切换至运行日志页查看详情');
       const sub = String(entry.subsystem || 'middleware');
-      if (sev === 'error' || sev === 'critical') {
-        dismissedSubsystems.delete(sub);
-        removeCard(`blocker:recent_subsystem_error:${sub}`, false);
-      }
       const id = `log:${sub}:${explained ? explained.groupKey : (entry.kind || sev)}`;
       const fp = `${id}:${entry.id || ''}`;
       if (dismissedKeys.has(fp)) return false;
       const existing = cards.get(id);
       if (existing && existing.fingerprint === fp) return false;
+      const rawLine = (String(entry.message || '').trim().split('\n')[0] || '').trim().slice(0, 200);
+      const cleanedLine = (cleaned.split('\n')[0] || '').trim().slice(0, 200);
       return showCard({
         id,
         fingerprint: fp,
@@ -1252,6 +1279,9 @@
         source: 'log',
         subsystem: sub,
         sticky: sev === 'error' || sev === 'critical',
+        entryId: Number(entry.id) || 0,
+        rawLine,
+        cleanedLine,
       });
     }
 
@@ -1359,6 +1389,7 @@
               baselineReady = false;
               seenErrorIds.clear();
               seenWarningIds.clear();
+              alertCenter?.clear?.();
             }
             lastSessionId = nextSession;
             lastSummary = Array.isArray(data.summary) ? data.summary : [];

@@ -56,8 +56,11 @@ _NOISE_SUBSTRINGS = (
     'Opening in BLOCKING MODE',
     'H264: extProfile =',
 )
-_BRACKET_LEVEL_RE = re.compile(
-    r'\[(?:DEBUG|INFO|WARN(?:ING)?|ERR(?:OR)?|FATAL|CRITICAL)(?:\]|:)', re.I
+_HIGH_BRACKET_LEVEL_RE = re.compile(
+    r'\[(?:WARN(?:ING)?|ERR(?:OR)?|FATAL|CRITICAL)(?:\]|:)', re.I
+)
+_LOW_PREFIX_BRACKET_LEVEL_RE = re.compile(
+    r'(?:^|\n)\s*(?:\[\d[^\]]*\]\s*)*\[(?:DEBUG|INFO)(?:\]|:)', re.I
 )
 _MODULE_BRACKET_LEVEL_RE = re.compile(
     r'\[(?!(?i:0|no|zero|none|without)\s+(?i:err(?:or)?|warn(?:ing)?)\s*\])[A-Za-z0-9_./ -]+(?:'
@@ -722,15 +725,19 @@ class DiagnosticLogs:
     def _raw_entry(self, text, file, line, raw_key=None, label=None):
         if not text or not text.strip():
             return []
-        if text.lstrip().startswith('[HC-DIAG '):
+        stripped_full = _ANSI.sub('', text)
+        if stripped_full.lstrip().startswith('[HC-DIAG '):
             return []
-        # Filter noisy lines individually so a multi-line real error mentioning a
-        # benign substring on one line is never silently discarded.
-        kept_lines = [
-            ln for ln in text.splitlines()
-            if not ln.lstrip().startswith('[HC-DIAG ')
-            and not any(noise in ln for noise in _NOISE_SUBSTRINGS)
-        ]
+        # Strip ANSI escape codes before checking self-echoes or benign noise lines so
+        # colored TTY [HC-DIAG ...] output can never be re-ingested as a new error.
+        kept_lines = []
+        for ln in text.splitlines():
+            clean_ln = _ANSI.sub('', ln)
+            if clean_ln.lstrip().startswith('[HC-DIAG '):
+                continue
+            if any(noise in clean_ln for noise in _NOISE_SUBSTRINGS):
+                continue
+            kept_lines.append(clean_ln)
         if not kept_lines:
             return []
         text = '\n'.join(kept_lines)
@@ -746,18 +753,29 @@ class DiagnosticLogs:
                             for e in events if isinstance(e, dict)]
             except ValueError:
                 pass
-        level_match = _BRACKET_LEVEL_RE.search(text)
-        raw_level = level_match[0][1:-1].lower() if level_match else None
-        if raw_level is None:
-            mod_match = _MODULE_BRACKET_LEVEL_RE.search(text)
-            if mod_match:
-                raw_level = (mod_match.group('colon_lvl') or mod_match.group('space_lvl')).lower()
-        if raw_level is None:
-            exc_match = _UNBRACKETED_EXC_RE.search(text)
-            if exc_match:
-                raw_level = exc_match[1].lower() if exc_match[1] else 'error'
-        level = raw_level or 'info'
-        level = {'warn': 'warning', 'err': 'error', 'fatal': 'critical'}.get(level, level)
+        candidate_levels: list[str] = []
+        high_match = _HIGH_BRACKET_LEVEL_RE.search(text)
+        if high_match:
+            candidate_levels.append(high_match[0][1:-1].lower())
+        low_match = _LOW_PREFIX_BRACKET_LEVEL_RE.search(text)
+        if low_match:
+            token = low_match[0].rsplit('[', 1)[-1][:-1].lower()
+            candidate_levels.append(token)
+        mod_match = _MODULE_BRACKET_LEVEL_RE.search(text)
+        if mod_match:
+            candidate_levels.append((mod_match.group('colon_lvl') or mod_match.group('space_lvl')).lower())
+        exc_match = _UNBRACKETED_EXC_RE.search(text)
+        if exc_match:
+            candidate_levels.append(exc_match[1].lower() if exc_match[1] else 'error')
+        norm_candidates = [
+            {'warn': 'warning', 'err': 'error', 'fatal': 'critical'}.get(lv, lv)
+            for lv in candidate_levels
+        ]
+        level = (
+            max(norm_candidates, key=lambda lv: _LEVELS.get(lv, 20))
+            if norm_candidates
+            else 'info'
+        )
         if 'Traceback (most recent call last)' in text:
             level = 'error'
         timestamp = _extract_log_epoch(text)
@@ -938,7 +956,7 @@ class DiagnosticLogs:
                             self._flush_raw(path, state, root, label)
                     if not chunk and state['pending']:
                         self._flush_raw(path, state, root, label)
-                    if state.get('preexisting') and state['offset'] >= stat.st_size:
+                    if state.get('preexisting') and state['offset'] >= stat.st_size and not state['partial']:
                         if state['pending']:
                             self._flush_raw(path, state, root, label)
                         state['preexisting'] = False

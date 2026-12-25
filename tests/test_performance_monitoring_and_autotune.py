@@ -776,3 +776,109 @@ def test_audit_regressions_cpu_escape_autotune_and_metrics(tmp_path: Path, monke
         t_box[0] = 50.0 + i * 0.05  # 20 Hz polling over 5s (100 samples > old maxlen=64)
         s = drop_sampler.sample(recording_status={"recording": True, "dropped": i})
     assert s["recent_recording_drops"] == 100
+
+
+def test_round2_audit_cgroup_subslice_octal_env_smt_and_window_peak(tmp_path: Path, monkeypatch):
+    from tools.runtime.process_policy import _detect_cgroup_cpuset, resolve_role_policy
+
+    # 1. P2-1: _detect_cgroup_cpuset honors process sub-cgroup (e.g. systemd AllowedCPUs) over root cgroup.
+    cg_root = tmp_path / "cgroup_v2"
+    sub_leaf = cg_root / "system.slice" / "hc-teleop.service" / "leaf"
+    sub_leaf.mkdir(parents=True)
+    (cg_root / "cpuset.cpus.effective").write_text("0-11\n", encoding="utf-8")
+    (cg_root / "system.slice" / "hc-teleop.service" / "cpuset.cpus.effective").write_text("8-11\n", encoding="utf-8")
+    # Leaf has empty effective file -> ancestor walk finds 8-11 before root 0-11.
+    (sub_leaf / "cpuset.cpus.effective").write_text("\n", encoding="utf-8")
+    proc_cg = tmp_path / "proc_self_cgroup"
+    proc_cg.write_text("0::/system.slice/hc-teleop.service/leaf\n", encoding="utf-8")
+    assert _detect_cgroup_cpuset(proc_cgroup_path=proc_cg, cgroup_root=cg_root) == {8, 9, 10, 11}
+
+    # 2. P3-1 & P3-2: common_env.sh handles leading-zero "08"/"09" without octal failure,
+    # and parses HC_HAS_ETHERCAT_MASTER case-insensitively (YES/ON/OFF/NO).
+    repo_root = Path(__file__).resolve().parents[1]
+    for raw_min, raw_ecat, exp_min, exp_mode, exp_marvin in (
+        ("08", "YES", "8", "x1l", "4"),
+        ("09", "Off", "9", "std", "1"),
+    ):
+        sh_out = subprocess.run(
+            [
+                "bash",
+                "-c",
+                'set -euo pipefail; source "$1/tools/runtime/common_env.sh"; hc_load_cpu_topology "$1"; '
+                'printf "%s:%s:%s\\n" "$HC_TOPOLOGY_MIN_CORES" "$HC_TOPOLOGY_DERIVED_MODE" "$HC_MARVIN_RT_CPU"',
+                "--",
+                str(repo_root),
+            ],
+            env={
+                **{k: v for k, v in os.environ.items() if not k.startswith("HC_")},
+                "HC_TOPOLOGY_MIN_CORES": raw_min,
+                "HC_HAS_ETHERCAT_MASTER": raw_ecat,
+            },
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert sh_out.stdout.strip().splitlines()[-1] == f"{exp_min}:{exp_mode}:{exp_marvin}"
+
+    # 3. P3-3: With HC_HAS_ETHERCAT_MASTER=1 and common_env.sh-derived generic STD vars present,
+    # resolve_role_policy prefers mode-specific HC_X1L_* custom cores.
+    monkeypatch.setattr("tools.runtime.cpu_topology.find_topology_env_file", lambda _r=None: None)
+    for k in list(os.environ):
+        if k.startswith("HC_"):
+            monkeypatch.delenv(k, raising=False)
+    twelve = set(range(12))
+    monkeypatch.setattr("tools.runtime.process_policy._detect_online_cpus", lambda: set(twelve))
+    monkeypatch.setattr("tools.runtime.process_policy._detect_cgroup_cpuset", lambda: set(twelve))
+    monkeypatch.setenv("HC_HAS_ETHERCAT_MASTER", "1")
+    monkeypatch.setenv("HC_TOPOLOGY_DERIVED_MODE", "1")
+    monkeypatch.setenv("HC_TOPOLOGY_EXPLICIT_GENERIC", "0")
+    # Simulate stale generic STD exports left in env alongside custom HC_X1L_* overrides.
+    monkeypatch.setenv("HC_MARVIN_RT_CPU", "1")
+    monkeypatch.setenv("HC_RT_EXCLUSIVE_CPUS", "1-3")
+    monkeypatch.setenv("HC_SUPPORT_CPUS", "4-6")
+    monkeypatch.setenv("HC_X1L_ECAT_CPU", "1")
+    monkeypatch.setenv("HC_X1L_MARVIN_RT_CPU", "4")
+    monkeypatch.setenv("HC_X1L_RT_EXCLUSIVE_CPUS", "1-4")
+    monkeypatch.setenv("HC_X1L_SUPPORT_CPUS", "5-6")
+    sup_pol = resolve_role_policy("control_support")
+    assert sup_pol.cpus == frozenset({5, 6})
+
+    # 4. P3-5: auto_tune_hardware skips CPU 1 for EtherCAT when CPU 1 is a secondary SMT thread of CPU 0.
+    sys_smt01 = tmp_path / "sys_smt01"
+    sys_smt01.mkdir()
+    (sys_smt01 / "online").write_text("0-11\n", encoding="utf-8")
+    for core in range(6):
+        t0, t1 = core * 2, core * 2 + 1
+        _write_sysfs_cpu(sys_smt01, t0, core_id=core, siblings=f"{t0},{t1}", max_freq_khz=3_600_000)
+        _write_sysfs_cpu(sys_smt01, t1, core_id=core, siblings=f"{t0},{t1}", max_freq_khz=3_600_000)
+    plan_smt01 = ath.plan_resource_allocation(ath.detect_cpu_topology(sys_smt01), has_ethercat=True)
+    ecat_id = int(plan_smt01["env"]["HC_X1L_ECAT_CPU"])
+    assert ecat_id != 1
+    assert ecat_id % 2 == 0  # must pick a primary physical thread
+
+    # 5. P3-9: 10s window retains severe 120ms bottleneck even when followed by a milder 22ms stall.
+    now_ns = 200_000_000_000
+    peak_snap = summarize_runtime_performance(
+        {
+            "psi": {"available": True, "cpu_some_avg10": 0.0, "memory_some_avg10": 0.0, "io_some_avg10": 0.0},
+            "cpu": {"sampled": True, "core_count": 12, "avg_pct": 15.0, "peak_core": 2, "peak_pct": 40.0, "peak_iowait_pct": 0.0},
+        },
+        ros_status={
+            "command_mux": {"active_source": "vr"},
+            "command_stage_timings": {
+                "vr:total": {"samples": 50, "last_ms": 2.0, "max_ms": 120.0, "last_stamp_ns": now_ns - 500_000_000},
+            },
+            "slow_command_stages": [
+                {"source": "vr", "channel": "arms", "stamp_ns": now_ns - 4_000_000_000, "stages": {"total": {"wall_ms": 120.0}}},
+                {"source": "vr", "channel": "arms", "stamp_ns": now_ns - 1_000_000_000, "stages": {"total": {"wall_ms": 12.0}}},
+            ],
+            "slow_callbacks": [
+                {"name": "heavy_cb", "elapsed_ms": 120.0, "finished_ns": now_ns - 3_000_000_000},
+                {"name": "mild_cb", "elapsed_ms": 22.0, "finished_ns": now_ns - 1_000_000_000},
+            ],
+        },
+        now_ns=now_ns,
+    )
+    assert peak_snap["bottleneck"]["state"] == "bottleneck"
+    assert peak_snap["tones"]["control"] == "bad"
+    assert peak_snap["tones"]["callback"] == "bad"

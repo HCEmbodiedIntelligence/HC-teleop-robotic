@@ -348,6 +348,11 @@ def evaluate_active_blockers(
         recent_actions = [{"id": "open_logs", "label": "查看日志", "primary": True}]
         if sub == "hardware":
             recent_actions.append({"id": "clear_arms", "label": "机械臂清错"})
+        latest_err_id = (
+            int(latest["id"])
+            if isinstance(latest, dict) and isinstance(latest.get("id"), int)
+            else None
+        )
         items.append(
             {
                 "code": "recent_subsystem_error",
@@ -355,6 +360,7 @@ def evaluate_active_blockers(
                 "title": f"{sub} 子系统近期有 {recent_errors} 条错误",
                 "detail": latest_msg or "请切换至运行日志页查看详情",
                 "subsystem": sub,
+                "latest_error_id": latest_err_id,
                 "actions": recent_actions,
             }
         )

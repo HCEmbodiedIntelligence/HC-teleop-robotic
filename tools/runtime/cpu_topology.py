@@ -256,11 +256,20 @@ def load_cpu_topology(
         default=format_cpu_set(media_cpus) or "8-11",
     )
 
+    explicit_generic = os.environ.get("HC_TOPOLOGY_EXPLICIT_GENERIC", "").strip() == "1"
+    derived_mode = os.environ.get("HC_TOPOLOGY_DERIVED_MODE", "").strip().lower()
+    expected_mode = "x1l" if ecat else "std"
+    use_mode_first = (
+        prefer_mode_specific and not explicit_generic
+    ) or (
+        not explicit_generic and bool(derived_mode) and derived_mode != expected_mode
+    )
+
     if ecat:
         ecat_cpu: int | None = _pick_valid_int(
             os.environ.get("HC_X1L_ECAT_CPU"), cfg.get("HC_X1L_ECAT_CPU"), default=1, min_val=0
         )
-        if prefer_mode_specific:
+        if use_mode_first:
             marvin_cpu = _pick_valid_int(
                 os.environ.get("HC_X1L_MARVIN_RT_CPU"),
                 cfg.get("HC_X1L_MARVIN_RT_CPU"),
@@ -312,7 +321,7 @@ def load_cpu_topology(
             )
     else:
         ecat_cpu = None
-        if prefer_mode_specific:
+        if use_mode_first:
             marvin_cpu = _pick_valid_int(
                 os.environ.get("HC_STD_MARVIN_RT_CPU"),
                 cfg.get("HC_STD_MARVIN_RT_CPU"),

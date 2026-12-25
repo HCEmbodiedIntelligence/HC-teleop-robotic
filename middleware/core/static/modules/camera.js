@@ -5,8 +5,8 @@ export const headsetCameraSlots = [
   ['head', '头部相机'], ['overhead', '俯视相机'],
   ['d405_left', '左腕相机'], ['d405_right', '右腕相机'],
 ];
-export function cameraStreams() {
-  const camera=config?.camera||{};
+export function cameraStreams(sourceConfig = config) {
+  const camera=sourceConfig?.camera||{};
   const existing=camera.streams||[];
   if(existing.length>=4)return existing;
   const defaults=headsetCameraSlots.map(([id,name],index)=>({
@@ -55,11 +55,12 @@ export function renderCameraStreams(pending=new Map(),codecs=new Map()) {
     row.append(number,topicCell,status);container.append(row);
   }
 }
-export function collectCameraStreams() {
+export function collectCameraStreams(targetConfig = config) {
   const selects=$$('[data-camera-select]');if(!selects.length)return;
-  const previous=cameraStreams();
+  if(!targetConfig.camera || typeof targetConfig.camera !== 'object') targetConfig.camera = {};
+  const previous=cameraStreams(targetConfig);
   const choices=projectionTopicChoices();
-  config.camera.streams=selects.map(select=>{
+  targetConfig.camera.streams=selects.map(select=>{
     const stream={...previous.find(item=>item.id===select.dataset.cameraSelect)};
     const topic=select.value;
     const codecSelect=$$('[data-camera-codec]').find(input=>input.dataset.cameraCodec===stream.id);
@@ -69,7 +70,7 @@ export function collectCameraStreams() {
     if(!item)throw new Error('请先在下方自定义话题列表配置图像话题');
     return {...stream,topic,type:item.type,custom_topic:'',enabled:true};
   });
-  config.camera.source='ros';
+  targetConfig.camera.source='ros';
 }
 // Prefer the pipeline's common window. Legacy servers still use topic health.
 export function cameraActualFps(stream,health) {

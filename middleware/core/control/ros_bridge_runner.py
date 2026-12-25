@@ -18,6 +18,7 @@ def _ingest_drag_status(bridge: Any, message: Any) -> None:
         parsed = json.loads(getattr(message, "data", "") or "")
         if isinstance(parsed, dict):
             bridge._latest_drag_status = parsed
+            bridge._latest_drag_status_mono = time.monotonic()
     except (ValueError, TypeError):
         pass
 
@@ -37,6 +38,7 @@ def _ingest_teleop_caps(bridge: Any, message: Any) -> None:
     )
     if isinstance(caps, dict):
         bridge._latest_teleop_capabilities = caps
+        bridge._latest_teleop_capabilities_mono = time.monotonic()
 
 
 def _telemetry_message_payload(
@@ -496,46 +498,75 @@ class RosBridgeRunner:
             )
             self.subscription_names.append("/vrdata")
 
-        # Passive fallback subscriptions for profiles omitting /status/arms/drag or /status/teleop.
+        # Passive fallback subscriptions for profiles omitting /observation/joint_states,
+        # /status/arms/drag, or /status/teleop (or configuring them with outputs: [] / enabled: false).
         # Do NOT register them in self.trackers (avoids false no_data/low_rate health alerts on
         # robots that do not publish them), and use BEST_EFFORT + VOLATILE QoS so DDS never raises
         # incompatible-QoS warnings against either RELIABLE or BEST_EFFORT publishers.
         if (
-            "/status/arms/drag" not in self.subscription_names
+            "/observation/joint_states" not in self.subscription_names
+            or "/status/arms/drag" not in self.subscription_names
             or "/status/teleop" not in self.subscription_names
         ):
-            from std_msgs.msg import String
-
             fallback_qos = QoSProfile(
                 depth=10,
                 history=HistoryPolicy.KEEP_LAST,
                 reliability=ReliabilityPolicy.BEST_EFFORT,
                 durability=DurabilityPolicy.VOLATILE,
             )
-            for fallback_topic, ingest_fn in (
-                ("/status/arms/drag", _ingest_drag_status),
-                ("/status/teleop", _ingest_teleop_caps),
-            ):
-                if fallback_topic in self.subscription_names:
-                    continue
+            if "/observation/joint_states" not in self.subscription_names:
+                from sensor_msgs.msg import JointState as _FallbackJointState
 
-                def _fallback_cb(
-                    msg: Any,
-                    *,
-                    _ingest: Any = ingest_fn,
-                ) -> None:
-                    _ingest(bridge, msg)
+                def _fallback_joint_obs_cb(msg: Any) -> None:
+                    names = getattr(msg, "name", None)
+                    if names is not None:
+                        filtered = [str(n) for n in names if n]
+                        if filtered:
+                            bridge._latest_observed_joints_mono = time.monotonic()
+                            if filtered != getattr(bridge, "_latest_observed_joint_names", None):
+                                bridge._latest_observed_joint_names = filtered
 
                 self.subscriptions.append(
                     self.telemetry_node.create_subscription(
-                        String,
-                        fallback_topic,
-                        bridge._timed_callback("telemetry:" + fallback_topic, _fallback_cb),
+                        _FallbackJointState,
+                        "/observation/joint_states",
+                        bridge._timed_callback("telemetry:/observation/joint_states", _fallback_joint_obs_cb),
                         fallback_qos,
                         callback_group=bridge._telemetry_callback_group,
                     )
                 )
-                self.subscription_names.append(fallback_topic)
+                self.subscription_names.append("/observation/joint_states")
+
+            if (
+                "/status/arms/drag" not in self.subscription_names
+                or "/status/teleop" not in self.subscription_names
+            ):
+                from std_msgs.msg import String
+
+                for fallback_topic, ingest_fn in (
+                    ("/status/arms/drag", _ingest_drag_status),
+                    ("/status/teleop", _ingest_teleop_caps),
+                ):
+                    if fallback_topic in self.subscription_names:
+                        continue
+
+                    def _fallback_cb(
+                        msg: Any,
+                        *,
+                        _ingest: Any = ingest_fn,
+                    ) -> None:
+                        _ingest(bridge, msg)
+
+                    self.subscriptions.append(
+                        self.telemetry_node.create_subscription(
+                            String,
+                            fallback_topic,
+                            bridge._timed_callback("telemetry:" + fallback_topic, _fallback_cb),
+                            fallback_qos,
+                            callback_group=bridge._telemetry_callback_group,
+                        )
+                    )
+                    self.subscription_names.append(fallback_topic)
 
         if bridge.config.get("rosout_diagnostics", True):
             try:

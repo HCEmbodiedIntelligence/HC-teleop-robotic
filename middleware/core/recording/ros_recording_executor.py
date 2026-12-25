@@ -506,12 +506,17 @@ def _raw_recording_process(
                     else:
                         preroll.remember(now, event)
 
+            sub_holder: list[Any] = [None]
+
             def callback(
                 raw_data: bytes,
                 *,
                 source: str = source,
                 message_type: Any = message_type,
+                _holder: list[Any] = sub_holder,
             ) -> None:
+                if _holder[0] is not None and ros_subscriptions.get(source) is not _holder[0]:
+                    return
                 _handle_raw_sample(raw_data)
                 sub_obj = ros_subscriptions.get(source)
                 sub_handle = getattr(sub_obj, "handle", None)
@@ -539,13 +544,15 @@ def _raw_recording_process(
                     else qos_profile_sensor_data
                 )
             )
-            ros_subscriptions[source] = node.create_subscription(
+            created_sub = node.create_subscription(
                 message_type,
                 source,
                 callback,
                 sub_qos,
                 raw=True,
             )
+            sub_holder[0] = created_sub
+            ros_subscriptions[source] = created_sub
             subscription_modes[source] = mode
 
         def destroy_subscriptions() -> None:

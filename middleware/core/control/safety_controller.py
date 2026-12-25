@@ -148,11 +148,13 @@ class SafetyController:
         ownership_state = ownership.get("state") if isinstance(ownership, dict) else ""
         if ownership_state in {"TAKEOVER", "RETURNING"}:
             return  # 正常 DAgger 交接撤销旧控制源，不视为急停。
-        ownership_reason = (
-            str(ownership.get("reason") or "")
-            if isinstance(ownership, dict) and ownership_state in {"HOLD", "FAULT", "ESTOP"}
-            else ""
-        )
+        if isinstance(ownership, dict) and ownership_state in {"HOLD", "FAULT", "ESTOP"}:
+            ownership_reason = (
+                str(ownership.get("reason") or "").strip()
+                or f"ownership {ownership_state.lower()}"
+            )
+        else:
+            ownership_reason = ""
         safety_reason = str(getattr(runtime, "_safety_reason", "") or "").strip()
         if not ownership_reason and not safety_reason:
             # 常规切源或结束模型控制切回 VR 时仅关闭输出门控，不向头显发送急停。

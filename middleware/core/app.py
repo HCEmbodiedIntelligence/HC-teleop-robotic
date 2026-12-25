@@ -607,15 +607,28 @@ class MiddlewareRuntime:
         except (OSError, ValueError, TypeError, AttributeError):
             pass
         ros = self.ros
+        now_mono = time.monotonic()
         obs_names = list(getattr(ros, "_latest_observed_joint_names", ()) or ()) if ros else []
         obs_mono = getattr(ros, "_latest_observed_joints_mono", None) if ros else None
         obs_age_s = (
-            max(0.0, time.monotonic() - float(obs_mono))
+            max(0.0, now_mono - float(obs_mono))
             if isinstance(obs_mono, (int, float))
             else None
         )
         drag = getattr(ros, "_latest_drag_status", None) if ros else None
+        drag_mono = getattr(ros, "_latest_drag_status_mono", None) if ros else None
+        drag_age_s = (
+            max(0.0, now_mono - float(drag_mono))
+            if isinstance(drag_mono, (int, float))
+            else None
+        )
         caps = getattr(ros, "_latest_teleop_capabilities", None) if ros else None
+        caps_mono = getattr(ros, "_latest_teleop_capabilities_mono", None) if ros else None
+        caps_age_s = (
+            max(0.0, now_mono - float(caps_mono))
+            if isinstance(caps_mono, (int, float))
+            else None
+        )
         domain_id = self.config.get("ros", {}).get("domain_id")
         return infer_manifest_from_observations(
             active_profile_id=active_id,
@@ -624,7 +637,9 @@ class MiddlewareRuntime:
             observed_joint_names=obs_names,
             observed_joint_age_s=obs_age_s,
             drag_status=drag,
+            drag_status_age_s=drag_age_s,
             teleop_capabilities=caps,
+            teleop_capabilities_age_s=caps_age_s,
             ros_domain_id=int(domain_id) if isinstance(domain_id, int) else None,
         )
 
@@ -665,6 +680,11 @@ class MiddlewareRuntime:
                         for e in diagnostics._entries:
                             merged[e["id"]] = e
                         entries = [merged[k] for k in sorted(merged)]
+                    causes_fn = getattr(diagnostics, "_causes", None)
+                    if callable(causes_fn):
+                        entries, _ = causes_fn(
+                            entries, getattr(diagnostics, "current_session_id", "")
+                        )
                     diag_summary = diagnostics._summary(entries)
                     if cache_key is not None:
                         self._diag_summary_cache = (cache_key, diag_summary)
@@ -710,11 +730,18 @@ class MiddlewareRuntime:
                 else {"state": "idle", "is_active": False}
             ),
         }
+        raw_drag = getattr(self.ros, "_latest_drag_status", None) if self.ros else None
+        raw_drag_mono = getattr(self.ros, "_latest_drag_status_mono", None) if self.ros else None
+        live_drag_for_blockers = (
+            None
+            if (isinstance(raw_drag_mono, (int, float)) and (time.monotonic() - float(raw_drag_mono)) > 10.0)
+            else raw_drag
+        )
         payload["active_blockers"] = evaluate_active_blockers(
             payload,
             diagnostics_summary=diag_summary,
             hardware_manifest=manifest,
-            drag_status=getattr(self.ros, "_latest_drag_status", None) if self.ros else None,
+            drag_status=live_drag_for_blockers,
         )
         return payload
 
@@ -1174,20 +1201,28 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
             )
         try:
             proposed = await request.json()
-            if isinstance(proposed, dict):
-                p_server = proposed.get("server")
-                cur_auth = store.value.get("server", {}).get("auth")
-                if (
-                    isinstance(p_server, dict)
-                    and isinstance(p_server.get("auth"), dict)
-                    and p_server["auth"].get("token") == "***"
-                    and isinstance(cur_auth, dict)
-                    and "token" in cur_auth
-                ):
-                    p_server["auth"]["token"] = cur_auth["token"]
-            old_server = dict(store.value["server"])
-            old_profile_root = store.value["robot_profiles"]["root"]
-            saved = await asyncio.to_thread(store.save, proposed)
+            old_server: dict[str, Any] = {}
+            old_profile_root = ""
+
+            def _save_full_config(current: dict[str, Any]) -> dict[str, Any]:
+                nonlocal old_server, old_profile_root
+                old_server = dict(current["server"])
+                old_profile_root = str(current["robot_profiles"]["root"])
+                candidate = copy.deepcopy(proposed) if isinstance(proposed, dict) else proposed
+                if isinstance(candidate, dict):
+                    p_server = candidate.get("server")
+                    cur_auth = current.get("server", {}).get("auth")
+                    if (
+                        isinstance(p_server, dict)
+                        and isinstance(p_server.get("auth"), dict)
+                        and p_server["auth"].get("token") == "***"
+                        and isinstance(cur_auth, dict)
+                        and "token" in cur_auth
+                    ):
+                        p_server["auth"]["token"] = cur_auth["token"]
+                return candidate
+
+            saved = await asyncio.to_thread(store.update, _save_full_config)
             await runtime.restart(saved)
             control_status = runtime.control_runtime.status()
             if control_status["state"] == "failed":

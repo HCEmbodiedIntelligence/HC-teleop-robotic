@@ -99,13 +99,26 @@ def infer_manifest_from_observations(
     ros_domain_id: int | None = None,
     observed_joint_age_s: float | None = None,
     max_joint_age_s: float = 5.0,
+    drag_status_age_s: float | None = None,
+    teleop_capabilities_age_s: float | None = None,
+    max_status_age_s: float = 10.0,
 ) -> dict[str, Any]:
     """Synthesize live hardware status from real joint_states, drag_status, and teleop topics."""
     joints_stale = (
         observed_joint_age_s is not None
         and float(observed_joint_age_s) > float(max_joint_age_s)
     )
+    drag_stale = (
+        drag_status_age_s is not None
+        and float(drag_status_age_s) > float(max_status_age_s)
+    )
+    caps_stale = (
+        teleop_capabilities_age_s is not None
+        and float(teleop_capabilities_age_s) > float(max_status_age_s)
+    )
     obs_joints = [] if joints_stale else list(dict.fromkeys(str(n) for n in observed_joint_names if n))
+    live_drag = None if drag_stale else drag_status
+    live_caps = None if caps_stale else teleop_capabilities
     exp_arms = [str(n) for n in expected_arm_joints if n]
     exp_waist = [str(n) for n in expected_waist_joints if n]
 
@@ -113,9 +126,9 @@ def infer_manifest_from_observations(
     enabled: dict[str, bool] = {}
     sources: list[str] = []
 
-    if isinstance(drag_status, dict):
-        left_obj = drag_status.get("left")
-        right_obj = drag_status.get("right")
+    if isinstance(live_drag, dict):
+        left_obj = live_drag.get("left")
+        right_obj = live_drag.get("right")
         if isinstance(left_obj, dict) and isinstance(left_obj.get("control_enabled"), bool):
             l_en = bool(left_obj.get("enabled", True))
             enabled["left_arm"] = l_en
@@ -124,21 +137,28 @@ def infer_manifest_from_observations(
             r_en = bool(right_obj.get("enabled", True))
             enabled["right_arm"] = r_en
             controllable["right_arm"] = r_en and right_obj["control_enabled"]
-        if isinstance(drag_status.get("waist_control_enabled"), bool):
-            w_en = bool(drag_status.get("waist_enabled", True))
+        if isinstance(live_drag.get("waist_control_enabled"), bool):
+            w_en = bool(live_drag.get("waist_enabled", True))
             enabled["waist"] = w_en
-            controllable["waist"] = w_en and drag_status["waist_control_enabled"]
+            controllable["waist"] = w_en and live_drag["waist_control_enabled"]
         if controllable:
             sources.append("drag_status")
 
-    if isinstance(teleop_capabilities, dict):
-        for raw_key, value in teleop_capabilities.items():
+    if isinstance(live_caps, dict):
+        for raw_key, value in live_caps.items():
             if raw_key == "source":
                 continue
             if isinstance(value, bool):
                 canon = _GROUP_ALIASES.get(str(raw_key), str(raw_key))
-                controllable[canon] = value
-        src = str(teleop_capabilities.get("source") or "teleop_status")
+                # Never allow static/configured teleop capabilities to override a live
+                # hardware driver disabled or read-only report from /status/arms/drag.
+                if canon in enabled and not enabled[canon]:
+                    controllable[canon] = False
+                elif canon in controllable:
+                    controllable[canon] = bool(controllable[canon] and value)
+                else:
+                    controllable[canon] = value
+        src = str(live_caps.get("source") or "teleop_status")
         if src not in sources:
             sources.append(src)
 
@@ -161,6 +181,8 @@ def infer_manifest_from_observations(
         "controllable_groups": controllable,
         "joint_names": obs_joints,
         "joint_observation_stale": joints_stale,
+        "drag_status_stale": drag_stale,
+        "teleop_capabilities_stale": caps_stale,
         "profile_mismatch": mismatch,
         "updated_at": time.time(),
     }

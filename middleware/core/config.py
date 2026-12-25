@@ -7,8 +7,9 @@ import os
 import re
 import subprocess
 import tempfile
+import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urlsplit
 
 import yaml
@@ -1026,7 +1027,15 @@ def _bounded_float(
     return f
 
 
-def _read_git_head_bytes(path: Path) -> bytes | None:
+def _probe_git_head_bytes(path: Path) -> tuple[str, bytes | None]:
+    """Probe Git HEAD baseline bytes for path.
+
+    Returns (status, data) where status is one of:
+      - 'ok': tracked in HEAD and non-empty bytes returned (cached)
+      - 'untracked': Git responded normally that path is not in HEAD (cached)
+      - 'no_git': path is outside any Git working tree
+      - 'error': transient git timeout/failure (NEVER cached, must not snapshot dirty workspace)
+    """
     resolved = path.resolve()
     git_parent: Path | None = None
     for parent in resolved.parents:
@@ -1034,14 +1043,15 @@ def _read_git_head_bytes(path: Path) -> bytes | None:
             git_parent = parent
             break
     if git_parent is None:
-        return None
+        return ("no_git", None)
     cache_key = str(resolved)
     sig = _git_head_signature(git_parent)
     if sig is not None:
         cached = _GIT_HEAD_BYTES_CACHE.get(cache_key)
         if cached is not None and cached[0] == sig:
-            return cached[1]
-    result: bytes | None = None
+            if len(cached) == 3:
+                return (cached[1], cached[2])
+            return ("ok" if cached[1] is not None else "untracked", cached[1])
     try:
         top_proc = subprocess.run(
             ["git", "-C", str(git_parent), "rev-parse", "--show-toplevel"],
@@ -1050,26 +1060,41 @@ def _read_git_head_bytes(path: Path) -> bytes | None:
             timeout=1.5,
             check=False,
         )
-        if top_proc.returncode != 0:
-            result = None
-        else:
-            toplevel = Path(top_proc.stdout.strip()).resolve()
-            rel_posix = resolved.relative_to(toplevel).as_posix()
-            show_proc = subprocess.run(
-                ["git", "-C", str(toplevel), "show", f"HEAD:{rel_posix}"],
-                capture_output=True,
-                timeout=1.5,
-                check=False,
-            )
-            if show_proc.returncode == 0 and show_proc.stdout:
-                result = show_proc.stdout
+        if top_proc.returncode != 0 or not top_proc.stdout.strip():
+            return ("error", None)
+        toplevel = Path(top_proc.stdout.strip()).resolve()
+        rel_posix = resolved.relative_to(toplevel).as_posix()
+        show_proc = subprocess.run(
+            ["git", "-C", str(toplevel), "show", f"HEAD:{rel_posix}"],
+            capture_output=True,
+            timeout=1.5,
+            check=False,
+        )
     except (OSError, ValueError, subprocess.SubprocessError):
-        result = None
+        return ("error", None)
+    if show_proc.returncode == 0 and show_proc.stdout:
+        status, result = "ok", show_proc.stdout
+    else:
+        stderr_lower = (show_proc.stderr or b"").decode("utf-8", errors="replace").lower()
+        if any(
+            hint in stderr_lower
+            for hint in ("does not exist", "exists on disk, but not in", "invalid object name", "ambiguous argument 'head'")
+        ):
+            status, result = "untracked", None
+        elif show_proc.returncode == 0:
+            status, result = "untracked", None
+        else:
+            # e.g. git fatal: detected dubious ownership / index lock / repo corruption
+            return ("error", None)
     if sig is not None:
         if len(_GIT_HEAD_BYTES_CACHE) >= 64:
             _GIT_HEAD_BYTES_CACHE.clear()
-        _GIT_HEAD_BYTES_CACHE[cache_key] = (sig, result)
-    return result
+        _GIT_HEAD_BYTES_CACHE[cache_key] = (sig, status, result)
+    return (status, result)
+
+
+def _read_git_head_bytes(path: Path) -> bytes | None:
+    return _probe_git_head_bytes(path)[1]
 
 
 def resolve_safety_tuning_defaults(
@@ -1260,6 +1285,7 @@ def _replace_files(payloads: dict[Path, bytes]) -> None:
 class ConfigStore:
     def __init__(self, path: str | Path):
         self.path = Path(path).expanduser().resolve()
+        self._lock = threading.RLock()
         self.value = copy.deepcopy(DEFAULT_CONFIG)
 
     @staticmethod
@@ -1306,53 +1332,65 @@ class ConfigStore:
 
     def load(self) -> dict[str, Any]:
         from middleware.core.host_state import load_host_config_raw, resolve_local_state_path
-        local_state = resolve_local_state_path(self.path)
-        if self.path.exists() or (local_state is not None and local_state.is_file()):
-            loaded = load_host_config_raw(self.path)
-            self.value = self.apply_profile(loaded)
-        else:
-            self.value = self.apply_profile({})
-            self.save(self.value)
-        return copy.deepcopy(self.value)
+        with self._lock:
+            local_state = resolve_local_state_path(self.path)
+            if self.path.exists() or (local_state is not None and local_state.is_file()):
+                loaded = load_host_config_raw(self.path)
+                self.value = self.apply_profile(loaded)
+            else:
+                self.value = self.apply_profile({})
+                self.save(self.value)
+            return copy.deepcopy(self.value)
+
+    def update(self, mutator: Callable[[dict[str, Any]], dict[str, Any] | None]) -> dict[str, Any]:
+        """Atomically read-modify-save self.value under self._lock to prevent lost concurrent updates."""
+        with self._lock:
+            draft = copy.deepcopy(self.value)
+            result = mutator(draft)
+            proposed = draft if result is None else result
+            return self.save(proposed)
 
     def save(self, value: dict[str, Any]) -> dict[str, Any]:
         from middleware.core.host_state import compute_dict_override_diff, resolve_local_state_path
-        validated = self._runtime_selection(value)
-        path = self._profile_middleware_path(validated)
-        previous_path = self._profile_middleware_path(self.value)
-        package_exists = path is not None and path.is_file()
-        switching = path != previous_path
-        if switching:
-            validated = self.apply_profile(validated)
-        host = copy.deepcopy(validated)
-        payloads: dict[Path, bytes] = {}
-        if package_exists:
-            robot = validate_robot_middleware(_robot_middleware_fields(validated))
-            if not switching:
-                defaults_snapshot = path.parent / ".middleware.defaults.yaml"
-                if not defaults_snapshot.is_file() and _read_git_head_bytes(path) is None:
-                    payloads[defaults_snapshot] = path.read_bytes()
-                payloads[path] = yaml.safe_dump(robot, allow_unicode=True, sort_keys=False).encode("utf-8")
-            for section, defaults in ROBOT_MIDDLEWARE_DEFAULTS.items():
-                for key in defaults:
-                    host[section].pop(key, None)
-        local_state = resolve_local_state_path(self.path)
-        if local_state is not None and self.path.is_file():
-            base_raw = yaml.safe_load(self.path.read_text(encoding="utf-8")) or {}
-            base_host = copy.deepcopy(self._runtime_selection(base_raw))
+        with self._lock:
+            validated = self._runtime_selection(value)
+            path = self._profile_middleware_path(validated)
+            previous_path = self._profile_middleware_path(self.value)
+            package_exists = path is not None and path.is_file()
+            switching = path != previous_path
+            if switching:
+                validated = self.apply_profile(validated)
+            host = copy.deepcopy(validated)
+            payloads: dict[Path, bytes] = {}
             if package_exists:
+                robot = validate_robot_middleware(_robot_middleware_fields(validated))
+                if not switching:
+                    defaults_snapshot = path.parent / ".middleware.defaults.yaml"
+                    if not defaults_snapshot.is_file():
+                        git_status, _ = _probe_git_head_bytes(path)
+                        if git_status in {"untracked", "no_git"}:
+                            payloads[defaults_snapshot] = path.read_bytes()
+                    payloads[path] = yaml.safe_dump(robot, allow_unicode=True, sort_keys=False).encode("utf-8")
                 for section, defaults in ROBOT_MIDDLEWARE_DEFAULTS.items():
                     for key in defaults:
-                        base_host[section].pop(key, None)
-            delta = compute_dict_override_diff(base_host, host)
-            header = (
-                "# 本机运行期状态覆盖文件（由网页控制台自动维护，不纳入 Git 跟踪）。\n"
-                "# 仓库默认主机模板见 middleware/config.yaml；机型专属相机/话题配置见 adapters/robots/<active>/middleware.yaml。\n"
-            )
-            body = yaml.safe_dump(delta, allow_unicode=True, sort_keys=False) if delta else "{}\n"
-            payloads[local_state] = (header + body).encode("utf-8")
-        else:
-            payloads[self.path] = yaml.safe_dump(host, allow_unicode=True, sort_keys=False).encode("utf-8")
-        _replace_files(payloads)
-        self.value = validated
-        return copy.deepcopy(validated)
+                        host[section].pop(key, None)
+            local_state = resolve_local_state_path(self.path)
+            if local_state is not None and self.path.is_file():
+                base_raw = yaml.safe_load(self.path.read_text(encoding="utf-8")) or {}
+                base_host = copy.deepcopy(self._runtime_selection(base_raw))
+                if package_exists:
+                    for section, defaults in ROBOT_MIDDLEWARE_DEFAULTS.items():
+                        for key in defaults:
+                            base_host[section].pop(key, None)
+                delta = compute_dict_override_diff(base_host, host)
+                header = (
+                    "# 本机运行期状态覆盖文件（由网页控制台自动维护，不纳入 Git 跟踪）。\n"
+                    "# 仓库默认主机模板见 middleware/config.yaml；机型专属相机/话题配置见 adapters/robots/<active>/middleware.yaml。\n"
+                )
+                body = yaml.safe_dump(delta, allow_unicode=True, sort_keys=False) if delta else "{}\n"
+                payloads[local_state] = (header + body).encode("utf-8")
+            else:
+                payloads[self.path] = yaml.safe_dump(host, allow_unicode=True, sort_keys=False).encode("utf-8")
+            _replace_files(payloads)
+            self.value = validated
+            return copy.deepcopy(validated)

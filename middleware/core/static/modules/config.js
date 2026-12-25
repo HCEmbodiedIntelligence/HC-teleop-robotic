@@ -4,6 +4,7 @@ import {
   config,
   getPath,
   profilesData,
+  setConfig,
   setPath,
   setProfilesData,
   simulationLastState,
@@ -50,6 +51,9 @@ function describeConfigInput(input) {
 }
 
 export function collectConfig() {
+  const draft = typeof structuredClone === 'function'
+    ? structuredClone(config || {})
+    : JSON.parse(JSON.stringify(config || {}));
   for (const input of $$('[data-path]')) {
     let value = input.type === 'checkbox' ? input.checked : input.value;
     if (input.type === 'number') {
@@ -62,22 +66,23 @@ export function collectConfig() {
         throw new Error(`数值配置项“${describeConfigInput(input)}”格式无效`);
       }
     }
-    setPath(config, input.dataset.path, value);
+    setPath(draft, input.dataset.path, value);
   }
   if($('#topicRecordingDirectory')) {
-    if(!config.ros) config.ros = {};
-    if(!config.ros.recording) config.ros.recording = {};
-    config.ros.recording.directory = $('#topicRecordingDirectory').value.trim() || 'runtime/topic_recordings';
-    if($('#topicRecordingFormat')) config.ros.recording.format=$('#topicRecordingFormat').value;
+    if(!draft.ros) draft.ros = {};
+    if(!draft.ros.recording) draft.ros.recording = {};
+    draft.ros.recording.directory = $('#topicRecordingDirectory').value.trim() || 'runtime/topic_recordings';
+    if($('#topicRecordingFormat')) draft.ros.recording.format=$('#topicRecordingFormat').value;
     if($('#topicRecordingLerobotFps')) {
       const fps=Number($('#topicRecordingLerobotFps').value);
       if(!Number.isInteger(fps) || fps<1 || fps>60) throw new Error('LeRobot 帧率需为 1–60 的整数');
-      config.ros.recording.lerobot_fps=fps;
+      draft.ros.recording.lerobot_fps=fps;
     }
-    if($('#topicRecordingLerobotTask')) config.ros.recording.lerobot_task=$('#topicRecordingLerobotTask').value.trim() || '遥操作';
+    if($('#topicRecordingLerobotTask')) draft.ros.recording.lerobot_task=$('#topicRecordingLerobotTask').value.trim() || '遥操作';
   }
-  collectCameraStreams();
-  return config;
+  collectCameraStreams(draft);
+  setConfig(draft);
+  return draft;
 }
 
 export function renderStandardTopics() {

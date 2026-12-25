@@ -409,13 +409,22 @@ class RosBridge:
         if op == "reset_inference":
             # TODO(inference-reset): 待推理机客户端订阅 /control/motion/reset 并回传确认消息。
             cmd_json = payload.get("cmd_json")
-            if not isinstance(cmd_json, str) or not cmd_json.strip():
+            if not isinstance(cmd_json, str) or not cmd_json.strip() or len(cmd_json) > 1024:
                 return False
             try:
                 parsed = json.loads(cmd_json)
             except ValueError:
                 return False
             if not isinstance(parsed, dict):
+                return False
+            if parsed.get("action") != "reset_session":
+                return False
+            if not set(parsed).issubset({"action", "reason", "stamp_ns"}):
+                return False
+            reason_val = parsed.get("reason", "")
+            if not isinstance(reason_val, str) or len(reason_val) > 200:
+                return False
+            if "stamp_ns" in parsed and type(parsed["stamp_ns"]) is not int:
                 return False
             return self._enqueue(
                 "publish",

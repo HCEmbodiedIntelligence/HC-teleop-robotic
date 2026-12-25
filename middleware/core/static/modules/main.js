@@ -2,10 +2,12 @@ import {
   $,
   $$,
   DEFAULT_TOPIC_DESCRIPTIONS,
+  beginControlMutation,
   config,
   controlMutationPending,
   datasetFormat,
   discoveredTopics,
+  endControlMutation,
   profilesData,
   setConfig,
   setControlMutationPending,
@@ -25,8 +27,10 @@ import {
 import {
   bindInterventionControls,
   connectWebSocket,
+  isControlBusy,
   isPageVisible,
   renderStatus,
+  syncControlBusyUi,
   toggleSafety,
   updateStatusPolling,
 } from './telemetry.js';
@@ -607,24 +611,28 @@ export async function init() {
   if($('#stopButton'))$('#stopButton').onclick=toggleSafety;
   let sourceSwitchPending=false;
   const setControlSource=async source=>{
-    if(sourceSwitchPending||controlMutationPending)return;
+    if(sourceSwitchPending||isControlBusy())return;
     sourceSwitchPending=true;
-    setControlMutationPending(true);
+    beginControlMutation();
     const buttons=$$('.source-switch button');
     const prevActive=buttons.find(b=>b.classList.contains('active'))?.dataset?.source||config?.ros?.command_mux?.source||'vr';
+    syncControlBusyUi();
     for(const b of buttons)b.classList.toggle('active',b.dataset.source===source);
+    let targetActive=source;
     try {
       const label=source==='motion'?'Move / Servo':source==='exoskeleton'?'外骨骼':'VR / IK';
       await api('/api/teleop/source',{method:'POST',body:JSON.stringify({source})});
       toast(`控制源已切换为 ${label}`);
-      void api('/api/status').then(renderStatus).catch(()=>{});
     }catch(error){
+      targetActive=prevActive;
       for(const b of buttons)b.classList.toggle('active',b.dataset.source===prevActive);
       toast(error.message,true);
-      void api('/api/status').then(renderStatus).catch(()=>{});
     }finally{
       sourceSwitchPending=false;
-      setControlMutationPending(false);
+      endControlMutation();
+      syncControlBusyUi();
+      for(const b of buttons)b.classList.toggle('active',b.dataset.source===targetActive);
+      try { renderStatus(await api('/api/status')); } catch (_) {}
     }
   };
   if($('#sourceVr'))$('#sourceVr').onclick=()=>setControlSource('vr');

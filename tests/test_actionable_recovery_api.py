@@ -1106,3 +1106,286 @@ def test_set_control_source_preserves_concurrent_config_and_rejects_pending_expo
                 assert mf_data["schema"] == "hc-hardware-manifest/v1"
 
     asyncio.run(exercise())
+
+
+def test_round2_audit_config_lock_manifest_precedence_logs_and_api_errors(tmp_path: Path, monkeypatch):
+    import json
+    import subprocess
+    import threading
+    import time
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock, patch
+    import middleware.core.config as cfg_mod
+    from middleware.core.app import MiddlewareRuntime, create_app
+    from middleware.core.config import ConfigStore, validate_config
+    from middleware.core.control.ros_bridge import RosBridge
+    from middleware.core.control.safety_controller import SafetyController
+    from middleware.core.diagnostic_logs import DiagnosticLogs
+    from middleware.core.robot.hardware_manifest import infer_manifest_from_observations
+
+    # 1. P1-3: Multi-threaded ConfigStore.update preserves every concurrent mutation without lost updates.
+    store = ConfigStore(tmp_path / "concurrent_cfg.yaml")
+    base_cfg = validate_config({"ros": {"enabled": False}, "vr": {"enabled": False}})
+    base_cfg["ros"]["subscriptions"] = []
+    store.save(base_cfg)
+
+    barrier = threading.Barrier(12)
+    errors: list[Exception] = []
+
+    def _worker(idx: int) -> None:
+        try:
+            barrier.wait(timeout=5.0)
+            def _mut(cfg: dict) -> None:
+                cfg["ros"]["subscriptions"].append(
+                    {"topic": f"/t_{idx}", "type": "std_msgs/msg/String", "enabled": True, "outputs": ["record"]}
+                )
+            store.update(_mut)
+        except Exception as exc:  # pragma: no cover
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_worker, args=(i,)) for i in range(12)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5.0)
+    assert not errors
+    topics = {item["topic"] for item in store.value["ros"]["subscriptions"]}
+    assert topics == {f"/t_{i}" for i in range(12)}
+
+    # 2. P2-9: Transient git timeout does NOT cache None and does NOT pollute .middleware.defaults.yaml.
+    proot = tmp_path / "profiles"
+    p_x1 = proot / "x1"
+    p_x1.mkdir(parents=True)
+    mw_yaml = p_x1 / "middleware.yaml"
+    mw_yaml.write_text("safety:\n  enabled: false\n", encoding="utf-8")
+    cfg_mod._GIT_HEAD_BYTES_CACHE.clear()
+
+    def _timeout_git(*_a, **_kw):
+        raise subprocess.TimeoutExpired(cmd=["git"], timeout=1.5)
+
+    monkeypatch.setattr(cfg_mod.subprocess, "run", _timeout_git)
+    assert cfg_mod._read_git_head_bytes(mw_yaml) is None
+    assert len(cfg_mod._GIT_HEAD_BYTES_CACHE) == 0
+
+    profile_store = ConfigStore(tmp_path / "p_cfg.yaml")
+    dirty_cfg = validate_config({
+        "robot_profiles": {"root": str(proot), "active": "x1"},
+        "ros": {"enabled": False},
+        "vr": {"enabled": False},
+        "safety": {"enabled": False},
+    })
+    profile_store.save(dirty_cfg)
+    assert not (p_x1 / ".middleware.defaults.yaml").exists()
+
+    # 3. P1-4 & P2-10: drag_status disabled/readonly takes precedence over teleop_capabilities True,
+    # and stale drag_status / teleop_capabilities expire past max_status_age_s.
+    exp_arms = [f"Joint{i}_R" for i in range(1, 8)] + [f"Joint{i}_L" for i in range(1, 8)]
+    mf_prec = infer_manifest_from_observations(
+        active_profile_id="x1",
+        expected_arm_joints=exp_arms,
+        observed_joint_names=exp_arms,
+        drag_status={
+            "left": {"enabled": False, "control_enabled": False},
+            "right": {"enabled": True, "control_enabled": True},
+        },
+        teleop_capabilities={"left": True, "right": True},
+    )
+    assert mf_prec["enabled_groups"]["left_arm"] is False
+    assert mf_prec["controllable_groups"]["left_arm"] is False
+    assert mf_prec["controllable_groups"]["right_arm"] is True
+
+    mf_expired = infer_manifest_from_observations(
+        active_profile_id="x1",
+        expected_arm_joints=exp_arms,
+        observed_joint_names=exp_arms,
+        drag_status={"left": {"enabled": False, "control_enabled": False}},
+        teleop_capabilities={"left": True},
+        drag_status_age_s=15.0,
+        teleop_capabilities_age_s=15.0,
+    )
+    assert mf_expired["drag_status_stale"] is True
+    assert mf_expired["teleop_capabilities_stale"] is True
+    assert mf_expired["controllable_groups"] == {}
+
+    # 4. P2-7, P2-8, P3-11, P3-15: ANSI [HC-DIAG ...] filtering, mid-body [INFO] exception priority,
+    # partial line preexisting retention, and runtime.status() running _causes() before _summary().
+    project = tmp_path / "diag_proj"
+    mw_dir = project / "runtime/middleware_logs/session_20261225_010000/middleware"
+    ext_root = tmp_path / "diag_ext"
+    ext_sess = ext_root / "session_20261225_010000"
+    mw_dir.mkdir(parents=True)
+    ext_sess.mkdir(parents=True)
+    partial_log = ext_sess / "partial.log"
+    partial_log.write_text("ERROR: historical unterminated fault", encoding="utf-8")
+    now_s = time.time()
+    import os
+    os.utime(partial_log, (now_s - 5.0, now_s - 5.0))
+
+    diag = DiagnosticLogs(
+        project,
+        mw_dir,
+        poll_interval=0.02,
+        external_roots=[("hardware", ext_root)],
+    )
+    try:
+        diag._tail()
+        assert diag._tails[partial_log]["partial"] != ""
+        assert diag._tails[partial_log]["preexisting"] is True
+        with partial_log.open("a", encoding="utf-8") as fh:
+            fh.write(" finished\n")
+        diag._tail()
+        assert not diag._tails[partial_log]["partial"]
+        assert diag._tails[partial_log]["preexisting"] is False
+
+        assert diag._raw_entry("\033[1;31m[HC-DIAG ERROR] echoed terminal line\033[0m", "t.log", 1, "k1") == []
+        mid_info = diag._raw_entry("RuntimeError: motor fault after [INFO] handshake", "t.log", 2, "k2")
+        assert mid_info and mid_info[0]["level"] == "error"
+        ts_debug_exc = diag._raw_entry("2026-12-25 12:00:00 ValueError: bad shape in [DEBUG] mode", "t.log", 3, "k3")
+        assert ts_debug_exc and ts_debug_exc[0]["level"] == "error"
+        prefix_debug = diag._raw_entry("[DEBUG] caught expected ValueError: retry", "t.log", 4, "k4")
+        assert prefix_debug and prefix_debug[0]["level"] == "debug"
+    finally:
+        diag.close()
+
+    # 5. P3-12 & P3-13: submit_jog_command reset_inference schema validation & SafetyController empty-reason FAULT snapshot.
+    bridge = RosBridge.__new__(RosBridge)
+    enqueued: list[tuple] = []
+    bridge._enqueue = lambda kind, data: (enqueued.append((kind, data)) or True)
+    assert bridge.submit_jog_command({"op": "reset_inference", "cmd_json": json.dumps({"action": "wrong"})}) is False
+    assert bridge.submit_jog_command({"op": "reset_inference", "cmd_json": json.dumps({"action": "reset_session", "extra": 1})}) is False
+    assert bridge.submit_jog_command({"op": "reset_inference", "cmd_json": json.dumps({"action": "reset_session", "stamp_ns": True})}) is False
+    assert bridge.submit_jog_command({"op": "reset_inference", "cmd_json": json.dumps({"action": "reset_session", "reason": "x" * 201})}) is False
+    assert bridge.submit_jog_command({
+        "op": "reset_inference",
+        "cmd_json": json.dumps({"action": "reset_session", "reason": "operator_reset", "stamp_ns": 12345}),
+    }) is True
+    assert len(enqueued) == 1
+
+    sent_vr_events: list[dict] = []
+    fake_rt = SimpleNamespace(
+        config={"ros": {"command_mux": {"source": "vr"}}},
+        _safety_reason="",
+        ros=SimpleNamespace(
+            status=lambda: {
+                "state": "running",
+                "command_mux": {"source": "vr", "output_enabled": False},
+                "ownership": {"state": "FAULT", "dagger_enabled": True, "reason": ""},
+            }
+        ),
+        vr=SimpleNamespace(
+            status=lambda: {"peer": ["192.168.8.50", 9999]},
+            send_event=lambda ev: sent_vr_events.append(ev),
+        ),
+    )
+    SafetyController.send_snapshot(fake_rt)
+    assert len(sent_vr_events) == 1
+    assert sent_vr_events[0]["kind"] == "safety_stop"
+    assert sent_vr_events[0]["payload"]["reason"] == "ownership fault"
+
+    # 6. P1-3 (profile switch race during set_control_source), P2-4 (409/503 error fields),
+    # P2-8 (status() runs _causes before _summary), P2-10 (set_control_source RuntimeError -> 503),
+    # and P3-14 (player.status() exception -> 409 on restart).
+    async def exercise_api():
+        p_a = proot / "p_a"
+        p_b = proot / "p_b"
+        p_a.mkdir(parents=True, exist_ok=True)
+        p_b.mkdir(parents=True, exist_ok=True)
+        (p_a / "middleware.yaml").write_text("ros:\n  command_mux:\n    source: vr\n", encoding="utf-8")
+        (p_b / "middleware.yaml").write_text("ros:\n  command_mux:\n    source: exoskeleton\n", encoding="utf-8")
+
+        api_store = ConfigStore(tmp_path / "api_cfg.yaml")
+        api_store.save(validate_config({
+            "robot_profiles": {"root": str(proot), "active": "p_a"},
+            "ros": {"enabled": False, "command_mux": {"source": "vr"}},
+            "vr": {"enabled": False},
+        }))
+
+        fake_ros = Mock()
+        fake_ros.ownership = SimpleNamespace(state="OFF", active=False)
+        fake_ros._latest_observed_joint_names = []
+        fake_ros._latest_observed_joints_mono = None
+        fake_ros._latest_drag_status = None
+        fake_ros._latest_drag_status_mono = None
+        fake_ros._latest_teleop_capabilities = None
+        fake_ros._latest_teleop_capabilities_mono = None
+        fake_ros.status.return_value = {"state": "running", "command_mux": {"source": "vr", "output_enabled": False}}
+
+        captured = {}
+        real_init = MiddlewareRuntime.__init__
+
+        def _capture_init(self, *args, **kwargs):
+            real_init(self, *args, **kwargs)
+            captured["runtime"] = self
+
+        with patch.object(MiddlewareRuntime, "__init__", _capture_init), patch.object(
+            MiddlewareRuntime, "start", AsyncMock()
+        ), patch.object(MiddlewareRuntime, "stop", AsyncMock()):
+            app = create_app(api_store)
+            runtime = captured["runtime"]
+            runtime.ros = fake_ros
+
+            # P2-8: Inject routine safety_stop and FAULT ack entries at level=error that _causes() downgrades to info.
+            runtime.diagnostics._append(runtime.diagnostics._normalize({
+                "kind": "safety_stop",
+                "source": "middleware",
+                "event_id": "routine_stop_1",
+                "payload": {
+                    "level": "error",
+                    "reason": "loading control configuration; explicit resume required",
+                },
+            }))
+            runtime.diagnostics._append(runtime.diagnostics._normalize({
+                "kind": "ack",
+                "source": "control/ownership",
+                "event_id": "ack_1",
+                "payload": {
+                    "level": "error",
+                    "state": "FAULT",
+                    "reason": "operator hold",
+                },
+            }))
+            st = runtime.status()
+            blocker_codes = [it["code"] for it in st["active_blockers"]["items"]]
+            assert "recent_subsystem_error" not in blocker_codes
+
+            async with TestClient(TestServer(app)) as client:
+                # P2-10: RuntimeError from isolated RPC returns structured 503 JSON.
+                fake_ros.set_control_source.side_effect = RuntimeError("isolated control rpc timeout")
+                r_rpc = await client.post("/api/teleop/source", json={"source": "motion"})
+                assert r_rpc.status == 503
+                rpc_json = await r_rpc.json()
+                assert "timeout" in rpc_json["error"]
+
+                # P1-3: Concurrent active profile change mid-set_control_source aborts write & rolls back ROS source.
+                calls_src: list[str] = []
+
+                def _switch_and_change_profile(src: str) -> bool:
+                    calls_src.append(src)
+                    if src == "motion":
+                        api_store.update(lambda c: c["robot_profiles"].__setitem__("active", "p_b"))
+                    return True
+
+                fake_ros.set_control_source.side_effect = _switch_and_change_profile
+                r_race = await client.post("/api/teleop/source", json={"source": "motion"})
+                assert r_race.status == 409
+                assert calls_src == ["motion", "vr"]
+                assert "source: exoskeleton" in (p_b / "middleware.yaml").read_text(encoding="utf-8")
+
+                # P2-4: 409 responses include non-empty "error" field for api.js.
+                fake_ros.submit_jog_command.return_value = False
+                r_clr = await client.post("/api/teleop/clear_errors", json={"side": "both"})
+                assert r_clr.status == 409
+                assert (await r_clr.json()).get("error")
+
+                r_rst = await client.post("/api/control/inference/reset", json={"reason": "test"})
+                assert r_rst.status == 409
+                assert (await r_rst.json()).get("error")
+
+                # P3-14: player.status() raising blocks control restart with 409 instead of crashing 500.
+                bad_player = Mock()
+                bad_player.status.side_effect = RuntimeError("player state corrupted")
+                runtime.player = bad_player
+                r_restart = await client.post("/api/control/restart")
+                assert r_restart.status == 409
+
+    asyncio.run(exercise_api())

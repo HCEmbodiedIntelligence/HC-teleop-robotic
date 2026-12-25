@@ -397,19 +397,22 @@ input:focus,textarea:focus{border-color:var(--cyan)}
   white-space:nowrap}
 .event.warning span{color:var(--orange)}
 #toast{position:fixed;
-  right:24px;
-  bottom:24px;
+  top:64px;
+  bottom:auto;
+  right:auto;
+  left:calc(50% + 112px);
+  max-width:min(560px, calc(100vw - 32px));
   padding:12px 16px;
   background:#ffffff;
   border:1px solid var(--cyan);
   border-radius:4px;
   opacity:0;
-  transform:translateY(10px);
+  transform:translate(-50%, -10px);
   pointer-events:none;
   transition:.2s;
   z-index:100000}
 #toast.show{opacity:1;
-  transform:none}
+  transform:translate(-50%, 0)}
 #toast.error{border-color:var(--red)}
 
 
@@ -1084,6 +1087,7 @@ tbody tr:hover { background: #fafafa; }
   main { padding: 80px 20px 40px; }
   .sidebar { width: 184px; }
   main { margin-left: 184px; }
+  #toast { left: calc(50% + 92px); }
   .panel-title { flex-wrap: wrap; }
   .metrics { grid-template-columns: repeat(2,minmax(0,1fr)); }
 }
@@ -1191,7 +1195,8 @@ tbody tr:hover { background: #fafafa; }
   .eyebrow { margin-bottom: 1px; font-size: 10px; line-height: 1.2; }
   h1 { font-size: 18px; line-height: 1.25; }
   #stopButton { min-height: 30px; padding: 4px 12px; }
-  #toast { right: auto; left: calc(50% + 112px); transform: translate(-50%, 10px); }
+  /* Keep toast below the fixed topbar centered in main so it never overlaps .alert-popup-stack. */
+  #toast { top: 64px; bottom: auto; right: auto; left: calc(50% + 112px); transform: translate(-50%, -10px); }
   #toast.show { transform: translate(-50%, 0); }
   #overview .metrics { gap: 8px; margin-bottom: 8px; }
   #overview .metrics article { padding: 8px 12px; }
@@ -1242,6 +1247,9 @@ tbody tr:hover { background: #fafafa; }
   #overview #interventionError:empty { display: none; }
   #overview .intervention-actions { display: flex; flex-wrap: wrap; gap: 7px; }
   #overview .intervention-actions button { min-height: 29px; padding: 4px 10px; font-size: 12px; }
+}
+@media (max-width:1200px) and (min-width:901px) {
+  #toast { left: calc(50% + 92px); }
 }
 @media (max-width:1100px) {
   #overview .monitor-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }

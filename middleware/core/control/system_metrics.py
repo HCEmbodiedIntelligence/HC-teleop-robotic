@@ -274,15 +274,27 @@ def _summarize_control_and_callbacks(
         if isinstance(item, dict)
         and (now_ns - int(item.get("stamp_ns") or 0)) <= _RECENT_STALL_WINDOW_NS
     ]
-    latest_stage = (
-        recent_slow_stages[-1]
+    def _stage_total_ms(item: dict[str, Any]) -> float:
+        smap = item.get("stages")
+        if isinstance(smap, dict) and isinstance(smap.get("total"), dict):
+            return float(smap["total"].get("wall_ms") or 0.0)
+        return 0.0
+
+    peak_recent_stage = (
+        max(recent_slow_stages, key=_stage_total_ms)
         if recent_slow_stages
+        else None
+    )
+    chosen_stage = (
+        peak_recent_stage
+        if peak_recent_stage is not None
         else (slow_stages[-1] if slow_stages and isinstance(slow_stages[-1], dict) else None)
     )
+    recent_max_stage_ms = _stage_total_ms(peak_recent_stage) if peak_recent_stage is not None else 0.0
     latest_stage_ms = 0.0
     latest_stage_name = ""
-    if latest_stage and isinstance(latest_stage.get("stages"), dict):
-        stages_map = latest_stage["stages"]
+    if chosen_stage and isinstance(chosen_stage.get("stages"), dict):
+        stages_map = chosen_stage["stages"]
         tot = stages_map.get("total")
         if isinstance(tot, dict):
             latest_stage_ms = float(tot.get("wall_ms") or 0.0)
@@ -301,6 +313,7 @@ def _summarize_control_and_callbacks(
         "samples": total_samples,
         "slow_count": len(slow_stages),
         "recent_slow_count": len(recent_slow_stages),
+        "recent_max_ms": round(recent_max_stage_ms, 2),
         "contention_count": len(contention),
         "recent_contention_count": len(recent_contention),
         "latest_slow_ms": round(latest_stage_ms, 2),
@@ -326,18 +339,25 @@ def _summarize_control_and_callbacks(
         if isinstance(item, dict)
         and (now_ns - int(item.get("finished_ns") or 0)) <= _RECENT_STALL_WINDOW_NS
     ]
-    latest_cb = (
-        recent_slow_cbs[-1]
+    peak_recent_cb = (
+        max(recent_slow_cbs, key=lambda item: float(item.get("elapsed_ms") or 0.0))
         if recent_slow_cbs
+        else None
+    )
+    chosen_cb = (
+        peak_recent_cb
+        if peak_recent_cb is not None
         else (slow_cbs[-1] if slow_cbs and isinstance(slow_cbs[-1], dict) else None)
     )
+    recent_max_cb_ms = float(peak_recent_cb.get("elapsed_ms") or 0.0) if peak_recent_cb is not None else 0.0
     callback_summary = {
         "max_ms": round(max_cb_ms, 2),
         "max_name": max_cb_name,
         "slow_count": len(slow_cbs),
         "recent_slow_count": len(recent_slow_cbs),
-        "latest_slow_name": str(latest_cb.get("name") or "") if latest_cb else "",
-        "latest_slow_ms": round(float(latest_cb.get("elapsed_ms") or 0.0), 2) if latest_cb else 0.0,
+        "recent_max_ms": round(recent_max_cb_ms, 2),
+        "latest_slow_name": str(chosen_cb.get("name") or "") if chosen_cb else "",
+        "latest_slow_ms": round(float(chosen_cb.get("elapsed_ms") or 0.0), 2) if chosen_cb else 0.0,
     }
     return control_summary, callback_summary
 
@@ -438,7 +458,15 @@ def summarize_runtime_performance(
         or control["recent_slow_count"] > 0
         or control["recent_contention_count"] > 0
     ):
-        c_state = "bottleneck" if (control["last_ms"] >= 15.0 or control["recent_contention_count"] > 0) else "warning"
+        c_state = (
+            "bottleneck"
+            if (
+                control["last_ms"] >= 15.0
+                or control.get("recent_max_ms", 0.0) >= 15.0
+                or control["recent_contention_count"] > 0
+            )
+            else "warning"
+        )
         stage_hint = f"（慢阶段 {control['latest_slow_stage']}）" if control["latest_slow_stage"] else ""
         candidates.append((
             2 if c_state == "bottleneck" else 1,
@@ -449,14 +477,15 @@ def summarize_runtime_performance(
             f"近期检测到控制转发慢帧或锁竞争{stage_hint}，最近 {control['last_ms']:.1f} ms / 峰值 {control['max_ms']:.1f} ms",
         ))
     if callbacks["recent_slow_count"] > 0:
-        cb_state = "warning" if callbacks["latest_slow_ms"] < 50.0 else "bottleneck"
+        cb_peak_win = max(callbacks["latest_slow_ms"], float(callbacks.get("recent_max_ms") or 0.0))
+        cb_state = "warning" if cb_peak_win < 50.0 else "bottleneck"
         candidates.append((
             2 if cb_state == "bottleneck" else 1,
             -1,
             cb_state,
             "callback",
             "回调阻塞",
-            f"近期 ROS 回调 {callbacks['latest_slow_name'] or callbacks['max_name']} 耗时 {callbacks['latest_slow_ms']:.1f} ms，超过 20 ms 预算",
+            f"近期 ROS 回调 {callbacks['latest_slow_name'] or callbacks['max_name']} 耗时 {cb_peak_win:.1f} ms，超过 20 ms 预算",
         ))
     if (
         io_psi >= 15.0
@@ -512,14 +541,21 @@ def summarize_runtime_performance(
         ),
         "control": (
             "bad"
-            if (control["last_ms"] >= 15.0 or control["recent_contention_count"] > 0)
+            if (
+                control["last_ms"] >= 15.0
+                or control.get("recent_max_ms", 0.0) >= 15.0
+                or control["recent_contention_count"] > 0
+            )
             else "warn"
             if (control["last_ms"] >= 10.0 or control["recent_slow_count"] > 0)
             else ""
         ),
         "callback": (
             "bad"
-            if (callbacks["recent_slow_count"] > 0 and callbacks["latest_slow_ms"] >= 50.0)
+            if (
+                callbacks["recent_slow_count"] > 0
+                and max(callbacks["latest_slow_ms"], float(callbacks.get("recent_max_ms") or 0.0)) >= 50.0
+            )
             else "warn"
             if callbacks["recent_slow_count"] > 0
             else ""

@@ -321,6 +321,7 @@ def plan_resource_allocation(
         and 1 != sys_cpu
         and 1 not in sys_sibs
         and by_id[1].get("tier", "P") == "P"
+        and bool(by_id[1].get("is_primary_thread", True))
     ):
         ecat_cpu = 1
     else:
@@ -332,6 +333,10 @@ def plan_resource_allocation(
         elif 1 in by_id and by_id[1].get("tier", "P") != "P":
             plan_notes.append(
                 f"逻辑核 1 为能效核（E-core），X1L EtherCAT 独占池已改选性能核 {ecat_cpu}"
+            )
+        elif 1 in by_id and not bool(by_id[1].get("is_primary_thread", True)):
+            plan_notes.append(
+                f"逻辑核 1 非物理核主超线程，X1L EtherCAT 独占池已改选独立主线程核 {ecat_cpu}"
             )
     non_ecat_rt = [c for c in rt_sorted if int(c["cpu_id"]) != ecat_cpu]
 

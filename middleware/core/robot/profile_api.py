@@ -103,10 +103,12 @@ def register_profile_routes(
         if (profiles.root / profile_id / "robot_api.yaml").is_file() and not profile.get("unified_api", {}).get("available"):
             raise web.HTTPBadRequest(text=profile["unified_api"]["reason"])
         try:
-            proposed = copy.deepcopy(store.value)
-            proposed["robot_profiles"]["active"] = profile_id
-            # Reapplying the same package must also reload updated runtime settings.
-            saved = await asyncio.to_thread(lambda: store.save(store.apply_profile(proposed)))
+            def _activate_mutator(draft: dict[str, Any]) -> dict[str, Any]:
+                draft["robot_profiles"]["active"] = profile_id
+                # Reapplying the same package must also reload updated runtime settings.
+                return store.apply_profile(draft)
+
+            saved = await asyncio.to_thread(store.update, _activate_mutator)
         except ConfigError as exc:
             raise web.HTTPBadRequest(text=str(exc)) from exc
         runtime._on_safety_event(
@@ -138,12 +140,20 @@ def register_profile_routes(
             raise web.HTTPConflict(text="请先切换到其他机器人配置，再删除当前控制配置")
         try:
             await asyncio.to_thread(profiles.delete_profile, profile_id)
-            active = str(store.value["robot_profiles"].get("active", ""))
-            cleared = profile_id == active
+            def _maybe_clear_active() -> bool:
+                with store._lock:
+                    if str(store.value["robot_profiles"].get("active", "")) != profile_id:
+                        return False
+
+                    def _clear_if_active(draft: dict[str, Any]) -> dict[str, Any]:
+                        draft["robot_profiles"]["active"] = ""
+                        return draft
+
+                    store.update(_clear_if_active)
+                    return True
+
+            cleared = await asyncio.to_thread(_maybe_clear_active)
             if cleared:
-                proposed = copy.deepcopy(store.value)
-                proposed["robot_profiles"]["active"] = ""
-                saved = await asyncio.to_thread(store.save, proposed)
                 runtime.config["robot_profiles"]["active"] = ""
             return web.json_response(
                 {"ok": True, "deleted": profile_id, "cleared_active": cleared}

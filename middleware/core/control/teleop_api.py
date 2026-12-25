@@ -97,7 +97,15 @@ def register_teleop_routes(
             if isolated
             else runtime._on_safety_resume(reason, origin="dashboard")
         )
-        return web.json_response({"accepted": accepted}, status=202 if accepted else 409)
+        if not accepted:
+            return web.json_response(
+                {
+                    "accepted": False,
+                    "error": "安全恢复请求未被接收，请确认控制状态与授权围栏后重试",
+                },
+                status=409,
+            )
+        return web.json_response({"accepted": True}, status=202)
 
     async def teleop_home(_request: web.Request) -> web.Response:
         if runtime.ros and runtime.ros.ownership.active:
@@ -147,6 +155,9 @@ def register_teleop_routes(
             ).strip().lower()
             if previous_source not in {"vr", "exoskeleton", "motion"}:
                 previous_source = "vr"
+            expected_active_profile = str(
+                store.value.get("robot_profiles", {}).get("active") or ""
+            )
 
             try:
                 accepted = bool(await asyncio.to_thread(runtime.ros.set_control_source, source))
@@ -154,6 +165,15 @@ def register_teleop_routes(
                 return web.json_response(
                     {"accepted": False, "source": previous_source, "error": str(exc)},
                     status=409,
+                )
+            except (RuntimeError, TimeoutError, OSError) as exc:
+                return web.json_response(
+                    {
+                        "accepted": False,
+                        "source": previous_source,
+                        "error": f"控制进程通信失败，无法切换控制源: {exc}",
+                    },
+                    status=503,
                 )
             if not accepted:
                 return web.json_response(
@@ -165,12 +185,7 @@ def register_teleop_routes(
                     status=429,
                 )
 
-            # Snapshot config *after* live switch succeeds so concurrent PUT /api/config
-            # updates during set_control_source are not overwritten by a stale copy.
-            proposed = copy.deepcopy(store.value)
-            proposed["ros"]["command_mux"]["source"] = source
-
-            # 立即切换实时控制仲裁与头显状态，再完成配置落盘，避免磁盘写延迟阻塞切源响应。
+            # 立即切换实时控制仲裁与头显状态，再在 store._lock 下原子校验当前 profile 并落盘。
             runtime.config["ros"]["command_mux"]["source"] = source
             runtime.ros.publish(
                 "/control/teleop/enabled",
@@ -182,8 +197,22 @@ def register_teleop_routes(
                 ["websocket"],
             )
             SafetyController.send_snapshot(runtime, source_override=source)
+
+            profile_conflict = False
+
+            def _apply_source_locked(draft: dict[str, Any]) -> dict[str, Any]:
+                nonlocal profile_conflict
+                current_active = str(draft.get("robot_profiles", {}).get("active") or "")
+                if current_active != expected_active_profile:
+                    profile_conflict = True
+                    raise RuntimeError(
+                        f"机器人配置已并发切换至 {current_active or '未激活'}，已取消旧控制源落盘"
+                    )
+                draft["ros"]["command_mux"]["source"] = source
+                return draft
+
             try:
-                await asyncio.to_thread(store.save, proposed)
+                await asyncio.to_thread(store.update, _apply_source_locked)
             except Exception as exc:
                 rolled_back = previous_source == source
                 if previous_source != source:
@@ -216,7 +245,7 @@ def register_teleop_routes(
                             "source": previous_source,
                             "error": f"控制源配置保存失败: {exc}",
                         },
-                        status=500,
+                        status=409 if profile_conflict else 500,
                     )
                 return web.json_response(
                     {
@@ -254,14 +283,15 @@ def register_teleop_routes(
         accepted = bool(
             await asyncio.to_thread(submit_fn, {"op": "clear_arms", "cmd_json": cmd_json})
         )
-        return web.json_response(
-            {
-                "accepted": accepted,
-                "side": side,
-                "message": "已下发机械臂清错指令，请确认现场急停已旋出" if accepted else "清错指令未被接收，请检查控制状态",
-            },
-            status=202 if accepted else 409,
-        )
+        msg = "已下发机械臂清错指令，请确认现场急停已旋出" if accepted else "清错指令未被接收，请检查控制状态"
+        body_out: dict[str, Any] = {
+            "accepted": accepted,
+            "side": side,
+            "message": msg,
+        }
+        if not accepted:
+            body_out["error"] = msg
+        return web.json_response(body_out, status=202 if accepted else 409)
 
     async def reset_inference_session(request: web.Request) -> web.Response:
         # TODO(inference-reset): 待推理机 RoboOrchardLab hc_tj_async_client.py 订阅 /control/motion/reset 并回传确认后升级为完整闭环。
@@ -292,19 +322,20 @@ def register_teleop_routes(
         accepted = bool(
             await asyncio.to_thread(submit_fn, {"op": "reset_inference", "cmd_json": cmd_json})
         )
-        return web.json_response(
-            {
-                "accepted": accepted,
-                "pending_peer_support": True,
-                "topic": "/control/motion/reset",
-                "message": (
-                    "已向 /control/motion/reset 发送重置信号（TODO 待推理端接入订阅后自动生效；当前请先在推理机重启推理客户端）。"
-                    if accepted
-                    else "重置信号未被接收，请检查控制状态"
-                ),
-            },
-            status=202 if accepted else 409,
+        reset_msg = (
+            "已向 /control/motion/reset 发送重置信号（TODO 待推理端接入订阅后自动生效；当前请先在推理机重启推理客户端）。"
+            if accepted
+            else "重置信号未被接收，请检查控制状态"
         )
+        reset_out: dict[str, Any] = {
+            "accepted": accepted,
+            "pending_peer_support": True,
+            "topic": "/control/motion/reset",
+            "message": reset_msg,
+        }
+        if not accepted:
+            reset_out["error"] = reset_msg
+        return web.json_response(reset_out, status=202 if accepted else 409)
 
     def _check_restart_conflicts() -> web.Response | None:
         recorder = getattr(runtime, "recorder", None)
@@ -342,11 +373,26 @@ def register_teleop_routes(
                         status=409,
                     )
         player = getattr(runtime, "player", None)
-        if player is not None and bool((player.status() or {}).get("is_active")):
-            return web.json_response(
-                {"ok": False, "error": "请先停止当前数据集回放，再重启控制进程"},
-                status=409,
-            )
+        if player is not None:
+            player_status_fn = getattr(player, "status", None)
+            if callable(player_status_fn):
+                try:
+                    player_status = player_status_fn()
+                except Exception:
+                    return web.json_response(
+                        {"ok": False, "error": "无法确认数据集回放状态，已拒绝重启控制进程"},
+                        status=409,
+                    )
+                if not isinstance(player_status, dict):
+                    return web.json_response(
+                        {"ok": False, "error": "回放状态返回格式异常，已拒绝重启控制进程"},
+                        status=409,
+                    )
+                if bool(player_status.get("is_active")):
+                    return web.json_response(
+                        {"ok": False, "error": "请先停止当前数据集回放，再重启控制进程"},
+                        status=409,
+                    )
         if simulation is not None and getattr(simulation, "processes", None):
             return web.json_response(
                 {"ok": False, "error": "请先停止当前仿真，再重启控制进程"},
@@ -397,12 +443,16 @@ def register_teleop_routes(
             )
         status = ctrl.status()
         ok = status.get("state") == "running"
+        restart_msg = "控制进程已重启，请人工确认安全后解除急停" if ok else (status.get("error") or "控制进程重启失败")
+        restart_out: dict[str, Any] = {
+            "ok": ok,
+            "control_runtime": status,
+            "message": restart_msg,
+        }
+        if not ok:
+            restart_out["error"] = restart_msg
         return web.json_response(
-            {
-                "ok": ok,
-                "control_runtime": status,
-                "message": "控制进程已重启，请人工确认安全后解除急停" if ok else (status.get("error") or "控制进程重启失败"),
-            },
+            restart_out,
             status=200 if ok else 503,
         )
 

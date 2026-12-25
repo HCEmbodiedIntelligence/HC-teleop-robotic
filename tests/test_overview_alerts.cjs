@@ -699,3 +699,328 @@ test('alert center keeps unseen errors when sticky-full and suppresses paired bl
     dom.window.close();
   }
 });
+
+test('round2: dismissing translated Chinese log error suppresses raw English recent_subsystem_error, sticky-full preserves suppression, and session change clears alertCenter', async () => {
+  const dom = new JSDOM('<a data-page="logs"></a><div id="alertPopupStack"></div>', {url: 'http://localhost/#overview'});
+  const doc = dom.window.document;
+  Object.defineProperty(doc, 'hidden', {get: () => false});
+  const navLink = doc.querySelector('a');
+  const stack = doc.getElementById('alertPopupStack');
+  const timers = createMockTimers();
+  const center = createAlertCenter(stack, {
+    window: dom.window,
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout,
+    maxVisible: 3,
+  });
+
+  // 1. Push a log error whose message hits explainEntry -> Chinese detail hint.
+  const shown = center.pushLogEntry({
+    id: 11,
+    level: 'error',
+    source: 'vr_gateway',
+    subsystem: 'vr',
+    kind: 'vr_input_fault',
+    time: '2026-12-25T08:00:00.000Z',
+    message: '[vr] [ERROR] no VR pose data for 645 ms',
+  });
+  assert.equal(shown, true);
+  const vrCard = stack.querySelector('.alert-popup.error');
+  assert.ok(vrCard);
+  assert.match(vrCard.textContent, /未收到头显位姿包/);
+
+  // Dismissing the Chinese log card must suppress raw English recent_subsystem_error (both with and without latest_error_id).
+  vrCard.querySelector('.alert-popup-close').click();
+  assert.equal(center.size(), 0);
+  center.syncBlockers({
+    state: 'warning',
+    items: [{
+      code: 'recent_subsystem_error',
+      severity: 'warning',
+      subsystem: 'vr',
+      title: 'vr 子系统近期有 1 条错误',
+      detail: '[vr] [ERROR] no VR pose data for 645 ms',
+      latest_error_id: 11,
+    }],
+  });
+  assert.equal(center.size(), 0);
+  center.syncBlockers({
+    state: 'warning',
+    items: [{
+      code: 'recent_subsystem_error',
+      severity: 'warning',
+      subsystem: 'vr',
+      title: 'vr 子系统近期有 1 条错误',
+      detail: '[vr] [ERROR] no VR pose data for 645 ms',
+    }],
+  });
+  assert.equal(center.size(), 0);
+
+  // 2. Fill all 3 slots with sticky blocked cards; pushing a new log error fails due to capacity
+  // and must NOT prematurely clear dismissedSubsystems for id 11.
+  center.syncBlockers({
+    state: 'blocked',
+    items: [
+      {code: 'b1', severity: 'blocked', subsystem: 'ros', title: 'B1', detail: 'd1'},
+      {code: 'b2', severity: 'blocked', subsystem: 'hardware', title: 'B2', detail: 'd2'},
+      {code: 'b3', severity: 'blocked', subsystem: 'control', title: 'B3', detail: 'd3'},
+    ],
+  });
+  assert.equal(center.size(), 3);
+  const rejected = center.pushLogEntry({
+    id: 12,
+    level: 'error',
+    source: 'vr_gateway',
+    subsystem: 'vr',
+    message: '[vr] [ERROR] no VR pose data for 980 ms',
+  });
+  assert.equal(rejected, false);
+
+  // Freeing blocked cards and syncing error id 11 again still keeps id 11 suppressed,
+  // while syncing newer latest_error_id: 12 surfaces the new blocker.
+  center.syncBlockers({
+    state: 'warning',
+    items: [{
+      code: 'recent_subsystem_error',
+      severity: 'warning',
+      subsystem: 'vr',
+      title: 'vr 子系统近期有 1 条错误',
+      detail: '[vr] [ERROR] no VR pose data for 645 ms',
+      latest_error_id: 11,
+    }],
+  });
+  assert.equal(center.size(), 0);
+  center.syncBlockers({
+    state: 'warning',
+    items: [{
+      code: 'recent_subsystem_error',
+      severity: 'warning',
+      subsystem: 'vr',
+      title: 'vr 子系统近期有 2 条错误',
+      detail: '[vr] [ERROR] no VR pose data for 980 ms',
+      latest_error_id: 12,
+    }],
+  });
+  assert.equal(center.size(), 1);
+
+  // 3. Session ID change in watchBadge clears dismissedKeys and dismissedSubsystems across restarts.
+  stack.querySelector('.alert-popup-close').click();
+  center.pushLogEntry({
+    id: 2,
+    level: 'error',
+    source: 'middleware',
+    subsystem: 'middleware',
+    message: 'restartable fault',
+  });
+  stack.querySelector('.alert-popup-close').click();
+  assert.equal(center.size(), 0);
+
+  let pollStep = 0;
+  const payloads = [
+    {session_id: 'sess-old', summary: [{subsystem: 'middleware', recent_errors: 1, latest_error: {id: 2, message: 'restartable fault'}}]},
+    {session_id: 'sess-new', summary: [{subsystem: 'middleware', recent_errors: 0, latest_error: null}]},
+    {session_id: 'sess-new', summary: [{subsystem: 'middleware', recent_errors: 1, latest_error: {id: 2, level: 'error', source: 'middleware', message: 'restartable fault'}}]},
+  ];
+  const origSetTimeout = global.setTimeout;
+  const origClearTimeout = global.clearTimeout;
+  global.setTimeout = timers.setTimeout;
+  global.clearTimeout = timers.clearTimeout;
+  let watcher;
+  try {
+    watcher = watchBadge(navLink, {
+      fetch: () => Promise.resolve(response(payloads[Math.min(pollStep++, payloads.length - 1)])),
+      alertCenter: center,
+      interval: 5000,
+    });
+    await settle();
+    timers.fireAll();
+    await settle();
+    timers.fireAll();
+    await settle();
+    assert.equal(center.size(), 1);
+    assert.match(stack.textContent, /restartable fault/);
+  } finally {
+    if (watcher) watcher.dispose();
+    center.dispose();
+    global.setTimeout = origSetTimeout;
+    global.clearTimeout = origClearTimeout;
+    dom.window.close();
+  }
+});
+
+test('round2: emergency stop bypasses busy lock while resume stays gated, buttons resync after WS tick & confirm cancel, api reads message, and collectConfig is atomic', async () => {
+  const html = fs.readFileSync(path.join(__dirname, '../middleware/core/static/index.html'), 'utf8');
+  const dom = new JSDOM(html, {url: 'http://localhost/#overview'});
+  const doc = dom.window.document;
+  const timers = createMockTimers();
+  const stack = doc.getElementById('alertPopupStack');
+  const center = createAlertCenter(stack, {
+    window: dom.window,
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout,
+  });
+
+  const baseDir = path.join(__dirname, '../middleware/core/static/modules');
+  const prevDoc = global.document;
+  const prevWin = global.window;
+  const prevFetch = global.fetch;
+  const prevCrypto = global.crypto;
+  const prevAlerts = global.TeleopAlerts;
+  const prevBusy = global.TeleopIsControlBusy;
+  const calls = [];
+  let releaseRestart = null;
+  let currentOutputEnabled = true;
+
+  const makeStatus = () => ({
+    safety_stop_active: !currentOutputEnabled,
+    ros: {
+      state: 'running',
+      domain_id: 79,
+      subscriptions: [],
+      messages: 10,
+      command_mux: {source: 'vr', output_enabled: currentOutputEnabled},
+      ownership: {session_id: 's1', epoch: 1, state: 'OFF', dagger_enabled: false, peers: {motion: true, teleop: true}},
+    },
+    active_blockers: {
+      state: 'blocked',
+      headline: '控制需要处理',
+      items: [{
+        code: 'control_process_unhealthy',
+        severity: 'blocked',
+        subsystem: 'control',
+        title: '控制进程异常',
+        detail: '等待重启',
+        actions: [
+          {id: 'restart_control', label: '重启控制进程', primary: true},
+          {id: 'open_logs', label: '查看日志'},
+        ],
+      }],
+    },
+    performance: {
+      bottleneck: {state: 'warning', source: 'disk_io', label: '写盘告警', headline: '近期发生录制丢帧'},
+      psi: {available: true, io_some_avg10: 5.0},
+      cpu: {sampled: true, core_count: 12, avg_pct: 20, peak_core: 8, peak_pct: 55, peak_iowait_pct: 2.5},
+      control: {samples: 10, last_ms: 1.2, max_ms: 3.4, slow_count: 0, contention_count: 0},
+      callbacks: {max_ms: 2.0, slow_count: 0},
+      media: {active: false},
+      recording: {queue_pct: 40, dropped: 12, recent_dropped: 3},
+      tones: {disk_io: 'bad'},
+    },
+  });
+
+  global.document = doc;
+  global.window = dom.window;
+  global.TeleopAlerts = center;
+  global.crypto = {getRandomValues: (arr) => { arr.fill(3); return arr; }};
+  global.fetch = async (url, opts) => {
+    calls.push({url, method: (opts && opts.method) || 'GET'});
+    if (url === '/api/control/restart') {
+      await new Promise((resolve) => { releaseRestart = resolve; });
+      return {ok: true, status: 200, text: async () => '{"ok":true}', json: async () => ({ok: true, message: 'restarted'})};
+    }
+    if (url === '/api/safety/stop') {
+      currentOutputEnabled = false;
+      return {ok: true, status: 200, text: async () => '{"stopped":true}', json: async () => ({stopped: true})};
+    }
+    if (url === '/api/safety/resume') {
+      currentOutputEnabled = true;
+      return {ok: true, status: 200, text: async () => '{"accepted":true}', json: async () => ({accepted: true})};
+    }
+    if (url === '/api/teleop/clear_errors') {
+      const body = JSON.stringify({accepted: false, message: '请先旋出急停按钮后再清错'});
+      return {ok: false, status: 409, text: async () => body, json: async () => JSON.parse(body)};
+    }
+    return {ok: true, status: 200, text: async () => JSON.stringify(makeStatus()), json: async () => makeStatus()};
+  };
+
+  try {
+    const stateMod = await import('file://' + path.join(baseDir, 'state.js'));
+    const apiMod = await import('file://' + path.join(baseDir, 'api.js'));
+    const configMod = await import('file://' + path.join(baseDir, 'config.js'));
+    const telemetry = await import('file://' + path.join(baseDir, 'telemetry.js'));
+
+    // P2-4: api() extracts payload.message on 409 responses.
+    await assert.rejects(
+      () => apiMod.api('/api/teleop/clear_errors', {method: 'POST', body: '{}'}),
+      /请先旋出急停按钮后再清错/,
+    );
+
+    // P3-6c: performance card displays 10s recent_dropped alongside cumulative dropped.
+    telemetry.renderStatus(makeStatus());
+    assert.match(doc.querySelector('#perfIoMeta').textContent, /近10s丢帧 3 \/ 累计 12/);
+
+    // P2-3: Cancelling window.confirm leaves all buttons enabled and sends no request.
+    dom.window.confirm = () => false;
+    const beforeCancelCalls = calls.length;
+    await telemetry.executeBlockerAction('clear_arms');
+    assert.equal(calls.length, beforeCancelCalls);
+    assert.equal(doc.querySelector('#sourceMotion').disabled, false);
+
+    // Start slow restart_control action; simulate mid-flight WS status push.
+    dom.window.confirm = () => true;
+    const pendingRestart = telemetry.executeBlockerAction('restart_control');
+    await settle();
+    telemetry.renderStatus(makeStatus());
+
+    const popupRestartBtn = stack.querySelector('button[data-action-id="restart_control"]');
+    const popupLogsBtn = stack.querySelector('button[data-action-id="open_logs"]');
+    const stopBtn = doc.querySelector('#stopButton');
+    assert.equal(popupRestartBtn.disabled, true);
+    assert.equal(popupLogsBtn.disabled, false);
+    assert.equal(doc.querySelector('#sourceMotion').disabled, true);
+    assert.equal(doc.querySelector('#interventionResetInference').disabled, true);
+
+    // P1-1: #stopButton (emergency stop) MUST remain enabled and bypass busy lock!
+    assert.equal(stopBtn.textContent, '急停');
+    assert.equal(stopBtn.disabled, false);
+    await telemetry.toggleSafety();
+    assert.ok(calls.some(c => c.url === '/api/safety/stop'));
+
+    // Now output_enabled === false ('解除急停'): resume MUST stay disabled while restart_control is still in flight.
+    assert.equal(stopBtn.textContent, '解除急停');
+    assert.equal(stopBtn.disabled, true);
+    const resumeCallsBefore = calls.filter(c => c.url === '/api/safety/resume').length;
+    await telemetry.toggleSafety();
+    assert.equal(calls.filter(c => c.url === '/api/safety/resume').length, resumeCallsBefore);
+
+    // P2-3: Once restart_control finishes, finally: immediately unlocks resume, source, intervention, and popup buttons.
+    releaseRestart();
+    await pendingRestart;
+    assert.equal(stopBtn.disabled, false);
+    assert.equal(doc.querySelector('#sourceMotion').disabled, false);
+    assert.equal(doc.querySelector('#interventionResetInference').disabled, false);
+    assert.equal(stack.querySelector('button[data-action-id="restart_control"]').disabled, false);
+
+    // P3-6a: collectConfig() does not mutate state.config when validation fails mid-way.
+    const initialCfg = {
+      server: {port: 8080},
+      vr: {listen_port: 9000},
+      ros: {recording: {directory: 'runtime/orig', format: 'mcap', lerobot_fps: 15, lerobot_task: '遥操作'}},
+      camera: {codec: 'H264', streams: []},
+    };
+    stateMod.setConfig(structuredClone(initialCfg));
+    configMod.renderConfig();
+    for (const numInput of doc.querySelectorAll('input[type="number"][data-path]')) {
+      if (!String(numInput.value || '').trim()) numInput.value = '10';
+    }
+    const firstInput = doc.querySelector('input[data-path="server.port"]') || doc.querySelector('input[data-path]');
+    assert.ok(firstInput);
+    const firstPath = firstInput.dataset.path;
+    const origVal = stateMod.getPath(stateMod.config, firstPath);
+    firstInput.value = '9999';
+    const fpsInput = doc.querySelector('#topicRecordingLerobotFps');
+    fpsInput.value = '999'; // invalid (> 60) after [data-path] loop runs
+    assert.throws(() => configMod.collectConfig(), /LeRobot 帧率/);
+    assert.equal(stateMod.getPath(stateMod.config, firstPath), origVal);
+    assert.equal(stateMod.config.ros.recording.lerobot_fps, 15);
+  } finally {
+    center.dispose();
+    global.document = prevDoc;
+    global.window = prevWin;
+    global.fetch = prevFetch;
+    global.crypto = prevCrypto;
+    global.TeleopAlerts = prevAlerts;
+    global.TeleopIsControlBusy = prevBusy;
+    dom.window.close();
+  }
+});

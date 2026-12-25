@@ -294,11 +294,10 @@ class QosEventObserver:
                             handler, entity, _ = self._executor.wait_for_ready_callbacks(timeout_sec=0.)
                             found_meta = self._handler_meta.get(entity) if entity is not None else None
                             meta = dict(found_meta) if found_meta else None
-                        # Always execute handler() even for untracked internal waitables
-                        # (e.g. ROS 2 Humble's /parameter_events publisher QoSEventHandler)
-                        # so _executor_event and _pending_tasks are properly drained.
-                        handler()
-                        failure = handler.exception()
+                            # Execute handler() under _exec_lock so detach_endpoint() cannot return
+                            # and allow endpoint destruction while a native event callback is running.
+                            handler()
+                            failure = handler.exception()
                     except TimeoutException:
                         break
                     if failure is not None:

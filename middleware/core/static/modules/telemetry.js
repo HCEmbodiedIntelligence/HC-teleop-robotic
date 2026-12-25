@@ -1,8 +1,10 @@
 import {
   $,
   $$,
+  beginControlMutation,
   config,
   controlMutationPending,
+  endControlMutation,
   setControlMutationPending,
   setLatestTopicHealth,
   setState,
@@ -25,6 +27,7 @@ let vrPoseFramePending = false;
 let interventionPending = false;
 let interventionStatus = null;
 let interventionCapture = null;
+let latestRosSnapshot = null;
 const jointMonitor = {command:new Map(), feedback:new Map()};
 let jointMonitorRenderTimer = null;
 let latestPipelineActionRate = null;
@@ -69,16 +72,39 @@ export function messageState(info) {
   return ['正常',`${Number(info.hz||0).toFixed(1)} Hz`,'running'];
 }
 
-function isControlBusy() {
+const NON_MUTATING_ACTION_IDS = new Set(['open_logs', 'open_config', 'open_topics']);
+
+export function isControlBusy() {
   return controlMutationPending || interventionPending || blockerActionPending || safetyRequestPending;
+}
+
+function syncSafetyButtonDisabled() {
+  const button = $('#stopButton');
+  if (!button) return;
+  const isEmergencyStopAction = safetyOutputEnabled === true;
+  const locked = isEmergencyStopAction ? safetyRequestPending : (safetyRequestPending || isControlBusy());
+  button.disabled = locked || safetyOutputEnabled === null;
 }
 
 function syncBlockerActionDisabled() {
   if (typeof document?.querySelectorAll !== 'function') return;
   const busy = isControlBusy();
-  for (const btn of $$('#globalBlockerActions button[data-action-id]')) {
+  for (const btn of $$('#globalBlockerActions button[data-action-id], #alertPopupStack button[data-action-id]')) {
+    const actId = String(btn?.dataset?.actionId || '');
+    if (NON_MUTATING_ACTION_IDS.has(actId)) continue;
     btn.disabled = busy;
   }
+}
+
+export function syncControlBusyUi() {
+  syncSafetyButtonDisabled();
+  if (typeof document?.querySelectorAll === 'function') {
+    renderIntervention(interventionStatus, interventionCapture);
+    if (latestRosSnapshot) {
+      renderCommandMux(latestRosSnapshot);
+    }
+  }
+  syncBlockerActionDisabled();
 }
 
 export function renderIntervention(status,capture) {
@@ -230,78 +256,88 @@ export async function executeBlockerAction(actionId) {
     return;
   }
   if (isControlBusy()) return;
+  if (actionId === 'clear_arms') {
+    if (typeof window.confirm === 'function' && !window.confirm('请确认机器人周围安全且实体急停已旋出。确定执行双臂清错吗？')) {
+      return;
+    }
+  }
+  if (actionId === 'restart_control') {
+    if (typeof window.confirm === 'function' && !window.confirm('确认重启托管控制进程？重启完成后需人工解除急停。')) {
+      return;
+    }
+  }
+  if (isControlBusy()) return;
   blockerActionPending = true;
-  setControlMutationPending(true);
-  syncBlockerActionDisabled();
+  beginControlMutation();
+  syncControlBusyUi();
+  let shouldRefresh = false;
   try {
     if (actionId === 'resume_safety') {
+      shouldRefresh = true;
       await api('/api/safety/resume', {
         method: 'POST',
         body: JSON.stringify({reason: 'dashboard blocker resume'}),
       });
       toast('已请求解除急停，正在刷新状态');
-      void refreshStatus().catch(() => {});
       return;
     }
     if (actionId === 'clear_arms') {
-      if (typeof window.confirm === 'function' && !window.confirm('请确认机器人周围安全且实体急停已旋出。确定执行双臂清错吗？')) {
-        return;
-      }
+      shouldRefresh = true;
       const res = await api('/api/teleop/clear_errors', {
         method: 'POST',
         body: JSON.stringify({side: 'both'}),
       });
       toast(res.message || '已下发机械臂清错指令');
-      void refreshStatus().catch(() => {});
       return;
     }
     if (actionId === 'switch_source_vr') {
+      shouldRefresh = true;
       await api('/api/teleop/source', {
         method: 'POST',
         body: JSON.stringify({source: 'vr'}),
       });
       toast('已请求切回 VR 控制源');
-      void refreshStatus().catch(() => {});
       return;
     }
     if (actionId === 'recover_intervention') {
+      shouldRefresh = true;
       const result = await postInterventionAction('recover');
       renderIntervention(result.ownership, result.capture);
       toast('已执行故障复位');
-      void refreshStatus().catch(() => {});
       return;
     }
     if (actionId === 'reset_inference') {
+      shouldRefresh = true;
       // TODO(inference-reset): 待推理端订阅 /control/motion/reset 后实现端到端自动会话重置。
       const res = await api('/api/control/inference/reset', {
         method: 'POST',
         body: JSON.stringify({reason: 'dashboard blocker reset'}),
       });
       toast(res.message || '已发布重置请求，待推理端支持自动重置');
-      void refreshStatus().catch(() => {});
       return;
     }
     if (actionId === 'restart_control') {
-      if (typeof window.confirm === 'function' && !window.confirm('确认重启托管控制进程？重启完成后需人工解除急停。')) {
-        return;
-      }
+      shouldRefresh = true;
       const res = await api('/api/control/restart', {method: 'POST'});
       toast(res.message || '控制进程已重启');
-      void refreshStatus().catch(() => {});
       return;
     }
   } catch (error) {
+    shouldRefresh = true;
     toast(humanizeInterventionError(error.message), true);
-    void refreshStatus().catch(() => {});
   } finally {
     blockerActionPending = false;
-    setControlMutationPending(false);
-    syncBlockerActionDisabled();
+    endControlMutation();
+    syncControlBusyUi();
+    if (shouldRefresh) {
+      void refreshStatus().catch(() => {});
+    }
   }
 }
 
 if (typeof globalThis !== 'undefined') {
   globalThis.TeleopBlockerAction = executeBlockerAction;
+  globalThis.TeleopIsControlBusy = isControlBusy;
 }
 
 export function bindInterventionControls() {
@@ -309,10 +345,9 @@ export function bindInterventionControls() {
   if (resetInfBtn) resetInfBtn.onclick = async () => {
     if (isControlBusy()) return;
     interventionPending = true;
-    setControlMutationPending(true);
-    resetInfBtn.disabled = true;
-    syncBlockerActionDisabled();
+    beginControlMutation();
     setText('#interventionError', '');
+    syncControlBusyUi();
     try {
       // TODO(inference-reset): 待推理端订阅 /control/motion/reset 后实现端到端自动会话重置。
       const res = await api('/api/control/inference/reset', {
@@ -326,25 +361,25 @@ export function bindInterventionControls() {
       toast(msg, true);
     } finally {
       interventionPending = false;
-      setControlMutationPending(false);
-      renderIntervention(interventionStatus, interventionCapture);
+      endControlMutation();
+      syncControlBusyUi();
     }
   };
   const homeButton=$('#interventionHome');
   if(homeButton)homeButton.onclick=async()=>{
     if(isControlBusy()||homeButton.disabled)return;
     interventionPending=true;
-    setControlMutationPending(true);
+    beginControlMutation();
     setText('#interventionError','');
-    renderIntervention(interventionStatus,interventionCapture);
+    syncControlBusyUi();
     try {
       await api('/api/teleop/home',{method:'POST'});
     } catch(error) {
       setText('#interventionError','回零未完成：'+error.message);
     } finally {
       interventionPending=false;
-      setControlMutationPending(false);
-      renderIntervention(interventionStatus,interventionCapture);
+      endControlMutation();
+      syncControlBusyUi();
     }
   };
   const captureMode=$('#interventionCaptureMode');
@@ -352,9 +387,9 @@ export function bindInterventionControls() {
   for(const button of $$('[data-intervention]'))button.onclick=async()=>{
     if(isControlBusy())return;
     interventionPending=true;
-    setControlMutationPending(true);
+    beginControlMutation();
     setText('#interventionError','');
-    renderIntervention(interventionStatus,interventionCapture);
+    syncControlBusyUi();
     try {
       const extra = button.dataset.intervention==='enable_dagger'
         ? {capture_mode:captureMode?.value||'corrections_only'}
@@ -371,8 +406,8 @@ export function bindInterventionControls() {
       } catch(_) {}
     } finally {
       interventionPending=false;
-      setControlMutationPending(false);
-      renderIntervention(interventionStatus,interventionCapture);
+      endControlMutation();
+      syncControlBusyUi();
     }
   };
 }
@@ -398,7 +433,7 @@ export function renderCommandMux(ros) {
   if(sourceState)sourceState.className=mux.output_enabled===false?'error':'running';
   for(const button of $$('.source-switch button')) {
     button.classList.toggle('active',button.dataset.source===source);
-    button.disabled=Boolean(ros.ownership && ros.ownership.state!=='OFF');
+    button.disabled=isControlBusy()||Boolean(ros.ownership && ros.ownership.state!=='OFF');
   }
   setText('#vrCommandTopic',mux.vr_topic||'/control/vr/joint_states');
   setText('#exoCommandTopic',mux.exoskeleton_topic||'/control/exoskeleton/joint_states');
@@ -536,25 +571,27 @@ export function renderSafetyButton(ros, replayWaiting = false) {
   const effectiveEnabled=typeof enabled==='boolean'?(enabled||handover):null;
   safetyOutputEnabled=ros?.state==='running'&&typeof effectiveEnabled==='boolean'?effectiveEnabled:null;
   safetyStatusReceivedAt=Date.now();
-  const busy=isControlBusy();
-  button.disabled=busy||safetyOutputEnabled===null;
+  syncSafetyButtonDisabled();
   button.textContent=safetyRequestPending?'正在处理…':safetyOutputEnabled===null?'急停状态未知':safetyOutputEnabled?'急停':replayWaiting?'恢复遥操作':'解除急停';
   button.className=safetyOutputEnabled===false?'primary':'danger';
   button.title='状态来自中间件命令输出开关，不代表实体硬件急停按钮状态';
 }
 
 export async function toggleSafety() {
-  if(isControlBusy())return;
-  if(safetyOutputEnabled===null||Date.now()-safetyStatusReceivedAt>3000) {
+  if(safetyRequestPending)return;
+  const resume=safetyOutputEnabled===false;
+  if(safetyOutputEnabled===null||(resume&&Date.now()-safetyStatusReceivedAt>3000)) {
+    if(isControlBusy())return;
     renderSafetyButton({});
     try {renderStatus(await api('/api/status'));}catch(error){toast(error.message,true);}
     return;
   }
-  const resume=safetyOutputEnabled===false;
+  if(resume&&isControlBusy())return;
   safetyRequestPending=true;
-  setControlMutationPending(true);
-  syncBlockerActionDisabled();
-  const button=$('#stopButton'); button.disabled=true; button.textContent='正在处理…';
+  if(resume)beginControlMutation();
+  syncControlBusyUi();
+  const button=$('#stopButton');
+  if(button){button.disabled=true;button.textContent='正在处理…';}
   try {
     await api(resume?'/api/safety/resume':'/api/safety/stop',{
       method:'POST',body:JSON.stringify({reason:resume?'dashboard safety resume':'dashboard emergency stop'})});
@@ -564,13 +601,14 @@ export async function toggleSafety() {
     try {
       const status=await api('/api/status');
       safetyRequestPending=false;
-      setControlMutationPending(false);
+      if(resume)endControlMutation();
       renderStatus(status);
+      syncControlBusyUi();
     } catch(error) {
       safetyRequestPending=false;
-      setControlMutationPending(false);
+      if(resume)endControlMutation();
       renderSafetyButton({});
-      syncBlockerActionDisabled();
+      syncControlBusyUi();
       toast(error.message,true);
     }
   }
@@ -683,6 +721,7 @@ export function renderGlobalBlockers(blockers) {
   }
   globalThis.TeleopAlerts?.setActionHandler?.(executeBlockerAction);
   globalThis.TeleopAlerts?.syncBlockers?.(blockers);
+  syncBlockerActionDisabled();
 }
 
 export function renderPerformanceMonitor(perf) {
@@ -764,10 +803,11 @@ export function renderPerformanceMonitor(perf) {
   const ioPsi = Number(psi.io_some_avg10 || 0);
   const qPct = Number(rec.queue_pct || 0);
   const dropped = Number(rec.dropped || 0);
+  const recentDropped = Number(rec.recent_dropped ?? 0);
   setText('#perfIoPressure', `IO ${ioPsi.toFixed(1)}% · 队列 ${qPct.toFixed(1)}%`);
   setText(
     '#perfIoMeta',
-    `iowait ${Number(cpu.peak_iowait_pct || 0).toFixed(1)}% · 丢帧 ${dropped}${rec.export_state ? ' · 导出 ' + rec.export_state : ''}`
+    `iowait ${Number(cpu.peak_iowait_pct || 0).toFixed(1)}% · 近10s丢帧 ${recentDropped} / 累计 ${dropped}${rec.export_state ? ' · 导出 ' + rec.export_state : ''}`
   );
   setCellTone('#perfCellIo', tones.disk_io || '', 'disk_io');
 }
@@ -777,6 +817,7 @@ export function renderStatus(data) {
   renderPerformanceMonitor(data.performance);
   renderControlRuntime(data.control_runtime);
   const ros=data.ros||{}, vr=data.vr||{}, cam=data.camera||{};
+  latestRosSnapshot = ros;
   const domain = ros.domain_id ?? config?.ros?.domain_id ?? 0;
   setState('#rosState',ros.state);
   setText('#rosMeta',`${(ros.subscriptions||[]).length} 个订阅 · ${ros.messages||0} 条消息 · Domain ${domain}`);

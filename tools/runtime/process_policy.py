@@ -53,33 +53,51 @@ def _detect_online_cpus() -> set[int]:
     return set(range(count))
 
 
-def _detect_cgroup_cpuset() -> set[int]:
-    """Read cgroup v2/v1 effective cpuset ceiling; empty means unrestricted beyond online CPUs."""
-    v2 = _read_cpu_file("/sys/fs/cgroup/cpuset.cpus.effective")
-    if v2:
-        return v2
+def _detect_cgroup_cpuset(
+    *,
+    proc_cgroup_path: Path = Path("/proc/self/cgroup"),
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
+) -> set[int]:
+    """Read process-level cgroup v2/v1 effective cpuset ceiling; empty means unrestricted beyond online CPUs."""
+    # Always resolve /proc/self/cgroup FIRST so systemd slice AllowedCPUs or container
+    # sub-cgroups are honored instead of reading the host-wide root cgroup mask.
     try:
-        for line in Path("/proc/self/cgroup").read_text(encoding="utf-8", errors="replace").splitlines():
-            parts = line.split(":", 2)
-            if len(parts) != 3:
-                continue
-            _hid, controllers, rel_path = parts
-            if controllers == "" or "cpuset" in controllers.split(","):
-                rel = rel_path.lstrip("/")
-                if controllers == "":
-                    cand = Path("/sys/fs/cgroup") / rel / "cpuset.cpus.effective"
-                    parsed = _read_cpu_file(str(cand))
+        lines = proc_cgroup_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        lines = []
+
+    for line in lines:
+        parts = line.split(":", 2)
+        if len(parts) != 3:
+            continue
+        _hid, controllers, rel_path = parts
+        rel = rel_path.strip().lstrip("/")
+        if controllers == "":
+            cur = (cgroup_root / rel) if rel else cgroup_root
+            while True:
+                for fname in ("cpuset.cpus.effective", "cpuset.cpus"):
+                    parsed = _read_cpu_file(str(cur / fname))
                     if parsed:
                         return parsed
-                else:
-                    for fname in ("cpuset.effective_cpus", "cpuset.cpus"):
-                        cand = Path("/sys/fs/cgroup/cpuset") / rel / fname
-                        parsed = _read_cpu_file(str(cand))
-                        if parsed:
-                            return parsed
-    except OSError:
-        pass
-    return _read_cpu_file("/sys/fs/cgroup/cpuset/cpuset.effective_cpus")
+                if cur == cgroup_root or cgroup_root not in cur.parents:
+                    break
+                cur = cur.parent
+        elif "cpuset" in controllers.split(","):
+            v1_base = cgroup_root / "cpuset"
+            cur = (v1_base / rel) if rel else v1_base
+            while True:
+                for fname in ("cpuset.effective_cpus", "cpuset.cpus"):
+                    parsed = _read_cpu_file(str(cur / fname))
+                    if parsed:
+                        return parsed
+                if cur == v1_base or v1_base not in cur.parents:
+                    break
+                cur = cur.parent
+
+    v2_root = _read_cpu_file(str(cgroup_root / "cpuset.cpus.effective"))
+    if v2_root:
+        return v2_root
+    return _read_cpu_file(str(cgroup_root / "cpuset" / "cpuset.effective_cpus"))
 
 
 def _clamp_nice(value: int, *, min_nice: int = -19, max_nice: int = 19) -> int:
@@ -125,7 +143,7 @@ def resolve_role_policy(
     if role not in PROCESS_ROLES:
         raise ValueError(f"Unknown process role: {role!r}; expected one of {sorted(PROCESS_ROLES)}")
 
-    topo = topology if topology is not None else load_cpu_topology(repo_root)
+    topo = topology if topology is not None else load_cpu_topology(repo_root, prefer_mode_specific=True)
     online = set(online_cpus) if online_cpus is not None else _detect_online_cpus()
     if allowed_cpus is not None:
         allowed = set(allowed_cpus) & online if online else set(allowed_cpus)

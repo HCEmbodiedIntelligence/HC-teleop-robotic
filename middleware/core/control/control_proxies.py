@@ -464,7 +464,9 @@ class IsolatedRosBridge:
             "_latest_observed_joint_names",
             "_latest_observed_joints_mono",
             "_latest_drag_status",
+            "_latest_drag_status_mono",
             "_latest_teleop_capabilities",
+            "_latest_teleop_capabilities_mono",
         }
     )
 

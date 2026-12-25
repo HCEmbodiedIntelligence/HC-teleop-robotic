@@ -153,12 +153,25 @@ hc_load_cpu_topology() {
   fi
 
   local has_ecat=0
-  if [[ "${HC_HAS_ETHERCAT_MASTER:-auto}" == "1" || "${HC_HAS_ETHERCAT_MASTER:-auto}" == "true" ]]; then
+  local ecat_raw="${HC_HAS_ETHERCAT_MASTER:-auto}"
+  ecat_raw="${ecat_raw,,}"
+  if [[ "${ecat_raw}" == "1" || "${ecat_raw}" == "true" || "${ecat_raw}" == "yes" || "${ecat_raw}" == "on" ]]; then
     has_ecat=1
-  elif [[ "${HC_HAS_ETHERCAT_MASTER:-auto}" == "0" || "${HC_HAS_ETHERCAT_MASTER:-auto}" == "false" ]]; then
+  elif [[ "${ecat_raw}" == "0" || "${ecat_raw}" == "false" || "${ecat_raw}" == "no" || "${ecat_raw}" == "off" ]]; then
     has_ecat=0
   elif pgrep -f "[j]oint_driver_redis|(^|/)[t]est_redis([[:space:]]|$)" >/dev/null 2>&1; then
     has_ecat=1
+  fi
+
+  local explicit_generic=0
+  if [[ "${_ov_marvin_cpu}" != "__UNSET__" || "${_ov_rt_excl}" != "__UNSET__" || "${_ov_support}" != "__UNSET__" || "${_ov_x1_support}" != "__UNSET__" ]]; then
+    explicit_generic=1
+  fi
+  export HC_TOPOLOGY_EXPLICIT_GENERIC="${explicit_generic}"
+  if [[ "${has_ecat}" -eq 1 ]]; then
+    export HC_TOPOLOGY_DERIVED_MODE="x1l"
+  else
+    export HC_TOPOLOGY_DERIVED_MODE="std"
   fi
 
   local def_marvin def_support def_rt_excl
@@ -235,10 +248,12 @@ hc_load_cpu_topology() {
   export HC_MARVIN_NICE HC_MARVIN_RTPRIO HC_CAMERA_NICE HC_X1_CAMERA_NICE HC_WEBRTC_NICE HC_RECORDING_NICE
 
   local min_cores="${HC_TOPOLOGY_MIN_CORES:-12}"
-  if [[ ! "${min_cores}" =~ ^[0-9]+$ ]] || (( min_cores < 1 )); then
+  if [[ ! "${min_cores}" =~ ^[0-9]+$ ]] || (( 10#${min_cores} < 1 )); then
     min_cores=12
-    export HC_TOPOLOGY_MIN_CORES=12
+  else
+    min_cores="$(( 10#${min_cores} ))"
   fi
+  export HC_TOPOLOGY_MIN_CORES="${min_cores}"
   if command -v taskset >/dev/null 2>&1 && [[ "$(nproc --all 2>/dev/null || echo 1)" -ge "${min_cores}" ]]; then
     export HC_TOPOLOGY_ACTIVE=1
   else

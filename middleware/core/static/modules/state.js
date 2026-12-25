@@ -39,8 +39,8 @@ export const DEFAULT_TOPIC_DESCRIPTIONS={
   "/cameras/Bfront/color": "Bfront 相机原始彩色图像",
   "/cameras/stereo/color/compressed": "双目相机拼接彩色压缩图像，用于双目观察与录制"
 };
-export const $ = (selector, root=document) => root.querySelector(selector);
-export const $$ = (selector, root=document) => [...root.querySelectorAll(selector)];
+export const $ = (selector, root=document) => typeof root?.querySelector === 'function' ? root.querySelector(selector) : null;
+export const $$ = (selector, root=document) => typeof root?.querySelectorAll === 'function' ? [...root.querySelectorAll(selector)] : [];
 export let config = null;
 export let profilesData = {active:'', profiles:[], standard_topics:{}};
 export let ws = null;
@@ -140,6 +140,7 @@ export function setPath(object,path,value) {
 
 export let simulationLastState = null;
 export let datasetFormat = 'mcap';
+export let controlMutationDepth = 0;
 export let controlMutationPending = false;
 export function setConfig(value) { config = value; }
 export function setProfilesData(value) { profilesData = value; }
@@ -149,4 +150,15 @@ export function setDiscoveredTopics(value) { discoveredTopics = value; }
 export function setLatestTopicHealth(value) { latestTopicHealth = value; }
 export function setSimulationLastState(value) { simulationLastState = value; }
 export function setDatasetFormat(value) { datasetFormat = value; }
-export function setControlMutationPending(value) { controlMutationPending = Boolean(value); }
+export function beginControlMutation() {
+  controlMutationDepth += 1;
+  controlMutationPending = true;
+}
+export function endControlMutation() {
+  controlMutationDepth = Math.max(0, controlMutationDepth - 1);
+  controlMutationPending = controlMutationDepth > 0;
+}
+export function setControlMutationPending(value) {
+  controlMutationDepth = value ? Math.max(1, controlMutationDepth) : 0;
+  controlMutationPending = controlMutationDepth > 0;
+}
