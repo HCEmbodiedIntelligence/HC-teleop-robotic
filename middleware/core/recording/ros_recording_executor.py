@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import multiprocessing as mp
 import os
 import queue
@@ -33,6 +34,8 @@ from ..control.topic_health import evaluate_clock_offset
 
 
 from ..control.control_worker import _offer_latest as _put_latest
+
+_LOG = logging.getLogger(__name__)
 
 
 _CDR_HEADER_TYPES = {
@@ -416,11 +419,22 @@ def _raw_recording_process(
         qos_observer.start()
 
         def destroy_subscription_safe(subscription: Any) -> None:
+            nonlocal qos_observer
             if qos_observer is not None:
                 try:
                     qos_observer.detach_endpoint(node, subscription)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _LOG.warning(
+                        "Failed to detach QoS observer endpoint before destroy_subscription: %s",
+                        exc,
+                    )
+                if callable(getattr(qos_observer, "has_endpoint_handlers", None)) and qos_observer.has_endpoint_handlers(node, subscription):
+                    _LOG.warning("Closing QoS observer because endpoint handlers remained attached")
+                    try:
+                        qos_observer.close()
+                    except Exception as close_exc:
+                        _LOG.warning("Failed to close QoS observer cleanly: %s", close_exc)
+                    qos_observer = None
             node.destroy_subscription(subscription)
 
         def create_subscription(item: dict[str, Any], source: str, *, recording: bool,
@@ -881,12 +895,22 @@ class RosRecordingExecutor:
                 topics=[topic for state in states for topic in (state.get('warm_qos_override') or {}).get('topics', [])],
                 scope='ordinary warm sensors excluding reliable Servo events and logical grip samples')
                 if any(state.get('warm_qos_override') is not None for state in states) else None)
-            combined['qos_mismatches'] = [
-                item
-                for state in states
-                for item in (state.get('qos_mismatches') or ())
-                if isinstance(item, dict)
-            ]
+            dedup_qos: dict[tuple[str, str, str], dict[str, Any]] = {}
+            for state in states:
+                for item in (state.get('qos_mismatches') or ()):
+                    if not isinstance(item, dict):
+                        continue
+                    qkey = (
+                        str(item.get('topic') or ''),
+                        str(item.get('endpoint_kind') or ''),
+                        str(item.get('event_type') or ''),
+                    )
+                    prev = dedup_qos.get(qkey)
+                    if prev is None or int(item.get('count') or item.get('total_count') or 0) >= int(
+                        prev.get('count') or prev.get('total_count') or 0
+                    ):
+                        dedup_qos[qkey] = dict(item)
+            combined['qos_mismatches'] = list(dedup_qos.values())
         combined['readers'] = [{**worker['status'], 'group': worker['name']} for worker in self._workers]
         with self._lock:
             self._status.update(combined)

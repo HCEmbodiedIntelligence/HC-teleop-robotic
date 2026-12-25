@@ -571,3 +571,163 @@ def test_process_policy_12_core_partitioning_and_small_host_degradation(monkeypa
     dev_policy = resolve_role_policy("recording_reader_shared", topology=topo_x1l, online_cpus=eight, allowed_cpus=eight)
     assert dev_policy.degraded is True
     assert dev_policy.cpus == frozenset()
+
+
+def test_diagnostic_logs_bracket_regex_precision_and_tail_seek_line_alignment(tmp_path):
+    project = tmp_path / "project"
+    session = project / "runtime/teleop_logs/session_20261225_200000"
+    (session / "control").mkdir(parents=True)
+    (session / "middleware").mkdir(parents=True)
+    ext_root = tmp_path / "HC_X1/runtime"
+    ext_session = ext_root / "session_20261225_195900/drivers"
+    ext_session.mkdir(parents=True)
+    svc = DiagnosticLogs(
+        project,
+        session / "middleware",
+        poll_interval=0.02,
+        external_roots=[("hardware", ext_root)],
+    ).start()
+    try:
+        # P2-8: module names containing _err / -error / -warn must stay info, not error/warn.
+        def _level(line: str) -> str:
+            entries = svc._raw_entry(line, "test.log", 1, f"k:{line}")
+            return entries[0]["level"] if entries else "filtered"
+
+        assert _level("[camera_err] connected ok") == "info"
+        assert _level("[no-error] healthy") == "info"
+        assert _level("[auth-warn] ok") == "info"
+        assert _level("[RTPS_QOS_CHECK Error] incompatible qos") == "error"
+        assert _level("[HC-Middleware ERR] failed") == "error"
+        assert _level("[HC-Adapters WARN] retrying") == "warning"
+
+        # P2-8: external active log tail seek (size - 65536) skips partial line and orphan traceback lines.
+        big_log = ext_session / "big.log"
+        orphan_tail = "  File \"orphan.py\", line 99, in fake\n"
+        real_err = f"[HC-Middleware ERR] [{time.time():.6f}] real aligned error after seek\n"
+        big_log.write_text((orphan_tail * 2000) + real_err, encoding="utf-8")
+        res = _wait_for(
+            svc,
+            lambda r: any("real aligned error after seek" in e["message"] for e in r["entries"]),
+        )
+        assert not any("orphan.py" in e["message"] for e in res["entries"])
+    finally:
+        svc.close()
+
+
+def test_qos_observer_cleans_humble_weakref_callback_group_entities(monkeypatch):
+    import weakref
+
+    pytest.importorskip("rclpy")
+    import middleware.core.control.qos_event_observer as qos_mod
+
+    class HumbleCallbackGroup:
+        """Matches ROS 2 Humble CallbackGroup: weakref set .entities and NO remove_entity()."""
+
+        def __init__(self):
+            self.entities = set()
+
+        def add_entity(self, entity):
+            self.entities.add(weakref.ref(entity))
+
+    class Handler:
+        def __init__(self, group, event_type, callback):
+            self.callback_group, self.event_type, self.callback = group, event_type, callback
+            self._exc = None
+
+        def __call__(self):
+            return None
+
+        def exception(self):
+            return self._exc
+
+    class Owner:
+        def __init__(self, context, name="node"):
+            self.context = context
+            self._name = name
+            self.waitables, self.publishers, self.subscriptions = [], [], []
+
+        def get_name(self):
+            return self._name
+
+        def add_waitable(self, item):
+            self.waitables.append(item)
+
+        def remove_waitable(self, item):
+            self.waitables.remove(item)
+
+        def destroy_node(self):
+            pass
+
+    ctx = object()
+    owner = Owner(ctx, "rec")
+    obs_node = Owner(ctx, "rec_qos_observer")
+    monkeypatch.setattr(qos_mod, "Node", Mock(return_value=obs_node))
+    monkeypatch.setattr(qos_mod, "QoSEventHandler", Handler)
+    monkeypatch.setattr(qos_mod, "ReentrantCallbackGroup", HumbleCallbackGroup)
+
+    class FakeExec:
+        def __init__(self, context):
+            pass
+
+        def add_node(self, _node):
+            pass
+
+        def wait_for_ready_callbacks(self, **_kw):
+            raise qos_mod.TimeoutException()
+
+        def shutdown(self, timeout_sec):
+            return True
+
+    monkeypatch.setattr(qos_mod, "SingleThreadedExecutor", FakeExec)
+
+    def _default_incompatible_qos_callback(event):
+        return event
+
+    _default_incompatible_qos_callback.__module__ = "rclpy.qos_event"
+    _default_incompatible_qos_callback.__qualname__ = (
+        "SubscriptionEventCallbacks.create_event_handlers.<locals>._default_incompatible_qos_callback"
+    )
+    obs = qos_mod.QosEventObserver([owner], enabled=True)
+    assert obs.start()
+    try:
+        orig_group = HumbleCallbackGroup()
+        for _ in range(20):
+            handler = Handler(
+                orig_group,
+                qos_mod.QoSSubscriptionEventType.RCL_SUBSCRIPTION_REQUESTED_INCOMPATIBLE_QOS,
+                _default_incompatible_qos_callback,
+            )
+            orig_group.add_entity(handler)
+            sub = SimpleNamespace(topic_name="/cam/image", event_handlers=[handler])
+            owner.subscriptions = [sub]
+            owner.waitables = [handler]
+            assert obs.refresh() == 1
+            assert handler.callback_group is obs._group
+            assert weakref.ref(handler) in obs._group.entities
+            assert weakref.ref(handler) not in orig_group.entities
+            assert obs.detach_endpoint(owner, sub) == 1
+            assert weakref.ref(handler) not in obs._group.entities
+            assert weakref.ref(handler) in orig_group.entities
+            assert len(obs._group.entities) == 0
+    finally:
+        obs.close()
+
+
+def test_hardware_manifest_allows_single_arm_debug_but_blocks_wrong_profile():
+    # Single-arm bringup: 7 right-arm joints online, 7 left-arm joints absent -> NOT mismatch.
+    expected = [f"Joint{i}_R" for i in range(1, 8)] + [f"Joint{i}_L" for i in range(1, 8)]
+    single_arm = infer_manifest_from_observations(
+        active_profile_id="x1",
+        expected_arm_joints=expected,
+        observed_joint_names=[f"Joint{i}_R" for i in range(1, 8)],
+    )
+    assert single_arm["profile_mismatch"] is None
+
+    # Wrong robot profile (0 matching arm joints) -> still blocked.
+    wrong = infer_manifest_from_observations(
+        active_profile_id="x1",
+        expected_arm_joints=expected,
+        observed_joint_names=[f"openarm_left_joint{i}" for i in range(1, 8)],
+    )
+    assert wrong["profile_mismatch"] is not None
+    assert wrong["profile_mismatch"]["kind"] == "missing_expected_arm_joints"

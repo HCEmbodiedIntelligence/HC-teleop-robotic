@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import asdict, dataclass
+from fractions import Fraction
 import json
 import os
 from pathlib import Path
@@ -151,7 +152,7 @@ def _probe_pyav_encoder(codec_name: str) -> bool:
         ctx.width = 64
         ctx.height = 64
         ctx.pix_fmt = "yuv420p"
-        ctx.time_base = "1/30"
+        ctx.time_base = Fraction(1, 30)
         ctx.bit_rate = 200_000
         ctx.open()
         frame = av.VideoFrame.from_ndarray(np.zeros((64, 64, 3), dtype=np.uint8), format="rgb24")
@@ -330,6 +331,23 @@ def plan_resource_allocation(
             ctrl_cpu = x1l_pool.pop(0)
         x1l_marvin = x1l_pool[0] if x1l_pool else std_marvin
 
+    if x1l_marvin in {ecat_cpu, v23_cpu, ctrl_cpu}:
+        ecat_sibs = set(by_id[ecat_cpu]["siblings"]) if ecat_cpu in by_id else {ecat_cpu}
+        smt_fallbacks = [
+            cid for cid in all_ids if cid not in (sys_sibs | {ecat_cpu, v23_cpu, ctrl_cpu})
+        ]
+        non_ecat_smt = [cid for cid in smt_fallbacks if cid not in ecat_sibs]
+        chosen_pool = non_ecat_smt or smt_fallbacks
+        if chosen_pool:
+            x1l_marvin = chosen_pool[0]
+            plan_notes.append(
+                "Only 3 non-system physical cores detected; X1L EtherCAT mode shares a physical core via SMT sibling for Marvin RT (6+ physical cores recommended for X1L)."
+            )
+        else:
+            plan_notes.append(
+                "Insufficient CPU threads for isolated X1L EtherCAT + Marvin RT cores; X1L RT roles share cores (6+ physical cores recommended)."
+            )
+
     std_rt_set = {std_marvin, v23_cpu, ctrl_cpu}
     x1l_rt_set = {ecat_cpu, x1l_marvin, v23_cpu, ctrl_cpu}
     active_rt_set = x1l_rt_set if has_ethercat else std_rt_set
@@ -445,7 +463,7 @@ def run_micro_benchmark(
         ctx.width = 640
         ctx.height = 480
         ctx.pix_fmt = "yuv420p"
-        ctx.time_base = "1/30"
+        ctx.time_base = Fraction(1, 30)
         ctx.bit_rate = 1_500_000
         ctx.options = {"preset": "ultrafast", "tune": "zerolatency"}
         ctx.thread_count = 2

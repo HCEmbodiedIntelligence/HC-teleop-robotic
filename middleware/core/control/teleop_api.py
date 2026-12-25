@@ -23,6 +23,23 @@ def register_teleop_routes(
 ) -> None:
     """注册基础 ROS 话题发布、安全控制与遥操控制源接口。"""
 
+    source_switch_lock = asyncio.Lock()
+    fallback_restart_lock = asyncio.Lock()
+
+    async def _read_json_object(
+        request: web.Request,
+    ) -> tuple[dict[str, Any] | None, web.Response | None]:
+        raw = await request.read()
+        if not raw or not raw.strip():
+            return {}, None
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return None, web.json_response({"error": "Invalid JSON body"}, status=400)
+        if not isinstance(data, dict):
+            return None, web.json_response({"error": "JSON body must be an object"}, status=400)
+        return data, None
+
     async def get_topics(_request: web.Request) -> web.Response:
         status = runtime.ros.status() if runtime.ros else {}
         return web.json_response(status.get("discovered_topics", []))
@@ -38,7 +55,9 @@ def register_teleop_routes(
         return web.json_response({"accepted": accepted}, status=202 if accepted else 429)
 
     async def emergency_stop(request: web.Request) -> web.Response:
-        data = await request.json() if request.can_read_body else {}
+        data, err = await _read_json_object(request)
+        if err is not None:
+            return err
         runtime._on_safety_event(str(data.get("reason", "dashboard emergency stop")))
         return web.json_response({"accepted": True}, status=202)
 
@@ -57,7 +76,9 @@ def register_teleop_routes(
             )
         isolated = getattr(runtime.ros, "isolated_control_process", False) is True
         fence = runtime.ros.authorization_fence() if isolated else None
-        data = await request.json() if request.can_read_body else {}
+        data, err = await _read_json_object(request)
+        if err is not None:
+            return err
         reason = str(data.get("reason", "dashboard safety resume"))
         accepted = (
             await asyncio.to_thread(
@@ -98,71 +119,87 @@ def register_teleop_routes(
         return web.json_response({"accepted": True}, status=202)
 
     async def set_control_source(request: web.Request) -> web.Response:
-        data = await request.json()
+        data, err = await _read_json_object(request)
+        if err is not None:
+            return err
         source = str(data.get("source", "")).strip().lower()
         if source not in {"vr", "exoskeleton", "motion"}:
             raise web.HTTPBadRequest(text="source must be vr, exoskeleton or motion")
-        if runtime.ros is None or runtime.ros.status().get("state") != "running":
-            raise web.HTTPServiceUnavailable(text="ROS bridge is not running")
-        if runtime.ros.ownership.active:
-            raise web.HTTPConflict(text="人工干预会话正在管理控制来源")
+        async with source_switch_lock:
+            if runtime.ros is None or runtime.ros.status().get("state") != "running":
+                raise web.HTTPServiceUnavailable(text="ROS bridge is not running")
+            if runtime.ros.ownership.active:
+                raise web.HTTPConflict(text="人工干预会话正在管理控制来源")
 
-        ros_mux = (runtime.ros.status() or {}).get("command_mux") or {}
-        previous_source = str(
-            ros_mux.get("source")
-            or runtime.config.get("ros", {}).get("command_mux", {}).get("source")
-            or store.value.get("ros", {}).get("command_mux", {}).get("source")
-            or "vr"
-        ).strip().lower()
-        if previous_source not in {"vr", "exoskeleton", "motion"}:
-            previous_source = "vr"
-        proposed = copy.deepcopy(store.value)
-        proposed["ros"]["command_mux"]["source"] = source
+            ros_mux = (runtime.ros.status() or {}).get("command_mux") or {}
+            previous_source = str(
+                ros_mux.get("source")
+                or runtime.config.get("ros", {}).get("command_mux", {}).get("source")
+                or store.value.get("ros", {}).get("command_mux", {}).get("source")
+                or "vr"
+            ).strip().lower()
+            if previous_source not in {"vr", "exoskeleton", "motion"}:
+                previous_source = "vr"
+            proposed = copy.deepcopy(store.value)
+            proposed["ros"]["command_mux"]["source"] = source
 
-        # 立即切换实时控制仲裁与头显状态，再完成配置落盘，避免磁盘写延迟阻塞切源响应。
-        runtime.config["ros"]["command_mux"]["source"] = source
-        accepted = runtime.ros.set_control_source(source)
-        runtime.ros.publish(
-            "/control/teleop/enabled",
-            "std_msgs/msg/Bool",
-            {"data": source == "vr"},
-        )
-        runtime.emit(
-            envelope("control_source", "middleware", {"source": source}),
-            ["websocket"],
-        )
-        SafetyController.send_snapshot(runtime, source_override=source)
-        try:
-            await asyncio.to_thread(store.save, proposed)
-        except Exception as exc:
-            if previous_source != source:
-                runtime.config["ros"]["command_mux"]["source"] = previous_source
-                try:
-                    runtime.ros.set_control_source(previous_source)
-                    runtime.ros.publish(
-                        "/control/teleop/enabled",
-                        "std_msgs/msg/Bool",
-                        {"data": previous_source == "vr"},
-                    )
-                    runtime.emit(
-                        envelope("control_source", "middleware", {"source": previous_source}),
-                        ["websocket"],
-                    )
-                    SafetyController.send_snapshot(runtime, source_override=previous_source)
-                except Exception:
-                    pass
-            return web.json_response(
-                {
-                    "accepted": False,
-                    "source": previous_source,
-                    "error": f"控制源配置保存失败: {exc}",
-                },
-                status=500,
+            try:
+                accepted = bool(runtime.ros.set_control_source(source))
+            except ValueError as exc:
+                return web.json_response(
+                    {"accepted": False, "source": previous_source, "error": str(exc)},
+                    status=409,
+                )
+            if not accepted:
+                return web.json_response(
+                    {
+                        "accepted": False,
+                        "source": previous_source,
+                        "error": "控制源切换被拒绝或限流",
+                    },
+                    status=429,
+                )
+
+            # 立即切换实时控制仲裁与头显状态，再完成配置落盘，避免磁盘写延迟阻塞切源响应。
+            runtime.config["ros"]["command_mux"]["source"] = source
+            runtime.ros.publish(
+                "/control/teleop/enabled",
+                "std_msgs/msg/Bool",
+                {"data": source == "vr"},
             )
-        return web.json_response(
-            {"accepted": accepted, "source": source},
-            status=202 if accepted else 429,
-        )
+            runtime.emit(
+                envelope("control_source", "middleware", {"source": source}),
+                ["websocket"],
+            )
+            SafetyController.send_snapshot(runtime, source_override=source)
+            try:
+                await asyncio.to_thread(store.save, proposed)
+            except Exception as exc:
+                if previous_source != source:
+                    runtime.config["ros"]["command_mux"]["source"] = previous_source
+                    try:
+                        runtime.ros.set_control_source(previous_source)
+                        runtime.ros.publish(
+                            "/control/teleop/enabled",
+                            "std_msgs/msg/Bool",
+                            {"data": previous_source == "vr"},
+                        )
+                        runtime.emit(
+                            envelope("control_source", "middleware", {"source": previous_source}),
+                            ["websocket"],
+                        )
+                        SafetyController.send_snapshot(runtime, source_override=previous_source)
+                    except Exception:
+                        pass
+                return web.json_response(
+                    {
+                        "accepted": False,
+                        "source": previous_source,
+                        "error": f"控制源配置保存失败: {exc}",
+                    },
+                    status=500,
+                )
+            return web.json_response({"accepted": True, "source": source}, status=202)
 
     async def clear_arm_errors(request: web.Request) -> web.Response:
         if runtime.ros is None or runtime.ros.status().get("state") != "running":
@@ -176,11 +213,10 @@ def register_teleop_routes(
                 {"accepted": False, "error": "当前控制桥未启用机械臂清错接口"},
                 status=503,
             )
-        try:
-            data = await request.json() if request.can_read_body else {}
-        except (ValueError, TypeError):
-            data = {}
-        side = str((data or {}).get("side") or "both").strip().lower()
+        data, err = await _read_json_object(request)
+        if err is not None:
+            return err
+        side = str(data.get("side") or "both").strip().lower()
         if side not in {"both", "left", "right"}:
             return web.json_response(
                 {"accepted": False, "error": "side 参数仅支持 both、left 或 right"},
@@ -212,11 +248,10 @@ def register_teleop_routes(
                 {"accepted": False, "error": "当前控制桥未启用推理会话重置接口"},
                 status=503,
             )
-        try:
-            data = await request.json() if request.can_read_body else {}
-        except (ValueError, TypeError):
-            data = {}
-        reason = str((data or {}).get("reason") or "dashboard inference reset").strip()[:200]
+        data, err = await _read_json_object(request)
+        if err is not None:
+            return err
+        reason = str(data.get("reason") or "dashboard inference reset").strip()[:200]
         cmd_json = json.dumps(
             {
                 "action": "reset_session",
@@ -244,11 +279,33 @@ def register_teleop_routes(
         )
 
     def _check_restart_conflicts() -> web.Response | None:
-        if runtime.recorder is not None and runtime.recorder.is_recording():
-            return web.json_response(
-                {"ok": False, "error": "请先停止当前录制，再重启控制进程"},
-                status=409,
-            )
+        recorder = getattr(runtime, "recorder", None)
+        if recorder is not None:
+            if recorder.is_recording():
+                return web.json_response(
+                    {"ok": False, "error": "请先停止当前录制，再重启控制进程"},
+                    status=409,
+                )
+            status_fn = getattr(recorder, "status", None)
+            if callable(status_fn):
+                try:
+                    rec_status = status_fn() or {}
+                except Exception:
+                    rec_status = {}
+                if isinstance(rec_status, dict):
+                    export_state = str(rec_status.get("export_state") or "").strip().lower()
+                    corr = rec_status.get("corrections")
+                    corr_active = isinstance(corr, dict) and bool(corr.get("active"))
+                    if (
+                        rec_status.get("recording")
+                        or rec_status.get("writer_pid") is not None
+                        or export_state in {"exporting", "draining", "queued", "running"}
+                        or corr_active
+                    ):
+                        return web.json_response(
+                            {"ok": False, "error": "录制或后台导出尚未完成，请等待完成后再重启控制运行时"},
+                            status=409,
+                        )
         player = getattr(runtime, "player", None)
         if player is not None and bool((player.status() or {}).get("is_active")):
             return web.json_response(
@@ -263,7 +320,9 @@ def register_teleop_routes(
         ros_obj = getattr(runtime, "ros", None)
         own_obj = getattr(ros_obj, "ownership", None) if ros_obj is not None else None
         own_state = str(getattr(own_obj, "state", "") or "").upper()
-        if own_state in {"AUTO", "MANUAL", "TAKEOVER", "RETURNING"}:
+        if own_state in {"HOLD", "AUTO", "MANUAL", "TAKEOVER", "RETURNING"} or bool(
+            getattr(own_obj, "dagger_enabled", False)
+        ):
             return web.json_response(
                 {"ok": False, "error": "请先暂停或结束当前模型控制与人工接管，再重启控制进程"},
                 status=409,
@@ -285,14 +344,12 @@ def register_teleop_routes(
                 status=409,
             )
         sim_lock = getattr(simulation, "lock", None) if simulation is not None else None
+        restart_lock = sim_lock if sim_lock is not None else fallback_restart_lock
         try:
-            if sim_lock is not None:
-                async with sim_lock:
-                    conflict = _check_restart_conflicts()
-                    if conflict is not None:
-                        return conflict
-                    await runtime.restart(copy.deepcopy(store.value))
-            else:
+            async with restart_lock:
+                conflict = _check_restart_conflicts()
+                if conflict is not None:
+                    return conflict
                 await runtime.restart(copy.deepcopy(store.value))
         except Exception as exc:
             return web.json_response(

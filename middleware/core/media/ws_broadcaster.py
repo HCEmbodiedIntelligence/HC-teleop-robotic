@@ -28,6 +28,7 @@ class WebSocketBroadcaster:
         max_queue_size: int = 256,
     ) -> None:
         self.clients: set[web.WebSocketResponse] = set()
+        self._handshaking: dict[web.WebSocketResponse, deque[str]] = {}
         self.pending: dict[str, dict[str, Any]] = {}
         self._state_queue: deque[dict[str, Any]] = deque()
         self._max_queue_size = max(1, int(max_queue_size))
@@ -91,6 +92,47 @@ class WebSocketBroadcaster:
         except Exception:
             pass
 
+    def begin_handshake(self, ws: web.WebSocketResponse) -> None:
+        """Register client before sending its initial snapshot, buffering discrete events."""
+        self._handshaking[ws] = deque(maxlen=64)
+        self.clients.add(ws)
+
+    def discard(self, ws: web.WebSocketResponse) -> None:
+        """Remove a client and any handshake buffer."""
+        self._handshaking.pop(ws, None)
+        self.clients.discard(ws)
+
+    async def finish_handshake(
+        self, ws: web.WebSocketResponse, connected_event: dict[str, Any]
+    ) -> bool:
+        """Send the initial connected snapshot, then flush buffered discrete events in FIFO order."""
+        safe_event = {k: v for k, v in connected_event.items() if k != "_raw"}
+        try:
+            connected_msg = json.dumps(
+                safe_event,
+                ensure_ascii=False,
+                separators=(",", ":"),
+                default=_json_default,
+            )
+            await asyncio.wait_for(ws.send_str(connected_msg), timeout=self._send_timeout)
+        except Exception:
+            self.discard(ws)
+            await self._close_client(ws)
+            return False
+        while ws in self.clients:
+            buffered = self._handshaking.get(ws)
+            if not buffered:
+                self._handshaking.pop(ws, None)
+                return True
+            msg = buffered.popleft()
+            failed = await self._send_one(ws, msg)
+            if failed is not None:
+                self.discard(ws)
+                await self._close_client(ws)
+                return False
+        self._handshaking.pop(ws, None)
+        return False
+
     async def broadcast(self, event: dict[str, Any]) -> None:
         clients = tuple(self.clients)
         if not clients:
@@ -105,14 +147,28 @@ class WebSocketBroadcaster:
             )
         except Exception:
             return
+        kind = str(event.get("kind", ""))
+        is_discrete = kind not in ("vr_pose", "status", "ros_message")
+        send_targets: list[web.WebSocketResponse] = []
+        for ws in clients:
+            if ws in self._handshaking:
+                if is_discrete:
+                    buf = self._handshaking[ws]
+                    if len(buf) >= (buf.maxlen or 64):
+                        self.dropped_events += 1
+                    buf.append(message)
+            else:
+                send_targets.append(ws)
+        if not send_targets:
+            return
         results = await asyncio.gather(
-            *(self._send_one(ws, message) for ws in clients),
+            *(self._send_one(ws, message) for ws in send_targets),
             return_exceptions=False,
         )
         dead = [ws for ws in results if ws is not None]
         if dead:
             for ws in dead:
-                self.clients.discard(ws)
+                self.discard(ws)
             await asyncio.gather(
                 *(self._close_client(ws) for ws in dead),
                 return_exceptions=True,
@@ -134,6 +190,7 @@ class WebSocketBroadcaster:
     ) -> None:
         clients = tuple(self.clients)
         self.clients.clear()
+        self._handshaking.clear()
         if not clients:
             return
         await asyncio.gather(

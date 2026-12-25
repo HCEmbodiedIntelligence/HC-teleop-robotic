@@ -60,8 +60,7 @@ _BRACKET_LEVEL_RE = re.compile(
     r'\[(?:DEBUG|INFO|WARN(?:ING)?|ERR(?:OR)?|FATAL|CRITICAL)\]', re.I
 )
 _MODULE_BRACKET_LEVEL_RE = re.compile(
-    r'\[[^\]\n]{0,64}?(?:^|[\s:_-])(DEBUG|INFO|WARN(?:ING)?|ERR(?:OR)?|FATAL|CRITICAL)\s*\]',
-    re.I,
+    r'\[[A-Za-z0-9_./ -]+[\s:]+(DEBUG|INFO|WARN(?:ING)?|ERR(?:OR)?|FATAL|CRITICAL|Debug|Info|Warn(?:ing)?|Err(?:or)?|Fatal|Critical)\s*\]'
 )
 _UNBRACKETED_EXC_RE = re.compile(
     r'(?:^|\n)\s*(?:(WARNING|ERROR|CRITICAL):|(Traceback \(most recent call last\)|[A-Za-z_][A-Za-z0-9_]*(?:Error|Exception):))'
@@ -863,12 +862,24 @@ class DiagnosticLogs:
                             start_offset = max(0, stat.st_size - self.max_bytes)
                         state = {'inode': stat.st_ino, 'offset': start_offset,
                                  'line': 0, 'partial': b'', 'pending': [], 'pending_line': 1,
-                                 'preexisting': preexisting}
+                                 'preexisting': preexisting, 'align_line': start_offset > 0,
+                                 'skip_orphan_cont': False}
                         self._tails[path] = state
-                        if state['offset'] and state['offset'] < stat.st_size:
-                            stream.seek(state['offset'])
+                    if state.get('align_line'):
+                        if state['offset'] >= stat.st_size:
+                            continue
+                        stream.seek(state['offset'])
+                        while True:
                             skipped = stream.readline(65536)
-                            state['offset'] += len(skipped)
+                            if not skipped:
+                                break
+                            if skipped.endswith(b'\n'):
+                                state['align_line'] = False
+                                state['skip_orphan_cont'] = True
+                                break
+                        state['offset'] = stream.tell()
+                        if state.get('align_line'):
+                            continue
                     stream.seek(state['offset'])
                     chunk = stream.read(65536)
                     state['offset'] += len(chunk)
@@ -878,6 +889,10 @@ class DiagnosticLogs:
                         state['line'] += 1
                         text = raw.decode('utf-8', 'replace')[:16384]
                         continuation = bool(text[:1].isspace() or text.startswith(('Traceback ', 'During handling', 'The above exception')))
+                        if state.get('skip_orphan_cont'):
+                            if continuation and not state['pending']:
+                                continue
+                            state['skip_orphan_cont'] = False
                         if state['pending'] and not continuation:
                             self._flush_raw(path, state, root, label)
                         if not state['pending']:

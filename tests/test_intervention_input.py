@@ -245,7 +245,9 @@ def test_motion_grant_acknowledges_without_headset_or_manual_anchor(monkeypatch)
     receiver.anchor.assert_not_called()
 
 
-def test_single_arm_dagger_takeover_ignores_disabled_arm():
+def test_single_arm_dagger_takeover_ignores_disabled_arm(monkeypatch):
+    monkeypatch.setitem(sys.modules, 'sensor_msgs', types.SimpleNamespace())
+    monkeypatch.setitem(sys.modules, 'sensor_msgs.msg', types.SimpleNamespace(JointState=SimpleNamespace))
     clutch = ClutchInput({'takeover_clutch_side': 'right', 'clutch_axis': 1})
     frame = packet(1, 1.)
     frame['tracking']['left'] = False

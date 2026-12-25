@@ -592,10 +592,17 @@ class MiddlewareRuntime:
                 else:
                     import yaml
 
-                    teleop = yaml.safe_load(teleop_path.read_text(encoding="utf-8")) or {}
+                    try:
+                        loaded = yaml.safe_load(teleop_path.read_text(encoding="utf-8")) or {}
+                    except yaml.YAMLError:
+                        loaded = {}
+                    teleop = loaded if isinstance(loaded, dict) else {}
+                    arms_cfg = teleop.get("arms") if isinstance(teleop.get("arms"), dict) else {}
                     for side in ("right", "left"):
-                        exp_arms.extend((teleop.get("arms", {}).get(side) or {}).get("joint_names") or ())
-                    exp_waist.extend((teleop.get("body") or {}).get("waist_joint_names") or ())
+                        side_cfg = arms_cfg.get(side) if isinstance(arms_cfg.get(side), dict) else {}
+                        exp_arms.extend(side_cfg.get("joint_names") or ())
+                    body_cfg = teleop.get("body") if isinstance(teleop.get("body"), dict) else {}
+                    exp_waist.extend(body_cfg.get("waist_joint_names") or ())
                     self._manifest_yaml_cache = (cache_key, list(exp_arms), list(exp_waist))
         except (OSError, ValueError, TypeError, AttributeError):
             pass
@@ -1037,6 +1044,14 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
     )
     app[SECURITY_CONFIG_KEY] = get_security_config
     app[AUTH_TOKEN_PROVIDER_KEY] = get_expected_token
+
+    async def _set_static_cache_headers(
+        request: web.Request, response: web.StreamResponse
+    ) -> None:
+        if request.path.startswith("/static/"):
+            response.headers.setdefault("Cache-Control", "no-cache")
+
+    app.on_response_prepare.append(_set_static_cache_headers)
     static_dir = Path(__file__).parent / "static"
     status_executor = ThreadPoolExecutor(
         max_workers=4, thread_name_prefix="status-query"
@@ -1203,17 +1218,10 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
             heartbeat=20, max_msg_size=1024 * 1024, compress=False
         )
         await ws.prepare(request)
-        initial_status = await _read_runtime_status()
-        if not ws.closed and ws not in runtime.websockets:
-            initial_status = {
-                **initial_status,
-                "websocket_clients": int(initial_status.get("websocket_clients") or 0) + 1,
-            }
-        await ws.send_json(envelope("connected", "middleware", initial_status))
-        if not ws.closed:
-            runtime.websockets.add(ws)
+        runtime.broadcaster.begin_handshake(ws)
         jog_base_moving = False
         jog_last_base_mono = 0.0
+        jog_watchdog_task: asyncio.Task[None] | None = None
 
         async def _jog_watchdog() -> None:
             nonlocal jog_base_moving
@@ -1228,8 +1236,14 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
             except asyncio.CancelledError:
                 return
 
-        jog_watchdog_task = asyncio.create_task(_jog_watchdog())
         try:
+            initial_status = await _read_runtime_status()
+            ok = await runtime.broadcaster.finish_handshake(
+                ws, envelope("connected", "middleware", initial_status)
+            )
+            if not ok:
+                return ws
+            jog_watchdog_task = asyncio.create_task(_jog_watchdog())
             async for message in ws:
                 if message.type == WSMsgType.TEXT:
                     try:
@@ -1344,11 +1358,12 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
                 elif message.type == WSMsgType.ERROR:
                     break
         finally:
-            jog_watchdog_task.cancel()
-            try:
-                await jog_watchdog_task
-            except asyncio.CancelledError:
-                pass
+            if jog_watchdog_task is not None:
+                jog_watchdog_task.cancel()
+                try:
+                    await jog_watchdog_task
+                except asyncio.CancelledError:
+                    pass
             if jog_base_moving:
                 jog_base_moving = False
                 submit_fn = getattr(runtime.ros, "submit_jog_command", None) if runtime.ros else None
@@ -1357,7 +1372,7 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
                         await asyncio.to_thread(submit_fn, {"op": "base_stop"})
                     except Exception:
                         pass
-            runtime.websockets.discard(ws)
+            runtime.broadcaster.discard(ws)
             simulation.set_viewer(ws, False)
         return ws
 

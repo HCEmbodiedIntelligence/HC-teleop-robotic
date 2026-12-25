@@ -428,3 +428,320 @@ def test_config_defaults_rejects_traversal_and_ws_connected_counts_current_clien
                 await ws1.close()
 
     asyncio.run(scenario())
+
+
+def test_active_blockers_empty_message_and_warning_does_not_mask_recent_errors():
+    # P1-1: Empty / whitespace-only error message must never raise IndexError.
+    res = evaluate_active_blockers(
+        {
+            "safety_stop_active": True,
+            "safety_reason": "middleware startup",
+            "ros": {"state": "running", "topic_health": {}},
+        },
+        diagnostics_summary=[
+            {"subsystem": "hardware", "recent_errors": 2, "latest_error": {"message": "   \n  "}},
+            {"subsystem": "middleware", "recent_errors": 1, "latest_error": {"message": ""}},
+            # P2-9: control warning (startup safety lock) must NOT hide control recent_errors.
+            {"subsystem": "control", "recent_errors": 3, "latest_error": {"message": "control loop fault"}},
+        ],
+    )
+    recent_by_sub = {
+        item["subsystem"]: item
+        for item in res["items"]
+        if item["code"] == "recent_subsystem_error"
+    }
+    assert set(recent_by_sub) == {"hardware", "middleware", "control"}
+    assert recent_by_sub["control"]["detail"] == "control loop fault"
+    assert recent_by_sub["hardware"]["detail"] == "请切换至运行日志页查看详情"
+
+    # A blocked item in the same subsystem still deduplicates recent_subsystem_error.
+    blocked_res = evaluate_active_blockers(
+        {
+            "safety_stop_active": True,
+            "safety_reason": "estop pressed",
+            "ros": {"state": "running", "topic_health": {}},
+        },
+        diagnostics_summary=[
+            {"subsystem": "control", "recent_errors": 3, "latest_error": {"message": "control loop fault"}},
+        ],
+    )
+    assert not any(
+        item["code"] == "recent_subsystem_error" and item["subsystem"] == "control"
+        for item in blocked_res["items"]
+    )
+
+
+def test_ws_broadcaster_buffers_discrete_events_during_handshake_and_closes_all():
+    from middleware.core.media.ws_broadcaster import WebSocketBroadcaster
+
+    class _FakeWS:
+        def __init__(self):
+            self.sent: list[dict] = []
+            self.closed = False
+
+        async def send_str(self, payload: str):
+            self.sent.append(json.loads(payload))
+
+        async def close(self, code=1000, message=b""):
+            self.closed = True
+
+    async def exercise():
+        b = WebSocketBroadcaster()
+        ws = _FakeWS()
+        b.begin_handshake(ws)
+        assert ws in b.clients
+
+        # Discrete event during handshake is buffered; high-frequency status is skipped until connected.
+        await b.broadcast({"kind": "status", "payload": {"tick": 1}})
+        await b.broadcast({"kind": "safety_stop", "payload": {"reason": "estop during handshake"}})
+        assert ws.sent == []
+
+        ok = await b.finish_handshake(ws, {"kind": "connected", "payload": {"websocket_clients": 1}})
+        assert ok is True
+        assert [m["kind"] for m in ws.sent] == ["connected", "safety_stop"]
+        assert ws.sent[1]["payload"]["reason"] == "estop during handshake"
+
+        # close_all closes handshaking sockets cleanly as well.
+        ws_hs = _FakeWS()
+        b.begin_handshake(ws_hs)
+        await b.close_all()
+        assert ws.closed is True and ws_hs.closed is True
+        assert not b.clients and not b._handshaking
+
+    asyncio.run(exercise())
+
+
+def test_teleop_api_rejects_non_object_json_rejected_source_and_restart_conflicts(tmp_path: Path):
+    async def exercise():
+        published: list[tuple[str, dict]] = []
+        source_calls: list[str] = []
+        restart_started = asyncio.Event()
+        release_restart = asyncio.Event()
+        restart_count = 0
+
+        class _FakeRos:
+            def __init__(self):
+                self.ownership = SimpleNamespace(active=False, state="OFF", dagger_enabled=False)
+                self.allow_source = False
+
+            def status(self):
+                return {"state": "running", "command_mux": {"source": "vr"}}
+
+            def set_control_source(self, src):
+                source_calls.append(src)
+                return self.allow_source
+
+            def publish(self, topic, _msg_type, data):
+                published.append((topic, data))
+                return True
+
+            def submit_jog_command(self, _payload):
+                return True
+
+        cfg_path = tmp_path / "config.yaml"
+        store = ConfigStore(cfg_path)
+        store.save(validate_config({"ros": {"command_mux": {"source": "vr"}}}))
+        saved_calls: list[dict] = []
+        orig_save = store.save
+        store.save = lambda val: (saved_calls.append(val) or orig_save(val))  # type: ignore[method-assign]
+
+        class _FakeCtrl:
+            enabled = True
+
+            def status(self):
+                return {"state": "running"}
+
+        class _FakeRuntime:
+            def __init__(self):
+                self.config = validate_config({"ros": {"command_mux": {"source": "vr"}}})
+                self.ros = _FakeRos()
+                self.recorder = SimpleNamespace(
+                    is_recording=lambda: False,
+                    status=lambda: {"recording": False, "writer_pid": None, "export_state": "idle"},
+                )
+                self.player = SimpleNamespace(status=lambda: {"is_active": False})
+                self.control_runtime = _FakeCtrl()
+                self.vr = None
+                self.events: list[dict] = []
+
+            def emit(self, ev, _outs):
+                self.events.append(ev)
+
+            def _on_safety_event(self, _reason):
+                pass
+
+            def _on_safety_resume(self, _reason, **_kw):
+                return True
+
+            async def restart(self, _cfg):
+                nonlocal restart_count
+                restart_count += 1
+                restart_started.set()
+                await release_restart.wait()
+
+        runtime = _FakeRuntime()
+        app = web.Application()
+        # No simulation object passed (sim_lock is None) to test fallback_restart_lock.
+        register_teleop_routes(app, store, runtime, simulation=None)
+
+        async with TestClient(TestServer(app)) as client:
+            # P2-3: Non-object JSON bodies return 400 instead of 500 AttributeError.
+            for ep in (
+                "/api/teleop/clear_errors",
+                "/api/control/inference/reset",
+                "/api/teleop/source",
+                "/api/safety/stop",
+                "/api/safety/resume",
+            ):
+                for raw in (b"[]", b'"str"', b"123", b"{bad"):
+                    resp = await client.post(ep, data=raw, headers={"Content-Type": "application/json"})
+                    assert resp.status == 400, f"{ep} with {raw!r} returned {resp.status}"
+
+            # P2-2: When set_control_source returns False, API returns 429 and mutates nothing.
+            resp_rej = await client.post("/api/teleop/source", json={"source": "motion"})
+            assert resp_rej.status == 429
+            body_rej = await resp_rej.json()
+            assert body_rej["accepted"] is False
+            assert body_rej["source"] == "vr"
+            assert runtime.config["ros"]["command_mux"]["source"] == "vr"
+            assert published == [] and saved_calls == []
+
+            # P2-4: HOLD ownership state and exporting/writer_pid recorder states block restart with 409.
+            runtime.ros.ownership.state = "HOLD"
+            assert (await client.post("/api/control/restart")).status == 409
+            runtime.ros.ownership.state = "OFF"
+
+            runtime.recorder = SimpleNamespace(
+                is_recording=lambda: False,
+                status=lambda: {"recording": False, "writer_pid": 4242, "export_state": "exporting"},
+            )
+            assert (await client.post("/api/control/restart")).status == 409
+
+            # P2-4: Concurrent restarts serialize under fallback_restart_lock when sim_lock is None.
+            runtime.recorder = SimpleNamespace(
+                is_recording=lambda: False,
+                status=lambda: {"recording": False, "writer_pid": None, "export_state": "idle"},
+            )
+            t1 = asyncio.create_task(client.post("/api/control/restart"))
+            await restart_started.wait()
+            t2 = asyncio.create_task(client.post("/api/control/restart"))
+            await asyncio.sleep(0.05)
+            assert restart_count == 1
+            release_restart.set()
+            r1, r2 = await asyncio.gather(t1, t2)
+            assert r1.status == 200 and r2.status == 200
+            assert restart_count == 2
+
+    asyncio.run(exercise())
+
+
+def test_isolated_ros_bridge_forwards_top_level_qos_events_without_control_actor():
+    from middleware.core.control.control_proxies import IsolatedRosBridge
+
+    proxy = IsolatedRosBridge.__new__(IsolatedRosBridge)
+    proxy._telemetry = SimpleNamespace(status=lambda: {"state": "running", "topic_health": {}})
+    proxy._client = SimpleNamespace(
+        snapshot=lambda: {
+            "state": "running",
+            "qos_events": {
+                "active": True,
+                "mismatch_total": 2,
+                "mismatches": [
+                    {
+                        "topic": "/observation/joint_states",
+                        "endpoint_kind": "subscription",
+                        "event_type": "INCOMPATIBLE_QOS",
+                        "count": 2,
+                    }
+                ],
+            },
+        }
+    )
+    snap = proxy.status()
+    assert snap["qos_events"]["active"] is True
+    assert len(snap["qos_events"]["mismatches"]) == 1
+    blockers = evaluate_active_blockers({"runtime_mode": "teleop", "ros": snap})
+    assert any(item["code"] == "qos_mismatch" for item in blockers["items"])
+
+
+def test_build_hardware_manifest_handles_corrupt_yaml_without_crashing(tmp_path: Path):
+    pdir = tmp_path / "robots" / "badbot"
+    pdir.mkdir(parents=True)
+    (pdir / "arm_teleop.yaml").write_text(":\n  - [\ninvalid\n", encoding="utf-8")
+    cfg = validate_config({"robot_profiles": {"root": str(tmp_path / "robots"), "active": "badbot"}})
+    runtime = MiddlewareRuntime(cfg, tmp_path)
+    manifest = runtime._build_hardware_manifest()
+    assert manifest["active_profile_id"] == "badbot"
+    assert manifest["profile_mismatch"] is None
+
+
+def test_resolve_safety_tuning_defaults_rejects_bool_and_caches_git_head(tmp_path: Path, monkeypatch):
+    import yaml
+    from middleware.core import config as cfg_mod
+
+    custom_root = tmp_path / "robots"
+    bot_dir = custom_root / "boolbot"
+    bot_dir.mkdir(parents=True)
+    (bot_dir / "middleware.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "vr": {"web_pose_hz": True},
+                "ros": {
+                    "command_mux": {"hardware_ready_timeout_sec": False},
+                    "intervention": {
+                        "max_arm_velocity_rad_s": True,
+                        "max_target_error_rad": float("nan"),
+                        "peer_heartbeat_timeout_sec": 99.0,
+                        "automatic_recording": "yes",
+                    },
+                },
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    base_cfg = validate_config({"robot_profiles": {"root": str(custom_root), "active": "boolbot"}})
+    res = cfg_mod.resolve_safety_tuning_defaults(base_cfg, tmp_path, profile_override="boolbot")
+    assert res["defaults"]["vr.web_pose_hz"] == float(cfg_mod.ROBOT_MIDDLEWARE_DEFAULTS["vr"]["web_pose_hz"])
+    assert res["defaults"]["ros.intervention.max_arm_velocity_rad_s"] == 0.25
+    assert res["defaults"]["ros.intervention.max_target_error_rad"] == 0.30
+    assert res["defaults"]["ros.intervention.peer_heartbeat_timeout_sec"] == 1.0
+    assert res["defaults"]["ros.intervention.automatic_recording"] is True
+
+    # Git HEAD bytes cache avoids repeated git subprocess spawns.
+    repo_root = Path(__file__).resolve().parents[1]
+    mw_path = repo_root / "adapters" / "robots" / "x1" / "middleware.yaml"
+    cfg_mod._GIT_HEAD_BYTES_CACHE.clear()
+    calls = 0
+    real_run = cfg_mod.subprocess.run
+
+    def _counting_run(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return real_run(*args, **kwargs)
+
+    monkeypatch.setattr(cfg_mod.subprocess, "run", _counting_run)
+    first = cfg_mod._read_git_head_bytes(mw_path)
+    first_calls = calls
+    second = cfg_mod._read_git_head_bytes(mw_path)
+    assert first is not None and second == first
+    assert first_calls > 0 and calls == first_calls
+
+
+def test_static_assets_emit_no_cache_header(tmp_path: Path):
+    from unittest.mock import AsyncMock, patch
+    from middleware.core.app import create_app
+
+    async def exercise():
+        store = ConfigStore(tmp_path / "config.yaml")
+        store.save(validate_config({"ros": {"enabled": False}, "vr": {"enabled": False}}))
+        with patch.object(MiddlewareRuntime, "start", AsyncMock()), patch.object(
+            MiddlewareRuntime, "stop", AsyncMock()
+        ):
+            app = create_app(store)
+            async with TestClient(TestServer(app)) as client:
+                resp = await client.get("/static/modules/main.js?v=1")
+                assert resp.status == 200
+                assert resp.headers.get("Cache-Control") == "no-cache"
+
+    asyncio.run(exercise())

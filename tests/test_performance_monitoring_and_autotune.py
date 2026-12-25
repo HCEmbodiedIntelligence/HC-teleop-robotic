@@ -350,3 +350,126 @@ def test_auto_tune_8_core_activates_policy_and_has_no_mode_switch_overlap(tmp_pa
     monkeypatch.setattr(os, "nice", lambda inc: (nice_calls.append(inc) or 12))
     bg._ensure_min_nice(10)
     assert nice_calls == [0]
+
+
+def test_auto_tune_pyav_uses_fraction_time_base_and_warns_on_4core_smt(tmp_path: Path, monkeypatch):
+    from fractions import Fraction
+    import sys
+    import types
+
+    seen_time_bases: list[object] = []
+
+    class _FakeFrame:
+        def __init__(self):
+            self.pts = 0
+
+        def reformat(self, format=None):
+            return self
+
+    class _FakeCtx:
+        def __init__(self):
+            self._tb = None
+            self.options = {}
+            self.thread_count = 1
+
+        @property
+        def time_base(self):
+            return self._tb
+
+        @time_base.setter
+        def time_base(self, val):
+            assert isinstance(val, Fraction), f"expected Fraction, got {type(val)!r}: {val!r}"
+            seen_time_bases.append(val)
+            self._tb = val
+
+        def open(self):
+            pass
+
+        def encode(self, _frame):
+            return []
+
+    fake_av = types.SimpleNamespace(
+        CodecContext=types.SimpleNamespace(create=lambda _codec, _mode: _FakeCtx()),
+        VideoFrame=types.SimpleNamespace(from_ndarray=lambda _arr, format=None: _FakeFrame()),
+    )
+    monkeypatch.setitem(sys.modules, "av", fake_av)
+    assert ath._probe_pyav_encoder("libx264") is True
+    bench = ath.run_micro_benchmark(duration_sec=0.05, work_dir=tmp_path)
+    assert bench["libx264_640x480"]["available"] is True
+    assert seen_time_bases == [Fraction(1, 30), Fraction(1, 30)]
+
+    # P3-5: 4 physical cores / 8 SMT threads must not collide HC_X1L_ECAT_CPU and HC_X1L_MARVIN_RT_CPU
+    # and must emit an explicit warning note.
+    sys_4p8t = tmp_path / "sys_4p8t"
+    sys_4p8t.mkdir()
+    (sys_4p8t / "online").write_text("0-7\n", encoding="utf-8")
+    for p_idx in range(4):
+        _write_sysfs_cpu(sys_4p8t, p_idx, core_id=p_idx, siblings=f"{p_idx},{p_idx + 4}", max_freq_khz=3_600_000)
+        _write_sysfs_cpu(sys_4p8t, p_idx + 4, core_id=p_idx, siblings=f"{p_idx},{p_idx + 4}", max_freq_khz=3_600_000)
+    topo_4p8t = ath.detect_cpu_topology(sys_4p8t)
+    plan_4p8t = ath.plan_resource_allocation(topo_4p8t, has_ethercat=True)
+    assert plan_4p8t["env"]["HC_X1L_ECAT_CPU"] != plan_4p8t["env"]["HC_X1L_MARVIN_RT_CPU"]
+    assert any("SMT" in note or "physical cores" in note for note in plan_4p8t["notes"])
+
+
+def test_process_policy_auto_env_cpuset_intersection_and_invalid_env(monkeypatch):
+    from tools.runtime.cpu_topology import load_cpu_topology
+    from tools.runtime.process_policy import resolve_role_policy
+
+    twelve = set(range(12))
+    monkeypatch.delenv("HC_CPU_TOPOLOGY_FILE", raising=False)
+    monkeypatch.setenv("HC_DATASET_CPUS", "auto")
+    monkeypatch.delenv("HC_RECORDING_CPUS", raising=False)
+    monkeypatch.delenv("HC_TRANSCODE_CPUS", raising=False)
+
+    # P1-3: HC_DATASET_CPUS=auto preserves core 7 instead of dropping affinity.
+    topo_auto = load_cpu_topology(has_ethercat_master=False)
+    assert topo_auto.dataset_cpus == {7}
+    assert resolve_role_policy("dataset_projection", topology=topo_auto, online_cpus=twelve, allowed_cpus=twelve).cpus == frozenset({7})
+    assert resolve_role_policy("recording_reader_shared", topology=topo_auto, online_cpus=twelve, allowed_cpus=twelve).cpus == frozenset({7, 8, 9, 10, 11})
+
+    # P1-4: Inherited allowed cpuset/taskset bounds artifact_worker & recording_writer.
+    monkeypatch.delenv("HC_DATASET_CPUS", raising=False)
+    small_allowed = {0, 1, 2, 3}
+    art_bounded = resolve_role_policy("artifact_worker", topology=topo_auto, online_cpus=twelve, allowed_cpus=small_allowed)
+    rec_bounded = resolve_role_policy("recording_writer", topology=topo_auto, online_cpus=twelve, allowed_cpus=small_allowed)
+    assert art_bounded.cpus <= small_allowed
+    assert art_bounded.transcode_pool_cpus <= small_allowed
+    assert rec_bounded.cpus <= small_allowed
+
+    # P3-7b: Invalid env specs do not raise ValueError; artifact_worker reserves EtherCAT cores {1, 4}.
+    monkeypatch.setenv("HC_DATASET_CPUS", "bogus-value")
+    monkeypatch.setenv("HC_RECORDING_CPUS", "9-2")
+    monkeypatch.setenv("HC_TRANSCODE_CPUS", "nope")
+    assert resolve_role_policy("dataset_projection", topology=topo_auto, online_cpus=twelve, allowed_cpus=twelve).cpus == frozenset()
+    assert resolve_role_policy("recording_writer", topology=topo_auto, online_cpus=twelve, allowed_cpus=twelve).cpus == frozenset()
+    assert resolve_role_policy("artifact_worker", topology=topo_auto, online_cpus=twelve, allowed_cpus=twelve).cpus == frozenset()
+
+    monkeypatch.delenv("HC_DATASET_CPUS", raising=False)
+    monkeypatch.delenv("HC_RECORDING_CPUS", raising=False)
+    monkeypatch.delenv("HC_TRANSCODE_CPUS", raising=False)
+    monkeypatch.setenv("HC_HAS_ETHERCAT_MASTER", "0")
+    art_default = resolve_role_policy("artifact_worker", online_cpus=twelve, allowed_cpus=twelve)
+    assert not (art_default.transcode_pool_cpus & {1, 2, 3, 4, 5, 6, 7})
+
+
+def test_summarize_runtime_performance_prefers_severity_and_reads_active_source():
+    now_ns = 100_000_000_000
+    snap = summarize_runtime_performance(
+        {
+            "psi": {"available": True, "cpu_some_avg10": 5.0, "memory_some_avg10": 0.0, "io_some_avg10": 42.0},
+            "cpu": {"sampled": True, "core_count": 12, "avg_pct": 30.0, "peak_core": 8, "peak_pct": 70.0, "peak_iowait_pct": 12.0},
+        },
+        ros_status={
+            "command_mux": {"active_source": "motion"},
+            "command_stage_timings": {
+                "vr:total": {"samples": 10, "last_ms": 1.0, "max_ms": 1.0},
+                "motion:total": {"samples": 10, "last_ms": 11.5, "max_ms": 11.5},  # control WARNING only
+            },
+        },
+        recording_status={"recording": True, "queued_bytes": 95, "queue_byte_budget": 100, "dropped": 1},  # disk_io BOTTLENECK
+        now_ns=now_ns,
+    )
+    assert snap["control"]["last_ms"] == 11.5
+    assert snap["bottleneck"]["source"] == "disk_io"
+    assert snap["bottleneck"]["state"] == "bottleneck"

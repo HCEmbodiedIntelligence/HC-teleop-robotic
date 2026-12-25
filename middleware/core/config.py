@@ -970,6 +970,58 @@ def validate_config(config: dict[str, Any]) -> dict[str, Any]:
     return value
 
 
+_GIT_HEAD_BYTES_CACHE: dict[str, tuple[tuple[int, int] | None, bytes | None]] = {}
+
+
+def _git_head_signature(git_parent: Path) -> tuple[int, int] | None:
+    dot_git = git_parent / ".git"
+    try:
+        if dot_git.is_dir():
+            gitdir = dot_git
+        elif dot_git.is_file():
+            raw_ref = dot_git.read_text(encoding="utf-8", errors="ignore").strip()
+            if not raw_ref.startswith("gitdir:"):
+                return None
+            target = Path(raw_ref.split(":", 1)[1].strip())
+            gitdir = target if target.is_absolute() else (git_parent / target).resolve()
+        else:
+            return None
+        commondir = gitdir
+        commondir_file = gitdir / "commondir"
+        if commondir_file.is_file():
+            rel_common = commondir_file.read_text(encoding="utf-8", errors="ignore").strip()
+            if rel_common:
+                cand = Path(rel_common)
+                commondir = cand if cand.is_absolute() else (gitdir / cand).resolve()
+        head_file = gitdir / "HEAD"
+        head_stat = head_file.stat()
+        max_mtime = head_stat.st_mtime_ns
+        head_text = head_file.read_text(encoding="utf-8", errors="ignore").strip()
+        if head_text.startswith("ref:"):
+            ref_rel = head_text.split(":", 1)[1].strip()
+            if ref_rel:
+                for base in (gitdir, commondir):
+                    ref_path = base / ref_rel
+                    if ref_path.is_file():
+                        max_mtime = max(max_mtime, ref_path.stat().st_mtime_ns)
+                        break
+        packed = commondir / "packed-refs"
+        if packed.is_file():
+            max_mtime = max(max_mtime, packed.stat().st_mtime_ns)
+        return (max_mtime, head_stat.st_size)
+    except OSError:
+        return None
+
+
+def _finite_positive_float(val: Any) -> float | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    f = float(val)
+    if not math.isfinite(f) or f <= 0.0:
+        return None
+    return f
+
+
 def _read_git_head_bytes(path: Path) -> bytes | None:
     resolved = path.resolve()
     git_parent: Path | None = None
@@ -979,6 +1031,13 @@ def _read_git_head_bytes(path: Path) -> bytes | None:
             break
     if git_parent is None:
         return None
+    cache_key = str(resolved)
+    sig = _git_head_signature(git_parent)
+    if sig is not None:
+        cached = _GIT_HEAD_BYTES_CACHE.get(cache_key)
+        if cached is not None and cached[0] == sig:
+            return cached[1]
+    result: bytes | None = None
     try:
         top_proc = subprocess.run(
             ["git", "-C", str(git_parent), "rev-parse", "--show-toplevel"],
@@ -988,20 +1047,25 @@ def _read_git_head_bytes(path: Path) -> bytes | None:
             check=False,
         )
         if top_proc.returncode != 0:
-            return None
-        toplevel = Path(top_proc.stdout.strip()).resolve()
-        rel_posix = resolved.relative_to(toplevel).as_posix()
-        show_proc = subprocess.run(
-            ["git", "-C", str(toplevel), "show", f"HEAD:{rel_posix}"],
-            capture_output=True,
-            timeout=1.5,
-            check=False,
-        )
-        if show_proc.returncode == 0 and show_proc.stdout:
-            return show_proc.stdout
+            result = None
+        else:
+            toplevel = Path(top_proc.stdout.strip()).resolve()
+            rel_posix = resolved.relative_to(toplevel).as_posix()
+            show_proc = subprocess.run(
+                ["git", "-C", str(toplevel), "show", f"HEAD:{rel_posix}"],
+                capture_output=True,
+                timeout=1.5,
+                check=False,
+            )
+            if show_proc.returncode == 0 and show_proc.stdout:
+                result = show_proc.stdout
     except (OSError, ValueError, subprocess.SubprocessError):
-        return None
-    return None
+        result = None
+    if sig is not None:
+        if len(_GIT_HEAD_BYTES_CACHE) >= 64:
+            _GIT_HEAD_BYTES_CACHE.clear()
+        _GIT_HEAD_BYTES_CACHE[cache_key] = (sig, result)
+    return result
 
 
 def resolve_safety_tuning_defaults(
@@ -1079,27 +1143,35 @@ def resolve_safety_tuning_defaults(
                         if isinstance(safety.get(k), bool):
                             defaults[f"safety.{k}"] = safety[k]
                     vr_cfg = mw.get("vr") or {}
-                    if isinstance(vr_cfg.get("web_pose_hz"), (int, float)):
-                        defaults["vr.web_pose_hz"] = float(vr_cfg["web_pose_hz"])
+                    vr_hz = _finite_positive_float(vr_cfg.get("web_pose_hz")) if isinstance(vr_cfg, dict) else None
+                    if vr_hz is not None:
+                        defaults["vr.web_pose_hz"] = vr_hz
                     ros_cfg = mw.get("ros") or {}
                     mux_cfg = ros_cfg.get("command_mux") or {}
-                    if isinstance(mux_cfg.get("source"), str) and mux_cfg["source"] in {"vr", "motion", "exoskeleton"}:
-                        defaults["ros.command_mux.source"] = mux_cfg["source"]
-                    if isinstance(mux_cfg.get("hardware_ready_timeout_sec"), (int, float)):
-                        defaults["ros.command_mux.hardware_ready_timeout_sec"] = float(mux_cfg["hardware_ready_timeout_sec"])
+                    if isinstance(mux_cfg, dict):
+                        if isinstance(mux_cfg.get("source"), str) and mux_cfg["source"] in {"vr", "motion", "exoskeleton"}:
+                            defaults["ros.command_mux.source"] = mux_cfg["source"]
+                        ready_to = _finite_positive_float(mux_cfg.get("hardware_ready_timeout_sec"))
+                        if ready_to is not None:
+                            defaults["ros.command_mux.hardware_ready_timeout_sec"] = ready_to
                     inter = ros_cfg.get("intervention") or {}
-                    for bkey in ("legacy_topics", "automatic_recording"):
-                        if isinstance(inter.get(bkey), bool):
-                            defaults[f"ros.intervention.{bkey}"] = inter[bkey]
-                    for fkey in (
-                        "first_point_jump_rad",
-                        "max_target_error_rad",
-                        "max_arm_velocity_rad_s",
-                        "max_arm_acceleration_rad_s2",
-                        "peer_heartbeat_timeout_sec",
-                    ):
-                        if isinstance(inter.get(fkey), (int, float)):
-                            defaults[f"ros.intervention.{fkey}"] = float(inter[fkey])
+                    if isinstance(inter, dict):
+                        for bkey in ("legacy_topics", "automatic_recording"):
+                            if type(inter.get(bkey)) is bool:
+                                defaults[f"ros.intervention.{bkey}"] = inter[bkey]
+                        for fkey in (
+                            "first_point_jump_rad",
+                            "max_target_error_rad",
+                            "max_arm_velocity_rad_s",
+                            "max_arm_acceleration_rad_s2",
+                            "peer_heartbeat_timeout_sec",
+                        ):
+                            fval = _finite_positive_float(inter.get(fkey))
+                            if fval is None:
+                                continue
+                            if fkey == "peer_heartbeat_timeout_sec" and not (0.3 <= fval <= 5.0):
+                                continue
+                            defaults[f"ros.intervention.{fkey}"] = fval
         except (OSError, UnicodeDecodeError, yaml.YAMLError):
             pass
 

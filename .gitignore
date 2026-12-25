@@ -38,7 +38,6 @@ adapters/robots/*
 !adapters/robots/x1/
 !adapters/robots/x1l/
 !adapters/robots/HC_REALMAN/
-!adapters/robots/_base_hc_humanoid/
 !adapters/robots/.gitkeep
 !adapters/robots/*.md
 

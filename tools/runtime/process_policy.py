@@ -70,6 +70,13 @@ def _is_disabled_spec(spec: str) -> bool:
     return spec.strip().lower() in {"off", "none", "false"}
 
 
+def _try_parse_cpu_list(spec: str) -> set[int]:
+    try:
+        return parse_cpu_list(spec)
+    except ValueError:
+        return set()
+
+
 def resolve_role_policy(
     role: str,
     *,
@@ -103,8 +110,11 @@ def resolve_role_policy(
     ds_env = os.environ.get("HC_DATASET_CPUS", "").strip().lower()
     tr_env = os.environ.get("HC_TRANSCODE_CPUS", "").strip().lower()
 
-    def _safe_set(cpus: set[int]) -> frozenset[int]:
-        return frozenset(cpus & online) if online else frozenset(cpus)
+    def _safe_set(cpus: set[int] | frozenset[int]) -> frozenset[int]:
+        return frozenset(int(c) for c in cpus if int(c) in allowed and int(c) >= 0)
+
+    def _safe_online_set(cpus: set[int] | frozenset[int]) -> frozenset[int]:
+        return frozenset(int(c) for c in cpus if int(c) in online and int(c) >= 0)
 
     if role == "control_rt":
         target = {topo.control_cpu} if enough_cores else set()
@@ -140,7 +150,7 @@ def resolve_role_policy(
         if _is_disabled_spec(ds_env):
             target: set[int] = set()
         elif ds_env and ds_env != "auto":
-            target = parse_cpu_list(ds_env)
+            target = _try_parse_cpu_list(ds_env)
         elif enough_cores:
             target = set(topo.dataset_cpus)
         else:
@@ -157,7 +167,7 @@ def resolve_role_policy(
         if _is_disabled_spec(ds_env):
             target = set()
         elif ds_env and ds_env != "auto":
-            target = parse_cpu_list(ds_env) | set(topo.media_cpus)
+            target = _try_parse_cpu_list(ds_env) | set(topo.media_cpus)
         elif enough_cores:
             target = set(topo.dataset_cpus) | set(topo.media_cpus)
         else:
@@ -175,7 +185,7 @@ def resolve_role_policy(
         if _is_disabled_spec(rec_env):
             target = set()
         elif rec_env and rec_env != "auto":
-            target = parse_cpu_list(rec_env)
+            target = _try_parse_cpu_list(rec_env)
         elif enough_cores:
             target = set(topo.recording_cpus)
         else:
@@ -193,7 +203,7 @@ def resolve_role_policy(
         if _is_disabled_spec(rec_env):
             target = set()
         elif rec_env and rec_env != "auto":
-            target = parse_cpu_list(rec_env)
+            target = _try_parse_cpu_list(rec_env)
         elif enough_cores:
             target = set(topo.recording_cpus)
         else:
@@ -216,17 +226,24 @@ def resolve_role_policy(
         )
         if topo.ecat_cpu is not None:
             reserved.add(topo.ecat_cpu)
+        if topology is None and not topo.has_ethercat_master:
+            ecat_topo = load_cpu_topology(repo_root, has_ethercat_master=True)
+            reserved.update(ecat_topo.rt_exclusive_cpus)
+            reserved.update(ecat_topo.support_cpus)
+            reserved.add(ecat_topo.marvin_rt_cpu)
+            if ecat_topo.ecat_cpu is not None:
+                reserved.add(ecat_topo.ecat_cpu)
         pool = (allowed & topo.recording_cpus & topo.media_cpus & topo.safe_system_cpus) - reserved
         if _is_disabled_spec(tr_env):
             target = set()
             pool = set()
         elif tr_env and tr_env != "auto":
-            target = parse_cpu_list(tr_env) & online
+            target = _try_parse_cpu_list(tr_env) & allowed
             pool = target
         elif enough_cores:
             if pool:
                 target = {max(pool)}
-            elif 11 in online:
+            elif 11 in allowed and 11 not in reserved:
                 target = {11}
             else:
                 target = set()
@@ -250,7 +267,7 @@ def resolve_role_policy(
             target = non_iso
     return RolePolicy(
         role=role,
-        cpus=_safe_set(target),
+        cpus=_safe_online_set(target),
         nice=None,
         degraded=not enough_cores,
         source_file=topo.source_file,

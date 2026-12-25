@@ -193,6 +193,13 @@ def load_cpu_topology(
     env_file = find_topology_env_file(repo_root)
     cfg = parse_env_file(env_file)
 
+    def _pick_cpu_spec(*candidates: str | None, default: str = "") -> str:
+        for raw in candidates:
+            val = (raw or "").strip()
+            if val and val.lower() != "auto":
+                return val
+        return default
+
     def get_val(key: str, default: str) -> str:
         env_v = os.environ.get(key, "").strip()
         if env_v:
@@ -202,12 +209,18 @@ def load_cpu_topology(
     ecat = detect_ethercat_master() if has_ethercat_master is None else bool(has_ethercat_master)
     min_cores = int(get_val("HC_TOPOLOGY_MIN_CORES", "12"))
     fence_cpu = int(get_val("HC_FENCE_DAEMON_CPU", "0"))
-    safe_sys = parse_cpu_list(get_val("HC_SAFE_SYSTEM_CPUS", "0,8-11"))
+    safe_sys = parse_cpu_list(_pick_cpu_spec(os.environ.get("HC_SAFE_SYSTEM_CPUS"), cfg.get("HC_SAFE_SYSTEM_CPUS"), default="0,8-11"))
     v23_cpu = int(get_val("HC_V23_CPU", "2"))
     control_cpu = int(get_val("HC_CONTROL_CPU", "3"))
-    dataset_cpus = parse_cpu_list(get_val("HC_DATASET_CPUS", "7"))
-    media_cpus = parse_cpu_list(get_val("HC_MEDIA_CPUS", "8-11"))
-    recording_cpus = parse_cpu_list(get_val("HC_RECORDING_CPUS", format_cpu_set(media_cpus) or "8-11"))
+    dataset_cpus = parse_cpu_list(_pick_cpu_spec(os.environ.get("HC_DATASET_CPUS"), cfg.get("HC_DATASET_CPUS"), default="7"))
+    media_cpus = parse_cpu_list(_pick_cpu_spec(os.environ.get("HC_MEDIA_CPUS"), cfg.get("HC_MEDIA_CPUS"), default="8-11"))
+    recording_cpus = parse_cpu_list(
+        _pick_cpu_spec(
+            os.environ.get("HC_RECORDING_CPUS"),
+            cfg.get("HC_RECORDING_CPUS"),
+            default=format_cpu_set(media_cpus) or "8-11",
+        )
+    )
 
     if ecat:
         ecat_cpu: int | None = int(get_val("HC_X1L_ECAT_CPU", "1"))
@@ -221,9 +234,15 @@ def load_cpu_topology(
         default_support = get_val("HC_STD_SUPPORT_CPUS", "4-6")
 
     marvin_cpu = int(get_val("HC_MARVIN_RT_CPU", default_marvin))
-    rt_excl = parse_cpu_list(get_val("HC_RT_EXCLUSIVE_CPUS", default_rt_excl))
-    support_raw = os.environ.get("HC_SUPPORT_CPUS", "").strip() or os.environ.get("HC_X1_SUPPORT_CPUS", "").strip()
-    support_cpus = parse_cpu_list(support_raw if support_raw else default_support)
+    rt_excl = parse_cpu_list(_pick_cpu_spec(os.environ.get("HC_RT_EXCLUSIVE_CPUS"), cfg.get("HC_RT_EXCLUSIVE_CPUS"), default=default_rt_excl))
+    support_spec = _pick_cpu_spec(
+        os.environ.get("HC_SUPPORT_CPUS"),
+        os.environ.get("HC_X1_SUPPORT_CPUS"),
+        cfg.get("HC_SUPPORT_CPUS"),
+        cfg.get("HC_X1_SUPPORT_CPUS"),
+        default=default_support,
+    )
+    support_cpus = parse_cpu_list(support_spec)
 
     all_managed = rt_excl | support_cpus | dataset_cpus | media_cpus | safe_sys | {fence_cpu}
     sys_forbidden = (all_managed - safe_sys)

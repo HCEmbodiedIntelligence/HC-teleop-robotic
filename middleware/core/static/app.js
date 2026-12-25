@@ -4027,9 +4027,13 @@ async function init() {
   const resetSafetyBtn=$('#resetSafetyTuningDefaults');
   if(resetSafetyBtn)resetSafetyBtn.onclick=async()=>{
     try {
-      const resp=await api('/api/config/defaults');
+      const selectedProfile=String($('#robotProfileSelect')?.value||config?.robot_profiles?.active||'').trim();
+      const defaultsUrl=selectedProfile
+        ?`/api/config/defaults?profile=${encodeURIComponent(selectedProfile)}`
+        :'/api/config/defaults';
+      const resp=await api(defaultsUrl);
       const defaults=(resp?.defaults&&typeof resp.defaults==='object')?resp.defaults:{};
-      const resolvedProfile=String(resp?.profile_id||config?.robot_profiles?.active||'').trim();
+      const resolvedProfile=String(resp?.profile_id||selectedProfile||'').trim();
       for(const [path,value] of Object.entries(defaults)){
         const input=document.querySelector(`[data-path="${path}"]`);
         if(!input)continue;

@@ -333,6 +333,39 @@ class IsolatedRosBridge:
         ):
             if key in core:
                 result[key] = core[key]
+        if isinstance(core, dict) and isinstance(core.get("qos_events"), dict):
+            core_qos = core["qos_events"]
+            local_qos = result.get("qos_events") if isinstance(result.get("qos_events"), dict) else {}
+            if not local_qos:
+                result["qos_events"] = dict(core_qos)
+            else:
+                merged_map: dict[tuple[str, str, str], dict[str, Any]] = {}
+                for src in (local_qos, core_qos):
+                    for item in src.get("mismatches") or ():
+                        if not isinstance(item, dict):
+                            continue
+                        mkey = (
+                            str(item.get("topic") or ""),
+                            str(item.get("endpoint_kind") or ""),
+                            str(item.get("event_type") or ""),
+                        )
+                        prev = merged_map.get(mkey)
+                        if prev is None or int(item.get("count") or item.get("total_count") or 0) >= int(
+                            prev.get("count") or prev.get("total_count") or 0
+                        ):
+                            merged_map[mkey] = dict(item)
+                merged_mismatches = list(merged_map.values())
+                result["qos_events"] = {
+                    **local_qos,
+                    **core_qos,
+                    "active": bool(core_qos.get("active") or local_qos.get("active") or merged_mismatches),
+                    "mismatches": merged_mismatches,
+                    "mismatch_topics": len(merged_mismatches),
+                    "mismatch_total": int(core_qos.get("mismatch_total") or 0)
+                    + int(local_qos.get("mismatch_total") or 0),
+                    "total_events": int(core_qos.get("total_events") or 0)
+                    + int(local_qos.get("total_events") or 0),
+                }
         result["isolated_control_process"] = True
         if core.get("state") != "running":
             result.update(state=core.get("state", "starting"), error=core.get("error"))

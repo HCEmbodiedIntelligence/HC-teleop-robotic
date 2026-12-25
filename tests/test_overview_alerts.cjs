@@ -383,8 +383,10 @@ test('resetSafetyTuningDefaults restores active profile defaults instead of gene
     send() {}
     close() {}
   };
+  const defaultsUrls = [];
   global.fetch = async (url) => {
     if (String(url).startsWith('/api/config/defaults')) {
+      defaultsUrls.push(String(url));
       return response({
         profile_id: 'x1',
         defaults: {
@@ -449,6 +451,7 @@ test('resetSafetyTuningDefaults restores active profile defaults instead of gene
     assert.equal(doc.querySelector('[data-path="ros.intervention.automatic_recording"]').checked, false);
     assert.equal(doc.querySelector('[data-path="ros.intervention.max_arm_velocity_rad_s"]').value, '2');
     assert.equal(doc.querySelector('[data-path="ros.command_mux.hardware_ready_timeout_sec"]').value, '2');
+    assert.ok(defaultsUrls.some(u => u.includes('profile=x1')));
 
     // Clearing a numeric field must raise a clear validation error instead of silently coercing "" to 0.
     const cfgUrl = 'file://' + path.join(__dirname, '../middleware/core/static/modules/config.js');
@@ -491,4 +494,49 @@ test('resetSafetyTuningDefaults restores active profile defaults instead of gene
     global.WebSocket = prevWS;
     dom.window.close();
   }
+});
+
+test('alert center does not flicker or evict sticky blocked cards when 4+ blocked items are active', () => {
+  const dom = new JSDOM('<div id="alertPopupStack"></div>', {url: 'http://localhost/#overview'});
+  const timers = createMockTimers();
+  const stack = dom.window.document.getElementById('alertPopupStack');
+  const center = createAlertCenter(stack, {
+    window: dom.window,
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout,
+    maxVisible: 3,
+  });
+
+  const makeBlockers = () => ({
+    state: 'blocked',
+    updated_at: 1798098798,
+    items: [
+      {code: 'b1', severity: 'blocked', subsystem: 'ros', title: 'Blocked 1', detail: 'd1'},
+      {code: 'b2', severity: 'blocked', subsystem: 'hardware', title: 'Blocked 2', detail: 'd2'},
+      {code: 'b3', severity: 'blocked', subsystem: 'control', title: 'Blocked 3', detail: 'd3'},
+      {code: 'b4', severity: 'blocked', subsystem: 'middleware', title: 'Blocked 4', detail: 'd4'},
+    ],
+  });
+
+  center.syncBlockers(makeBlockers());
+  const firstIds = Array.from(stack.querySelectorAll('.alert-popup')).map(el => el.dataset.alertId);
+  assert.equal(firstIds.length, 3);
+  assert.deepEqual(firstIds, ['blocker:b3:control', 'blocker:b2:hardware', 'blocker:b1:ros']);
+
+  // Repeated polling must keep the exact same 3 sticky cards instead of cycling/flickering.
+  center.syncBlockers(makeBlockers());
+  center.syncBlockers(makeBlockers());
+  const stableIds = Array.from(stack.querySelectorAll('.alert-popup')).map(el => el.dataset.alertId);
+  assert.deepEqual(stableIds, firstIds);
+
+  // Dismissing one sticky card promotes the 4th blocked item cleanly on next sync.
+  stack.querySelector('[data-alert-id="blocker:b1:ros"] .alert-popup-close').click();
+  center.syncBlockers(makeBlockers());
+  const afterDismissIds = Array.from(stack.querySelectorAll('.alert-popup')).map(el => el.dataset.alertId);
+  assert.equal(afterDismissIds.length, 3);
+  assert.ok(afterDismissIds.includes('blocker:b4:middleware'));
+  assert.ok(!afterDismissIds.includes('blocker:b1:ros'));
+
+  center.dispose();
+  dom.window.close();
 });

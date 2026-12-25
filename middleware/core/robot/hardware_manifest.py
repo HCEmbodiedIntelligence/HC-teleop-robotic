@@ -60,7 +60,8 @@ def _detect_profile_mismatch(
     if expected_arm_joints and observed_joint_names:
         obs_set = set(observed_joint_names)
         missing_arms = [j for j in expected_arm_joints if j not in obs_set]
-        if len(missing_arms) >= max(4, len(expected_arm_joints) // 2):
+        matched_arms = len(expected_arm_joints) - len(missing_arms)
+        if missing_arms and matched_arms < min(3, len(expected_arm_joints)):
             return {
                 "kind": "missing_expected_arm_joints",
                 "expected_profile": profile,

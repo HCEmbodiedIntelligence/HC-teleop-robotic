@@ -1039,18 +1039,25 @@
     }
 
     function evictIfNeeded(incomingLevel) {
+      const inRank = severityRank[incomingLevel] || 0;
       while (cards.size >= maxVisible) {
         let victim = null;
         for (const record of cards.values()) {
           if (!victim) { victim = record; continue; }
+          const vSticky = victim.autoDismissMs <= 0 ? 1 : 0;
+          const rSticky = record.autoDismissMs <= 0 ? 1 : 0;
           const vRank = severityRank[victim.level] || 0;
           const rRank = severityRank[record.level] || 0;
-          if (rRank < vRank || (rRank === vRank && record.createdAt < victim.createdAt)) {
+          if (rSticky < vSticky) {
+            victim = record;
+          } else if (rSticky === vSticky && (rRank < vRank || (rRank === vRank && record.createdAt < victim.createdAt))) {
             victim = record;
           }
         }
         if (!victim) break;
-        if ((severityRank[victim.level] || 0) > (severityRank[incomingLevel] || 0)) break;
+        const vRank = severityRank[victim.level] || 0;
+        if (victim.autoDismissMs <= 0 && vRank >= inRank) break;
+        if (vRank > inRank) break;
         removeCard(victim.id, false);
       }
     }

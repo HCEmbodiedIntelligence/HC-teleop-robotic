@@ -576,16 +576,17 @@ class RosBridgeRunner:
             node = str(record.get("node") or "")
             ev_type = str(record.get("event_type") or "INCOMPATIBLE_QOS")
             bridge.on_event(
-                {
-                    "kind": "qos_mismatch",
-                    "source": "dds/qos",
-                    "subsystem": "ros",
-                    "payload": {
+                envelope(
+                    "qos_mismatch",
+                    "dds/qos",
+                    {
                         "level": "error",
                         "message": f"QoS 协议不匹配 话题 {topic} ({kind} on {node}, event={ev_type})",
                         **record,
                     },
-                },
+                    subsystem="ros",
+                    stamp_ns=time.time_ns(),
+                ),
                 ["websocket"],
             )
 

@@ -204,7 +204,8 @@ def _summarize_control_and_callbacks(
     contention = ros.get("control_contention_samples")
     contention = contention if isinstance(contention, list) else []
 
-    active_source = str((ros.get("command_mux") or {}).get("source") or "vr").lower()
+    mux_cfg = ros.get("command_mux") if isinstance(ros.get("command_mux"), dict) else {}
+    active_source = str(mux_cfg.get("active_source") or mux_cfg.get("source") or "vr").lower()
     primary_total = stage_timings.get(f"{active_source}:total")
     last_ms = 0.0
     max_ms = 0.0
@@ -379,50 +380,73 @@ def summarize_runtime_performance(
     peak_core = cpu.get("peak_core")
     peak_iowait = float(cpu.get("peak_iowait_pct") or 0.0)
 
+    candidates: list[tuple[int, int, str, str, str, str]] = []
     if (
         control["last_ms"] >= 10.0
         or control["recent_slow_count"] > 0
         or control["recent_contention_count"] > 0
     ):
-        state = "bottleneck" if (control["last_ms"] >= 15.0 or control["recent_contention_count"] > 0) else "warning"
-        source = "control"
-        label = "控制线程瓶颈"
+        c_state = "bottleneck" if (control["last_ms"] >= 15.0 or control["recent_contention_count"] > 0) else "warning"
         stage_hint = f"（慢阶段 {control['latest_slow_stage']}）" if control["latest_slow_stage"] else ""
-        headline = (
-            f"近期检测到控制转发慢帧或锁竞争{stage_hint}，最近 {control['last_ms']:.1f} ms / 峰值 {control['max_ms']:.1f} ms"
-        )
-    elif callbacks["recent_slow_count"] > 0:
-        state = "warning" if callbacks["latest_slow_ms"] < 50.0 else "bottleneck"
-        source = "callback"
-        label = "回调阻塞"
-        headline = (
-            f"近期 ROS 回调 {callbacks['latest_slow_name'] or callbacks['max_name']} 耗时 {callbacks['latest_slow_ms']:.1f} ms，超过 20 ms 预算"
-        )
-    elif (
+        candidates.append((
+            2 if c_state == "bottleneck" else 1,
+            0,
+            c_state,
+            "control",
+            "控制线程瓶颈",
+            f"近期检测到控制转发慢帧或锁竞争{stage_hint}，最近 {control['last_ms']:.1f} ms / 峰值 {control['max_ms']:.1f} ms",
+        ))
+    if callbacks["recent_slow_count"] > 0:
+        cb_state = "warning" if callbacks["latest_slow_ms"] < 50.0 else "bottleneck"
+        candidates.append((
+            2 if cb_state == "bottleneck" else 1,
+            -1,
+            cb_state,
+            "callback",
+            "回调阻塞",
+            f"近期 ROS 回调 {callbacks['latest_slow_name'] or callbacks['max_name']} 耗时 {callbacks['latest_slow_ms']:.1f} ms，超过 20 ms 预算",
+        ))
+    if (
         io_psi >= 15.0
         or peak_iowait >= 25.0
         or recording["queue_pct"] >= 70.0
         or recording["dropped"] > 0
     ):
-        state = "bottleneck" if (io_psi >= 35.0 or recording["queue_pct"] >= 90.0 or recording["dropped"] > 0) else "warning"
-        source = "disk_io"
-        label = "写盘 / 队列压力"
-        headline = (
-            f"IO 压力 avg10={io_psi:.1f}% · iowait 峰值 {peak_iowait:.1f}% · 录制队列 {recording['queue_pct']:.1f}%（丢帧 {recording['dropped']}）"
-        )
-    elif media["active"] and (media["encode_ms"] >= 22.0 or media["send_p99_ms"] >= 35.0):
-        state = "bottleneck" if (media["encode_ms"] >= 33.0 or media["send_p99_ms"] >= 55.0) else "warning"
-        source = "encode"
-        label = "视频编码瓶颈"
-        headline = (
-            f"相机编码耗时 {media['encode_ms']:.1f} ms · 发送 P99 {media['send_p99_ms']:.1f} ms（后端 {media['backend'] or '未知'}）"
-        )
-    elif peak_pct >= 92.0 or cpu_psi >= 25.0:
-        state = "warning" if (peak_pct < 98.0 and cpu_psi < 45.0) else "bottleneck"
-        source = "cpu_core"
-        label = "单核峰值饱和"
+        io_state = "bottleneck" if (io_psi >= 35.0 or recording["queue_pct"] >= 90.0 or recording["dropped"] > 0) else "warning"
+        candidates.append((
+            2 if io_state == "bottleneck" else 1,
+            -2,
+            io_state,
+            "disk_io",
+            "写盘 / 队列压力",
+            f"IO 压力 avg10={io_psi:.1f}% · iowait 峰值 {peak_iowait:.1f}% · 录制队列 {recording['queue_pct']:.1f}%（丢帧 {recording['dropped']}）",
+        ))
+    if media["active"] and (media["encode_ms"] >= 22.0 or media["send_p99_ms"] >= 35.0):
+        m_state = "bottleneck" if (media["encode_ms"] >= 33.0 or media["send_p99_ms"] >= 55.0) else "warning"
+        candidates.append((
+            2 if m_state == "bottleneck" else 1,
+            -3,
+            m_state,
+            "encode",
+            "视频编码瓶颈",
+            f"相机编码耗时 {media['encode_ms']:.1f} ms · 发送 P99 {media['send_p99_ms']:.1f} ms（后端 {media['backend'] or '未知'}）",
+        ))
+    if peak_pct >= 92.0 or cpu_psi >= 25.0:
+        cpu_state = "warning" if (peak_pct < 98.0 and cpu_psi < 45.0) else "bottleneck"
         core_txt = f"CPU {peak_core}" if peak_core is not None else "单核"
-        headline = f"{core_txt} 占用达 {peak_pct:.1f}% · CPU 竞争压力 avg10={cpu_psi:.1f}%"
+        candidates.append((
+            2 if cpu_state == "bottleneck" else 1,
+            -4,
+            cpu_state,
+            "cpu_core",
+            "单核峰值饱和",
+            f"{core_txt} 占用达 {peak_pct:.1f}% · CPU 竞争压力 avg10={cpu_psi:.1f}%",
+        ))
+
+    if candidates:
+        _sev_rank, _prio, state, source, label, headline = max(
+            candidates, key=lambda item: (item[0], item[1])
+        )
 
     tones = {
         "cpu": (

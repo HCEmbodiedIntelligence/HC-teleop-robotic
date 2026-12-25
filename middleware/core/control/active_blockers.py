@@ -328,7 +328,7 @@ def evaluate_active_blockers(
     covered_subsystems = {
         str(item.get("subsystem") or "")
         for item in items
-        if item.get("severity") in {"blocked", "warning"}
+        if item.get("severity") == "blocked"
     }
     for group in diagnostics_summary or ():
         if not isinstance(group, dict):
@@ -338,7 +338,12 @@ def evaluate_active_blockers(
         if recent_errors <= 0 or sub in covered_subsystems:
             continue
         latest = group.get("latest_error") or {}
-        latest_msg = str(latest.get("message") or "").strip().splitlines()[0][:200] if isinstance(latest, dict) else ""
+        lines = (
+            str(latest.get("message") or "").strip().splitlines()
+            if isinstance(latest, dict)
+            else []
+        )
+        latest_msg = lines[0][:200] if lines else ""
         recent_actions = [{"id": "open_logs", "label": "查看日志", "primary": True}]
         if sub == "hardware":
             recent_actions.append({"id": "clear_arms", "label": "机械臂清错"})

@@ -3,6 +3,7 @@
 # Keep entries sorted. Excludes suites requiring Pinocchio, GStreamer/gi, .venv-lerobot,
 # or pre-existing failures tracked in HANDOFF.md.
 tests/test_action_origins.py
+tests/test_arch_unification_steps1_to_4.py
 tests/test_arm_model_batch_sync.py
 tests/test_arm_teleop_pipeline_metrics.py
 tests/test_batch2_adapters_slim.py

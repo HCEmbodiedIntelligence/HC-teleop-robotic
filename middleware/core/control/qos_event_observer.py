@@ -11,6 +11,7 @@ import logging
 import os
 import threading
 import time
+import weakref
 
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import (
@@ -19,6 +20,37 @@ from rclpy.executors import (
 from rclpy.node import Node
 from rclpy.qos_event import QoSEventHandler, QoSPublisherEventType, QoSSubscriptionEventType
 from .ros_executor import create_single_threaded_executor
+
+
+def _discard_group_entity(group, entity):
+    """Remove an entity reference from a CallbackGroup (ROS 2 Humble stores weakrefs in .entities)."""
+    if group is None or entity is None:
+        return
+    remover = getattr(group, 'remove_entity', None)
+    if callable(remover):
+        try:
+            remover(entity)
+            return
+        except Exception:
+            pass
+    entities = getattr(group, 'entities', None)
+    if isinstance(entities, set):
+        entities.discard(entity)
+        try:
+            entities.discard(weakref.ref(entity))
+        except TypeError:
+            pass
+
+
+def _add_group_entity(group, entity):
+    if group is None or entity is None:
+        return
+    adder = getattr(group, 'add_entity', None)
+    if callable(adder):
+        try:
+            adder(entity)
+        except Exception:
+            pass
 
 
 class QosEventObserver:
@@ -129,6 +161,7 @@ class QosEventObserver:
                     'endpoint_kind': kind,
                     'event_type': str(ev_type),
                 }
+                _discard_group_entity(original_group, handler)
                 handler.callback_group = self._group
                 self._group.add_entity(handler)
                 with self._exec_lock:
@@ -137,6 +170,17 @@ class QosEventObserver:
                 attached += 1
         self._update(moved=len(self._entries), moved_total=self._state['moved_total'] + attached)
         return attached
+
+    def has_endpoint_handlers(self, owner, endpoint):
+        """Return True if any QoS handler belonging to endpoint is still tracked by this observer."""
+        handlers = set(getattr(endpoint, 'event_handlers', ()) or ())
+        if not handlers:
+            return False
+        with self._lock:
+            return any(
+                entry_owner is owner and handler in handlers
+                for entry_owner, handler, _ in self._entries
+            )
 
     def detach_endpoint(self, owner, endpoint):
         """Restore moved QoS waitables to owner before destroying endpoint."""
@@ -154,8 +198,10 @@ class QosEventObserver:
                 with self._exec_lock:
                     if self._observer is not None and handler in tuple(self._observer.waitables):
                         self._observer.remove_waitable(handler)
+                    _discard_group_entity(self._group, handler)
                     handler._executor_event = False
                     handler.callback_group = original_group
+                    _add_group_entity(original_group, handler)
                     if handler not in tuple(owner.waitables):
                         owner.add_waitable(handler)
                     self._handler_meta.pop(handler, None)
@@ -262,8 +308,10 @@ class QosEventObserver:
                         # A diagnostic executor may have selected a task just before
                         # shutdown/failure. It is no longer executing here; leave
                         # the original executor able to take that native event.
+                        _discard_group_entity(self._group, handler)
                         handler._executor_event = False
                         handler.callback_group = original_group
+                        _add_group_entity(original_group, handler)
                         if handler not in tuple(owner.waitables):
                             owner.add_waitable(handler)
                         self._handler_meta.pop(handler, None)
