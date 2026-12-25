@@ -1953,7 +1953,6 @@ function collectConfig() {
     if($('#topicRecordingLerobotTask')) draft.ros.recording.lerobot_task=$('#topicRecordingLerobotTask').value.trim() || '遥操作';
   }
   collectCameraStreams(draft);
-  setConfig(draft);
   return draft;
 }
 
@@ -4140,13 +4139,20 @@ async function init() {
       notifyConfigApplied(result,'机器人配置已保存');
     } catch(error){toast(`应用失败：${error.message}`,true);}
   });
+  const snapshotConfigState=()=>config
+    ?(typeof structuredClone==='function'?structuredClone(config):JSON.parse(JSON.stringify(config)))
+    :null;
   $('#saveConfig').onclick=()=>configAction(async()=>{
+    const prevConfig=snapshotConfigState();
     try {
       const result=await api('/api/config',{method:'PUT',body:JSON.stringify(collectConfig())});
       setConfig(result.config);
       renderConfig();
       notifyConfigApplied(result,'配置已保存');
-    }catch(error){toast(error.message,true);}
+    }catch(error){
+      if(prevConfig)setConfig(prevConfig);
+      toast(error.message,true);
+    }
   });
   const resetSafetyBtn=$('#resetSafetyTuningDefaults');
   if(resetSafetyBtn)resetSafetyBtn.onclick=async()=>{
@@ -4186,17 +4192,25 @@ async function init() {
   $('#cameraStreamCards')?.addEventListener('change',renderCameraCompatibilityHint);
   $('[data-path="camera.fec.enabled"]')?.addEventListener('change',renderCameraCompatibilityHint);
   $('#saveCameras').onclick=()=>configAction(async()=>{
+    const prevConfig=snapshotConfigState();
     try {
       const result=await api('/api/config',{method:'PUT',body:JSON.stringify(collectConfig())});
       setConfig(result.config);renderConfig();notifyConfigApplied(result,'四路相机话题绑定已保存');
-    }catch(error){toast(error.message,true);}
+    }catch(error){
+      if(prevConfig)setConfig(prevConfig);
+      toast(error.message,true);
+    }
   });
   $('#saveRecording').onclick=()=>configAction(async()=>{
+    const prevConfig=snapshotConfigState();
     try {
       const result=await api('/api/config',{method:'PUT',body:JSON.stringify(collectConfig())});
       setConfig(result.config); renderConfig();
       notifyConfigApplied(result,'录制配置已保存');
-    }catch(error){toast(error.message,true);}
+    }catch(error){
+      if(prevConfig)setConfig(prevConfig);
+      toast(error.message,true);
+    }
   });
   if($('#topicRecordingFormat')) $('#topicRecordingFormat').onchange=updateRecordingFormatFields;
   async function triggerStartRecording(force = false) {

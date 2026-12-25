@@ -1389,3 +1389,125 @@ def test_round2_audit_config_lock_manifest_precedence_logs_and_api_errors(tmp_pa
                 assert r_restart.status == 409
 
     asyncio.run(exercise_api())
+
+
+def test_round3_locale_safe_git_probe_defaults_isolation_and_multitag_log_levels(tmp_path: Path, monkeypatch):
+    import subprocess
+    import middleware.core.config as cfg_mod
+    from middleware.core.config import ConfigStore, resolve_safety_tuning_defaults, validate_config
+    from middleware.core.diagnostic_logs import DiagnosticLogs
+
+    # 1. P1-2a: Under Chinese locale (LANG=zh_CN.UTF-8), _probe_git_head_bytes forces LC_ALL=C / LANGUAGE=C,
+    # classifies untracked custom profiles inside a Git repo as "untracked" (not "error"), and snapshots
+    # .middleware.defaults.yaml on first ConfigStore.save().
+    git_repo = tmp_path / "zh_repo"
+    proot = git_repo / "adapters" / "robots"
+    tracked_dir = proot / "x1"
+    custom_dir = proot / "custom_bot"
+    tracked_dir.mkdir(parents=True)
+    custom_dir.mkdir(parents=True)
+    tracked_mw = tracked_dir / "middleware.yaml"
+    tracked_mw.write_text(
+        "safety:\n  enabled: true\nros:\n  intervention:\n    max_arm_velocity_rad_s: 0.75\n",
+        encoding="utf-8",
+    )
+    custom_mw = custom_dir / "middleware.yaml"
+    custom_mw.write_text(
+        "safety:\n  enabled: true\nros:\n  intervention:\n    max_arm_velocity_rad_s: 1.85\n",
+        encoding="utf-8",
+    )
+
+    real_run = cfg_mod.subprocess.run
+    real_run(["git", "init", "-q"], cwd=git_repo, check=True)
+    real_run(["git", "config", "user.email", "ci@example.com"], cwd=git_repo, check=True)
+    real_run(["git", "config", "user.name", "CI"], cwd=git_repo, check=True)
+    real_run(["git", "add", "adapters/robots/x1/middleware.yaml"], cwd=git_repo, check=True)
+    real_run(["git", "commit", "-q", "-m", "init x1"], cwd=git_repo, check=True)
+
+    monkeypatch.setenv("LANG", "zh_CN.UTF-8")
+    monkeypatch.setenv("LC_ALL", "zh_CN.UTF-8")
+    monkeypatch.setenv("LANGUAGE", "zh_CN:zh")
+    cfg_mod._GIT_HEAD_BYTES_CACHE.clear()
+
+    seen_envs: list[dict[str, str]] = []
+
+    def _locale_strict_git_run(cmd, *args, **kwargs):
+        env = kwargs.get("env") or {}
+        seen_envs.append({"LC_ALL": env.get("LC_ALL", ""), "LANGUAGE": env.get("LANGUAGE", "")})
+        # Simulate Chinese Git stderr if LC_ALL=C was NOT explicitly passed!
+        if env.get("LC_ALL") != "C" and "show" in cmd:
+            return subprocess.CompletedProcess(
+                cmd,
+                128,
+                stdout=b"",
+                stderr="fatal: 路径 'adapters/robots/custom_bot/middleware.yaml' 在磁盘上，但是不在 'HEAD' 中\n".encode("utf-8"),
+            )
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(cfg_mod.subprocess, "run", _locale_strict_git_run)
+    status_untracked, data_untracked = cfg_mod._probe_git_head_bytes(custom_mw)
+    assert status_untracked == "untracked"
+    assert data_untracked is None
+    assert seen_envs and all(e == {"LC_ALL": "C", "LANGUAGE": "C"} for e in seen_envs)
+
+    store = ConfigStore(git_repo / "middleware" / "config.yaml")
+    initial_custom = store.apply_profile(
+        validate_config({
+            "robot_profiles": {"root": str(proot), "active": "custom_bot"},
+            "ros": {"enabled": False},
+            "vr": {"enabled": False},
+        })
+    )
+    store.value = initial_custom
+    edited_custom = validate_config(initial_custom)
+    edited_custom["ros"]["intervention"]["max_arm_velocity_rad_s"] = 0.40
+    store.save(edited_custom)
+
+    custom_snapshot = custom_dir / ".middleware.defaults.yaml"
+    assert custom_snapshot.is_file()
+    restored_custom = resolve_safety_tuning_defaults(edited_custom, git_repo / "middleware")
+    assert restored_custom["defaults"]["ros.intervention.max_arm_velocity_rad_s"] == pytest.approx(1.85)
+
+    # 2. P1-2b: When a tracked profile has dirty working-tree edits and Git fails transiently ("error"),
+    # resolve_safety_tuning_defaults must NOT fall back to reading the dirty middleware.yaml.
+    tracked_mw.write_text(
+        "safety:\n  enabled: false\nros:\n  intervention:\n    max_arm_velocity_rad_s: 9.5\n",
+        encoding="utf-8",
+    )
+    cfg_mod._GIT_HEAD_BYTES_CACHE.clear()
+
+    def _dubious_git_run(cmd, *_a, **_kw):
+        return subprocess.CompletedProcess(
+            cmd,
+            128,
+            stdout="" if _kw.get("text") else b"",
+            stderr="fatal: detected dubious ownership in repository" if _kw.get("text") else b"fatal: detected dubious ownership in repository",
+        )
+
+    monkeypatch.setattr(cfg_mod.subprocess, "run", _dubious_git_run)
+    x1_cfg = validate_config({
+        "robot_profiles": {"root": str(proot), "active": "x1"},
+        "ros": {"enabled": False},
+        "vr": {"enabled": False},
+    })
+    safe_defaults = resolve_safety_tuning_defaults(x1_cfg, git_repo / "middleware")
+    assert safe_defaults["defaults"]["safety.enabled"] is True
+    assert safe_defaults["defaults"]["ros.intervention.max_arm_velocity_rad_s"] != pytest.approx(9.5)
+
+    # 3. P3-5: DiagnosticLogs._raw_entry scans ALL bracketed/unbracketed severity tags via finditer
+    # so an earlier [WARN] never masks a subsequent [ERROR] or [FATAL] on the same line or continuation block.
+    mw_log_dir = tmp_path / "diag_r3" / "runtime/middleware_logs/session_20261226_000000/middleware"
+    mw_log_dir.mkdir(parents=True)
+    diag = DiagnosticLogs(tmp_path / "diag_r3", mw_log_dir, poll_interval=0.05)
+    try:
+        def _lvl(msg: str) -> str:
+            res = diag._raw_entry(msg, "driver.log", 1, f"k:{msg}")
+            assert res
+            return res[0]["level"]
+
+        assert _lvl("[WARN] bus retry after [ERROR] servo bus fault") == "error"
+        assert _lvl(" [WARN] driver check:\n  [ERROR] servo fault code 7") == "error"
+        assert _lvl("[driver WARN] degraded; [servo FATAL] emergency latch") == "critical"
+        assert _lvl("WARN: slow cycle\nRuntimeError: control loop aborted") == "error"
+    finally:
+        diag.close()

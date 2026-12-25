@@ -882,3 +882,106 @@ def test_round2_audit_cgroup_subslice_octal_env_smt_and_window_peak(tmp_path: Pa
     assert peak_snap["bottleneck"]["state"] == "bottleneck"
     assert peak_snap["tones"]["control"] == "bad"
     assert peak_snap["tones"]["callback"] == "bad"
+
+
+def test_round3_nested_hc_load_cpu_topology_reentry_and_mode_transition(tmp_path: Path):
+    import json
+
+    repo_root = Path(__file__).resolve().parents[1]
+    clean_base_env = {k: v for k, v in os.environ.items() if not k.startswith("HC_")}
+
+    # 1. Auto-derived parent (run.sh, has_ecat=0) -> child (middleware/start.sh, has_ecat=0) ->
+    # grandchild after EtherCAT starts (adapters/start.sh, has_ecat=1):
+    # HC_TOPOLOGY_EXPLICIT_GENERIC must stay "0" at every level and support cores must shift 4-6 -> 5-6.
+    nested_script = r'''
+set -euo pipefail
+ROOT="$1"
+export HC_HAS_ETHERCAT_MASTER=0
+source "$ROOT/tools/runtime/common_env.sh"
+hc_load_cpu_topology "$ROOT"
+L1="${HC_TOPOLOGY_EXPLICIT_GENERIC}:${HC_TOPOLOGY_DERIVED_MODE}:${HC_MARVIN_RT_CPU}:${HC_RT_EXCLUSIVE_CPUS}:${HC_SUPPORT_CPUS}:${HC_X1_SUPPORT_CPUS}"
+
+L2="$(bash -c '
+  set -euo pipefail
+  source "$1/tools/runtime/common_env.sh"
+  hc_load_cpu_topology "$1"
+  printf "%s:%s:%s:%s:%s:%s" "$HC_TOPOLOGY_EXPLICIT_GENERIC" "$HC_TOPOLOGY_DERIVED_MODE" "$HC_MARVIN_RT_CPU" "$HC_RT_EXCLUSIVE_CPUS" "$HC_SUPPORT_CPUS" "$HC_X1_SUPPORT_CPUS"
+' -- "$ROOT")"
+
+L3_JSON="$(HC_HAS_ETHERCAT_MASTER=1 bash -c '
+  set -euo pipefail
+  source "$1/tools/runtime/common_env.sh"
+  hc_load_cpu_topology "$1"
+  PYTHONPATH="$1" /usr/bin/python3 -c "
+import json, os
+from tools.runtime.process_policy import resolve_role_policy
+pol = resolve_role_policy(\"control_support\", online_cpus=set(range(12)), allowed_cpus=set(range(12)))
+print(json.dumps({
+  \"explicit\": os.environ.get(\"HC_TOPOLOGY_EXPLICIT_GENERIC\"),
+  \"mode\": os.environ.get(\"HC_TOPOLOGY_DERIVED_MODE\"),
+  \"marvin\": os.environ.get(\"HC_MARVIN_RT_CPU\"),
+  \"rt_excl\": os.environ.get(\"HC_RT_EXCLUSIVE_CPUS\"),
+  \"support\": os.environ.get(\"HC_SUPPORT_CPUS\"),
+  \"x1_support\": os.environ.get(\"HC_X1_SUPPORT_CPUS\"),
+  \"py_support\": sorted(pol.cpus),
+}))
+"
+' -- "$ROOT")"
+
+printf '%s\n%s\n%s\n' "$L1" "$L2" "$L3_JSON"
+'''
+    res = subprocess.run(
+        ["bash", "-c", nested_script, "--", str(repo_root)],
+        env=clean_base_env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    lines = res.stdout.strip().splitlines()
+    assert lines[0] == "0:std:1:1-3:4-6:4-6"
+    assert lines[1] == "0:std:1:1-3:4-6:4-6"
+    l3 = json.loads(lines[2])
+    assert l3 == {
+        "explicit": "0",
+        "mode": "x1l",
+        "marvin": "4",
+        "rt_excl": "1-4",
+        "support": "5-6",
+        "x1_support": "5-6",
+        "py_support": [5, 6],
+    }
+
+    # 2. Explicit user override HC_SUPPORT_CPUS=6 at top level stays preserved across nested re-entry.
+    explicit_res = subprocess.run(
+        [
+            "bash",
+            "-c",
+            'set -euo pipefail; source "$1/tools/runtime/common_env.sh"; hc_load_cpu_topology "$1"; '
+            'HC_HAS_ETHERCAT_MASTER=1 bash -c \'set -euo pipefail; source "$1/tools/runtime/common_env.sh"; '
+            'hc_load_cpu_topology "$1"; printf "%s:%s\\n" "$HC_TOPOLOGY_EXPLICIT_GENERIC" "$HC_SUPPORT_CPUS"\' -- "$1"',
+            "--",
+            str(repo_root),
+        ],
+        env={**clean_base_env, "HC_HAS_ETHERCAT_MASTER": "0", "HC_SUPPORT_CPUS": "6"},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert explicit_res.stdout.strip() == "1:6"
+
+    # 3. Mode-specific env override HC_X1L_SUPPORT_CPUS=6 survives sourcing cpu_topology.env.
+    mode_ov_res = subprocess.run(
+        [
+            "bash",
+            "-c",
+            'set -euo pipefail; source "$1/tools/runtime/common_env.sh"; hc_load_cpu_topology "$1"; '
+            'printf "%s:%s\\n" "$HC_TOPOLOGY_EXPLICIT_GENERIC" "$HC_SUPPORT_CPUS"',
+            "--",
+            str(repo_root),
+        ],
+        env={**clean_base_env, "HC_HAS_ETHERCAT_MASTER": "1", "HC_X1L_SUPPORT_CPUS": "6"},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert mode_ov_res.stdout.strip() == "0:6"

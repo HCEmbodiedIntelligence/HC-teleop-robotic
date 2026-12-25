@@ -1052,6 +1052,7 @@ def _probe_git_head_bytes(path: Path) -> tuple[str, bytes | None]:
             if len(cached) == 3:
                 return (cached[1], cached[2])
             return ("ok" if cached[1] is not None else "untracked", cached[1])
+    git_env = {**os.environ, "LC_ALL": "C", "LANGUAGE": "C"}
     try:
         top_proc = subprocess.run(
             ["git", "-C", str(git_parent), "rev-parse", "--show-toplevel"],
@@ -1059,6 +1060,7 @@ def _probe_git_head_bytes(path: Path) -> tuple[str, bytes | None]:
             text=True,
             timeout=1.5,
             check=False,
+            env=git_env,
         )
         if top_proc.returncode != 0 or not top_proc.stdout.strip():
             return ("error", None)
@@ -1069,6 +1071,7 @@ def _probe_git_head_bytes(path: Path) -> tuple[str, bytes | None]:
             capture_output=True,
             timeout=1.5,
             check=False,
+            env=git_env,
         )
     except (OSError, ValueError, subprocess.SubprocessError):
         return ("error", None)
@@ -1160,10 +1163,14 @@ def resolve_safety_tuning_defaults(
             mw_path = candidate_dir / "middleware.yaml"
             snapshot_path = candidate_dir / ".middleware.defaults.yaml"
             if candidate_dir.parent == proot:
-                raw_bytes = _read_git_head_bytes(mw_path)
+                git_status, raw_bytes = _probe_git_head_bytes(mw_path)
                 if raw_bytes is None and snapshot_path.is_file():
                     raw_bytes = snapshot_path.read_bytes()
-                elif raw_bytes is None and mw_path.is_file():
+                elif (
+                    raw_bytes is None
+                    and git_status in {"untracked", "no_git"}
+                    and mw_path.is_file()
+                ):
                     raw_bytes = mw_path.read_bytes()
                 mw = yaml.safe_load(raw_bytes.decode("utf-8")) if raw_bytes else None
                 if isinstance(mw, dict):

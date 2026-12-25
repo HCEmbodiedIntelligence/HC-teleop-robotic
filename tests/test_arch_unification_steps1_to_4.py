@@ -256,11 +256,12 @@ def test_qos_event_observer_refresh_and_on_mismatch_reporting(monkeypatch):
         assert reported[0]["endpoint_kind"] == "subscription"
         assert obs.status()["mismatch_total"] == 1
 
-        # After detach_endpoint, stale callbacks must not fabricate blank 'unknown' mismatch rows.
+        # After detach_endpoint, active mismatches for the destroyed endpoint are pruned
+        # and stale callbacks must not fabricate blank 'unknown' mismatch rows.
         assert obs.detach_endpoint(owner, sub) == 1
         assert obs._record_mismatch(late_handler) is False
-        assert obs.status()["mismatch_total"] == 1
-        assert len(obs.status()["mismatches"]) == 1
+        assert obs.status()["mismatch_total"] == 0
+        assert obs.status()["mismatches"] == []
     finally:
         obs.close()
 
@@ -895,3 +896,142 @@ def test_round2_qos_observer_holds_exec_lock_during_handler_and_passive_joint_fa
     _ingest_teleop_caps(fake_bridge, SimpleNamespace(data='{"hardware_capabilities": {"left": true}}'))
     assert isinstance(fake_bridge._latest_drag_status_mono, float)
     assert isinstance(fake_bridge._latest_teleop_capabilities_mono, float)
+
+
+def test_round3_qos_observer_detach_prunes_mismatches_and_unblocks_active_blockers(monkeypatch):
+    import weakref
+
+    pytest.importorskip("rclpy")
+    import middleware.core.control.qos_event_observer as qos_mod
+
+    class _Group:
+        def __init__(self):
+            self.entities = set()
+
+        def add_entity(self, entity):
+            self.entities.add(weakref.ref(entity))
+
+    class _Handler:
+        def __init__(self, group, event_type, callback):
+            self.callback_group, self.event_type, self.callback = group, event_type, callback
+            self._exc = None
+
+        def __call__(self):
+            return None
+
+        def exception(self):
+            return self._exc
+
+    class _Owner:
+        def __init__(self, context, name="rec"):
+            self.context = context
+            self._name = name
+            self.waitables, self.publishers, self.subscriptions = [], [], []
+
+        def get_name(self):
+            return self._name
+
+        def add_waitable(self, item):
+            self.waitables.append(item)
+
+        def remove_waitable(self, item):
+            self.waitables.remove(item)
+
+        def destroy_node(self):
+            pass
+
+    ctx = object()
+    owner = _Owner(ctx, "hc_recorder")
+    obs_node = _Owner(ctx, "hc_recorder_qos_observer")
+    monkeypatch.setattr(qos_mod, "Node", Mock(return_value=obs_node))
+    monkeypatch.setattr(qos_mod, "QoSEventHandler", _Handler)
+    monkeypatch.setattr(qos_mod, "ReentrantCallbackGroup", _Group)
+
+    class _FakeExec:
+        def __init__(self, context):
+            pass
+
+        def add_node(self, _node):
+            pass
+
+        def wait_for_ready_callbacks(self, **_kw):
+            raise qos_mod.TimeoutException()
+
+        def shutdown(self, timeout_sec):
+            return True
+
+    monkeypatch.setattr(qos_mod, "SingleThreadedExecutor", _FakeExec)
+
+    def _default_incompatible_qos_callback(event):
+        return event
+
+    _default_incompatible_qos_callback.__module__ = "rclpy.qos_event"
+    _default_incompatible_qos_callback.__qualname__ = (
+        "SubscriptionEventCallbacks.create_event_handlers.<locals>._default_incompatible_qos_callback"
+    )
+
+    obs = qos_mod.QosEventObserver([owner], enabled=True)
+    assert obs.start()
+    try:
+        ev_type = qos_mod.QoSSubscriptionEventType.RCL_SUBSCRIPTION_REQUESTED_INCOMPATIBLE_QOS
+        g1, g2, g3 = _Group(), _Group(), _Group()
+        h_shared_a = _Handler(g1, ev_type, _default_incompatible_qos_callback)
+        h_shared_b = _Handler(g2, ev_type, _default_incompatible_qos_callback)
+        h_temp = _Handler(g3, ev_type, _default_incompatible_qos_callback)
+        g1.add_entity(h_shared_a)
+        g2.add_entity(h_shared_b)
+        g3.add_entity(h_temp)
+
+        sub_shared_a = SimpleNamespace(topic_name="/cam/shared", event_handlers=[h_shared_a])
+        sub_shared_b = SimpleNamespace(topic_name="/cam/shared", event_handlers=[h_shared_b])
+        sub_temp = SimpleNamespace(topic_name="/temp/record_only", event_handlers=[h_temp])
+        owner.subscriptions = [sub_shared_a, sub_shared_b, sub_temp]
+        owner.waitables = [h_shared_a, h_shared_b, h_temp]
+        assert obs.refresh() == 3
+
+        assert obs._record_mismatch(h_shared_a) is True
+        assert obs._record_mismatch(h_temp) is True
+        assert len(obs.status()["mismatches"]) == 2
+
+        # Recording executor reports active mismatch -> active_blockers is blocked.
+        base_status = {
+            "control_runtime": {"state": "running"},
+            "ros": {"state": "running", "command_mux": {"source": "vr", "output_enabled": True}},
+            "recording_executor": {"state": "ready", "qos_mismatches": obs.status()["mismatches"]},
+            "safety_stop_active": False,
+        }
+        assert evaluate_active_blockers(base_status)["state"] == "blocked"
+
+        # Detaching temporary recording subscription immediately prunes /temp/record_only mismatch.
+        owner.subscriptions = [sub_shared_a, sub_shared_b]
+        assert obs.detach_endpoint(owner, sub_temp) == 1
+        topics_after_temp = {m["topic"] for m in obs.status()["mismatches"]}
+        assert topics_after_temp == {"/cam/shared"}
+
+        # Late in-flight _record_mismatch for an already-detached handler must NOT re-insert a zombie entry.
+        stale_meta = {
+            "node": "hc_recorder",
+            "topic": "/temp/record_only",
+            "endpoint_kind": "subscription",
+            "event_type": ev_type.name,
+        }
+        assert obs._record_mismatch(h_temp, meta=stale_meta) is False
+        assert {m["topic"] for m in obs.status()["mismatches"]} == {"/cam/shared"}
+
+        # Detaching only ONE of the two /cam/shared subscriptions preserves the mismatch while sub_shared_b lives.
+        owner.subscriptions = [sub_shared_b]
+        assert obs.detach_endpoint(owner, sub_shared_a) == 1
+        assert {m["topic"] for m in obs.status()["mismatches"]} == {"/cam/shared"}
+
+        # Detaching the last /cam/shared subscription prunes the mismatch and unblocks active_blockers.
+        owner.subscriptions = []
+        assert obs.detach_endpoint(owner, sub_shared_b) == 1
+        assert obs.status()["mismatches"] == []
+        assert obs.status()["mismatch_total"] == 0
+        cleared_status = {
+            **base_status,
+            "recording_executor": {"state": "monitoring", "qos_mismatches": obs.status()["mismatches"]},
+        }
+        assert evaluate_active_blockers(cleared_status)["state"] == "ready"
+    finally:
+        obs.close()

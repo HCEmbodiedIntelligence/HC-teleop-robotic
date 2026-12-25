@@ -1013,6 +1013,14 @@ test('round2: emergency stop bypasses busy lock while resume stays gated, button
     assert.throws(() => configMod.collectConfig(), /LeRobot 帧率/);
     assert.equal(stateMod.getPath(stateMod.config, firstPath), origVal);
     assert.equal(stateMod.config.ros.recording.lerobot_fps, 15);
+
+    // Round-3 P2-4: collectConfig() even when valid does NOT prematurely mutate state.config before PUT /api/config succeeds.
+    fpsInput.value = '20';
+    const validDraft = configMod.collectConfig();
+    assert.equal(stateMod.getPath(validDraft, firstPath), 9999);
+    assert.equal(validDraft.ros.recording.lerobot_fps, 20);
+    assert.equal(stateMod.getPath(stateMod.config, firstPath), origVal);
+    assert.equal(stateMod.config.ros.recording.lerobot_fps, 15);
   } finally {
     center.dispose();
     global.document = prevDoc;
@@ -1021,6 +1029,149 @@ test('round2: emergency stop bypasses busy lock while resume stays gated, button
     global.crypto = prevCrypto;
     global.TeleopAlerts = prevAlerts;
     global.TeleopIsControlBusy = prevBusy;
+    dom.window.close();
+  }
+});
+
+test('round3: failed PUT /api/config on #saveConfig, #saveCameras, and #saveRecording rolls back in-memory config state', async () => {
+  const html = fs.readFileSync(path.join(__dirname, '../middleware/core/static/index.html'), 'utf8');
+  const dom = new JSDOM(html, {url: 'http://localhost/#config'});
+  const doc = dom.window.document;
+  const appCode = fs.readFileSync(path.join(__dirname, '../middleware/core/static/app.js'), 'utf8')
+    .replace(/init\(\);\s*$/, '');
+  const vm = require('node:vm');
+
+  let rejectPut = true;
+  const serverCfg = {
+    server: {host: '0.0.0.0', port: 8080},
+    vr: {listen_port: 9000, web_pose_hz: 30},
+    safety: {enabled: true, stop_on_startup: true},
+    robot_profiles: {active: 'x1', root: 'adapters/robots'},
+    ros: {
+      domain_id: 79,
+      command_mux: {source: 'vr', hardware_ready_timeout_sec: 1.0},
+      intervention: {
+        legacy_topics: false,
+        automatic_recording: true,
+        first_point_jump_rad: 0.35,
+        max_target_error_rad: 0.5,
+        max_arm_velocity_rad_s: 1.0,
+        max_arm_acceleration_rad_s2: 4.0,
+        peer_heartbeat_timeout_sec: 1.0,
+      },
+      recording: {directory: 'runtime/orig', format: 'mcap', lerobot_fps: 15, lerobot_task: '遥操作'},
+      subscriptions: [],
+    },
+    camera: {enabled: false, codec: 'H264', width: 640, height: 400, fps: 30, bitrate_mbps: 2, fec: {enabled: false}, streams: []},
+    simulation: {headless: true, with_control: true},
+  };
+
+  let lastPutBody = null;
+  const fetchMock = async (url, opts) => {
+    const method = (opts && opts.method) || 'GET';
+    if (url === '/api/auth/status') {
+      return {ok: true, status: 200, text: async () => '{}', json: async () => ({auth_required: false, authenticated: true})};
+    }
+    if (url === '/api/config' && method === 'GET') {
+      return {ok: true, status: 200, text: async () => JSON.stringify(serverCfg), json: async () => structuredClone(serverCfg)};
+    }
+    if (url === '/api/config' && method === 'PUT') {
+      lastPutBody = JSON.parse(opts.body);
+      if (rejectPut) {
+        const errBody = JSON.stringify({error: '正在录制中，禁止修改配置'});
+        return {ok: false, status: 409, text: async () => errBody, json: async () => JSON.parse(errBody)};
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({config: lastPutBody, control_runtime: {state: 'running'}}),
+        json: async () => ({config: structuredClone(lastPutBody), control_runtime: {state: 'running'}}),
+      };
+    }
+    if (url === '/api/robot-profiles') {
+      return {ok: true, status: 200, text: async () => '{}', json: async () => ({active: 'x1', profiles: [], standard_topics: {}})};
+    }
+    return {ok: true, status: 200, text: async () => '{}', json: async () => ({})};
+  };
+
+  class FakeWS {
+    constructor() { this.readyState = 1; }
+    send() {}
+    close() {}
+  }
+
+  const timers = [];
+  const ctx = vm.createContext({
+    window: dom.window,
+    document: doc,
+    location: dom.window.location,
+    navigator: dom.window.navigator,
+    localStorage: dom.window.localStorage,
+    FormData: dom.window.FormData,
+    Option: dom.window.Option,
+    Event: dom.window.Event,
+    CustomEvent: dom.window.CustomEvent,
+    HTMLElement: dom.window.HTMLElement,
+    WebSocket: FakeWS,
+    fetch: fetchMock,
+    structuredClone,
+    setTimeout: (fn) => { const id = timers.length + 1; timers.push(id); void fn; return id; },
+    clearTimeout: () => {},
+    setInterval: () => 1,
+    clearInterval: () => {},
+    requestAnimationFrame: (fn) => { fn(); return 1; },
+    console,
+    Date,
+    Math,
+    JSON,
+    Number,
+    String,
+    Boolean,
+    Array,
+    Object,
+    Map,
+    Set,
+    Promise,
+    Error,
+    RegExp,
+    encodeURIComponent,
+    decodeURIComponent,
+    parseFloat,
+    parseInt,
+  });
+  ctx.globalThis = ctx;
+
+  try {
+    vm.runInContext(appCode, ctx);
+    await vm.runInContext('init()', ctx);
+    for (const numInput of doc.querySelectorAll('input[type="number"][data-path]')) {
+      if (!String(numInput.value || '').trim()) numInput.value = '10';
+    }
+
+    // Mutate a numeric field and recording directory in DOM, then click #saveConfig while server returns 409.
+    const heartbeatInput = doc.querySelector('input[data-path="ros.intervention.peer_heartbeat_timeout_sec"]');
+    assert.ok(heartbeatInput);
+    heartbeatInput.value = '4.5';
+    doc.querySelector('#topicRecordingDirectory').value = 'runtime/rejected_dir';
+
+    await doc.querySelector('#saveConfig').onclick();
+    assert.equal(lastPutBody.ros.recording.directory, 'runtime/rejected_dir');
+    // In-memory global config MUST roll back to serverCfg!
+    assert.equal(vm.runInContext('config.ros.recording.directory', ctx), 'runtime/orig');
+    assert.equal(vm.runInContext('config.ros.intervention.peer_heartbeat_timeout_sec', ctx), 1.0);
+
+    // Same rollback protection on #saveCameras and #saveRecording when server rejects PUT.
+    await doc.querySelector('#saveCameras').onclick();
+    assert.equal(vm.runInContext('config.ros.recording.directory', ctx), 'runtime/orig');
+    await doc.querySelector('#saveRecording').onclick();
+    assert.equal(vm.runInContext('config.ros.recording.directory', ctx), 'runtime/orig');
+
+    // Once server accepts PUT /api/config (200 OK), in-memory config updates cleanly.
+    rejectPut = false;
+    await doc.querySelector('#saveRecording').onclick();
+    assert.equal(vm.runInContext('config.ros.recording.directory', ctx), 'runtime/rejected_dir');
+    assert.equal(vm.runInContext('config.ros.intervention.peer_heartbeat_timeout_sec', ctx), 4.5);
+  } finally {
     dom.window.close();
   }
 });

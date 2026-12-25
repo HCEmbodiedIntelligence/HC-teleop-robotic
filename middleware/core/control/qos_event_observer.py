@@ -208,6 +208,7 @@ class QosEventObserver:
         if not handlers:
             return 0
         detached = 0
+        detached_keys: set[tuple[str, str, str]] = set()
         with self._lock:
             kept = []
             for entry in self._entries:
@@ -225,11 +226,38 @@ class QosEventObserver:
                     _add_group_entity(original_group, handler)
                     if handler not in tuple(owner.waitables):
                         owner.add_waitable(handler)
-                    self._handler_meta.pop(handler, None)
+                    popped_meta = self._handler_meta.pop(handler, None)
+                    if popped_meta is not None:
+                        detached_keys.add(
+                            (
+                                popped_meta['topic'],
+                                popped_meta['endpoint_kind'],
+                                popped_meta['event_type'],
+                            )
+                        )
                 detached += 1
             if detached:
                 self._entries = kept
-                self._update(moved=len(self._entries))
+                with self._exec_lock:
+                    active_keys = {
+                        (m['topic'], m['endpoint_kind'], m['event_type'])
+                        for m in self._handler_meta.values()
+                    }
+                pruned = False
+                for key in detached_keys - active_keys:
+                    if self._mismatches.pop(key, None) is not None:
+                        pruned = True
+                    self._last_reported.pop(key, None)
+                if pruned:
+                    total = sum(item['count'] for item in self._mismatches.values())
+                    snapshot = [dict(item) for item in self._mismatches.values()]
+                    self._update(
+                        moved=len(self._entries),
+                        mismatches=snapshot,
+                        mismatch_total=total,
+                    )
+                else:
+                    self._update(moved=len(self._entries))
         return detached
 
     def refresh(self):
@@ -243,16 +271,19 @@ class QosEventObserver:
             return moved
 
     def _record_mismatch(self, entity, meta=None):
-        if meta is None:
-            with self._exec_lock:
-                found = self._handler_meta.get(entity)
-                meta = dict(found) if found else None
-        if not meta:
-            return False
-        key = (meta['topic'], meta['endpoint_kind'], meta['event_type'])
-        now_wall = time.time()
-        now_mono = time.monotonic()
         with self._lock:
+            if entity is not None:
+                with self._exec_lock:
+                    found = self._handler_meta.get(entity)
+                    if found is None:
+                        return False
+                    if meta is None:
+                        meta = dict(found)
+            if not meta:
+                return False
+            key = (meta['topic'], meta['endpoint_kind'], meta['event_type'])
+            now_wall = time.time()
+            now_mono = time.monotonic()
             rec = self._mismatches.get(key)
             if rec is None:
                 rec = {**meta, 'count': 0, 'first_seen': now_wall, 'last_seen': now_wall}

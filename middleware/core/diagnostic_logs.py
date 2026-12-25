@@ -754,18 +754,14 @@ class DiagnosticLogs:
             except ValueError:
                 pass
         candidate_levels: list[str] = []
-        high_match = _HIGH_BRACKET_LEVEL_RE.search(text)
-        if high_match:
+        for high_match in _HIGH_BRACKET_LEVEL_RE.finditer(text):
             candidate_levels.append(high_match[0][1:-1].lower())
-        low_match = _LOW_PREFIX_BRACKET_LEVEL_RE.search(text)
-        if low_match:
+        for low_match in _LOW_PREFIX_BRACKET_LEVEL_RE.finditer(text):
             token = low_match[0].rsplit('[', 1)[-1][:-1].lower()
             candidate_levels.append(token)
-        mod_match = _MODULE_BRACKET_LEVEL_RE.search(text)
-        if mod_match:
+        for mod_match in _MODULE_BRACKET_LEVEL_RE.finditer(text):
             candidate_levels.append((mod_match.group('colon_lvl') or mod_match.group('space_lvl')).lower())
-        exc_match = _UNBRACKETED_EXC_RE.search(text)
-        if exc_match:
+        for exc_match in _UNBRACKETED_EXC_RE.finditer(text):
             candidate_levels.append(exc_match[1].lower() if exc_match[1] else 'error')
         norm_candidates = [
             {'warn': 'warning', 'err': 'error', 'fatal': 'critical'}.get(lv, lv)

@@ -4,7 +4,6 @@ import {
   config,
   getPath,
   profilesData,
-  setConfig,
   setPath,
   setProfilesData,
   simulationLastState,
@@ -81,7 +80,6 @@ export function collectConfig() {
     if($('#topicRecordingLerobotTask')) draft.ros.recording.lerobot_task=$('#topicRecordingLerobotTask').value.trim() || '遥操作';
   }
   collectCameraStreams(draft);
-  setConfig(draft);
   return draft;
 }
 

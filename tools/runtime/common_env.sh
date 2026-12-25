@@ -119,6 +119,18 @@ hc_find_cpu_topology_file() {
 
 hc_load_cpu_topology() {
   local root="${1:-}"
+  # On nested re-entry (e.g. run.sh -> middleware/start.sh or adapters/start.sh), strip parent
+  # auto-derived generic exports when HC_TOPOLOGY_EXPLICIT_GENERIC=0 so they are not mistaken
+  # for explicit user overrides and can re-derive if EtherCAT starts/stops or topology changes.
+  if [[ -n "${HC_TOPOLOGY_DERIVED_MODE:-}" && "${HC_TOPOLOGY_EXPLICIT_GENERIC:-0}" == "0" && -n "${HC_TOPOLOGY_DERIVED_GENERIC:-}" ]]; then
+    local _prev_d_marvin="" _prev_d_rt="" _prev_d_sup="" _prev_d_x1sup=""
+    IFS='|' read -r _prev_d_marvin _prev_d_rt _prev_d_sup _prev_d_x1sup <<< "${HC_TOPOLOGY_DERIVED_GENERIC}"
+    [[ "${HC_MARVIN_RT_CPU-}" == "${_prev_d_marvin}" ]] && unset HC_MARVIN_RT_CPU
+    [[ "${HC_RT_EXCLUSIVE_CPUS-}" == "${_prev_d_rt}" ]] && unset HC_RT_EXCLUSIVE_CPUS
+    [[ "${HC_SUPPORT_CPUS-}" == "${_prev_d_sup}" ]] && unset HC_SUPPORT_CPUS
+    [[ "${HC_X1_SUPPORT_CPUS-}" == "${_prev_d_x1sup}" ]] && unset HC_X1_SUPPORT_CPUS
+  fi
+
   # Preserve any explicit caller overrides passed via environment before sourcing defaults
   local _ov_support="${HC_SUPPORT_CPUS-__UNSET__}"
   local _ov_x1_support="${HC_X1_SUPPORT_CPUS-__UNSET__}"
@@ -130,6 +142,12 @@ hc_load_cpu_topology() {
   local _ov_ctrl_cpu="${HC_CONTROL_CPU-__UNSET__}"
   local _ov_marvin_cpu="${HC_MARVIN_RT_CPU-__UNSET__}"
   local _ov_rt_excl="${HC_RT_EXCLUSIVE_CPUS-__UNSET__}"
+  local _ov_x1l_marvin="${HC_X1L_MARVIN_RT_CPU-__UNSET__}"
+  local _ov_x1l_rt_excl="${HC_X1L_RT_EXCLUSIVE_CPUS-__UNSET__}"
+  local _ov_x1l_support="${HC_X1L_SUPPORT_CPUS-__UNSET__}"
+  local _ov_std_marvin="${HC_STD_MARVIN_RT_CPU-__UNSET__}"
+  local _ov_std_rt_excl="${HC_STD_RT_EXCLUSIVE_CPUS-__UNSET__}"
+  local _ov_std_support="${HC_STD_SUPPORT_CPUS-__UNSET__}"
   local _ov_v23_nice="${HC_V23_NICE-__UNSET__}"
   local _ov_v23_rt="${HC_V23_RTPRIO-__UNSET__}"
   local _ov_ctrl_nice="${HC_CONTROL_NICE-__UNSET__}"
@@ -151,6 +169,12 @@ hc_load_cpu_topology() {
     source "${topo_file}"
     export HC_CPU_TOPOLOGY_RESOLVED="${topo_file}"
   fi
+  [[ "${_ov_x1l_marvin}" != "__UNSET__" ]] && HC_X1L_MARVIN_RT_CPU="${_ov_x1l_marvin}"
+  [[ "${_ov_x1l_rt_excl}" != "__UNSET__" ]] && HC_X1L_RT_EXCLUSIVE_CPUS="${_ov_x1l_rt_excl}"
+  [[ "${_ov_x1l_support}" != "__UNSET__" ]] && HC_X1L_SUPPORT_CPUS="${_ov_x1l_support}"
+  [[ "${_ov_std_marvin}" != "__UNSET__" ]] && HC_STD_MARVIN_RT_CPU="${_ov_std_marvin}"
+  [[ "${_ov_std_rt_excl}" != "__UNSET__" ]] && HC_STD_RT_EXCLUSIVE_CPUS="${_ov_std_rt_excl}"
+  [[ "${_ov_std_support}" != "__UNSET__" ]] && HC_STD_SUPPORT_CPUS="${_ov_std_support}"
 
   local has_ecat=0
   local ecat_raw="${HC_HAS_ETHERCAT_MASTER:-auto}"
@@ -243,6 +267,11 @@ hc_load_cpu_topology() {
   export HC_SAFE_SYSTEM_CPUS="${HC_SAFE_SYSTEM_CPUS:-0,8-11}"
   export HC_V23_CPU HC_CONTROL_CPU HC_MARVIN_RT_CPU HC_RT_EXCLUSIVE_CPUS
   export HC_SUPPORT_CPUS HC_X1_SUPPORT_CPUS HC_MEDIA_CPUS HC_X1_MEDIA_CPUS
+  if [[ "${explicit_generic}" -eq 0 ]]; then
+    export HC_TOPOLOGY_DERIVED_GENERIC="${HC_MARVIN_RT_CPU}|${HC_RT_EXCLUSIVE_CPUS}|${HC_SUPPORT_CPUS}|${HC_X1_SUPPORT_CPUS}"
+  else
+    unset HC_TOPOLOGY_DERIVED_GENERIC
+  fi
   export HC_DATASET_CPUS HC_RECORDING_CPUS
   export HC_V23_NICE HC_V23_RTPRIO HC_CONTROL_NICE HC_CONTROL_RTPRIO
   export HC_MARVIN_NICE HC_MARVIN_RTPRIO HC_CAMERA_NICE HC_X1_CAMERA_NICE HC_WEBRTC_NICE HC_RECORDING_NICE
