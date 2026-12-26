@@ -576,10 +576,10 @@ def test_parse_cpu_list_and_pin_control_actor_cpu(monkeypatch):
     assert control_process._parse_cpu_list('') == set()
 
     monkeypatch.setenv('HC_CONTROL_CPU', 'off')
-    assert control_process._pin_control_actor_cpu() == (None, None)
+    assert control_process._pin_control_actor_cpu() == (None, None, None)
 
     monkeypatch.setenv('HC_CONTROL_CPU', 'invalid')
-    assert control_process._pin_control_actor_cpu() == (None, None)
+    assert control_process._pin_control_actor_cpu() == (None, None, None)
 
     if hasattr(os, 'sched_getaffinity'):
         orig = os.sched_getaffinity(0)
@@ -598,11 +598,13 @@ def test_parse_cpu_list_and_pin_control_actor_cpu(monkeypatch):
                     return mock_open(read_data=str(cpu))()
                 return real_open(path, *a, **k)
             monkeypatch.setattr(builtins, 'open', fake_open)
-            got_orig, non_iso = control_process._pin_control_actor_cpu()
+            got_orig, non_iso, target_cpu = control_process._pin_control_actor_cpu()
             assert got_orig == orig
-            assert set_calls == [(0, {cpu})]
+            assert target_cpu == cpu
             if len(orig) > 1:
+                assert non_iso is not None
                 assert cpu not in non_iso
+                assert set_calls == [(0, non_iso)]
 
             set_calls.clear()
             monkeypatch.setenv('HC_CONTROL_CPU', 'auto')
@@ -614,10 +616,11 @@ def test_parse_cpu_list_and_pin_control_actor_cpu(monkeypatch):
                 return real_open(path, *a, **k)
             monkeypatch.setattr(builtins, 'open', fake_open_isolated)
             monkeypatch.setattr(os, 'sched_getaffinity', lambda pid: {0, 4, 5, 6, 7, 8, 9, 10, 11})
-            got_orig2, non_iso2 = control_process._pin_control_actor_cpu()
+            got_orig2, non_iso2, target_cpu2 = control_process._pin_control_actor_cpu()
             assert got_orig2 == {0, 4, 5, 6, 7, 8, 9, 10, 11}
-            assert set_calls == [(0, {3})]
-            assert non_iso2 == {0, 4, 5, 6, 7, 8, 9, 10, 11}
+            assert target_cpu2 == 3
+            assert non_iso2 is not None and 3 not in non_iso2
+            assert set_calls == [(0, non_iso2)]
 
 
 def test_actor_checkpoint_separates_hot_path_from_snapshot_and_copies_joint_state():

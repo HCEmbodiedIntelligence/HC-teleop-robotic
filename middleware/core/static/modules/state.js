@@ -1,4 +1,6 @@
-// Shared application state, constants, and lightweight DOM helpers.
+// Shared application state, constants, reactive signals, and lightweight DOM helpers.
+import { signal } from './signals.js';
+
 export const DEFAULT_TOPIC_DESCRIPTIONS={
   "/status/hardware/ready": "硬件就绪信号，供控制器判断是否允许下发命令",
   "/status/teleop": "遥操作状态，包括离合、反馈有效性及控制状态",
@@ -49,15 +51,6 @@ export const titles = {overview:'状态监控', topics:'话题录制', datasets:
 export let discoveredTopics = [];
 export let latestTopicHealth = {};
 export const standardTopicStandards = {
-  vr_frame: { target_hz: 60, min_hz: 30 },
-  joint_state: { target_hz: 100, min_hz: 50 },
-  joint_target: { target_hz: 100, min_hz: 50 },
-  joint_command: { target_hz: 100, min_hz: 50 },
-  ee_target: { target_hz: 60, min_hz: 30 },
-  ee_visual_target: { target_hz: 60, min_hz: 30 },
-  ee_actual: { target_hz: 60, min_hz: 30 },
-  solver_state: { target_hz: 100, min_hz: 50 },
-  base_move: { target_hz: 60, min_hz: 20 },
   vr_frame: { target_hz: 60, min_hz: 20 },
   joint_state: { target_hz: 100, min_hz: 20 },
   joint_target: { target_hz: 100, min_hz: 20 },
@@ -145,6 +138,14 @@ export let controlMutationPending = false;
 export let configActionInFlight = false;
 export let latestRecordingActive = false;
 export let persistedConfig = null;
+export let safetyGeneration = null;
+
+export const controlMutationDepthSig = signal(0);
+export const configActionInFlightSig = signal(false);
+export const latestRecordingActiveSig = signal(false);
+export const wsConnectedSig = signal(false);
+export const safetyGenerationSig = signal(null);
+
 export const pendingTopicRenames = new Map();
 export function recordTopicRename(oldTopic, newTopic) {
   const from = String(oldTopic || '').trim();
@@ -169,9 +170,16 @@ export function clearPendingTopicRenames() {
 }
 export function setConfigActionInFlight(value) {
   configActionInFlight = Boolean(value);
+  configActionInFlightSig.value = configActionInFlight;
 }
 export function setLatestRecordingActive(value) {
   latestRecordingActive = Boolean(value);
+  latestRecordingActiveSig.value = latestRecordingActive;
+}
+export function setSafetyGeneration(value) {
+  const norm = typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : null;
+  safetyGeneration = norm;
+  safetyGenerationSig.value = norm;
 }
 export function cloneConfig(value) {
   if (!value || typeof value !== 'object') return value;
@@ -313,7 +321,10 @@ export function syncControlSourceState(source, { forceInput = false } = {}) {
 }
 export function setProfilesData(value) { profilesData = value; }
 export function setWs(value) { ws = value; }
-export function setWsConnected(value) { wsConnected = value; }
+export function setWsConnected(value) {
+  wsConnected = Boolean(value);
+  wsConnectedSig.value = wsConnected;
+}
 export function setDiscoveredTopics(value) { discoveredTopics = value; }
 export function setLatestTopicHealth(value) { latestTopicHealth = value; }
 export function setSimulationLastState(value) { simulationLastState = value; }
@@ -321,12 +332,15 @@ export function setDatasetFormat(value) { datasetFormat = value; }
 export function beginControlMutation() {
   controlMutationDepth += 1;
   controlMutationPending = true;
+  controlMutationDepthSig.value = controlMutationDepth;
 }
 export function endControlMutation() {
   controlMutationDepth = Math.max(0, controlMutationDepth - 1);
   controlMutationPending = controlMutationDepth > 0;
+  controlMutationDepthSig.value = controlMutationDepth;
 }
 export function setControlMutationPending(value) {
   controlMutationDepth = value ? Math.max(1, controlMutationDepth) : 0;
   controlMutationPending = controlMutationDepth > 0;
+  controlMutationDepthSig.value = controlMutationDepth;
 }

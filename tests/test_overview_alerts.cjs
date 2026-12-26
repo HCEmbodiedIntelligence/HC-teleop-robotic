@@ -3113,3 +3113,79 @@ test('blind-review2: non-showModal dialogs keep #stopButton clickable, TimeoutEr
     dom.window.close();
   }
 });
+
+test('step2: zero-dependency signals.js reactivity and telemetry computed busy/estop signals', async () => {
+  const vm = require('node:vm');
+  const repoRoot = path.resolve(__dirname, '..');
+  const signalsMod = await import(
+    'file://' + path.join(repoRoot, 'middleware/core/static/modules/signals.js')
+  );
+  const { signal, computed, effect, batch } = signalsMod;
+
+  const a = signal(1);
+  const b = signal(2);
+  const sum = computed(() => a.value + b.value);
+  const observed = [];
+  const dispose = effect(() => {
+    observed.push(sum.value);
+  });
+  assert.deepEqual(observed, [3]);
+
+  batch(() => {
+    a.value = 10;
+    b.value = 20;
+  });
+  assert.deepEqual(observed, [3, 30], 'batch() must coalesce dependent effect notifications');
+  assert.equal(sum.value, 30);
+
+  dispose();
+  a.value = 99;
+  assert.deepEqual(observed, [3, 30], 'disposed effect must stop subscribing');
+
+  // Verify bundled app.js wires globalThis.hcSignals (isControlBusy, isEmergencyStopMode, wsConnected)
+  const appSource = fs
+    .readFileSync(path.join(repoRoot, 'middleware/core/static/app.js'), 'utf8')
+    .replace(/\binit\(\);\s*$/, '');
+  const dom = new JSDOM(`<!doctype html><html><body>
+    <button id="stopButton"></button>
+    <span id="connectionDot"></span><span id="connectionText"></span>
+  </body></html>`, { url: 'http://127.0.0.1:8080/' });
+  try {
+    const ctx = vm.createContext({
+      window: dom.window,
+      document: dom.window.document,
+      location: dom.window.location,
+      navigator: dom.window.navigator,
+      console,
+      setTimeout,
+      clearTimeout,
+      setInterval,
+      clearInterval,
+      AbortController,
+      Event: dom.window.Event,
+      CustomEvent: dom.window.CustomEvent,
+      HTMLElement: dom.window.HTMLElement,
+      fetch: async () => ({ ok: true, status: 200, json: async () => ({}) }),
+      WebSocket: class { constructor() { this.readyState = 1; } close() {} send() {} },
+    });
+    ctx.globalThis = ctx;
+    vm.runInContext(appSource, ctx);
+    assert.ok(ctx.hcSignals, 'globalThis.hcSignals should be exposed by bundled app.js');
+    assert.equal(ctx.hcSignals.isControlBusy.value, false);
+    assert.equal(ctx.hcSignals.isEmergencyStopMode.value, true);
+    assert.equal(ctx.hcSignals.wsConnected.value, false);
+
+    vm.runInContext('beginControlMutation(); setWsConnected(true);', ctx);
+    assert.equal(ctx.hcSignals.isControlBusy.value, true);
+    assert.equal(ctx.hcSignals.wsConnected.value, true);
+
+    vm.runInContext(`
+      endControlMutation();
+      renderSafetyButton({ state: 'running', command_mux: { output_enabled: false } });
+    `, ctx);
+    assert.equal(ctx.hcSignals.isControlBusy.value, false);
+    assert.equal(ctx.hcSignals.isEmergencyStopMode.value, false);
+  } finally {
+    dom.window.close();
+  }
+});

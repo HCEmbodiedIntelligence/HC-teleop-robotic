@@ -165,7 +165,8 @@ if [[ "${USE_V23_CPP}" != "0" && ( -x "${MOTION_CPP_BIN}" || -x "${V23_CPP_BIN}"
     fi
     exec "${CONTROLLER_COMMAND[@]}"
   fi
-  if [[ -n "${V23_CPU}" ]]; then
+  _slice_managed="${HC_SYSTEMD_SLICE_MANAGED:-0}"
+  if [[ -n "${V23_CPU}" && "${_slice_managed,,}" != "1" && "${_slice_managed,,}" != "true" && "${_slice_managed,,}" != "yes" ]]; then
     exec taskset -c "${V23_CPU}" "${CONTROLLER_COMMAND[@]}"
   fi
   exec "${CONTROLLER_COMMAND[@]}"
@@ -226,7 +227,8 @@ CONTROLLER_COMMAND=(
 # that reserved set. Other machines retain the scheduler's normal placement.
 # Set HC_V23_CPU to a CPU number to override, or to an empty value to disable.
 V23_CPU="$(_resolve_v23_cpu)"
-if [[ -n "${V23_CPU}" ]]; then
+_slice_managed="${HC_SYSTEMD_SLICE_MANAGED:-0}"
+if [[ -n "${V23_CPU}" && "${_slice_managed,,}" != "1" && "${_slice_managed,,}" != "true" && "${_slice_managed,,}" != "yes" ]]; then
   exec taskset -c "${V23_CPU}" "${CONTROLLER_COMMAND[@]}"
 fi
 exec "${CONTROLLER_COMMAND[@]}"

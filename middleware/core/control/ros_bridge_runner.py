@@ -729,6 +729,17 @@ class RosBridgeRunner:
         )
         self.executor_thread.start()
 
+        diag_pub = None
+        if bridge.config.get("publish_ros_diagnostics", True):
+            try:
+                from diagnostic_msgs.msg import DiagnosticArray as _DiagnosticArray
+
+                diag_pub = self.telemetry_node.create_publisher(
+                    _DiagnosticArray, "/diagnostics", 10
+                )
+            except Exception:
+                diag_pub = None
+
         last_discovery = 0.0
         last_discovered: list[dict[str, Any]] | None = None
         while not bridge._stop.is_set():
@@ -747,6 +758,15 @@ class RosBridgeRunner:
                 if discovered != last_discovered:
                     bridge._set_status(discovered_topics=discovered)
                     last_discovered = discovered
+                if diag_pub is not None:
+                    try:
+                        from .ros_diagnostics_publisher import publish_diagnostic_array
+
+                        provider = getattr(bridge, "_diagnostics_status_provider", None)
+                        payload = provider() if callable(provider) else bridge.status()
+                        publish_diagnostic_array(self.telemetry_node, diag_pub, payload)
+                    except Exception:
+                        pass
                 last_discovery = now
 
     def _teardown(self) -> None:
@@ -774,9 +794,12 @@ class RosBridgeRunner:
                 try:
                     bridge._qos_event_observer.close()
                 except Exception:
-                    obs_still_alive = bool(
-                        (bridge._qos_event_observer.status() or {}).get("thread_alive")
-                    )
+                    status_fn = getattr(bridge._qos_event_observer, "status", None)
+                    if callable(status_fn):
+                        try:
+                            obs_still_alive = bool((status_fn() or {}).get("thread_alive"))
+                        except Exception:
+                            obs_still_alive = False
             if self.executor is not None:
                 seen_nodes = set()
                 for actor_node in (
@@ -829,9 +852,12 @@ class RosBridgeRunner:
             try:
                 bridge._qos_event_observer.close()
             except Exception:
-                obs_still_alive = bool(
-                    (bridge._qos_event_observer.status() or {}).get("thread_alive")
-                )
+                status_fn = getattr(bridge._qos_event_observer, "status", None)
+                if callable(status_fn):
+                    try:
+                        obs_still_alive = bool((status_fn() or {}).get("thread_alive"))
+                    except Exception:
+                        obs_still_alive = False
         if self.dataset_process is not None:
             try:
                 self.dataset_process.close()

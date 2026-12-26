@@ -262,10 +262,11 @@ def test_d1_cpu_pinning_multicore_fallback_and_nice(monkeypatch):
             return real_open(path, *a, **kw)
 
         monkeypatch.setattr(builtins, "open", fake_open)
-        orig, non_iso = control_worker._pin_control_actor_cpu()
+        orig, non_iso, target_cpu = control_worker._pin_control_actor_cpu()
         assert orig == set(range(8))
-        assert set_calls == [(0, {7})]
+        assert target_cpu == 7
         assert non_iso == set(range(7))
+        assert set_calls == [(0, set(range(7)))]
 
     # _elevate_control_priority handles unprivileged PermissionError cleanly.
     monkeypatch.setenv("HC_CONTROL_NICE", "-10")

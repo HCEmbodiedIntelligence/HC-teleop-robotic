@@ -9,6 +9,7 @@ from typing import Any
 
 from tools.runtime.cpu_topology import (
     CpuTopology,
+    format_cpu_set,
     is_auto_exported_topology_var,
     load_cpu_topology,
     parse_cpu_list,
@@ -473,6 +474,60 @@ def resolve_role_policy(
     )
 
 
+def render_systemd_slice_units(
+    *,
+    topology: CpuTopology | None = None,
+    repo_root: Path | None = None,
+) -> dict[str, str]:
+    """Render declarative Linux systemd cgroup v2 slice units from CpuTopology."""
+    topo = topology if topology is not None else load_cpu_topology(repo_root, prefer_mode_specific=True)
+    rt_cpus = format_cpu_set(set(topo.rt_exclusive_cpus))
+    support_cpus = format_cpu_set(set(topo.support_cpus))
+    media_cpus = format_cpu_set(set(topo.media_cpus))
+    bg_cpus = format_cpu_set(set(topo.recording_cpus) or set(topo.media_cpus))
+
+    def _slice_body(desc: str, allowed_cpus: str, extra: str = "") -> str:
+        lines = [
+            "[Unit]",
+            f"Description={desc}",
+            "Before=slices.target",
+            "",
+            "[Slice]",
+        ]
+        if allowed_cpus:
+            lines.append(f"AllowedCPUs={allowed_cpus}")
+        if extra:
+            lines.extend(extra.splitlines())
+        lines.extend(
+            [
+                "CPUAccounting=yes",
+                "MemoryAccounting=yes",
+                "TasksAccounting=yes",
+            ]
+        )
+        return "\n".join(lines) + "\n"
+
+    return {
+        "hc-rt.slice": _slice_body(
+            "HC Teleop Real-Time Control & Solver Slice (100 Hz / 1 kHz)",
+            rt_cpus,
+        ),
+        "hc-support.slice": _slice_body(
+            "HC Teleop Control Support & FastDDS Helper Slice",
+            support_cpus,
+        ),
+        "hc-media.slice": _slice_body(
+            "HC Teleop Camera, WebRTC, Recording & Dashboard Slice",
+            media_cpus,
+        ),
+        "hc-background.slice": _slice_body(
+            "HC Teleop Background Transcode & Upload Worker Slice",
+            bg_cpus,
+            extra="CPUWeight=20\nIOWeight=20",
+        ),
+    }
+
+
 def apply_process_role(
     role: str,
     *,
@@ -492,7 +547,12 @@ def apply_process_role(
     did_affinity = False
     did_nice = False
     degraded = policy.degraded
-    if apply_affinity and policy.cpus and hasattr(os, "sched_setaffinity"):
+    slice_managed = os.environ.get("HC_SYSTEMD_SLICE_MANAGED", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+    if apply_affinity and not slice_managed and policy.cpus and hasattr(os, "sched_setaffinity"):
         try:
             os.sched_setaffinity(0, set(policy.cpus))
             did_affinity = True
@@ -500,8 +560,15 @@ def apply_process_role(
             degraded = True
     if apply_nice and policy.nice is not None and hasattr(os, "setpriority") and hasattr(os, "PRIO_PROCESS"):
         try:
-            os.setpriority(os.PRIO_PROCESS, 0, int(policy.nice))
-            did_nice = True
+            target_nice = int(policy.nice)
+            skip_raise = False
+            if target_nice > 0 and hasattr(os, "getpriority"):
+                cur_nice = os.getpriority(os.PRIO_PROCESS, 0)
+                if cur_nice >= target_nice:
+                    skip_raise = True
+            if not skip_raise:
+                os.setpriority(os.PRIO_PROCESS, 0, target_nice)
+                did_nice = True
         except OSError:
             pass
     return RolePolicy(

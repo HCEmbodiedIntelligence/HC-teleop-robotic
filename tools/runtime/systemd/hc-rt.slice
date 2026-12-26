@@ -1,0 +1,11 @@
+[Unit]
+Description=HC Teleop Real-Time Control & Solver Slice (100 Hz / 1 kHz)
+Before=slices.target
+
+[Slice]
+# Enforced by Linux kernel cgroup v2 cpuset; override via install_slices.sh
+# or /etc/systemd/system/hc-rt.slice.d/override.conf from cpu_topology.env.
+AllowedCPUs=1-4
+CPUAccounting=yes
+MemoryAccounting=yes
+TasksAccounting=yes

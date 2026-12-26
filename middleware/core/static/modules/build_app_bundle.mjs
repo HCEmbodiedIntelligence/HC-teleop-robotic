@@ -7,6 +7,7 @@ const MODULES_DIR = path.dirname(fileURLToPath(import.meta.url));
 const STATIC_DIR = path.dirname(MODULES_DIR);
 
 export const MODULE_ORDER = [
+  'signals.js',
   'state.js',
   'api.js',
   'telemetry.js',

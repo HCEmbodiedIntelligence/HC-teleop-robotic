@@ -1,0 +1,11 @@
+[Unit]
+Description=HC Teleop Background Transcode & Upload Worker Slice
+Before=slices.target
+
+[Slice]
+AllowedCPUs=8-11
+CPUWeight=20
+IOWeight=20
+CPUAccounting=yes
+MemoryAccounting=yes
+TasksAccounting=yes

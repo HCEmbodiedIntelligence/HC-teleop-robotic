@@ -1,7 +1,122 @@
 // AUTO-GENERATED from middleware/core/static/modules/*.js via build_app_bundle.mjs.
 // Edit modules/*.js instead of this file directly, then run build_app_bundle.mjs.
+// --- modules/signals.js ---
+// Lightweight zero-dependency reactive Signals primitive (Preact Signals semantics).
+// Drives derived UI state (busy locks, E-Stop button, profile actions) from a single source of truth.
+let activeObserver = null;
+let batchDepth = 0;
+const pendingEffects = new Set();
+
+function flushPending() {
+  if (batchDepth > 0) return;
+  while (pendingEffects.size > 0) {
+    const queue = [...pendingEffects];
+    pendingEffects.clear();
+    for (const fn of queue) fn();
+  }
+}
+
+function batch(fn) {
+  batchDepth += 1;
+  try {
+    return fn();
+  } finally {
+    batchDepth -= 1;
+    flushPending();
+  }
+}
+
+function signal(initialValue) {
+  let current = initialValue;
+  const subscribers = new Set();
+  return {
+    get value() {
+      if (activeObserver) subscribers.add(activeObserver);
+      return current;
+    },
+    set value(next) {
+      if (Object.is(current, next)) return;
+      current = next;
+      for (const sub of [...subscribers]) {
+        if (batchDepth > 0) pendingEffects.add(sub);
+        else sub();
+      }
+    },
+    peek() {
+      return current;
+    },
+    subscribe(fn) {
+      if (typeof fn !== 'function') return () => {};
+      subscribers.add(fn);
+      return () => subscribers.delete(fn);
+    },
+  };
+}
+
+function computed(derive) {
+  let cached;
+  let dirty = true;
+  const subscribers = new Set();
+  const markDirty = () => {
+    if (dirty) return;
+    dirty = true;
+    for (const sub of [...subscribers]) {
+      if (batchDepth > 0) pendingEffects.add(sub);
+      else sub();
+    }
+  };
+  return {
+    get value() {
+      if (activeObserver) subscribers.add(activeObserver);
+      if (dirty) {
+        const prev = activeObserver;
+        activeObserver = markDirty;
+        try {
+          cached = derive();
+          dirty = false;
+        } finally {
+          activeObserver = prev;
+        }
+      }
+      return cached;
+    },
+    peek() {
+      return this.value;
+    },
+  };
+}
+
+function effect(fn) {
+  let disposed = false;
+  let cleanup = null;
+  const run = () => {
+    if (disposed) return;
+    if (typeof cleanup === 'function') {
+      try { cleanup(); } catch (_) {}
+      cleanup = null;
+    }
+    const prev = activeObserver;
+    activeObserver = run;
+    try {
+      cleanup = fn() || null;
+    } finally {
+      activeObserver = prev;
+    }
+  };
+  run();
+  return () => {
+    disposed = true;
+    pendingEffects.delete(run);
+    if (typeof cleanup === 'function') {
+      try { cleanup(); } catch (_) {}
+      cleanup = null;
+    }
+  };
+}
+
 // --- modules/state.js ---
-// Shared application state, constants, and lightweight DOM helpers.
+// Shared application state, constants, reactive signals, and lightweight DOM helpers.
+
 const DEFAULT_TOPIC_DESCRIPTIONS={
   "/status/hardware/ready": "硬件就绪信号，供控制器判断是否允许下发命令",
   "/status/teleop": "遥操作状态，包括离合、反馈有效性及控制状态",
@@ -52,15 +167,6 @@ const titles = {overview:'状态监控', topics:'话题录制', datasets:'数据
 let discoveredTopics = [];
 let latestTopicHealth = {};
 const standardTopicStandards = {
-  vr_frame: { target_hz: 60, min_hz: 30 },
-  joint_state: { target_hz: 100, min_hz: 50 },
-  joint_target: { target_hz: 100, min_hz: 50 },
-  joint_command: { target_hz: 100, min_hz: 50 },
-  ee_target: { target_hz: 60, min_hz: 30 },
-  ee_visual_target: { target_hz: 60, min_hz: 30 },
-  ee_actual: { target_hz: 60, min_hz: 30 },
-  solver_state: { target_hz: 100, min_hz: 50 },
-  base_move: { target_hz: 60, min_hz: 20 },
   vr_frame: { target_hz: 60, min_hz: 20 },
   joint_state: { target_hz: 100, min_hz: 20 },
   joint_target: { target_hz: 100, min_hz: 20 },
@@ -148,6 +254,14 @@ let controlMutationPending = false;
 let configActionInFlight = false;
 let latestRecordingActive = false;
 let persistedConfig = null;
+let safetyGeneration = null;
+
+const controlMutationDepthSig = signal(0);
+const configActionInFlightSig = signal(false);
+const latestRecordingActiveSig = signal(false);
+const wsConnectedSig = signal(false);
+const safetyGenerationSig = signal(null);
+
 const pendingTopicRenames = new Map();
 function recordTopicRename(oldTopic, newTopic) {
   const from = String(oldTopic || '').trim();
@@ -172,9 +286,16 @@ function clearPendingTopicRenames() {
 }
 function setConfigActionInFlight(value) {
   configActionInFlight = Boolean(value);
+  configActionInFlightSig.value = configActionInFlight;
 }
 function setLatestRecordingActive(value) {
   latestRecordingActive = Boolean(value);
+  latestRecordingActiveSig.value = latestRecordingActive;
+}
+function setSafetyGeneration(value) {
+  const norm = typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : null;
+  safetyGeneration = norm;
+  safetyGenerationSig.value = norm;
 }
 function cloneConfig(value) {
   if (!value || typeof value !== 'object') return value;
@@ -316,7 +437,10 @@ function syncControlSourceState(source, { forceInput = false } = {}) {
 }
 function setProfilesData(value) { profilesData = value; }
 function setWs(value) { ws = value; }
-function setWsConnected(value) { wsConnected = value; }
+function setWsConnected(value) {
+  wsConnected = Boolean(value);
+  wsConnectedSig.value = wsConnected;
+}
 function setDiscoveredTopics(value) { discoveredTopics = value; }
 function setLatestTopicHealth(value) { latestTopicHealth = value; }
 function setSimulationLastState(value) { simulationLastState = value; }
@@ -324,14 +448,17 @@ function setDatasetFormat(value) { datasetFormat = value; }
 function beginControlMutation() {
   controlMutationDepth += 1;
   controlMutationPending = true;
+  controlMutationDepthSig.value = controlMutationDepth;
 }
 function endControlMutation() {
   controlMutationDepth = Math.max(0, controlMutationDepth - 1);
   controlMutationPending = controlMutationDepth > 0;
+  controlMutationDepthSig.value = controlMutationDepth;
 }
 function setControlMutationPending(value) {
   controlMutationDepth = value ? Math.max(1, controlMutationDepth) : 0;
   controlMutationPending = controlMutationDepth > 0;
+  controlMutationDepthSig.value = controlMutationDepth;
 }
 
 // --- modules/api.js ---
@@ -582,6 +709,12 @@ let statusPollTimer = null;
 let pendingVrPose = null;
 let vrPoseFramePending = false;
 let interventionPending = false;
+const interventionPendingSig = signal(false);
+const blockerActionPendingSig = signal(false);
+const safetyStopInFlightSig = signal(false);
+const safetyResumeInFlightSig = signal(false);
+const blockerResumeInFlightSig = signal(false);
+const safetyOutputEnabledSig = signal(null);
 let interventionStatus = null;
 let interventionCapture = null;
 let latestRosSnapshot = null;
@@ -631,8 +764,28 @@ function messageState(info) {
 
 const NON_MUTATING_ACTION_IDS = new Set(['open_logs', 'open_config', 'open_topics']);
 
+const isControlBusySig = computed(() => (
+  controlMutationDepthSig.value > 0
+  || interventionPendingSig.value
+  || blockerActionPendingSig.value
+  || safetyStopInFlightSig.value
+  || safetyResumeInFlightSig.value
+));
+
+const isEmergencyStopModeSig = computed(() => (
+  safetyOutputEnabledSig.value !== false
+  || safetyResumeInFlightSig.value
+  || blockerResumeInFlightSig.value
+));
+
 function isControlBusy() {
-  return controlMutationPending || interventionPending || blockerActionPending || safetyRequestPending;
+  return (
+    isControlBusySig.value
+    || controlMutationPending
+    || interventionPending
+    || blockerActionPending
+    || safetyRequestPending
+  );
 }
 
 let safetyStopInFlight = false;
@@ -670,12 +823,25 @@ async function fetchStatusSnapshot({ background = false, timeoutMs = 4000, allow
   return data;
 }
 
+function syncControlSignals() {
+  interventionPendingSig.value = Boolean(interventionPending);
+  blockerActionPendingSig.value = Boolean(blockerActionPending);
+  safetyStopInFlightSig.value = Boolean(safetyStopInFlight);
+  safetyResumeInFlightSig.value = Boolean(safetyResumeInFlight);
+  blockerResumeInFlightSig.value = Boolean(blockerResumeInFlight);
+  safetyOutputEnabledSig.value = safetyOutputEnabled;
+}
+
 function updateSafetyPendingFlag() {
   safetyRequestPending = safetyStopInFlight || safetyResumeInFlight;
+  syncControlSignals();
 }
 
 function isEmergencyStopMode() {
-  return safetyOutputEnabled !== false || safetyResumeInFlight || blockerResumeInFlight;
+  safetyOutputEnabledSig.value = safetyOutputEnabled;
+  blockerResumeInFlightSig.value = Boolean(blockerResumeInFlight);
+  safetyResumeInFlightSig.value = Boolean(safetyResumeInFlight);
+  return isEmergencyStopModeSig.value;
 }
 
 function syncSafetyButtonDisabled() {
@@ -712,7 +878,7 @@ function syncBlockerActionDisabled() {
 }
 
 function syncConfigActionButtons() {
-  const busy = configActionInFlight || isControlBusy();
+  const busy = configActionInFlightSig.value || configActionInFlight || isControlBusy();
   const profileSelect = $('#robotProfileSelect');
   const hasProfileSelect = Boolean(profileSelect);
   const selectedProfile = hasProfileSelect
@@ -731,10 +897,11 @@ function syncConfigActionButtons() {
     if (btn) btn.disabled = busy;
   }
   const saveRec = $('#saveRecording');
-  if (saveRec) saveRec.disabled = busy || latestRecordingActive;
+  if (saveRec) saveRec.disabled = busy || latestRecordingActiveSig.value || latestRecordingActive;
 }
 
 function syncControlBusyUi() {
+  syncControlSignals();
   syncSafetyButtonDisabled();
   syncConfigActionButtons();
   if (typeof document?.querySelectorAll === 'function') {
@@ -1078,6 +1245,11 @@ async function executeBlockerAction(actionId) {
 if (typeof globalThis !== 'undefined') {
   globalThis.TeleopBlockerAction = executeBlockerAction;
   globalThis.TeleopIsControlBusy = isControlBusy;
+  globalThis.hcSignals = {
+    isControlBusy: isControlBusySig,
+    isEmergencyStopMode: isEmergencyStopModeSig,
+    wsConnected: wsConnectedSig,
+  };
 }
 
 function bindInterventionControls() {
@@ -1315,6 +1487,7 @@ function renderSafetyButton(ros, replayWaiting = false) {
   const handover=ownershipState==='TAKEOVER'||ownershipState==='RETURNING';
   const effectiveEnabled=typeof enabled==='boolean'?(enabled||handover):null;
   safetyOutputEnabled=ros?.state==='running'&&typeof effectiveEnabled==='boolean'?effectiveEnabled:null;
+  safetyOutputEnabledSig.value=safetyOutputEnabled;
   safetyStatusReceivedAt=Date.now();
   syncSafetyButtonDisabled();
   button.title='状态来自中间件命令输出开关，不代表实体硬件急停按钮状态';
@@ -1639,12 +1812,14 @@ function renderStatus(data) {
   if (incomingSessionId && incomingSessionId !== latestSafetySessionId) {
     latestSafetySessionId = incomingSessionId;
     latestSafetyGeneration = typeof data?.safety_generation === 'number' ? data.safety_generation : null;
+    setSafetyGeneration(latestSafetyGeneration);
   } else if (typeof data?.safety_generation === 'number') {
     if (typeof latestSafetyGeneration === 'number' && data.safety_generation < latestSafetyGeneration) {
       // Drop out-of-order status snapshots from an older safety generation in the same session.
       return;
     }
     latestSafetyGeneration = data.safety_generation;
+    setSafetyGeneration(latestSafetyGeneration);
   }
   if (incomingSessionId) {
     globalThis.TeleopDiagnosticLogs?.panel?.notifySessionId?.(incomingSessionId);

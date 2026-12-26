@@ -550,3 +550,96 @@ def test_blind_review2_qos_observer_and_runner_teardown_fixes(fake, monkeypatch)
     runner._teardown()
     assert destroyed_nodes == [], "must skip destroy_node() while qos_observer thread is still alive"
     assert state_box["state"] == "stopped"
+
+
+def test_real_ros2_qos_graph_inspector_and_diagnostics_array_publisher():
+    """Step 1 & 3: standard ROS 2 Graph API QoS compatibility inspector + /diagnostics DiagnosticArray."""
+    import os
+    import rclpy
+    from diagnostic_msgs.msg import DiagnosticArray
+    from rclpy.executors import SingleThreadedExecutor
+    from rclpy.node import Node
+    from rclpy.qos import QoSProfile, ReliabilityPolicy
+    from std_msgs.msg import String
+    from middleware.core.control.qos_graph_inspector import inspect_node_qos_mismatches
+    from middleware.core.control.ros_diagnostics_publisher import (
+        LEVEL_ERROR,
+        LEVEL_WARN,
+        build_diagnostic_entries,
+        publish_diagnostic_array,
+    )
+
+    context = rclpy.Context()
+    context.init(args=[])
+    pub_node = sub_node = diag_sub_node = None
+    try:
+        pub_node = Node("hc_qos_graph_pub", context=context, enable_rosout=False, start_parameter_services=False)
+        sub_node = Node("hc_qos_graph_sub", context=context, enable_rosout=False, start_parameter_services=False)
+        topic = f"/hc_test_qos_graph_{os.getpid()}"
+        pub_node.create_publisher(String, topic, QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT))
+        sub_node.create_subscription(
+            String,
+            topic,
+            lambda _m: None,
+            QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE),
+        )
+        mismatches = []
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            mismatches = inspect_node_qos_mismatches(sub_node)
+            if any(m["topic"] == topic for m in mismatches):
+                break
+            time.sleep(0.05)
+        matched = [m for m in mismatches if m["topic"] == topic]
+        assert matched, "Graph API inspector should detect BEST_EFFORT pub vs RELIABLE sub mismatch"
+        assert matched[0]["event_type"] == "GRAPH_INCOMPATIBLE_QOS"
+        assert matched[0]["offered_reliability"] == "BEST_EFFORT"
+        assert matched[0]["requested_reliability"] == "RELIABLE"
+        assert "RELIABILITY" in matched[0]["reason"]
+
+        # Real /diagnostics publish & receive via DiagnosticArray
+        diag_topic = f"/hc_test_diagnostics_{os.getpid()}"
+        diag_pub = pub_node.create_publisher(DiagnosticArray, diag_topic, 10)
+        received = []
+        diag_sub_node = Node("hc_diag_sub", context=context, enable_rosout=False, start_parameter_services=False)
+        diag_sub_node.create_subscription(DiagnosticArray, diag_topic, received.append, 10)
+        ex = SingleThreadedExecutor(context=context)
+        ex.add_node(diag_sub_node)
+
+        sample_status = {
+            "active_blockers": {
+                "state": "blocked",
+                "headline": "急停已触发",
+                "items": [{"code": "safety_stop"}],
+            },
+            "hardware_manifest": {"active_profile_id": "x1", "controllable_groups": {"right_arm": True}},
+            "ros": {
+                "state": "running",
+                "domain_id": 229,
+                "qos_events": {"mismatch_total": 1, "mismatches": matched},
+                "topic_health": {"/action/joint_states": {"state": "ok", "hz": 100.0, "min_hz": 50.0}},
+            },
+            "performance": {"bottleneck": {"state": "warning", "source": "cpu", "headline": "CPU 偏高"}},
+        }
+        entries = build_diagnostic_entries(sample_status)
+        by_name = {e["name"]: e for e in entries}
+        assert by_name["HC/ActiveBlockers"]["level"] == LEVEL_ERROR
+        assert by_name["HC/QoS"]["level"] == LEVEL_ERROR
+        assert by_name["HC/Performance"]["level"] == LEVEL_WARN
+
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and not received:
+            assert publish_diagnostic_array(pub_node, diag_pub, sample_status) == 5
+            ex.spin_once(timeout_sec=0.05)
+        ex.shutdown(timeout_sec=1.0)
+        assert received, "Expected at least one real DiagnosticArray message"
+        names = {st.name for st in received[-1].status}
+        assert {"HC/ActiveBlockers", "HC/HardwareManifest", "HC/QoS", "HC/Performance"} <= names
+    finally:
+        for n in (diag_sub_node, sub_node, pub_node):
+            if n is not None:
+                try:
+                    n.destroy_node()
+                except Exception:
+                    pass
+        context.shutdown()

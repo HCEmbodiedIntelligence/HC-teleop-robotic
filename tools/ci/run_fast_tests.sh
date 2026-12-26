@@ -62,6 +62,7 @@ bash -n \
   tools/diagnostics/check_shared_capture.sh \
   tools/runtime/common_env.sh \
   tools/runtime/motion_paths.sh \
+  tools/runtime/systemd/install_slices.sh \
   upload_client/scripts/test-client.sh \
   tools/ci/run_fast_tests.sh \
   tools/ci/run_ros_tests.sh

@@ -1,0 +1,9 @@
+[Unit]
+Description=HC Teleop Camera, WebRTC, Recording & Dashboard Slice
+Before=slices.target
+
+[Slice]
+AllowedCPUs=8-11
+CPUAccounting=yes
+MemoryAccounting=yes
+TasksAccounting=yes

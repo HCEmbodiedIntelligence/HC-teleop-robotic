@@ -2446,3 +2446,51 @@ def test_blind_review2_topology_autotune_metrics_camera_and_controller(tmp_path:
     assert st_cam["webrtc_source_age_ms"] is None
     assert st_cam["webrtc_encode_ms"] == 0.0
     assert "apply_dataset_affinity(" in inspect.getsource(rre._raw_recording_process)
+
+
+def test_step1_systemd_slices_and_slice_managed_affinity(monkeypatch):
+    """Step 1: declarative systemd cgroup v2 slice templates, dry-run installer, and slice-managed guard."""
+    import subprocess
+    from tools.runtime import process_policy
+
+    repo_root = Path(__file__).resolve().parents[1]
+    units = process_policy.render_systemd_slice_units(repo_root=repo_root)
+    assert set(units) == {
+        "hc-rt.slice",
+        "hc-support.slice",
+        "hc-media.slice",
+        "hc-background.slice",
+    }
+    assert "AllowedCPUs=" in units["hc-rt.slice"]
+    assert "CPUWeight=20" in units["hc-background.slice"]
+    assert "IOWeight=20" in units["hc-background.slice"]
+    for name in units:
+        assert (repo_root / "tools/runtime/systemd" / name).is_file()
+
+    dry = subprocess.run(
+        ["bash", str(repo_root / "tools/runtime/systemd/install_slices.sh"), "--dry-run"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "hc-rt.slice" in dry.stdout
+    assert "hc-background.slice" in dry.stdout
+
+    # When HC_SYSTEMD_SLICE_MANAGED=1, apply_process_role skips sched_setaffinity
+    # and never raises nice on background roles whose current nice is already >= target.
+    setaff_calls = []
+    setprio_calls = []
+    monkeypatch.setenv("HC_SYSTEMD_SLICE_MANAGED", "1")
+    monkeypatch.setattr(os, "sched_setaffinity", lambda pid, cpus: setaff_calls.append((pid, set(cpus))))
+    monkeypatch.setattr(os, "getpriority", lambda _which, _who: 15)
+    monkeypatch.setattr(os, "setpriority", lambda which, who, val: setprio_calls.append((which, who, val)))
+    pol = process_policy.apply_process_role(
+        "artifact_worker",
+        online_cpus=set(range(12)),
+        allowed_cpus=set(range(12)),
+        repo_root=repo_root,
+    )
+    assert pol.applied_affinity is False
+    assert setaff_calls == []
+    assert pol.applied_nice is False
+    assert setprio_calls == []

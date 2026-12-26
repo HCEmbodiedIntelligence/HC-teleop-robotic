@@ -323,6 +323,7 @@ class MiddlewareRuntime:
             on_frame=self._handle_camera_ros_message,
             camera_topics=list(self._cameras_by_topic),
         )
+        self.ros._diagnostics_status_provider = self.status
         self.recorder.configure_corrections(self.config["ros"])
         base_recorder.takeovers = TakeoverLog(self.ros.ownership.ros_clock)
         self.ros.ownership.manual_changed = base_recorder.takeovers.manual_changed

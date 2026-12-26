@@ -16,11 +16,14 @@ import os
 from pathlib import Path
 import queue
 import re
+import shutil
+import subprocess
 import sys
 import threading
 import time
 import traceback
 from datetime import datetime, timezone
+from typing import Any, Callable
 
 from aiohttp import web
 
@@ -438,11 +441,149 @@ class DiagnosticLogHandler(logging.Handler):
             self.service._offer(('python', record))
 
 
+class JournaldLogSource:
+    """Cursor-tracked systemd-journald JSON reader for configured HC service units.
+
+    Zero-overhead when `units` is empty or `journalctl` is absent: never spawns
+    subprocesses unless units are explicitly configured.
+    """
+
+    _PRIORITY_TO_LEVEL = {
+        0: 'critical',
+        1: 'critical',
+        2: 'critical',
+        3: 'error',
+        4: 'warning',
+    }
+
+    def __init__(
+        self,
+        units: list[str] | tuple[str, ...] | None = None,
+        *,
+        since_epoch: float | None = None,
+        max_lines: int = 64,
+        runner: Callable[..., Any] | None = None,
+    ) -> None:
+        raw_units = list(units or ())
+        if not raw_units:
+            env_units = os.environ.get('HC_DIAGNOSTIC_JOURNALD_UNITS', '').strip()
+            if env_units:
+                raw_units = [u.strip() for u in env_units.split(',') if u.strip()]
+        self.units = [u for u in raw_units if re.fullmatch(r'[A-Za-z0-9_.@-]{1,128}', u)]
+        self.since_epoch = time.time() if since_epoch is None else float(since_epoch)
+        self.max_lines = max(1, int(max_lines))
+        self._runner = runner
+        self._cursor: str | None = None
+        self._available = bool(self.units) and (
+            runner is not None or shutil.which('journalctl') is not None
+        )
+
+    @property
+    def enabled(self) -> bool:
+        return self._available and bool(self.units)
+
+    def poll(self) -> list[dict[str, Any]]:
+        if not self.enabled:
+            return []
+        cmd = [
+            'journalctl',
+            '--no-pager',
+            '--quiet',
+            '--output=json',
+            '--priority=0..4',
+            f'--lines={self.max_lines}',
+        ]
+        for unit in self.units:
+            cmd.extend(['-u', unit])
+        if self._cursor:
+            cmd.append(f'--after-cursor={self._cursor}')
+        else:
+            since_ts = max(0, int(self.since_epoch - _EXTERNAL_HISTORY_GRACE_SECONDS))
+            cmd.append(f'--since=@{since_ts}')
+        try:
+            if self._runner is not None:
+                proc = self._runner(cmd)
+            else:
+                proc = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=1.0,
+                    check=False,
+                )
+        except (OSError, subprocess.SubprocessError):
+            return []
+        if getattr(proc, 'returncode', 1) != 0:
+            return []
+        stdout = getattr(proc, 'stdout', '') or ''
+        records: list[dict[str, Any]] = []
+        for raw_line in stdout.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            cursor = str(obj.get('__CURSOR') or '').strip()
+            if cursor:
+                self._cursor = cursor
+            raw_msg = obj.get('MESSAGE')
+            if isinstance(raw_msg, list):
+                try:
+                    msg_text = bytes(int(b) & 0xFF for b in raw_msg).decode('utf-8', 'replace')
+                except (TypeError, ValueError):
+                    msg_text = str(raw_msg)
+            else:
+                msg_text = str(raw_msg or '').strip()
+            if not msg_text or '[HC-DIAG]' in msg_text:
+                continue
+            try:
+                prio = int(obj.get('PRIORITY', 4))
+            except (TypeError, ValueError):
+                prio = 4
+            level = self._PRIORITY_TO_LEVEL.get(prio)
+            if not level:
+                continue
+            try:
+                ts_us = int(obj.get('__REALTIME_TIMESTAMP', 0))
+                stamp = ts_us / 1_000_000.0 if ts_us > 0 else time.time()
+            except (TypeError, ValueError):
+                stamp = time.time()
+            unit_name = str(
+                obj.get('_SYSTEMD_UNIT')
+                or obj.get('SYSLOG_IDENTIFIER')
+                or 'systemd'
+            ).strip()
+            event_key = (
+                f'journald:{cursor}'
+                if cursor
+                else 'journald:' + hashlib.sha256(f'{unit_name}:{stamp}:{msg_text}'.encode()).hexdigest()
+            )
+            records.append(
+                {
+                    'kind': 'saved_log',
+                    'source': f'journald:{unit_name}',
+                    'timestamp': stamp,
+                    'event_id': event_key,
+                    'payload': {
+                        'level': level,
+                        'message': _text(msg_text, 4000),
+                        'unit': unit_name,
+                        'priority': prio,
+                    },
+                }
+            )
+        return records
+
+
 class DiagnosticLogs:
     def __init__(self, project_root, log_dir=None, *, queue_size=1024,
                  max_entries=2000, max_bytes=5 * 1024 * 1024, backups=4,
                  poll_interval=.25, external_roots=(), terminal_echo=None,
-                 terminal_stream=None):
+                 terminal_stream=None, journald_units=None, journald_runner=None):
         self.project = Path(project_root).resolve()
         self.max_entries = max(10, min(int(max_entries), 10000))
         self.max_bytes = max(512, min(int(max_bytes), 20 * 1024 * 1024))
@@ -504,6 +645,11 @@ class DiagnosticLogs:
         self._started_at = time.time()
         self._initial_external_scan_done = False
         self._version = 0
+        self._journald = JournaldLogSource(
+            journald_units,
+            since_epoch=self._started_at,
+            runner=journald_runner,
+        )
 
     @property
     def _protected_alerts(self):
@@ -634,6 +780,9 @@ class DiagnosticLogs:
 
     def _read_journal(self, root):
         entries = deque(maxlen=self.max_entries)
+        protected_cap = max(50, self.max_entries // 4)
+        protected_errors = deque(maxlen=protected_cap)
+        protected_warnings = deque(maxlen=protected_cap)
         budget = self.max_bytes * (self.backups + 1)
         for path in self._journals(root):
             try:
@@ -652,12 +801,23 @@ class DiagnosticLogs:
                         try:
                             entry = json.loads(line)
                             if isinstance(entry, dict) and type(entry.get('id')) is int:
-                                entries.append(_clean(entry))
+                                cleaned = _clean(entry)
+                                entries.append(cleaned)
+                                rank = _LEVELS.get(cleaned.get('level'), 20)
+                                if rank >= _LEVELS['error']:
+                                    protected_errors.append(cleaned)
+                                elif rank >= _LEVELS['warning']:
+                                    protected_warnings.append(cleaned)
                         except (ValueError, UnicodeDecodeError):
                             pass
             except OSError:
                 continue
-        return list(entries)
+        merged = {e['id']: e for e in protected_warnings}
+        for e in protected_errors:
+            merged[e['id']] = e
+        for e in entries:
+            merged[e['id']] = e
+        return [merged[k] for k in sorted(merged)]
 
     def _raw_files(self, root):
         files = []
@@ -1112,6 +1272,12 @@ class DiagnosticLogs:
                     self._tail()
                 except Exception as exc:
                     self._processing_failed(exc, 'saved log collection failed')
+                if self._journald.enabled:
+                    try:
+                        for j_ev in self._journald.poll():
+                            self._append(self._normalize(j_ev))
+                    except Exception as exc:
+                        self._processing_failed(exc, 'journald log collection failed')
         origins = {path: (root, label) for path, root, label in self._tail_paths}
         for path, state in self._tails.items():
             if state['partial']:

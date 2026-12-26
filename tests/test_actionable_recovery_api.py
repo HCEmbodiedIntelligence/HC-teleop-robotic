@@ -3280,3 +3280,111 @@ def test_blind_review2_safety_gating_manifest_logs_profiles_uploads_and_ws(tmp_p
         assert overlap is False
 
     asyncio.run(check_ws_send_lock())
+
+
+def test_step3_journald_source_read_journal_protected_and_ros_diagnostics(tmp_path):
+    """Step 3: cursor-tracked JournaldLogSource, _read_journal protected alerts, and ROS /diagnostics."""
+    import json as _json
+    import time as _time
+    from types import SimpleNamespace
+    from middleware.core.diagnostic_logs import DiagnosticLogs, JournaldLogSource
+    from middleware.core.control.ros_diagnostics_publisher import (
+        LEVEL_ERROR,
+        LEVEL_OK,
+        LEVEL_WARN,
+        build_diagnostic_entries,
+    )
+
+    # 1. JournaldLogSource disabled by default -> zero subprocess calls
+    calls = []
+    disabled_src = JournaldLogSource([], runner=lambda cmd: calls.append(cmd))
+    assert disabled_src.enabled is False
+    assert disabled_src.poll() == []
+    assert calls == []
+
+    # 2. Cursor-tracked journald polling filters priorities 0..4 and advances --after-cursor
+    responses = [
+        SimpleNamespace(
+            returncode=0,
+            stdout="\n".join([
+                _json.dumps({
+                    "__CURSOR": "s=cur1;i=1",
+                    "__REALTIME_TIMESTAMP": str(int(_time.time() * 1_000_000)),
+                    "PRIORITY": "3",
+                    "_SYSTEMD_UNIT": "hc-teleop.service",
+                    "MESSAGE": "ethercat slave fault detected",
+                }),
+                _json.dumps({
+                    "__CURSOR": "s=cur2;i=2",
+                    "__REALTIME_TIMESTAMP": str(int(_time.time() * 1_000_000)),
+                    "PRIORITY": "6",
+                    "_SYSTEMD_UNIT": "hc-teleop.service",
+                    "MESSAGE": "routine info ignored",
+                }),
+            ]),
+        ),
+        SimpleNamespace(
+            returncode=0,
+            stdout=_json.dumps({
+                "__CURSOR": "s=cur3;i=3",
+                "__REALTIME_TIMESTAMP": str(int(_time.time() * 1_000_000)),
+                "PRIORITY": "4",
+                "_SYSTEMD_UNIT": "hc-teleop.service",
+                "MESSAGE": "high jitter warning",
+            }),
+        ),
+    ]
+    seen_cmds = []
+
+    def fake_runner(cmd):
+        seen_cmds.append(list(cmd))
+        return responses.pop(0)
+
+    src = JournaldLogSource(["hc-teleop.service"], since_epoch=_time.time(), runner=fake_runner)
+    assert src.enabled is True
+    batch1 = src.poll()
+    assert len(batch1) == 1
+    assert batch1[0]["payload"]["level"] == "error"
+    assert batch1[0]["source"] == "journald:hc-teleop.service"
+    assert any(arg.startswith("--since=@") for arg in seen_cmds[0])
+
+    batch2 = src.poll()
+    assert len(batch2) == 1
+    assert batch2[0]["payload"]["level"] == "warning"
+    assert "--after-cursor=s=cur2;i=2" in seen_cmds[1]
+
+    # 3. _read_journal preserves earlier errors/warnings even when > max_entries INFO lines follow
+    log_dir = tmp_path / "runtime" / "middleware_logs" / "session_20261227_000001"
+    log_dir.mkdir(parents=True)
+    journal_path = log_dir / "diagnostic_events.jsonl"
+    lines = [
+        _json.dumps({"id": 1, "level": "error", "subsystem": "control", "message": "early fatal fault"}),
+        _json.dumps({"id": 2, "level": "warning", "subsystem": "control", "message": "early warning"}),
+    ]
+    for idx in range(3, 45):
+        lines.append(_json.dumps({"id": idx, "level": "info", "subsystem": "system", "message": f"info {idx}"}))
+    journal_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    diag_logs = DiagnosticLogs(tmp_path, log_dir=log_dir, max_entries=10)
+    recovered = diag_logs._read_journal(log_dir)
+    recovered_ids = {item["id"] for item in recovered}
+    assert 1 in recovered_ids and 2 in recovered_ids, "Historical errors/warnings must survive max_entries ring wrap"
+    assert 44 in recovered_ids
+
+    # 4. ROS /diagnostics pure-Python entry builder
+    entries = build_diagnostic_entries({
+        "active_blockers": {"state": "ready", "headline": "系统就绪", "items": []},
+        "hardware_manifest": {"profile_mismatch": {"message": "left arm missing"}, "controllable_groups": {}},
+        "ros": {
+            "state": "running",
+            "domain_id": 14,
+            "qos_events": {"mismatch_total": 0, "mismatches": []},
+            "topic_health": {"/action/joint_states": {"state": "low_rate", "hz": 45.0, "min_hz": 50.0}},
+        },
+        "performance": {"bottleneck": {"state": "warning", "source": "disk_io", "headline": "磁盘 IO 偏高"}},
+    })
+    by_name = {e["name"]: e for e in entries}
+    assert by_name["HC/ActiveBlockers"]["level"] == LEVEL_OK
+    assert by_name["HC/HardwareManifest"]["level"] == LEVEL_ERROR
+    assert by_name["HC/Performance"]["level"] == LEVEL_WARN
+    assert by_name["HC/Topic/action/joint_states"]["level"] == LEVEL_WARN

@@ -62,7 +62,9 @@ class QosEventObserver:
         self._entries = []
         self._handler_meta = {}
         self._mismatches = {}
+        self._graph_mismatches = {}
         self._last_reported = {}
+        self._last_graph_scan = 0.0
         self._closing = False
         self._started = False
         self._stop = threading.Event()
@@ -259,16 +261,60 @@ class QosEventObserver:
                         pruned = True
                     self._last_reported.pop(key, None)
                 if pruned:
-                    total = sum(item['count'] for item in self._mismatches.values())
-                    snapshot = [dict(item) for item in self._mismatches.values()]
-                    self._update(
-                        moved=len(self._entries),
-                        mismatches=snapshot,
-                        mismatch_total=total,
-                    )
+                    self._publish_mismatches_locked()
                 else:
                     self._update(moved=len(self._entries))
         return detached
+
+    def _publish_mismatches_locked(self):
+        merged = {}
+        for key, rec in self._mismatches.items():
+            merged[key] = dict(rec)
+        for key, rec in self._graph_mismatches.items():
+            if key not in merged:
+                merged[key] = dict(rec)
+        total = sum(int(item.get('count') or 0) for item in merged.values())
+        snapshot = list(merged.values())
+        self._update(
+            moved=len(self._entries),
+            mismatches=snapshot,
+            mismatch_total=total,
+        )
+
+    def inspect_graph(self):
+        """Non-intrusive ROS 2 Graph API QoS compatibility scan across owned nodes."""
+        from .qos_graph_inspector import inspect_node_qos_mismatches
+
+        found: dict[tuple[str, str, str], dict] = {}
+        for owner in self._nodes:
+            for item in inspect_node_qos_mismatches(owner):
+                key = (item['topic'], item['endpoint_kind'], item['event_type'])
+                found[key] = item
+        to_report = []
+        now_mono = time.monotonic()
+        with self._lock:
+            changed = set(found) != set(self._graph_mismatches)
+            updated_graph = {}
+            for key, item in found.items():
+                prev = self._graph_mismatches.get(key)
+                if prev is not None:
+                    item['first_seen'] = prev.get('first_seen', item['first_seen'])
+                    item['count'] = int(prev.get('count') or 1)
+                updated_graph[key] = item
+                if self._on_mismatch is not None:
+                    last_rep = self._last_reported.get(key, -1e9)
+                    if now_mono - last_rep >= 5.0:
+                        self._last_reported[key] = now_mono
+                        to_report.append(dict(item))
+            self._graph_mismatches = updated_graph
+            if changed or to_report:
+                self._publish_mismatches_locked()
+        for rec in to_report:
+            try:
+                self._on_mismatch(rec)
+            except Exception:
+                pass
+        return list(found.values())
 
     def refresh(self):
         """Attach default incompatible-QoS handlers from newly created endpoints."""
@@ -300,9 +346,7 @@ class QosEventObserver:
                 self._mismatches[key] = rec
             rec['count'] += 1
             rec['last_seen'] = now_wall
-            total = sum(item['count'] for item in self._mismatches.values())
-            snapshot = [dict(item) for item in self._mismatches.values()]
-            self._update(mismatches=snapshot, mismatch_total=total)
+            self._publish_mismatches_locked()
             callback = self._on_mismatch
             last_rep = self._last_reported.get(key, -1e9)
             should_report = callback is not None and (now_mono - last_rep >= 5.0)
@@ -347,6 +391,13 @@ class QosEventObserver:
                         self._record_mismatch(entity, meta=meta)
                 with self._exec_lock:
                     self._reset_executor_iterator_locked()
+                now_mono = time.monotonic()
+                if now_mono - self._last_graph_scan >= 1.0:
+                    self._last_graph_scan = now_mono
+                    try:
+                        self.inspect_graph()
+                    except Exception:
+                        pass
                 self._stop.wait(.1)
         except (ExternalShutdownException, ShutdownException):
             pass
