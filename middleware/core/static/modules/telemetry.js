@@ -7,6 +7,7 @@ import {
   controlMutationPending,
   endControlMutation,
   latestRecordingActive,
+  profilesData,
   setControlMutationPending,
   setLatestRecordingActive,
   setLatestTopicHealth,
@@ -86,6 +87,10 @@ let safetyStopInFlight = false;
 let safetyResumeInFlight = false;
 let blockerResumeInFlight = false;
 let latestReplayWaiting = false;
+let latestSafetyGeneration = null;
+let activeSafetyResumeAbort = null;
+let clientSafetyStopSeq = 0;
+let wsReconnectTimer = null;
 
 function updateSafetyPendingFlag() {
   safetyRequestPending = safetyStopInFlight || safetyResumeInFlight;
@@ -120,14 +125,30 @@ function syncBlockerActionDisabled() {
   const busy = isControlBusy();
   for (const btn of $$('#globalBlockerActions button[data-action-id], #alertPopupStack button[data-action-id]')) {
     const actId = String(btn?.dataset?.actionId || '');
-    if (NON_MUTATING_ACTION_IDS.has(actId)) continue;
+    if (NON_MUTATING_ACTION_IDS.has(actId)) {
+      btn.disabled = false;
+      continue;
+    }
     btn.disabled = busy;
   }
 }
 
 export function syncConfigActionButtons() {
   const busy = configActionInFlight || isControlBusy();
-  for (const id of ['activateProfile', 'saveConfig', 'saveCameras']) {
+  const profileSelect = $('#robotProfileSelect');
+  const hasProfileSelect = Boolean(profileSelect);
+  const selectedProfile = hasProfileSelect
+    ? (profilesData?.profiles || []).find(item => item.id === profileSelect.value)
+    : null;
+  const activateBtn = $('#activateProfile');
+  if (activateBtn) {
+    activateBtn.disabled = busy || (hasProfileSelect && (!selectedProfile || selectedProfile.schema === 'invalid'));
+  }
+  const deleteBtn = $('#deleteProfile');
+  if (deleteBtn) {
+    deleteBtn.disabled = busy || (hasProfileSelect && !selectedProfile);
+  }
+  for (const id of ['saveConfig', 'saveCameras']) {
     const btn = $('#' + id);
     if (btn) btn.disabled = busy;
   }
@@ -209,6 +230,9 @@ export function renderIntervention(status,capture) {
 export function humanizeInterventionError(message) {
   const raw = String(message || '').trim();
   if (!raw) return '操作未完成，请稍后重试';
+  if (/safety stop is active/i.test(raw)) {
+    return '安全急停仍处于锁定状态，请先点击“解除急停”后再执行故障复位或启动模型控制';
+  }
   if (/feedback or control participants are not ready/i.test(raw)) {
     if (safetyOutputEnabled === false) {
       return '安全急停仍处于锁定状态，请先点击“解除急停”后再开始模型控制';
@@ -313,13 +337,40 @@ export async function executeBlockerAction(actionId) {
   let shouldRefresh = false;
   try {
     if (actionId === 'resume_safety') {
-      shouldRefresh = true;
+      const resumeStopSeq = clientSafetyStopSeq;
+      const resumeController = typeof AbortController === 'function' ? new AbortController() : null;
+      if (activeSafetyResumeAbort) {
+        try { activeSafetyResumeAbort.abort(); } catch (_) {}
+      }
+      activeSafetyResumeAbort = resumeController;
       blockerResumeInFlight = true;
       syncControlBusyUi();
-      await api('/api/safety/resume', {
-        method: 'POST',
-        body: JSON.stringify({reason: 'dashboard blocker resume'}),
-      });
+      const resumeBody = {reason: 'dashboard blocker resume'};
+      if (typeof latestSafetyGeneration === 'number') {
+        resumeBody.safety_generation = latestSafetyGeneration;
+      }
+      try {
+        await api('/api/safety/resume', {
+          method: 'POST',
+          body: JSON.stringify(resumeBody),
+          ...(resumeController ? {signal: resumeController.signal} : {}),
+        });
+      } catch (err) {
+        if (err?.name === 'AbortError' || resumeStopSeq !== clientSafetyStopSeq || safetyStopInFlight) {
+          shouldRefresh = false;
+          return;
+        }
+        throw err;
+      } finally {
+        if (activeSafetyResumeAbort === resumeController) {
+          activeSafetyResumeAbort = null;
+        }
+      }
+      if (resumeController?.signal?.aborted || resumeStopSeq !== clientSafetyStopSeq || safetyStopInFlight) {
+        shouldRefresh = false;
+        return;
+      }
+      shouldRefresh = true;
       toast('已请求解除急停，正在刷新状态');
       return;
     }
@@ -346,7 +397,12 @@ export async function executeBlockerAction(actionId) {
       shouldRefresh = true;
       const result = await postInterventionAction('recover');
       renderIntervention(result.ownership, result.capture);
-      toast('已执行故障复位');
+      const nextState = String(result?.ownership?.state || '').toUpperCase();
+      if (nextState === 'FAULT' || nextState === 'ESTOP') {
+        toast('已提交故障复位请求，正在等待底层故障解除确认');
+      } else {
+        toast('已执行故障复位');
+      }
       return;
     }
     if (actionId === 'reset_inference') {
@@ -470,7 +526,8 @@ export function renderInterventionCaptureHint() {
 export function renderCommandMux(ros) {
   const mux=ros.command_mux||{};
   const source=mux.source||'vr';
-  if (ros?.state === 'running' && typeof mux.source === 'string') {
+  const ownershipActive = Boolean(ros?.ownership && ros.ownership.state && ros.ownership.state !== 'OFF');
+  if (ros?.state === 'running' && typeof mux.source === 'string' && !ownershipActive) {
     syncControlSourceState(mux.source, {forceInput: false});
   }
   const sourceLabel=source==='motion'?'Move / Servo':source==='exoskeleton'?'外骨骼':'VR / IK';
@@ -627,6 +684,11 @@ export async function toggleSafety() {
   const emergencyStop = isEmergencyStopMode();
   if (emergencyStop) {
     if (safetyStopInFlight) return;
+    clientSafetyStopSeq += 1;
+    if (activeSafetyResumeAbort) {
+      try { activeSafetyResumeAbort.abort(); } catch (_) {}
+      activeSafetyResumeAbort = null;
+    }
     safetyStopInFlight = true;
     updateSafetyPendingFlag();
     syncControlBusyUi();
@@ -662,19 +724,35 @@ export async function toggleSafety() {
     try { renderStatus(await api('/api/status')); } catch (error) { toast(error.message, true); }
     return;
   }
+  const resumeStopSeq = clientSafetyStopSeq;
+  const resumeController = typeof AbortController === 'function' ? new AbortController() : null;
+  if (activeSafetyResumeAbort) {
+    try { activeSafetyResumeAbort.abort(); } catch (_) {}
+  }
+  activeSafetyResumeAbort = resumeController;
   safetyResumeInFlight = true;
   updateSafetyPendingFlag();
   beginControlMutation();
   syncControlBusyUi();
   try {
+    const resumeBody = {reason: 'dashboard safety resume'};
+    if (typeof latestSafetyGeneration === 'number') {
+      resumeBody.safety_generation = latestSafetyGeneration;
+    }
     await api('/api/safety/resume', {
       method: 'POST',
-      body: JSON.stringify({reason: 'dashboard safety resume'}),
+      body: JSON.stringify(resumeBody),
+      ...(resumeController ? {signal: resumeController.signal} : {}),
     });
   } catch (error) {
-    toast(error.message, true);
+    if (!(error?.name === 'AbortError' || resumeStopSeq !== clientSafetyStopSeq || safetyStopInFlight)) {
+      toast(error.message, true);
+    }
   } finally {
-    if (safetyStopInFlight) {
+    if (activeSafetyResumeAbort === resumeController) {
+      activeSafetyResumeAbort = null;
+    }
+    if (safetyStopInFlight || resumeStopSeq !== clientSafetyStopSeq || resumeController?.signal?.aborted) {
       // An emergency stop preempted this resume; let the stop request settle final status.
       safetyResumeInFlight = false;
       updateSafetyPendingFlag();
@@ -686,15 +764,19 @@ export async function toggleSafety() {
         safetyResumeInFlight = false;
         updateSafetyPendingFlag();
         endControlMutation();
-        renderStatus(status);
+        if (!safetyStopInFlight && resumeStopSeq === clientSafetyStopSeq) {
+          renderStatus(status);
+        }
         syncControlBusyUi();
       } catch (error) {
         safetyResumeInFlight = false;
         updateSafetyPendingFlag();
         endControlMutation();
-        renderSafetyButton({});
+        if (!safetyStopInFlight && resumeStopSeq === clientSafetyStopSeq) {
+          renderSafetyButton({});
+          toast(error.message, true);
+        }
         syncControlBusyUi();
-        toast(error.message, true);
       }
     }
   }
@@ -794,7 +876,7 @@ export function renderGlobalBlockers(blockers) {
         btn.className = act.primary ? 'global-blocker-action primary' : 'global-blocker-action';
         btn.dataset.actionId = String(act.id);
         btn.textContent = String(act.label);
-        btn.disabled = isControlBusy();
+        btn.disabled = !NON_MUTATING_ACTION_IDS.has(String(act.id)) && isControlBusy();
         btn.addEventListener('click', () => { void executeBlockerAction(String(act.id)); });
         return btn;
       });
@@ -899,6 +981,12 @@ export function renderPerformanceMonitor(perf) {
 }
 
 export function renderStatus(data) {
+  if (typeof data?.safety_generation === 'number') {
+    latestSafetyGeneration = data.safety_generation;
+  }
+  if (typeof data?.active_blockers?.session_id === 'string' && data.active_blockers.session_id) {
+    globalThis.TeleopDiagnosticLogs?.panel?.notifySessionId?.(data.active_blockers.session_id);
+  }
   renderGlobalBlockers(data.active_blockers);
   renderPerformanceMonitor(data.performance);
   renderControlRuntime(data.control_runtime);
@@ -1129,20 +1217,40 @@ export function updateStatusPolling({ immediate = false } = {}) {
 }
 
 export function connectWebSocket() {
+  if (wsReconnectTimer !== null) {
+    clearTimeout(wsReconnectTimer);
+    wsReconnectTimer = null;
+  }
+  const prevWs = ws;
+  if (prevWs) {
+    try {
+      prevWs.onopen = null;
+      prevWs.onmessage = null;
+      prevWs.onerror = null;
+      prevWs.onclose = null;
+      if (prevWs.readyState === 0 || prevWs.readyState === 1) {
+        prevWs.close();
+      }
+    } catch (_) {}
+  }
+  setWsConnected(false);
   const scheme=location.protocol==='https:'?'wss':'ws';
-  setWs(new WebSocket(`${scheme}://${location.host}/ws`));
-  ws.onopen=()=>{
+  const socket = new WebSocket(`${scheme}://${location.host}/ws`);
+  setWs(socket);
+  socket.onopen=()=>{
+    if (ws !== socket) return;
     setWsConnected(true);
     $('#connectionDot').className='online';
     $('#connectionText').textContent='网页已连接中间件';
     updateStatusPolling();
-    if (simulationViewerState.enabled && ws?.readyState === 1) {
+    if (simulationViewerState.enabled && socket.readyState === 1) {
       try {
-        ws.send(JSON.stringify({type:'simulation_viewer',data:{enabled:true,render_mode:simulationViewerState.render_mode}}));
+        socket.send(JSON.stringify({type:'simulation_viewer',data:{enabled:true,render_mode:simulationViewerState.render_mode}}));
       } catch (_) {}
     }
   };
-  ws.onmessage=event=>{
+  socket.onmessage=event=>{
+    if (ws !== socket) return;
     try {
       const value=JSON.parse(event.data);
       if(value.type==='simulation_frame') {
@@ -1170,14 +1278,20 @@ export function connectWebSocket() {
       }
     } catch (_) {}
   };
-  ws.onerror=()=>{
+  socket.onerror=()=>{
+    if (ws !== socket) return;
     simulationFrameListeners.forEach(listener => { try { listener({type:'simulation_ws_error'}); } catch (_) {} });
   };
-  ws.onclose=()=>{
+  socket.onclose=()=>{
+    if (ws !== socket) return;
     setWsConnected(false);
     $('#connectionDot').className='offline';
     $('#connectionText').textContent='连接断开，正在重试';
     updateStatusPolling();
-    setTimeout(connectWebSocket,1500);
+    if (wsReconnectTimer !== null) clearTimeout(wsReconnectTimer);
+    wsReconnectTimer = setTimeout(() => {
+      wsReconnectTimer = null;
+      connectWebSocket();
+    }, 1500);
   };
 }

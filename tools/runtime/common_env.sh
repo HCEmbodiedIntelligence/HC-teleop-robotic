@@ -100,15 +100,23 @@ hc_stop_pids() {
 
 hc_find_cpu_topology_file() {
   local root="${1:-}"
-  local cand
+  local self_dir="" self_repo="" cand
+  self_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || true)"
+  if [[ -n "${self_dir}" ]]; then
+    self_repo="$(cd -- "${self_dir}/../.." 2>/dev/null && pwd || true)"
+  fi
   for cand in \
     "${HC_CPU_TOPOLOGY_FILE:-}" \
     "/etc/hc-robot/cpu_topology.env" \
-    "${HOME}/.config/hc-robot/cpu_topology.env" \
+    "${HOME:+${HOME}/.config/hc-robot/cpu_topology.env}" \
     "${root:+$root/runtime/cpu_topology.local.env}" \
     "${root:+$root/tools/runtime/cpu_topology.env}" \
     "${root:+$root/../HC-teleop-robotic/runtime/cpu_topology.local.env}" \
     "${root:+$root/../HC-teleop-robotic/tools/runtime/cpu_topology.env}" \
+    "${self_repo:+$self_repo/runtime/cpu_topology.local.env}" \
+    "${self_repo:+$self_repo/tools/runtime/cpu_topology.env}" \
+    "${self_repo:+$self_repo/../HC-teleop-robotic/runtime/cpu_topology.local.env}" \
+    "${self_repo:+$self_repo/../HC-teleop-robotic/tools/runtime/cpu_topology.env}" \
     "/home/niic/HC-teleop-robotic/runtime/cpu_topology.local.env" \
     "/home/niic/HC-teleop-robotic/tools/runtime/cpu_topology.env"; do
     if [[ -n "${cand}" && -f "${cand}" ]]; then
@@ -116,6 +124,17 @@ hc_find_cpu_topology_file() {
       return 0
     fi
   done
+  return 1
+}
+
+hc_is_auto_exported_topology_var() {
+  local name="${1:-}"
+  local val="${2-${!name-}}"
+  [[ -n "${HC_TOPOLOGY_AUTO_EXPORTS:-}" && -n "${name}" ]] || return 1
+  local line target="${name}=${val}"
+  while IFS= read -r line; do
+    [[ "${line}" == "${target}" ]] && return 0
+  done <<< "${HC_TOPOLOGY_AUTO_EXPORTS}"
   return 1
 }
 
@@ -384,46 +403,63 @@ hc_load_cpu_topology() {
 
 _hc_parse_cpu_spec() {
   local spec="${1//[[:space:]]/}"
-  [[ -z "${spec}" ]] && return 0
-  local IFS=',' part start end idx
-  for part in ${spec}; do
-    [[ -z "${part}" ]] && continue
+  [[ -z "${spec}" || "${spec}" == *, || "${spec}" == ,* || "${spec}" == *,,* ]] && return 1
+  local -a parts=()
+  local IFS=',' part start end idx emitted=0
+  read -r -a parts <<< "${spec}"
+  for part in "${parts[@]}"; do
+    [[ -z "${part}" ]] && return 1
     if [[ "${part}" =~ ^([0-9]+)-([0-9]+)$ ]]; then
       start="$(( 10#${BASH_REMATCH[1]} ))"
       end="$(( 10#${BASH_REMATCH[2]} ))"
       (( end < start )) && return 1
       for (( idx = start; idx <= end; idx++ )); do
         printf '%s\n' "${idx}"
+        emitted=$(( emitted + 1 ))
       done
     elif [[ "${part}" =~ ^([0-9]+)$ ]]; then
       printf '%s\n' "$(( 10#${BASH_REMATCH[1]} ))"
+      emitted=$(( emitted + 1 ))
     else
       return 1
     fi
   done
+  (( emitted > 0 ))
 }
 
 _hc_read_cgroup_cpuset_spec() {
   local proc_cg="${_HC_PROC_CGROUP_FILE:-/proc/self/cgroup}"
   local cg_root="${_HC_CGROUP_ROOT_DIR:-/sys/fs/cgroup}"
   cg_root="${cg_root%/}"
-  local v2_rel="" v1_rel="" _hid _ctls _rel
+  local v2_rel="" v1_rel="" has_v2=0 has_v1_cpuset=0 _hid _ctls _rel
   if [[ -r "${proc_cg}" ]]; then
     while IFS=':' read -r _hid _ctls _rel || [[ -n "${_hid}${_ctls}${_rel}" ]]; do
-      if [[ -z "${_ctls}" && -z "${v2_rel}" ]]; then
+      if [[ -z "${_ctls}" && "${has_v2}" -eq 0 ]]; then
+        has_v2=1
         v2_rel="${_rel#/}"
-      elif [[ ",${_ctls}," == *",cpuset,"* && -z "${v1_rel}" ]]; then
+      elif [[ ",${_ctls}," == *",cpuset,"* && "${has_v1_cpuset}" -eq 0 ]]; then
+        has_v1_cpuset=1
         v1_rel="${_rel#/}"
       fi
     done < "${proc_cg}"
   fi
 
   local -a bases=()
-  [[ -n "${v2_rel}" ]] && bases+=("${cg_root}/${v2_rel}")
-  if [[ -n "${v1_rel}" ]]; then
-    bases+=("${cg_root}/cpuset/${v1_rel}" "${cg_root}/${v1_rel}")
+  if (( has_v2 )); then
+    if [[ -n "${v2_rel}" ]]; then
+      bases+=("${cg_root}/${v2_rel}")
+    else
+      bases+=("${cg_root}")
+    fi
   fi
-  bases+=("${cg_root}")
+  if (( has_v1_cpuset )); then
+    if [[ -n "${v1_rel}" ]]; then
+      bases+=("${cg_root}/cpuset/${v1_rel}" "${cg_root}/${v1_rel}")
+    else
+      bases+=("${cg_root}/cpuset")
+    fi
+  fi
+  bases+=("${cg_root}" "${cg_root}/cpuset")
 
   local cur stop_dir fname raw
   for cur in "${bases[@]}"; do

@@ -27,7 +27,7 @@
     <header>
       <div><p class="eyebrow">HC / 遥操作控制台</p><h1 id="pageTitle">状态监控</h1></div>
       <div style="display: flex; gap: 10px; align-items: center;">
-        <button class="danger" id="stopButton" disabled>获取急停状态…</button>
+        <button class="danger" id="stopButton">急停状态未知</button>
       </div>
     </header>
     <div id="globalBlockerBanner" class="global-blocker-banner" role="status" hidden>
@@ -905,7 +905,7 @@
 
   <div id="alertPopupStack" class="alert-popup-stack" aria-live="polite" aria-label="实时异常提醒"></div>
   <script src="/static/storage_panel.js?v=10"></script>
-  <script src="/static/diagnostic_logs.js?v=14-session-scoped"></script>
-  <script type="module" src="/static/modules/main.js?v=6-scoped-config"></script>
+  <script src="/static/diagnostic_logs.js?v=15-session-follow"></script>
+  <script type="module" src="/static/modules/main.js?v=7-safety-ws"></script>
 </body>
 </html>

@@ -401,7 +401,22 @@ class QosEventObserver:
                 self._update(error='QoS observer is still executing; endpoint destruction deferred')
                 raise RuntimeError(self._state['error'])
         self._restore()
+        if self._entries and self._observer is not None:
+            # Detach any un-restored owner handlers from _observer before destroying _observer
+            # so _observer.destroy_node() cannot destroy a live owner endpoint's native handle.
+            try:
+                obs_waitables = set(tuple(self._observer.waitables))
+                for _owner, handler, _orig_group in list(self._entries):
+                    if handler in obs_waitables:
+                        try:
+                            self._observer.remove_waitable(handler)
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+        try:
+            self._dispose_observer()
+        finally:
+            self._update(running=False)
         if self._entries:
             raise RuntimeError(self._state['error'])
-        self._dispose_observer()
-        self._update(running=False)

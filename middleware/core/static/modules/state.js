@@ -145,6 +145,28 @@ export let controlMutationPending = false;
 export let configActionInFlight = false;
 export let latestRecordingActive = false;
 export let persistedConfig = null;
+export const pendingTopicRenames = new Map();
+export function recordTopicRename(oldTopic, newTopic) {
+  const from = String(oldTopic || '').trim();
+  const to = String(newTopic || '').trim();
+  if (!from || !to || from === to) return;
+  let chainedOrigin = null;
+  for (const [orig, cur] of pendingTopicRenames.entries()) {
+    if (cur === from) {
+      chainedOrigin = orig;
+      break;
+    }
+  }
+  if (chainedOrigin) {
+    if (chainedOrigin === to) pendingTopicRenames.delete(chainedOrigin);
+    else pendingTopicRenames.set(chainedOrigin, to);
+  } else {
+    pendingTopicRenames.set(from, to);
+  }
+}
+export function clearPendingTopicRenames() {
+  pendingTopicRenames.clear();
+}
 export function setConfigActionInFlight(value) {
   configActionInFlight = Boolean(value);
 }
@@ -160,6 +182,7 @@ export function cloneConfig(value) {
 export function setConfig(value) { config = value; }
 export function setPersistedConfig(value) {
   persistedConfig = value && typeof value === 'object' ? cloneConfig(value) : null;
+  pendingTopicRenames.clear();
 }
 export function syncControlSourceState(source, { forceInput = false } = {}) {
   const normalized = String(source || '').trim().toLowerCase();

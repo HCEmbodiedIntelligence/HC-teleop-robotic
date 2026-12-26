@@ -206,6 +206,79 @@ def _reset_recording_executor_iterator(executor: Any) -> None:
                 pass
 
 
+def _salvage_subscription_waitables(
+    node: Any, target_endpoint: Any, obs: Any = None
+) -> None:
+    """Restore or detach orphaned QoSEventHandlers so endpoint/node destruction never raises ValueError."""
+    handlers = tuple(getattr(target_endpoint, "event_handlers", ()) or ())
+    if not handlers:
+        return
+    if obs is not None:
+        obs_node = getattr(obs, "_observer", None)
+        obs_group = getattr(obs, "_group", None)
+        if obs_node is not None:
+            try:
+                obs_waitables = tuple(getattr(obs_node, "waitables", ()) or ())
+                for h in handlers:
+                    if h in obs_waitables:
+                        obs_node.remove_waitable(h)
+            except Exception:
+                pass
+        if obs_group is not None:
+            try:
+                from ..control.qos_event_observer import _discard_group_entity
+
+                for h in handlers:
+                    _discard_group_entity(obs_group, h)
+            except Exception:
+                pass
+        obs_entries = getattr(obs, "_entries", None)
+        if isinstance(obs_entries, list):
+            handler_set = set(handlers)
+            obs_entries[:] = [
+                e for e in obs_entries if not (len(e) >= 2 and e[1] in handler_set)
+            ]
+        obs_meta = getattr(obs, "_handler_meta", None)
+        if isinstance(obs_meta, dict):
+            for h in handlers:
+                obs_meta.pop(h, None)
+    try:
+        cur_waitables = set(tuple(getattr(node, "waitables", ()) or ()))
+    except Exception:
+        cur_waitables = set()
+    default_group = getattr(node, "default_callback_group", None)
+    for h in handlers:
+        if h in cur_waitables:
+            continue
+        try:
+            h._executor_event = False
+        except Exception:
+            pass
+        try:
+            if getattr(h, "callback_group", None) is None and default_group is not None:
+                h.callback_group = default_group
+            node.add_waitable(h)
+            cur_waitables.add(h)
+        except Exception:
+            ev_list = getattr(target_endpoint, "event_handlers", None)
+            if isinstance(ev_list, list) and h in ev_list:
+                ev_list.remove(h)
+
+
+def _salvage_node_waitables(node: Any, obs: Any = None) -> None:
+    """Restore orphaned QoSEventHandlers across all subscriptions and publishers (e.g. /parameter_events)."""
+    if node is None:
+        return
+    for ep in (
+        *list(getattr(node, "subscriptions", ()) or ()),
+        *list(getattr(node, "publishers", ()) or ()),
+    ):
+        try:
+            _salvage_subscription_waitables(node, ep, obs)
+        except Exception:
+            pass
+
+
 def _raw_recording_process(
     config: dict[str, Any],
     subscriptions: list[dict[str, Any]],
@@ -442,11 +515,28 @@ def _raw_recording_process(
 
         deferred_destroy_subscriptions: list[Any] = []
 
+        def _destroy_subscription_handle(target_sub: Any, obs: Any = None) -> None:
+            _salvage_subscription_waitables(node, target_sub, obs)
+            try:
+                node.destroy_subscription(target_sub)
+            except ValueError as val_exc:
+                _LOG.warning(
+                    "Fallback subscription destroy after waitable list mismatch: %s",
+                    val_exc,
+                )
+                destroy_fn = getattr(target_sub, "destroy", None)
+                if callable(destroy_fn):
+                    try:
+                        destroy_fn()
+                    except Exception:
+                        pass
+
         def destroy_subscription_safe(subscription: Any) -> None:
             nonlocal qos_observer
             # Close any suspended CachedWaitSetExecutor callback generator first so open
             # subscription handle contexts exit cleanly and stale ready pointers are dropped.
             _reset_recording_executor_iterator(executor)
+            prev_observer = qos_observer
             if qos_observer is not None:
                 try:
                     qos_observer.detach_endpoint(node, subscription)
@@ -457,18 +547,22 @@ def _raw_recording_process(
                     )
                 if callable(getattr(qos_observer, "has_endpoint_handlers", None)) and qos_observer.has_endpoint_handlers(node, subscription):
                     _LOG.warning("Closing QoS observer because endpoint handlers remained attached")
-                    close_ok = False
                     try:
                         qos_observer.close()
-                        close_ok = not bool((qos_observer.status() or {}).get("thread_alive"))
                     except Exception as close_exc:
                         _LOG.warning("Failed to close QoS observer cleanly: %s", close_exc)
-                    if not close_ok:
+                    still_alive = False
+                    try:
+                        still_alive = bool((qos_observer.status() or {}).get("thread_alive"))
+                    except Exception:
+                        still_alive = False
+                    if still_alive:
                         _LOG.warning("Deferring destroy_subscription because QoS observer is still active")
                         deferred_destroy_subscriptions.append(subscription)
                         return
                     qos_observer = None
-            node.destroy_subscription(subscription)
+                    _salvage_node_waitables(node, prev_observer)
+            _destroy_subscription_handle(subscription, prev_observer)
 
         def create_subscription(item: dict[str, Any], source: str, *, recording: bool,
                                 warm: bool = False) -> None:
@@ -792,10 +886,14 @@ def _raw_recording_process(
             _reset_recording_executor_iterator(executor)
             for deferred_sub in deferred_destroy_subscriptions:
                 try:
-                    node.destroy_subscription(deferred_sub)
+                    if "_destroy_subscription_handle" in locals():
+                        _destroy_subscription_handle(deferred_sub, qos_observer)
+                    else:
+                        node.destroy_subscription(deferred_sub)
                 except Exception:
                     pass
             deferred_destroy_subscriptions.clear()
+            _salvage_node_waitables(node, qos_observer)
             try:
                 node.destroy_node()
             except Exception:

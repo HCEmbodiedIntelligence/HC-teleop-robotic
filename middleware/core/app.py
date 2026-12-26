@@ -582,10 +582,15 @@ class MiddlewareRuntime:
         reason: str,
         *,
         expected_fence: Any = None,
+        expected_safety_generation: int | None = None,
         origin: str = "dashboard",
     ) -> bool:
         return SafetyController.resume(
-            self, reason, expected_fence=expected_fence, origin=origin
+            self,
+            reason,
+            expected_fence=expected_fence,
+            expected_safety_generation=expected_safety_generation,
+            origin=origin,
         )
 
     def _on_replay_state(self, event_type: str, status: dict[str, Any]) -> None:
@@ -754,6 +759,7 @@ class MiddlewareRuntime:
             "websocket_clients": len(self.websockets),
             "safety_stop_active": bool(self._safety_reason),
             "safety_reason": self._safety_reason,
+            "safety_generation": int(getattr(self, "_safety_event_generation", 0)),
             "ros": ros_status,
             "recording_executor": recording_executor_status,
             "vr": self.vr.status() if self.vr else {"state": "stopped"},
@@ -1366,7 +1372,12 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
                         op = str(payload.get("op") or "").strip()
                         if op == "estop":
                             jog_base_moving = False
-                            runtime._on_safety_event("waist_jog_panel_ws_estop")
+                            try:
+                                runtime._on_safety_event(
+                                    "waist_jog_panel_ws_estop", force=True
+                                )
+                            except TypeError:
+                                runtime._on_safety_event("waist_jog_panel_ws_estop")
                             if want_ack:
                                 await ws.send_json({"kind": "jog_ack", "accepted": True})
                         else:

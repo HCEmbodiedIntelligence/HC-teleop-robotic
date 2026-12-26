@@ -235,6 +235,15 @@ def _pin_control_actor_cpu() -> tuple[set[int] | None, set[int] | None, int | No
     topo, min_cores, assignable = _load_topology_and_assignable(online)
     if not assignable:
         return None, None, None
+    if (
+        topo is not None
+        and topo.control_cpu is None
+        and (
+            "HC_CONTROL_CPU" not in os.environ
+            or _is_auto_exported_topology_var("HC_CONTROL_CPU", raw_choice)
+        )
+    ):
+        return None, None, None
     effective_auto = choice == "auto" or (
         _is_auto_exported_topology_var("HC_CONTROL_CPU", raw_choice)
         and len(assignable) < min_cores
@@ -248,6 +257,7 @@ def _pin_control_actor_cpu() -> tuple[set[int] | None, set[int] | None, int | No
         elif (
             len(assignable) >= min_cores
             and topo is not None
+            and topo.control_cpu is not None
             and int(topo.control_cpu) in assignable
         ):
             target = int(topo.control_cpu)
@@ -1144,7 +1154,14 @@ def run_control_worker(
                 with open("/sys/devices/system/cpu/isolated", encoding="utf-8") as f:
                     isolated = _parse_cpu_list(f.read())
                 topo, min_cores, assignable = _load_topology_and_assignable(online)
-                if assignable:
+                if assignable and not (
+                    topo is not None
+                    and topo.control_cpu is None
+                    and (
+                        "HC_CONTROL_CPU" not in os.environ
+                        or _is_auto_exported_topology_var("HC_CONTROL_CPU", raw_ctrl_choice)
+                    )
+                ):
                     orig_aff = os.sched_getaffinity(0) if hasattr(os, "sched_getaffinity") else set(assignable)
                     effective_auto = ctrl_choice == "auto" or (
                         _is_auto_exported_topology_var("HC_CONTROL_CPU", raw_ctrl_choice)
@@ -1160,6 +1177,7 @@ def run_control_worker(
                         elif (
                             len(assignable) >= min_cores
                             and topo is not None
+                            and topo.control_cpu is not None
                             and int(topo.control_cpu) in assignable
                         ):
                             target_cpu = int(topo.control_cpu)

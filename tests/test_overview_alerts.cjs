@@ -2062,3 +2062,497 @@ test('round7: resetSafetyTuningDefaults dirty flag, configAction busy lock, came
     dom2.window.close();
   }
 });
+
+test('round8: first-paint E-Stop, abort in-flight resume on E-Stop, single WS across LAN auth, cross-page config sync, and alert/log session sync', async () => {
+  // 1. Verify index.html #stopButton is NOT disabled on first paint!
+  const fs = require('node:fs');
+  const htmlText = fs.readFileSync(path.join(__dirname, '..', 'middleware', 'core', 'static', 'index.html'), 'utf8');
+  const stopBtnTag = (htmlText.match(/<button[^>]*id="stopButton"[^>]*>/) || [])[0] || '';
+  assert.ok(stopBtnTag, 'index.html must define #stopButton');
+  assert.ok(!/\bdisabled\b/i.test(stopBtnTag), '#stopButton must be clickable immediately on first paint');
+
+  const dom = new JSDOM(`<!doctype html><html><body>
+    <button id="stopButton" disabled>获取急停状态…</button>
+    <div id="toast"></div>
+    <i id="connectionDot"></i><span id="connectionText"></span>
+    <div id="globalBlockerBanner" hidden>
+      <span id="globalBlockerBadge" hidden></span>
+      <strong id="globalBlockerHeadline"></strong>
+      <div id="globalBlockerDetails"></div>
+      <div id="globalBlockerActions"><button type="button" id="globalBlockerLogsBtn" hidden>查看运行日志</button></div>
+    </div>
+    <section id="config">
+      <select id="robotProfileSelect"><option value="bad_p">Bad</option><option value="x1">X1</option></select>
+      <div id="profileDetail"></div>
+      <span id="activeProfileBadge"></span>
+      <button id="activateProfile"></button>
+      <button id="deleteProfile"></button>
+      <button id="saveConfig"></button>
+      <input type="checkbox" data-path="simulation.with_control" checked>
+      <input type="checkbox" data-path="simulation.debug_joints">
+      <select data-path="ros.command_mux.source">
+        <option value="vr">vr</option><option value="motion">motion</option><option value="exoskeleton">exoskeleton</option>
+      </select>
+    </section>
+    <button id="saveCameras"></button>
+    <button id="saveRecording"></button>
+    <input type="checkbox" data-path="camera.enabled" checked>
+    <tbody id="cameraStreamCards"></tbody>
+    <tbody id="recordingRows"></tbody>
+    <tbody id="standardTopicRows"></tbody>
+    <dialog id="recordingEditDialog"><form id="recordingEditForm">
+      <h2 id="recordingEditTitle"></h2>
+      <input id="recordTopic"><select id="recordType"><option value="sensor_msgs/msg/CompressedImage">sensor_msgs/msg/CompressedImage</option></select>
+      <input id="recordMaxHz" value="30"><input id="recordDescription" value="head">
+      <p id="recordingEditError"></p>
+    </form></dialog>
+    <input id="simulationViewEnabled" type="checkbox">
+    <section id="simulationView" hidden><div id="simulationViewCanvas"></div></section>
+    <p id="simulationViewStatus"></p><span id="simulationState"></span><p id="simulationProfile"></p>
+    <p id="simulationError"></p><pre id="simulationLogs"></pre>
+    <button id="startSimulation"></button><button id="restartSimulation"></button><button id="stopSimulation"></button>
+  </body></html>`, {url: 'http://localhost/#overview'});
+
+  const doc = dom.window.document;
+  doc.getElementById('recordingEditDialog').showModal = function () { this.open = true; };
+  doc.getElementById('recordingEditDialog').close = function () { this.open = false; };
+
+  const prevDoc = global.document;
+  const prevWin = global.window;
+  const prevLoc = global.location;
+  const prevFetch = global.fetch;
+  const prevWS = global.WebSocket;
+  global.document = doc;
+  global.window = dom.window;
+  global.location = dom.window.location;
+
+  const calls = [];
+  let resumeAbortSignal = null;
+  let releaseResume = null;
+  let statusStopped = false;
+  let safetyGen = 3;
+  const wsInstances = [];
+
+  class FakeWebSocket {
+    constructor(url) {
+      this.url = url;
+      this.readyState = 0;
+      this.closedCount = 0;
+      wsInstances.push(this);
+    }
+    send() {}
+    close() {
+      this.closedCount += 1;
+      this.readyState = 3;
+      if (typeof this.onclose === 'function') this.onclose();
+    }
+  }
+  global.WebSocket = FakeWebSocket;
+
+  global.fetch = async (url, opts = {}) => {
+    const method = opts.method || 'GET';
+    const body = opts.body ? JSON.parse(opts.body) : null;
+    calls.push({url, method, body});
+    if (url === '/api/auth/login') {
+      return {ok: true, status: 200, json: async () => ({authenticated: true})};
+    }
+    if (url === '/api/safety/resume') {
+      resumeAbortSignal = opts.signal || null;
+      await new Promise((resolve, reject) => {
+        if (resumeAbortSignal?.aborted) {
+          const e = new Error('The operation was aborted.');
+          e.name = 'AbortError';
+          reject(e);
+          return;
+        }
+        resumeAbortSignal?.addEventListener('abort', () => {
+          const e = new Error('The operation was aborted.');
+          e.name = 'AbortError';
+          reject(e);
+        }, {once: true});
+        releaseResume = resolve;
+      });
+      return {ok: true, status: 202, json: async () => ({accepted: true})};
+    }
+    if (url === '/api/safety/stop') {
+      statusStopped = true;
+      safetyGen += 1;
+      return {ok: true, status: 202, json: async () => ({accepted: true})};
+    }
+    if (url === '/api/status') {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          safety_stop_active: statusStopped,
+          safety_reason: statusStopped ? 'dashboard emergency stop' : '',
+          safety_generation: safetyGen,
+          ros: {state: 'running', command_mux: {source: 'vr', output_enabled: !statusStopped}},
+          active_blockers: {state: 'ready', items: []},
+        }),
+      };
+    }
+    if (url === '/api/simulation/options') {
+      return {ok: true, status: 200, json: async () => ({ok: true})};
+    }
+    if (url === '/api/simulation/start') {
+      return {ok: true, status: 200, json: async () => ({state: 'running'})};
+    }
+    if (url === '/api/simulation') {
+      return {ok: true, status: 200, json: async () => ({state: 'running', available: true, logs: []})};
+    }
+    if (url === '/api/control/intervention/recover') {
+      return {
+        ok: true,
+        status: 202,
+        json: async () => ({
+          accepted: true,
+          ownership: {session_id: 's1', epoch: 2, state: 'FAULT', dagger_enabled: false, peers: {motion: true, teleop: true}},
+          capture: null,
+        }),
+      };
+    }
+    return {ok: true, status: 200, json: async () => ({})};
+  };
+
+  try {
+    const modBase = 'file://' + path.join(__dirname, '../middleware/core/static/modules/');
+    const stateMod = await import(modBase + 'state.js');
+    const apiMod = await import(modBase + 'api.js');
+    const telemetry = await import(modBase + 'telemetry.js');
+    const configMod = await import(modBase + 'config.js');
+    const recMod = await import(modBase + 'recording.js');
+    const simMod = await import(modBase + 'simulation.js');
+    stateMod.setWs(null);
+    stateMod.setWsConnected(false);
+    stateMod.setControlMutationPending(false);
+    stateMod.setConfigActionInFlight(false);
+
+    // (a) Verify real app.js init() makes #stopButton clickable BEFORE blocked /api/auth/status resolves!
+    {
+      const vm = require('node:vm');
+      const fullHtml = fs.readFileSync(path.join(__dirname, '../middleware/core/static/index.html'), 'utf8');
+      const appBundle = fs.readFileSync(path.join(__dirname, '../middleware/core/static/app.js'), 'utf8')
+        .replace(/\ninit\(\);\s*$/, '\n');
+      const bootDom = new JSDOM(fullHtml, {url: 'http://localhost/#overview'});
+      const bootDoc = bootDom.window.document;
+      // Even if a stale cached HTML had disabled on #stopButton, init() immediately clears it before await!
+      bootDoc.getElementById('stopButton').disabled = true;
+      const bootCalls = [];
+      const bootCtx = vm.createContext({
+        window: bootDom.window,
+        document: bootDoc,
+        location: bootDom.window.location,
+        navigator: bootDom.window.navigator,
+        localStorage: bootDom.window.localStorage,
+        FormData: bootDom.window.FormData,
+        Option: bootDom.window.Option,
+        Event: bootDom.window.Event,
+        CustomEvent: bootDom.window.CustomEvent,
+        HTMLElement: bootDom.window.HTMLElement,
+        AbortController,
+        crypto: global.crypto,
+        WebSocket: FakeWebSocket,
+        fetch: (u, o = {}) => {
+          bootCalls.push(u);
+          if (u === '/api/auth/status') return new Promise(() => {}); // Hang forever!
+          return Promise.resolve({ok: true, status: 200, text: async () => '{}', json: async () => ({})});
+        },
+        structuredClone,
+        setTimeout: () => 1,
+        clearTimeout: () => {},
+        setInterval: () => 1,
+        clearInterval: () => {},
+        requestAnimationFrame: () => 1,
+        console, Date, Math, JSON, Number, String, Boolean, Array, Object, Map, Set, Promise, Error, RegExp,
+        encodeURIComponent, decodeURIComponent, parseFloat, parseInt,
+      });
+      bootCtx.globalThis = bootCtx;
+      vm.runInContext(appBundle, bootCtx);
+      void vm.runInContext('init()', bootCtx);
+      assert.equal(bootDoc.getElementById('stopButton').disabled, false, 'init() must enable #stopButton before awaiting /api/auth/status');
+      await bootDoc.getElementById('stopButton').onclick();
+      assert.ok(bootCalls.includes('/api/safety/stop'), 'clicking #stopButton while initial boot hangs must fire /api/safety/stop');
+      bootDom.window.close();
+      wsInstances.length = 0;
+    }
+
+    // Also renderSafetyButton({}) immediately enables #stopButton in unknown-state E-Stop mode!
+    telemetry.renderSafetyButton({});
+    assert.equal(doc.getElementById('stopButton').disabled, false);
+
+    // (b) Abort in-flight /api/safety/resume when #stopButton is clicked, and send safety_generation!
+    statusStopped = true;
+    telemetry.renderStatus({
+      safety_stop_active: true,
+      safety_reason: 'startup',
+      safety_generation: 3,
+      ros: {state: 'running', command_mux: {source: 'vr', output_enabled: false}},
+      active_blockers: {state: 'ready', items: []},
+    });
+    assert.equal(doc.getElementById('stopButton').textContent, '解除急停');
+    const resumeTask = telemetry.toggleSafety();
+    await settle();
+    const resumeCall = calls.find(c => c.url === '/api/safety/resume');
+    assert.ok(resumeCall);
+    assert.equal(resumeCall.body.safety_generation, 3);
+    assert.ok(resumeAbortSignal && resumeAbortSignal.aborted === false);
+    // While resume is pending, #stopButton switches to E-Stop mode ("急停") and is clickable!
+    assert.equal(doc.getElementById('stopButton').disabled, false);
+    assert.equal(doc.getElementById('stopButton').textContent, '急停');
+    const stopTask = telemetry.toggleSafety();
+    assert.equal(resumeAbortSignal.aborted, true, 'clicking E-Stop must immediately abort in-flight /api/safety/resume');
+    await Promise.all([resumeTask, stopTask]);
+    assert.ok(calls.some(c => c.url === '/api/safety/stop'));
+    assert.ok(!doc.getElementById('toast').classList.contains('error'), 'aborted resume must not show spurious error toast');
+    assert.equal(telemetry.safetyOutputEnabled, false);
+
+    // (c) Async recover_intervention still in FAULT does not falsely toast "已执行故障复位", and safety stop error is humanized!
+    assert.match(telemetry.humanizeInterventionError('safety stop is active; clear emergency stop'), /请先点击“解除急停”/);
+    telemetry.renderIntervention({session_id: 's1', epoch: 1, state: 'FAULT', dagger_enabled: false, peers: {motion: true, teleop: true}}, null);
+    await telemetry.executeBlockerAction('recover_intervention');
+    assert.match(doc.getElementById('toast').textContent, /已提交故障复位请求/);
+
+    // (d) Single WebSocket across failed pre-auth WS + submitAuthToken login (cancels pending reconnect timer & closes old WS)!
+    telemetry.connectWebSocket();
+    assert.equal(wsInstances.length, 1);
+    const firstWs = wsInstances[0];
+    // Simulate 401 close scheduling a 1500ms reconnect timer
+    firstWs.close();
+    await apiMod.submitAuthToken('secret-lan-token');
+    assert.equal(wsInstances.length, 2);
+    const secondWs = wsInstances[1];
+    secondWs.readyState = 1;
+    if (secondWs.onopen) secondWs.onopen();
+    const openSockets = wsInstances.filter(s => s.readyState < 2);
+    assert.equal(openSockets.length, 1);
+    assert.equal(openSockets[0], secondWs);
+
+    // (e) Cross-page config sync: simulation options, active intervention temporary 'motion' source, and custom camera topic rename/delete!
+    const initialCfg = {
+      simulation: {headless: true, with_control: true, debug_joints: false},
+      camera: {
+        enabled: true,
+        codec: 'H264',
+        streams: [
+          {id: 'head', name: '头部相机', enabled: true, topic: '/cam/old', codec: 'H264'},
+          {id: 'overhead', name: '俯视相机', enabled: false, topic: '/cam/over', codec: 'H264'},
+          {id: 'd405_left', name: '左腕相机', enabled: false, topic: '/cam/l', codec: 'H264'},
+          {id: 'd405_right', name: '右腕相机', enabled: false, topic: '/cam/r', codec: 'H264'},
+        ],
+      },
+      ros: {
+        command_mux: {source: 'vr'},
+        recording: {directory: 'runtime/topic_recordings', format: 'mcap', lerobot_fps: 15, lerobot_task: '遥操作'},
+        subscriptions: [
+          {enabled: true, topic: '/cam/old', type: 'sensor_msgs/msg/CompressedImage', max_hz: 30, outputs: ['record']},
+        ],
+      },
+    };
+    stateMod.setPersistedConfig(initialCfg);
+    stateMod.setConfig(stateMod.cloneConfig(initialCfg));
+    configMod.renderConfig();
+
+    // Simulation option toggle persists into persistedConfig so collectConfig('cameras') keeps debug_joints=true!
+    doc.querySelector('[data-path="simulation.debug_joints"]').checked = true;
+    await simMod.simulationAction('start');
+    assert.equal(stateMod.persistedConfig.simulation.debug_joints, true);
+
+    // Temporary mux.source === 'motion' while ownership.state === 'AUTO' must NOT overwrite persistedConfig.ros.command_mux.source!
+    telemetry.renderCommandMux({
+      state: 'running',
+      ownership: {state: 'AUTO'},
+      command_mux: {source: 'motion', output_enabled: true},
+    });
+    assert.equal(stateMod.persistedConfig.ros.command_mux.source, 'vr');
+
+    // Rename /cam/old -> /cam/new in Recording Editor, then collectConfig('cameras') FIRST -> must NOT resurrect /cam/old!
+    recMod.openRecordingEditor(stateMod.config.ros.subscriptions[0]);
+    doc.getElementById('recordTopic').value = '/cam/new';
+    recMod.saveRecordingEditor({preventDefault() {}});
+    const camDraftAfterRename = configMod.collectConfig('cameras');
+    const subTopics = camDraftAfterRename.ros.subscriptions.map(s => s.topic);
+    assert.deepEqual(subTopics, ['/cam/new']);
+
+    // Deleting /cam/new disables the camera stream slot in config.camera.streams!
+    recMod.setTopicRecording('/cam/new', 'sensor_msgs/msg/CompressedImage', false);
+    assert.equal(stateMod.config.camera.streams[0].enabled, false);
+
+    // (f) NON_MUTATING_ACTION_IDS on #globalBlockerActions & #activateProfile/#deleteProfile busy/validity lock!
+    stateMod.setProfilesData({
+      active: 'x1',
+      profiles: [
+        {id: 'bad_p', display_name: 'Bad', schema: 'invalid'},
+        {id: 'x1', display_name: 'X1', schema: 'v1'},
+      ],
+      standard_topics: {},
+    });
+    doc.getElementById('robotProfileSelect').value = 'bad_p';
+    configMod.renderProfileDetail();
+    assert.equal(doc.getElementById('activateProfile').disabled, true);
+    telemetry.syncConfigActionButtons();
+    assert.equal(doc.getElementById('activateProfile').disabled, true, 'syncConfigActionButtons must not re-enable invalid profile');
+
+    stateMod.beginControlMutation();
+    telemetry.syncControlBusyUi();
+    telemetry.renderGlobalBlockers({
+      state: 'blocked',
+      headline: 'ROS 域不匹配',
+      items: [{
+        code: 'ros_domain_mismatch',
+        severity: 'blocked',
+        subsystem: 'hardware',
+        title: 'ROS 域不匹配',
+        detail: 'domain mismatch',
+        actions: [{id: 'open_config', label: '检查 ROS 域', primary: true}, {id: 'clear_arms', label: '机械臂清错'}],
+      }],
+    });
+    assert.equal(doc.querySelector('#globalBlockerActions button[data-action-id="open_config"]').disabled, false);
+    assert.equal(doc.querySelector('#globalBlockerActions button[data-action-id="clear_arms"]').disabled, true);
+    assert.equal(doc.getElementById('deleteProfile').disabled, true);
+    stateMod.endControlMutation();
+    telemetry.syncControlBusyUi();
+    assert.equal(doc.getElementById('deleteProfile').disabled, false);
+  } finally {
+    global.document = prevDoc;
+    global.window = prevWin;
+    global.location = prevLoc;
+    global.fetch = prevFetch;
+    global.WebSocket = prevWS;
+    dom.window.close();
+  }
+
+  // (g) diagnostic_logs.js: Logs panel auto-follows current_session_id rotation, and watchBadge neither strips
+  // [机械臂清错] from blocker:recent_subsystem_error:hardware nor re-pops the same entryId after 9s auto-dismiss!
+  const domLogs = new JSDOM(`<!doctype html><html><body>
+    <a data-page="logs"></a>
+    <div id="diagnosticLogsPanel"></div>
+    <div id="alertPopupStack"></div>
+  </body></html>`, {url: 'http://localhost/#logs'});
+  const docL = domLogs.window.document;
+  Object.defineProperty(docL, 'hidden', {get: () => false});
+  docL.getElementById('diagnosticLogsPanel').getClientRects = () => [{width: 800, height: 600}];
+  const timers = createMockTimers();
+  const origST = global.setTimeout;
+  const origCT = global.clearTimeout;
+  global.setTimeout = timers.setTimeout;
+  global.clearTimeout = timers.clearTimeout;
+
+  let curSess = 'sess-a';
+  const requestedLogSessions = [];
+  const logFetcher = async (url) => {
+    if (url.startsWith('/api/logs/sessions')) {
+      return {
+        ok: true,
+        json: async () => ({
+          current_session_id: curSess,
+          sessions: [
+            {id: curSess, label: curSess, current: true},
+            ...(curSess !== 'sess-a' ? [{id: 'sess-a', label: 'sess-a', current: false}] : []),
+          ],
+        }),
+      };
+    }
+    if (url.startsWith('/api/logs?limit=1')) {
+      return {
+        ok: true,
+        json: async () => ({
+          session_id: curSess,
+          summary: [{
+            subsystem: 'hardware',
+            recent_errors: 1,
+            latest_error: {id: 50, kind: 'log', source: 'hc_tj_marvin_bridge', message: 'servo err 7', time: '2026-12-26T10:00:00Z'},
+          }],
+        }),
+      };
+    }
+    const u = new URL(url, 'http://localhost');
+    requestedLogSessions.push(u.searchParams.get('session'));
+    return {
+      ok: true,
+      json: async () => ({session_id: u.searchParams.get('session'), entries: [], priority_entries: [], summary: [], has_more: false}),
+    };
+  };
+
+  const panel = mount(docL.getElementById('diagnosticLogsPanel'), {
+    fetch: logFetcher,
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout,
+  });
+  const center = createAlertCenter(docL.getElementById('alertPopupStack'), {
+    window: domLogs.window,
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout,
+    onAction: () => {},
+  });
+  let badgeWatcher = null;
+  try {
+    await settle();
+    assert.equal(requestedLogSessions.at(-1), 'sess-a');
+
+    // Rotate runtime session to sess-b while sess-a remains in historical list -> panel auto-follows sess-b!
+    curSess = 'sess-b';
+    panel.notifySessionId('sess-b');
+    await settle();
+    assert.equal(requestedLogSessions.at(-1), 'sess-b');
+
+    // Start watchBadge on sess-b (baseline has id=50? Start with empty baseline first, then emit id=50!)
+    let emitErr50 = false;
+    badgeWatcher = watchBadge(docL.querySelector('a'), {
+      alertCenter: center,
+      interval: 5000,
+      fetch: async () => ({
+        ok: true,
+        json: async () => ({
+          session_id: 'sess-b',
+          summary: emitErr50
+            ? [{subsystem: 'hardware', recent_errors: 1, latest_error: {id: 50, kind: 'log', source: 'drv', message: 'servo err 50'}}]
+            : [],
+        }),
+      }),
+    });
+    await settle();
+
+    // 1Hz syncBlockers arrives FIRST with blocker:recent_subsystem_error:hardware (id=50) carrying [机械臂清错]
+    center.syncBlockers({
+      session_id: 'sess-b',
+      items: [{
+        code: 'recent_subsystem_error',
+        severity: 'warning',
+        subsystem: 'hardware',
+        latest_error_id: 50,
+        title: 'hardware 子系统近期有 1 条错误',
+        detail: 'servo err 50',
+        actions: [{id: 'open_logs', label: '查看日志', primary: true}, {id: 'clear_arms', label: '机械臂清错'}],
+      }],
+    });
+    assert.equal(center.size(), 1);
+    assert.ok(docL.querySelector('#alertPopupStack button[data-action-id="clear_arms"]'), '[机械臂清错] must render');
+
+    // 5s watchBadge poll arrives for the SAME id=50 (before 9s auto-dismiss): pause hover so only 5s poll runs,
+    // verify card is NOT replaced by an actionless card and [机械臂清错] remains present!
+    const cardEl = docL.querySelector('#alertPopupStack .alert-popup');
+    cardEl.dispatchEvent(new domLogs.window.Event('mouseenter'));
+    emitErr50 = true;
+    timers.fireAll();
+    await settle();
+    assert.equal(center.size(), 1);
+    assert.ok(docL.querySelector('#alertPopupStack button[data-action-id="clear_arms"]'), 'watchBadge must not strip [机械臂清错]');
+
+    // Unpause -> 9s auto-dismiss fires -> subsequent watchBadge polls for id=50 must NOT pop a second time!
+    cardEl.dispatchEvent(new domLogs.window.Event('mouseleave'));
+    timers.fireAll();
+    await settle();
+    assert.equal(center.size(), 0);
+    timers.fireAll();
+    await settle();
+    assert.equal(center.size(), 0, 'auto-dismissed entryId=50 must not pop a second time on later watchBadge poll');
+  } finally {
+    if (badgeWatcher) badgeWatcher.dispose();
+    panel.dispose();
+    center.dispose();
+    global.setTimeout = origST;
+    global.clearTimeout = origCT;
+    domLogs.window.close();
+  }
+});

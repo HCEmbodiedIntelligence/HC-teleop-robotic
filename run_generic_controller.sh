@@ -5,8 +5,9 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="${SCRIPT_DIR}"
 source "${PROJECT_ROOT}/tools/runtime/common_env.sh"
 hc_init_runtime_paths "${PROJECT_ROOT}"
+hc_load_cpu_topology "${PROJECT_ROOT}"
 source "${PROJECT_ROOT}/tools/runtime/motion_paths.sh"
-CONTROLLER_PREFIX="${HC_CONTROLLER_PREFIX:-${HOME}/miniconda3/envs/hc-teleop-controller}"
+CONTROLLER_PREFIX="${HC_CONTROLLER_PREFIX:-${HOME:+${HOME}/miniconda3/envs/hc-teleop-controller}}"
 MIDDLEWARE_CONFIG="${HC_MIDDLEWARE_CONFIG:-${SCRIPT_DIR}/middleware/config.yaml}"
 export PYTHONPATH="${SCRIPT_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
 ROBOT_CONFIG_ROOT="${HC_ROBOT_CONFIG_ROOT:-$(/usr/bin/python3 -m middleware.profile_cli root --config "${MIDDLEWARE_CONFIG}")}"
@@ -28,37 +29,76 @@ hc_configure_rmw
 hc_source_ros_humble "${PROJECT_ROOT}" 0
 
 _resolve_v23_cpu() {
-  local cpu="${HC_V23_CPU-auto}"
-  local lower="${cpu//[[:space:]]/}"
+  local raw="${HC_V23_CPU-auto}"
+  local lower="${raw//[[:space:]]/}"
   lower="${lower,,}"
-  if [[ -z "${lower}" || "${lower}" == "auto" || "${lower}" == "off" || "${lower}" == "none" || "${lower}" == "false" ]]; then
-    cpu=""
-  elif ! _hc_parse_cpu_spec "${lower}" >/dev/null 2>&1; then
-    cpu=""
-  else
-    cpu="${lower}"
+  local is_auto=0 cpu=""
+  if [[ "${lower}" == "off" || "${lower}" == "none" || "${lower}" == "false" ]]; then
+    printf '%s' ""
+    return 0
   fi
-  if [[ -z "${HC_V23_CPU+x}" && -r /sys/devices/system/cpu/isolated ]]; then
+  if [[ -z "${lower}" || "${lower}" == "auto" ]]; then
+    is_auto=1
+  elif hc_is_auto_exported_topology_var "HC_V23_CPU" "${raw}" && [[ "${HC_TOPOLOGY_ACTIVE:-0}" != "1" ]]; then
+    is_auto=1
+  elif _hc_parse_cpu_spec "${lower}" >/dev/null 2>&1; then
+    cpu="${lower}"
+  else
+    is_auto=1
+  fi
+
+  if (( is_auto == 1 )) && [[ -r /sys/devices/system/cpu/isolated ]]; then
     local isolated_cpus
     isolated_cpus="$(cat /sys/devices/system/cpu/isolated)"
-    if /usr/bin/python3 - "${isolated_cpus}" <<'PY'
+    if _hc_parse_cpu_spec "${isolated_cpus}" 2>/dev/null | grep -qx '2'; then
+      cpu="2"
+    fi
+  fi
+
+  if [[ -n "${cpu}" ]]; then
+    if ! command -v taskset >/dev/null 2>&1; then
+      cpu=""
+    else
+      # Validate target cores are permitted in current affinity (or active launcher support pool)
+      # and executable by taskset under the current cgroup cpuset.
+      if ! /usr/bin/python3 - "${cpu}" "${HC_TOPOLOGY_ACTIVE:-0}" "${HC_SUPPORT_CPUS:-}" <<'PY'
+import os
 import sys
 
-value = sys.argv[1]
-cpus = set()
-for part in value.split(','):
-    part = part.strip()
-    if not part:
-        continue
-    if '-' in part:
-        start, end = (int(item) for item in part.split('-', 1))
-        cpus.update(range(start, end + 1))
-    else:
-        cpus.add(int(part))
-raise SystemExit(0 if 2 in cpus else 1)
+spec, topo_active, support_spec = sys.argv[1], sys.argv[2], sys.argv[3]
+
+
+def parse_set(raw: str) -> set[int]:
+    out: set[int] = set()
+    for part in raw.split(","):
+        part = part.strip()
+        if not part or part.lower() in {"off", "none", "false", "auto"}:
+            continue
+        if "-" in part:
+            a, b = (int(x) for x in part.split("-", 1))
+            out.update(range(a, b + 1))
+        else:
+            out.add(int(part))
+    return out
+
+
+requested = parse_set(spec)
+if not requested:
+    raise SystemExit(1)
+if hasattr(os, "sched_getaffinity"):
+    cur_aff = set(os.sched_getaffinity(0))
+    support_set = parse_set(support_spec)
+    # Escape inherited affinity ONLY when launched under adapters/start.sh's active HC_SUPPORT_CPUS taskset.
+    if not (topo_active == "1" and support_set and cur_aff == support_set):
+        if not (requested <= cur_aff):
+            raise SystemExit(1)
+raise SystemExit(0)
 PY
-    then
-      cpu=2
+      then
+        cpu=""
+      elif ! taskset -c "${cpu}" true >/dev/null 2>&1; then
+        cpu=""
+      fi
     fi
   fi
   printf '%s' "${cpu}"

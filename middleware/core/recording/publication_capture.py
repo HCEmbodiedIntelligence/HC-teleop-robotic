@@ -273,10 +273,15 @@ class PublicationCapture:
             assignable = set(online)
             min_cores = 12
             topo_support: set[int] = set()
+            is_auto_export_fn = None
             try:
-                from tools.runtime.cpu_topology import load_cpu_topology
+                from tools.runtime.cpu_topology import (
+                    is_auto_exported_topology_var,
+                    load_cpu_topology,
+                )
                 from tools.runtime.process_policy import _detect_cgroup_cpuset, _detect_online_cpus
 
+                is_auto_export_fn = is_auto_exported_topology_var
                 topo = load_cpu_topology(prefer_mode_specific=True)
                 min_cores = max(1, int(topo.min_cores))
                 topo_support = set(topo.support_cpus)
@@ -286,20 +291,32 @@ class PublicationCapture:
                     assignable = online & cg
             except Exception:
                 pass
-            spec = (os.environ.get('HC_SUPPORT_CPUS') or '').strip().lower()
+            enough_cores = len(assignable) >= min_cores
+            raw_spec = os.environ.get('HC_SUPPORT_CPUS')
+            spec = (raw_spec or '').strip().lower()
+            if (
+                raw_spec is not None
+                and callable(is_auto_export_fn)
+                and is_auto_export_fn('HC_SUPPORT_CPUS', raw_spec)
+                and (not enough_cores or os.environ.get('HC_TOPOLOGY_ACTIVE', '').strip() == '0')
+            ):
+                spec = 'auto'
             target = set()
-            if spec and spec not in {'auto', 'off', 'none', 'false'}:
+            if spec in {'off', 'none', 'false'}:
+                target = set()
+            elif spec and spec != 'auto':
                 for part in spec.split(','):
                     part = part.strip()
                     if not part:
                         continue
                     if '-' in part:
                         a, b = (int(x) for x in part.split('-', 1))
-                        target.update(range(a, b + 1))
+                        if b >= a:
+                            target.update(range(a, b + 1))
                     else:
                         target.add(int(part))
                 target &= assignable
-            elif len(assignable) >= min_cores:
+            elif enough_cores:
                 cand = topo_support & assignable
                 if cand:
                     target = {min(cand)} if 5 not in cand else {5}
@@ -307,7 +324,7 @@ class PublicationCapture:
                     target = {5} if 5 in assignable else {4, 5} & assignable
             if target:
                 os.sched_setaffinity(0, target)
-        except OSError:
+        except (OSError, ValueError):
             pass
 
     def _run(self):

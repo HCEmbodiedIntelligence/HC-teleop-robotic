@@ -200,6 +200,16 @@ def resolve_role_policy(
         return frozenset(int(c) for c in cpus if int(c) in assignable and int(c) >= 0)
 
     if role == "control_rt":
+        ctrl_env = os.environ.get("HC_CONTROL_CPU", "").strip().lower()
+        if topo.control_cpu is None or _is_disabled_spec(ctrl_env):
+            return RolePolicy(
+                role=role,
+                cpus=frozenset(),
+                nice=_clamp_nice(topo.control_nice),
+                degraded=False,
+                disabled=True,
+                source_file=topo.source_file,
+            )
         target = {topo.control_cpu} if enough_cores else set()
         effective = _safe_assignable_set(target)
         return RolePolicy(
@@ -211,6 +221,16 @@ def resolve_role_policy(
         )
 
     if role == "solver_rt":
+        v23_env = os.environ.get("HC_V23_CPU", "").strip().lower()
+        if topo.v23_cpu is None or _is_disabled_spec(v23_env):
+            return RolePolicy(
+                role=role,
+                cpus=frozenset(),
+                nice=_clamp_nice(topo.v23_nice),
+                degraded=False,
+                disabled=True,
+                source_file=topo.source_file,
+            )
         target = {topo.v23_cpu} if enough_cores else set()
         effective = _safe_assignable_set(target)
         return RolePolicy(
@@ -349,12 +369,16 @@ def resolve_role_policy(
         )
 
     if role == "artifact_worker":
-        reserved = (
+        reserved: set[int] = (
             set(topo.rt_exclusive_cpus)
             | set(topo.support_cpus)
             | set(topo.dataset_cpus)
-            | {topo.v23_cpu, topo.control_cpu, topo.marvin_rt_cpu, topo.fence_daemon_cpu}
+            | {topo.marvin_rt_cpu, topo.fence_daemon_cpu}
         )
+        if topo.v23_cpu is not None:
+            reserved.add(topo.v23_cpu)
+        if topo.control_cpu is not None:
+            reserved.add(topo.control_cpu)
         if topo.ecat_cpu is not None:
             reserved.add(topo.ecat_cpu)
         if topology is None and not topo.has_ethercat_master:

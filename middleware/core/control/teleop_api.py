@@ -56,7 +56,8 @@ def register_teleop_routes(
         return web.json_response({"accepted": accepted}, status=202 if accepted else 429)
 
     async def emergency_stop(request: web.Request) -> web.Response:
-        # Safety stop must always execute even when a caller sends malformed or non-object JSON.
+        # Safety stop must always execute even when a caller sends malformed or non-object JSON,
+        # and explicit human E-Stop must cut output even when software safety.enabled is false.
         reason = "dashboard emergency stop"
         try:
             raw = await request.read()
@@ -66,7 +67,10 @@ def register_teleop_routes(
                     reason = str(parsed["reason"])
         except Exception:
             pass
-        runtime._on_safety_event(reason)
+        try:
+            runtime._on_safety_event(reason, force=True)
+        except TypeError:
+            runtime._on_safety_event(reason)
         return web.json_response({"accepted": True}, status=202)
 
     async def safety_resume(request: web.Request) -> web.Response:
@@ -84,24 +88,58 @@ def register_teleop_routes(
             )
         isolated = getattr(runtime.ros, "isolated_control_process", False) is True
         fence = runtime.ros.authorization_fence() if isolated else None
+        arrival_gen = getattr(runtime, "_safety_event_generation", None)
         data, err = await _read_json_object(request)
         if err is not None:
             return err
+        req_gen = data.get("safety_generation")
+        if req_gen is not None:
+            if isinstance(req_gen, bool) or not isinstance(req_gen, int):
+                return web.json_response(
+                    {"accepted": False, "error": "safety_generation must be an integer"},
+                    status=400,
+                )
+            cur_gen = getattr(runtime, "_safety_event_generation", None)
+            if (arrival_gen is not None and req_gen != int(arrival_gen)) or (
+                cur_gen is not None and req_gen != int(cur_gen)
+            ):
+                return web.json_response(
+                    {
+                        "accepted": False,
+                        "error": "安全状态已更新（期间触发过急停），请确认后重新解除急停",
+                    },
+                    status=409,
+                )
+        elif arrival_gen is not None and arrival_gen != getattr(
+            runtime, "_safety_event_generation", None
+        ):
+            return web.json_response(
+                {
+                    "accepted": False,
+                    "error": "安全状态已更新（期间触发过急停），请确认后重新解除急停",
+                },
+                status=409,
+            )
         reason = str(data.get("reason", "dashboard safety resume"))
-        accepted = (
-            await asyncio.to_thread(
-                runtime._on_safety_resume,
-                reason,
-                expected_fence=fence,
-                origin="dashboard",
-            )
-            if isolated
-            else await asyncio.to_thread(
-                runtime._on_safety_resume,
-                reason,
-                origin="dashboard",
-            )
-        )
+
+        def _invoke_resume() -> bool:
+            kwargs: dict[str, Any] = {"origin": "dashboard"}
+            if isolated:
+                kwargs["expected_fence"] = fence
+            if arrival_gen is not None:
+                try:
+                    return bool(
+                        runtime._on_safety_resume(
+                            reason,
+                            expected_safety_generation=int(arrival_gen),
+                            **kwargs,
+                        )
+                    )
+                except TypeError:
+                    pass
+            return bool(runtime._on_safety_resume(reason, **kwargs))
+
+        accepted = await asyncio.to_thread(_invoke_resume)
         if not accepted:
             return web.json_response(
                 {

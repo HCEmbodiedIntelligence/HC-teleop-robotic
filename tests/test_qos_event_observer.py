@@ -307,3 +307,51 @@ def test_real_cached_waitset_executor_destroy_subscription_after_iterator_reset(
         node.destroy_node()
         if ctx.ok():
             ctx.shutdown()
+
+
+def test_real_rclpy_degraded_qos_close_salvages_waitables_before_destroy_subscription():
+    import os
+    import rclpy
+    from rclpy.context import Context
+    from std_msgs.msg import String
+    from middleware.core.recording.ros_recording_executor import (
+        _salvage_node_waitables,
+        _salvage_subscription_waitables,
+    )
+
+    domain_id = int(os.environ.get('ROS_DOMAIN_ID', '78'))
+    ctx = Context()
+    rclpy.init(args=[], context=ctx, domain_id=domain_id)
+    node = rclpy.create_node(
+        'test_rec_qos_salvage',
+        context=ctx,
+        enable_rosout=False,
+        start_parameter_services=False,
+    )
+    try:
+        sub = node.create_subscription(String, '/test/qos_salvage', lambda _m: None, 10)
+        obs = module.QosEventObserver([node], enabled=True)
+        assert obs.start() is True
+        moved_handlers = [h for o, h, _g in obs._entries if o is node]
+        assert len(moved_handlers) >= 1
+        assert all(h not in tuple(node.waitables) for h in moved_handlers)
+
+        # Simulate _restore failing while thread stops cleanly, so obs.close() raises RuntimeError
+        # with handlers (both sub and built-in /parameter_events publisher) STILL absent from node.waitables!
+        obs._restore = lambda: obs._update(error='simulated restore failure')
+        with pytest.raises(RuntimeError, match='simulated restore failure'):
+            obs.close()
+        assert obs.status()['thread_alive'] is False
+        assert obs._observer is None  # observer node disposed without destroying owner handlers
+        assert all(h not in tuple(node.waitables) for h in moved_handlers)
+
+        # Production salvage restores both subscription and node publisher waitables so
+        # real rclpy node.destroy_subscription(sub) & node.destroy_node() succeed with zero ValueError!
+        _salvage_subscription_waitables(node, sub, obs)
+        _salvage_node_waitables(node, obs)
+        assert all(h in tuple(node.waitables) for h in moved_handlers)
+        assert node.destroy_subscription(sub) is True
+    finally:
+        node.destroy_node()
+        if ctx.ok():
+            ctx.shutdown()

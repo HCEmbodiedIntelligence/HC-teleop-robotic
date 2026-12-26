@@ -3,7 +3,9 @@ import {
   $$,
   cloneConfig,
   config,
+  configActionInFlight,
   getPath,
+  pendingTopicRenames,
   persistedConfig,
   profilesData,
   setPath,
@@ -13,6 +15,7 @@ import {
   standardTopicTypes,
 } from './state.js';
 import { api, toast } from './api.js';
+import { isControlBusy } from './telemetry.js';
 import { collectCameraStreams, renderCameraCompatibilityHint, renderCameraStreams } from './camera.js';
 import {
   renderRecordingRules,
@@ -109,14 +112,28 @@ export function collectConfig(scope = 'all') {
     readDataPathInputs(draft, camInputs);
     collectCameraStreams(draft);
     const liveSubs = Array.isArray(config?.ros?.subscriptions) ? config.ros.subscriptions : [];
-    if (liveSubs.length && Array.isArray(draft.camera?.streams)) {
+    if (liveSubs.length) {
       if (!draft.ros || typeof draft.ros !== 'object') draft.ros = {};
       if (!Array.isArray(draft.ros.subscriptions)) draft.ros.subscriptions = [];
-      for (const stream of draft.camera.streams) {
-        if (!stream?.enabled || !stream?.topic) continue;
-        if (!draft.ros.subscriptions.some(item => item?.topic === stream.topic)) {
-          const match = liveSubs.find(item => item?.topic === stream.topic);
-          if (match) draft.ros.subscriptions.push(cloneConfig(match));
+      for (const [oldTopic, newTopic] of pendingTopicRenames.entries()) {
+        const oldStillLive = liveSubs.some(item => item?.topic === oldTopic);
+        const liveMatch = liveSubs.find(item => item?.topic === newTopic);
+        if (!oldStillLive && liveMatch) {
+          const oldIdx = draft.ros.subscriptions.findIndex(item => item?.topic === oldTopic);
+          const hasNew = draft.ros.subscriptions.some(item => item?.topic === newTopic);
+          if (oldIdx >= 0) {
+            if (hasNew) draft.ros.subscriptions.splice(oldIdx, 1);
+            else draft.ros.subscriptions[oldIdx] = cloneConfig(liveMatch);
+          }
+        }
+      }
+      if (Array.isArray(draft.camera?.streams)) {
+        for (const stream of draft.camera.streams) {
+          if (!stream?.enabled || !stream?.topic) continue;
+          if (!draft.ros.subscriptions.some(item => item?.topic === stream.topic)) {
+            const match = liveSubs.find(item => item?.topic === stream.topic);
+            if (match) draft.ros.subscriptions.push(cloneConfig(match));
+          }
         }
       }
     }
@@ -202,8 +219,9 @@ export function renderProfileDetail() {
   const profile=profilesData.profiles.find(item=>item.id===select.value);
   const detail=$('#profileDetail');
   detail.textContent='';
-  $('#activateProfile').disabled=!profile||profile.schema==='invalid';
-  if($('#deleteProfile')) $('#deleteProfile').disabled=!profile;
+  const busy = configActionInFlight || (typeof isControlBusy === 'function' && isControlBusy());
+  if ($('#activateProfile')) $('#activateProfile').disabled = busy || !profile || profile.schema === 'invalid';
+  if ($('#deleteProfile')) $('#deleteProfile').disabled = busy || !profile;
   $('#activeProfileBadge').textContent=profilesData.active?`当前：${profilesData.active}`:'未选择';
   if(!profile) {
     detail.textContent='暂无可用机器人配置，请先导入 URDF 和 YAML。';

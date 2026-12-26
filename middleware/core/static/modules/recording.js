@@ -5,6 +5,7 @@ import {
   discoveredTopics,
   latestTopicHealth,
   profilesData,
+  recordTopicRename,
   setDiscoveredTopics,
 } from './state.js';
 import { api, toast } from './api.js';
@@ -106,6 +107,14 @@ export function setTopicRecording(topic,type,enabled,maxHz=0,description=undefin
   } else if(item) {
     item.outputs=(item.outputs||[]).filter(output=>output!=='record');
     if(!item.outputs.length)subscriptions.splice(subscriptions.indexOf(item),1);
+    if(Array.isArray(config?.camera?.streams)) {
+      for(const stream of config.camera.streams) {
+        if(!stream)continue;
+        if(stream.topic===topic||stream.custom_topic===topic) {
+          stream.enabled=false;
+        }
+      }
+    }
   }
   renderRecordingRules();
   renderStandardTopics();
@@ -229,6 +238,7 @@ export function saveRecordingEditor(event) {
        !['sensor_msgs/msg/Image','sensor_msgs/msg/CompressedImage'].includes(type))
       return fail('该话题用于相机投射，消息类型必须是图像');
     Object.assign(editingRecordingItem,{topic,type,max_hz:maxHz,description});
+    if(oldTopic && oldTopic!==topic)recordTopicRename(oldTopic,topic);
     for(const stream of streams) {
       if(stream.topic===oldTopic)stream.topic=topic;
       if(stream.custom_topic===oldTopic)stream.custom_topic=topic;

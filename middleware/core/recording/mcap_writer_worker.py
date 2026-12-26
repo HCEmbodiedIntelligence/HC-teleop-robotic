@@ -27,7 +27,11 @@ from .mcap_schema_inspect import (
     _get_msg_def,
     _ordinary_capture,
 )
-from tools.runtime.cpu_topology import parse_cpu_list as _parse_cpu_list
+from tools.runtime.cpu_topology import (
+    is_auto_exported_topology_var as _is_auto_exported_topology_var,
+    load_cpu_topology as _load_cpu_topology,
+    parse_cpu_list as _parse_cpu_list,
+)
 from .recording_cdr import write_string
 from .x1_recording import ordinary_x1_capture
 
@@ -53,11 +57,31 @@ def _resolve_recording_cpu_affinity(
     if not allowed:
         return None
 
-    rec_choice = (
+    total_cpus = cpu_count if cpu_count is not None else (os.cpu_count() or len(allowed))
+    topology_active_env = os.environ.get("HC_TOPOLOGY_ACTIVE", "").strip()
+    if topology_active_env == "1":
+        topology_active = True
+    elif topology_active_env == "0":
+        topology_active = False
+    else:
+        try:
+            min_cores = max(1, int(_load_cpu_topology(prefer_mode_specific=True).min_cores))
+        except Exception:
+            min_cores = 12
+        topology_active = total_cpus >= min_cores and len(allowed) >= min_cores
+
+    raw_rec_choice = (
         os.environ.get("HC_RECORDING_CPUS", "auto")
         if recording_cpus_env is None
         else recording_cpus_env
-    ).strip().lower()
+    )
+    rec_choice = raw_rec_choice.strip().lower()
+    if (
+        recording_cpus_env is None
+        and not topology_active
+        and _is_auto_exported_topology_var("HC_RECORDING_CPUS", raw_rec_choice)
+    ):
+        rec_choice = "auto"
     if rec_choice in {"off", "none", "false", ""}:
         return None
     if rec_choice != "auto":
@@ -68,7 +92,6 @@ def _resolve_recording_cpu_affinity(
         candidate = allowed & requested
         return candidate if candidate and candidate != allowed else None
 
-    total_cpus = cpu_count if cpu_count is not None else (os.cpu_count() or len(allowed))
     if total_cpus < 4 or len(allowed) < 4:
         return None
 
@@ -83,11 +106,18 @@ def _resolve_recording_cpu_affinity(
         isolated_cpus = set()
 
     control_cpus = set(isolated_cpus)
-    ctrl_choice = (
+    raw_ctrl_choice = (
         os.environ.get("HC_CONTROL_CPU", "auto")
         if control_cpu_env is None
         else control_cpu_env
-    ).strip().lower()
+    )
+    ctrl_choice = raw_ctrl_choice.strip().lower()
+    if (
+        control_cpu_env is None
+        and not topology_active
+        and _is_auto_exported_topology_var("HC_CONTROL_CPU", raw_ctrl_choice)
+    ):
+        ctrl_choice = "auto"
     if ctrl_choice == "auto":
         if isolated_cpus:
             control_cpus.add(3 if 3 in isolated_cpus else max(isolated_cpus))

@@ -972,6 +972,7 @@ def validate_config(config: dict[str, Any]) -> dict[str, Any]:
 
 
 _GIT_HEAD_BYTES_CACHE: dict[str, tuple[tuple[int, int] | None, str, bytes | None]] = {}
+_GIT_HEAD_BYTES_CACHE_LOCK = threading.Lock()
 
 
 def _git_head_signature(git_parent: Path) -> tuple[int, int] | None:
@@ -1047,7 +1048,8 @@ def _probe_git_head_bytes(path: Path) -> tuple[str, bytes | None]:
     cache_key = str(resolved)
     sig = _git_head_signature(git_parent)
     if sig is not None:
-        cached = _GIT_HEAD_BYTES_CACHE.get(cache_key)
+        with _GIT_HEAD_BYTES_CACHE_LOCK:
+            cached = _GIT_HEAD_BYTES_CACHE.get(cache_key)
         if cached is not None and cached[0] == sig:
             if len(cached) == 3:
                 return (cached[1], cached[2])
@@ -1090,9 +1092,10 @@ def _probe_git_head_bytes(path: Path) -> tuple[str, bytes | None]:
             # e.g. git fatal: detected dubious ownership / index lock / repo corruption
             return ("error", None)
     if sig is not None:
-        if len(_GIT_HEAD_BYTES_CACHE) >= 64:
-            _GIT_HEAD_BYTES_CACHE.clear()
-        _GIT_HEAD_BYTES_CACHE[cache_key] = (sig, status, result)
+        with _GIT_HEAD_BYTES_CACHE_LOCK:
+            if len(_GIT_HEAD_BYTES_CACHE) >= 64:
+                _GIT_HEAD_BYTES_CACHE.clear()
+            _GIT_HEAD_BYTES_CACHE[cache_key] = (sig, status, result)
     return (status, result)
 
 

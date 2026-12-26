@@ -114,9 +114,15 @@ def register_profile_routes(
                 saved = await asyncio.to_thread(store.update, _activate_mutator)
             except ConfigError as exc:
                 raise web.HTTPBadRequest(text=str(exc)) from exc
-            runtime._on_safety_event(
-                f"robot profile applied: {profile_id}; restart teleop"
-            )
+            try:
+                runtime._on_safety_event(
+                    f"robot profile applied: {profile_id}; restart teleop",
+                    force=True,
+                )
+            except TypeError:
+                runtime._on_safety_event(
+                    f"robot profile applied: {profile_id}; restart teleop"
+                )
             await runtime.restart(saved)
         control = getattr(runtime, "control_runtime", None)
         control_status = control.status() if control else {"state": "unmanaged"}

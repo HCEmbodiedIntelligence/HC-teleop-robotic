@@ -249,18 +249,31 @@ def evaluate_active_blockers(
     # 5.5 Intervention FAULT/ESTOP latch
     ownership = ros_status.get("ownership") or {}
     own_state = str(ownership.get("state") or "").upper() if isinstance(ownership, dict) else ""
+    safety_stop_latched = bool(status_payload.get("safety_stop_active"))
     if own_state in {"FAULT", "ESTOP"}:
         own_reason = str(ownership.get("reason") or "推理或人工接管链路异常暂停").strip()
+        # When software E-Stop is also latched, route the primary recovery button through
+        # SafetyController.resume (/api/safety/resume) so recovery cannot bypass safety unlatching.
+        primary_recovery_action = (
+            {"id": "resume_safety", "label": "解除急停", "primary": True}
+            if safety_stop_latched
+            else {"id": "recover_intervention", "label": "故障复位", "primary": True}
+        )
+        detail_hint = (
+            f"{own_reason}。安全急停锁定中，请确认现场安全后点击解除急停；推理端自动重置待接入。"
+            if safety_stop_latched
+            else f"{own_reason}。请确认现场安全后点击故障复位；推理端自动重置待接入。"
+        )
         # TODO(inference-reset): 待推理端订阅 /control/motion/reset 后将 reset_inference 升级为闭环动作。
         items.append(
             {
                 "code": "intervention_fault",
                 "severity": "blocked",
                 "title": "模型控制或接管已暂停锁定",
-                "detail": f"{own_reason}。请确认现场安全后点击故障复位；推理端自动重置待接入。",
+                "detail": detail_hint,
                 "subsystem": "control",
                 "actions": [
-                    {"id": "recover_intervention", "label": "故障复位", "primary": True},
+                    primary_recovery_action,
                     {"id": "reset_inference", "label": "重置推理（待推理端支持）"},
                     {"id": "clear_arms", "label": "机械臂清错"},
                 ],

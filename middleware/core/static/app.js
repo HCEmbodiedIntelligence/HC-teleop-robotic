@@ -148,6 +148,28 @@ let controlMutationPending = false;
 let configActionInFlight = false;
 let latestRecordingActive = false;
 let persistedConfig = null;
+const pendingTopicRenames = new Map();
+function recordTopicRename(oldTopic, newTopic) {
+  const from = String(oldTopic || '').trim();
+  const to = String(newTopic || '').trim();
+  if (!from || !to || from === to) return;
+  let chainedOrigin = null;
+  for (const [orig, cur] of pendingTopicRenames.entries()) {
+    if (cur === from) {
+      chainedOrigin = orig;
+      break;
+    }
+  }
+  if (chainedOrigin) {
+    if (chainedOrigin === to) pendingTopicRenames.delete(chainedOrigin);
+    else pendingTopicRenames.set(chainedOrigin, to);
+  } else {
+    pendingTopicRenames.set(from, to);
+  }
+}
+function clearPendingTopicRenames() {
+  pendingTopicRenames.clear();
+}
 function setConfigActionInFlight(value) {
   configActionInFlight = Boolean(value);
 }
@@ -163,6 +185,7 @@ function cloneConfig(value) {
 function setConfig(value) { config = value; }
 function setPersistedConfig(value) {
   persistedConfig = value && typeof value === 'object' ? cloneConfig(value) : null;
+  pendingTopicRenames.clear();
 }
 function syncControlSourceState(source, { forceInput = false } = {}) {
   const normalized = String(source || '').trim().toLowerCase();
@@ -233,8 +256,7 @@ async function submitAuthToken(token) {
   if (!loginResp.ok) return false;
   if (!wsConnected && typeof connectWebSocket === 'function' && typeof WebSocket === 'function') {
     try {
-      if (ws && ws.readyState < 2) ws.close();
-      else connectWebSocket();
+      connectWebSocket();
     } catch (_) {}
   }
   return true;
@@ -467,6 +489,10 @@ let safetyStopInFlight = false;
 let safetyResumeInFlight = false;
 let blockerResumeInFlight = false;
 let latestReplayWaiting = false;
+let latestSafetyGeneration = null;
+let activeSafetyResumeAbort = null;
+let clientSafetyStopSeq = 0;
+let wsReconnectTimer = null;
 
 function updateSafetyPendingFlag() {
   safetyRequestPending = safetyStopInFlight || safetyResumeInFlight;
@@ -501,14 +527,30 @@ function syncBlockerActionDisabled() {
   const busy = isControlBusy();
   for (const btn of $$('#globalBlockerActions button[data-action-id], #alertPopupStack button[data-action-id]')) {
     const actId = String(btn?.dataset?.actionId || '');
-    if (NON_MUTATING_ACTION_IDS.has(actId)) continue;
+    if (NON_MUTATING_ACTION_IDS.has(actId)) {
+      btn.disabled = false;
+      continue;
+    }
     btn.disabled = busy;
   }
 }
 
 function syncConfigActionButtons() {
   const busy = configActionInFlight || isControlBusy();
-  for (const id of ['activateProfile', 'saveConfig', 'saveCameras']) {
+  const profileSelect = $('#robotProfileSelect');
+  const hasProfileSelect = Boolean(profileSelect);
+  const selectedProfile = hasProfileSelect
+    ? (profilesData?.profiles || []).find(item => item.id === profileSelect.value)
+    : null;
+  const activateBtn = $('#activateProfile');
+  if (activateBtn) {
+    activateBtn.disabled = busy || (hasProfileSelect && (!selectedProfile || selectedProfile.schema === 'invalid'));
+  }
+  const deleteBtn = $('#deleteProfile');
+  if (deleteBtn) {
+    deleteBtn.disabled = busy || (hasProfileSelect && !selectedProfile);
+  }
+  for (const id of ['saveConfig', 'saveCameras']) {
     const btn = $('#' + id);
     if (btn) btn.disabled = busy;
   }
@@ -590,6 +632,9 @@ function renderIntervention(status,capture) {
 function humanizeInterventionError(message) {
   const raw = String(message || '').trim();
   if (!raw) return '操作未完成，请稍后重试';
+  if (/safety stop is active/i.test(raw)) {
+    return '安全急停仍处于锁定状态，请先点击“解除急停”后再执行故障复位或启动模型控制';
+  }
   if (/feedback or control participants are not ready/i.test(raw)) {
     if (safetyOutputEnabled === false) {
       return '安全急停仍处于锁定状态，请先点击“解除急停”后再开始模型控制';
@@ -694,13 +739,40 @@ async function executeBlockerAction(actionId) {
   let shouldRefresh = false;
   try {
     if (actionId === 'resume_safety') {
-      shouldRefresh = true;
+      const resumeStopSeq = clientSafetyStopSeq;
+      const resumeController = typeof AbortController === 'function' ? new AbortController() : null;
+      if (activeSafetyResumeAbort) {
+        try { activeSafetyResumeAbort.abort(); } catch (_) {}
+      }
+      activeSafetyResumeAbort = resumeController;
       blockerResumeInFlight = true;
       syncControlBusyUi();
-      await api('/api/safety/resume', {
-        method: 'POST',
-        body: JSON.stringify({reason: 'dashboard blocker resume'}),
-      });
+      const resumeBody = {reason: 'dashboard blocker resume'};
+      if (typeof latestSafetyGeneration === 'number') {
+        resumeBody.safety_generation = latestSafetyGeneration;
+      }
+      try {
+        await api('/api/safety/resume', {
+          method: 'POST',
+          body: JSON.stringify(resumeBody),
+          ...(resumeController ? {signal: resumeController.signal} : {}),
+        });
+      } catch (err) {
+        if (err?.name === 'AbortError' || resumeStopSeq !== clientSafetyStopSeq || safetyStopInFlight) {
+          shouldRefresh = false;
+          return;
+        }
+        throw err;
+      } finally {
+        if (activeSafetyResumeAbort === resumeController) {
+          activeSafetyResumeAbort = null;
+        }
+      }
+      if (resumeController?.signal?.aborted || resumeStopSeq !== clientSafetyStopSeq || safetyStopInFlight) {
+        shouldRefresh = false;
+        return;
+      }
+      shouldRefresh = true;
       toast('已请求解除急停，正在刷新状态');
       return;
     }
@@ -727,7 +799,12 @@ async function executeBlockerAction(actionId) {
       shouldRefresh = true;
       const result = await postInterventionAction('recover');
       renderIntervention(result.ownership, result.capture);
-      toast('已执行故障复位');
+      const nextState = String(result?.ownership?.state || '').toUpperCase();
+      if (nextState === 'FAULT' || nextState === 'ESTOP') {
+        toast('已提交故障复位请求，正在等待底层故障解除确认');
+      } else {
+        toast('已执行故障复位');
+      }
       return;
     }
     if (actionId === 'reset_inference') {
@@ -851,7 +928,8 @@ function renderInterventionCaptureHint() {
 function renderCommandMux(ros) {
   const mux=ros.command_mux||{};
   const source=mux.source||'vr';
-  if (ros?.state === 'running' && typeof mux.source === 'string') {
+  const ownershipActive = Boolean(ros?.ownership && ros.ownership.state && ros.ownership.state !== 'OFF');
+  if (ros?.state === 'running' && typeof mux.source === 'string' && !ownershipActive) {
     syncControlSourceState(mux.source, {forceInput: false});
   }
   const sourceLabel=source==='motion'?'Move / Servo':source==='exoskeleton'?'外骨骼':'VR / IK';
@@ -1008,6 +1086,11 @@ async function toggleSafety() {
   const emergencyStop = isEmergencyStopMode();
   if (emergencyStop) {
     if (safetyStopInFlight) return;
+    clientSafetyStopSeq += 1;
+    if (activeSafetyResumeAbort) {
+      try { activeSafetyResumeAbort.abort(); } catch (_) {}
+      activeSafetyResumeAbort = null;
+    }
     safetyStopInFlight = true;
     updateSafetyPendingFlag();
     syncControlBusyUi();
@@ -1043,19 +1126,35 @@ async function toggleSafety() {
     try { renderStatus(await api('/api/status')); } catch (error) { toast(error.message, true); }
     return;
   }
+  const resumeStopSeq = clientSafetyStopSeq;
+  const resumeController = typeof AbortController === 'function' ? new AbortController() : null;
+  if (activeSafetyResumeAbort) {
+    try { activeSafetyResumeAbort.abort(); } catch (_) {}
+  }
+  activeSafetyResumeAbort = resumeController;
   safetyResumeInFlight = true;
   updateSafetyPendingFlag();
   beginControlMutation();
   syncControlBusyUi();
   try {
+    const resumeBody = {reason: 'dashboard safety resume'};
+    if (typeof latestSafetyGeneration === 'number') {
+      resumeBody.safety_generation = latestSafetyGeneration;
+    }
     await api('/api/safety/resume', {
       method: 'POST',
-      body: JSON.stringify({reason: 'dashboard safety resume'}),
+      body: JSON.stringify(resumeBody),
+      ...(resumeController ? {signal: resumeController.signal} : {}),
     });
   } catch (error) {
-    toast(error.message, true);
+    if (!(error?.name === 'AbortError' || resumeStopSeq !== clientSafetyStopSeq || safetyStopInFlight)) {
+      toast(error.message, true);
+    }
   } finally {
-    if (safetyStopInFlight) {
+    if (activeSafetyResumeAbort === resumeController) {
+      activeSafetyResumeAbort = null;
+    }
+    if (safetyStopInFlight || resumeStopSeq !== clientSafetyStopSeq || resumeController?.signal?.aborted) {
       // An emergency stop preempted this resume; let the stop request settle final status.
       safetyResumeInFlight = false;
       updateSafetyPendingFlag();
@@ -1067,15 +1166,19 @@ async function toggleSafety() {
         safetyResumeInFlight = false;
         updateSafetyPendingFlag();
         endControlMutation();
-        renderStatus(status);
+        if (!safetyStopInFlight && resumeStopSeq === clientSafetyStopSeq) {
+          renderStatus(status);
+        }
         syncControlBusyUi();
       } catch (error) {
         safetyResumeInFlight = false;
         updateSafetyPendingFlag();
         endControlMutation();
-        renderSafetyButton({});
+        if (!safetyStopInFlight && resumeStopSeq === clientSafetyStopSeq) {
+          renderSafetyButton({});
+          toast(error.message, true);
+        }
         syncControlBusyUi();
-        toast(error.message, true);
       }
     }
   }
@@ -1175,7 +1278,7 @@ function renderGlobalBlockers(blockers) {
         btn.className = act.primary ? 'global-blocker-action primary' : 'global-blocker-action';
         btn.dataset.actionId = String(act.id);
         btn.textContent = String(act.label);
-        btn.disabled = isControlBusy();
+        btn.disabled = !NON_MUTATING_ACTION_IDS.has(String(act.id)) && isControlBusy();
         btn.addEventListener('click', () => { void executeBlockerAction(String(act.id)); });
         return btn;
       });
@@ -1280,6 +1383,12 @@ function renderPerformanceMonitor(perf) {
 }
 
 function renderStatus(data) {
+  if (typeof data?.safety_generation === 'number') {
+    latestSafetyGeneration = data.safety_generation;
+  }
+  if (typeof data?.active_blockers?.session_id === 'string' && data.active_blockers.session_id) {
+    globalThis.TeleopDiagnosticLogs?.panel?.notifySessionId?.(data.active_blockers.session_id);
+  }
   renderGlobalBlockers(data.active_blockers);
   renderPerformanceMonitor(data.performance);
   renderControlRuntime(data.control_runtime);
@@ -1510,20 +1619,40 @@ function updateStatusPolling({ immediate = false } = {}) {
 }
 
 function connectWebSocket() {
+  if (wsReconnectTimer !== null) {
+    clearTimeout(wsReconnectTimer);
+    wsReconnectTimer = null;
+  }
+  const prevWs = ws;
+  if (prevWs) {
+    try {
+      prevWs.onopen = null;
+      prevWs.onmessage = null;
+      prevWs.onerror = null;
+      prevWs.onclose = null;
+      if (prevWs.readyState === 0 || prevWs.readyState === 1) {
+        prevWs.close();
+      }
+    } catch (_) {}
+  }
+  setWsConnected(false);
   const scheme=location.protocol==='https:'?'wss':'ws';
-  setWs(new WebSocket(`${scheme}://${location.host}/ws`));
-  ws.onopen=()=>{
+  const socket = new WebSocket(`${scheme}://${location.host}/ws`);
+  setWs(socket);
+  socket.onopen=()=>{
+    if (ws !== socket) return;
     setWsConnected(true);
     $('#connectionDot').className='online';
     $('#connectionText').textContent='网页已连接中间件';
     updateStatusPolling();
-    if (simulationViewerState.enabled && ws?.readyState === 1) {
+    if (simulationViewerState.enabled && socket.readyState === 1) {
       try {
-        ws.send(JSON.stringify({type:'simulation_viewer',data:{enabled:true,render_mode:simulationViewerState.render_mode}}));
+        socket.send(JSON.stringify({type:'simulation_viewer',data:{enabled:true,render_mode:simulationViewerState.render_mode}}));
       } catch (_) {}
     }
   };
-  ws.onmessage=event=>{
+  socket.onmessage=event=>{
+    if (ws !== socket) return;
     try {
       const value=JSON.parse(event.data);
       if(value.type==='simulation_frame') {
@@ -1551,15 +1680,21 @@ function connectWebSocket() {
       }
     } catch (_) {}
   };
-  ws.onerror=()=>{
+  socket.onerror=()=>{
+    if (ws !== socket) return;
     simulationFrameListeners.forEach(listener => { try { listener({type:'simulation_ws_error'}); } catch (_) {} });
   };
-  ws.onclose=()=>{
+  socket.onclose=()=>{
+    if (ws !== socket) return;
     setWsConnected(false);
     $('#connectionDot').className='offline';
     $('#connectionText').textContent='连接断开，正在重试';
     updateStatusPolling();
-    setTimeout(connectWebSocket,1500);
+    if (wsReconnectTimer !== null) clearTimeout(wsReconnectTimer);
+    wsReconnectTimer = setTimeout(() => {
+      wsReconnectTimer = null;
+      connectWebSocket();
+    }, 1500);
   };
 }
 
@@ -1822,6 +1957,14 @@ function setTopicRecording(topic,type,enabled,maxHz=0,description=undefined) {
   } else if(item) {
     item.outputs=(item.outputs||[]).filter(output=>output!=='record');
     if(!item.outputs.length)subscriptions.splice(subscriptions.indexOf(item),1);
+    if(Array.isArray(config?.camera?.streams)) {
+      for(const stream of config.camera.streams) {
+        if(!stream)continue;
+        if(stream.topic===topic||stream.custom_topic===topic) {
+          stream.enabled=false;
+        }
+      }
+    }
   }
   renderRecordingRules();
   renderStandardTopics();
@@ -1945,6 +2088,7 @@ function saveRecordingEditor(event) {
        !['sensor_msgs/msg/Image','sensor_msgs/msg/CompressedImage'].includes(type))
       return fail('该话题用于相机投射，消息类型必须是图像');
     Object.assign(editingRecordingItem,{topic,type,max_hz:maxHz,description});
+    if(oldTopic && oldTopic!==topic)recordTopicRename(oldTopic,topic);
     for(const stream of streams) {
       if(stream.topic===oldTopic)stream.topic=topic;
       if(stream.custom_topic===oldTopic)stream.custom_topic=topic;
@@ -2119,14 +2263,28 @@ function collectConfig(scope = 'all') {
     readDataPathInputs(draft, camInputs);
     collectCameraStreams(draft);
     const liveSubs = Array.isArray(config?.ros?.subscriptions) ? config.ros.subscriptions : [];
-    if (liveSubs.length && Array.isArray(draft.camera?.streams)) {
+    if (liveSubs.length) {
       if (!draft.ros || typeof draft.ros !== 'object') draft.ros = {};
       if (!Array.isArray(draft.ros.subscriptions)) draft.ros.subscriptions = [];
-      for (const stream of draft.camera.streams) {
-        if (!stream?.enabled || !stream?.topic) continue;
-        if (!draft.ros.subscriptions.some(item => item?.topic === stream.topic)) {
-          const match = liveSubs.find(item => item?.topic === stream.topic);
-          if (match) draft.ros.subscriptions.push(cloneConfig(match));
+      for (const [oldTopic, newTopic] of pendingTopicRenames.entries()) {
+        const oldStillLive = liveSubs.some(item => item?.topic === oldTopic);
+        const liveMatch = liveSubs.find(item => item?.topic === newTopic);
+        if (!oldStillLive && liveMatch) {
+          const oldIdx = draft.ros.subscriptions.findIndex(item => item?.topic === oldTopic);
+          const hasNew = draft.ros.subscriptions.some(item => item?.topic === newTopic);
+          if (oldIdx >= 0) {
+            if (hasNew) draft.ros.subscriptions.splice(oldIdx, 1);
+            else draft.ros.subscriptions[oldIdx] = cloneConfig(liveMatch);
+          }
+        }
+      }
+      if (Array.isArray(draft.camera?.streams)) {
+        for (const stream of draft.camera.streams) {
+          if (!stream?.enabled || !stream?.topic) continue;
+          if (!draft.ros.subscriptions.some(item => item?.topic === stream.topic)) {
+            const match = liveSubs.find(item => item?.topic === stream.topic);
+            if (match) draft.ros.subscriptions.push(cloneConfig(match));
+          }
         }
       }
     }
@@ -2212,8 +2370,9 @@ function renderProfileDetail() {
   const profile=profilesData.profiles.find(item=>item.id===select.value);
   const detail=$('#profileDetail');
   detail.textContent='';
-  $('#activateProfile').disabled=!profile||profile.schema==='invalid';
-  if($('#deleteProfile')) $('#deleteProfile').disabled=!profile;
+  const busy = configActionInFlight || (typeof isControlBusy === 'function' && isControlBusy());
+  if ($('#activateProfile')) $('#activateProfile').disabled = busy || !profile || profile.schema === 'invalid';
+  if ($('#deleteProfile')) $('#deleteProfile').disabled = busy || !profile;
   $('#activeProfileBadge').textContent=profilesData.active?`当前：${profilesData.active}`:'未选择';
   if(!profile) {
     detail.textContent='暂无可用机器人配置，请先导入 URDF 和 YAML。';
@@ -4217,7 +4376,8 @@ async function simulationAction(action) {
       $$('[data-path^="simulation."]').forEach(input=>{options[input.dataset.path.split('.')[1]]=input.checked;});
       options.headless=true;
       await api('/api/simulation/options',{method:'PUT',body:JSON.stringify(options),signal:controller.signal});
-      if(config)config.simulation=options;
+      if(config)config.simulation=cloneConfig(options);
+      if(persistedConfig)persistedConfig.simulation=cloneConfig(options);
     }
     await api(`/api/simulation/${action}`,{method:'POST',signal:controller.signal});
     toast(action==='stop'?'仿真已停止，中间件继续运行':'正在启动当前机器人仿真，请查看运行状态');
@@ -4262,7 +4422,10 @@ function route() {
 
 
 async function init() {
-  if($('#stopButton'))$('#stopButton').onclick=toggleSafety;
+  if ($('#stopButton')) {
+    $('#stopButton').onclick = toggleSafety;
+    renderSafetyButton({});
+  }
   restoreDatasetDownloadJobs();
   bindInterventionControls();
   route();
@@ -4294,7 +4457,9 @@ async function init() {
   } catch(error){setText('#cameraConfigError',`相机配置加载失败：${error.message}。请刷新页面重试。`);toast(error.message,true);}
   try {setProfilesData(await api('/api/robot-profiles'));renderProfiles();renderStandardTopics();renderRecordingRules();}
   catch(error){toast(error.message,true);}
-  connectWebSocket();
+  if (!ws || ws.readyState >= 2) {
+    connectWebSocket();
+  }
   updateStatusPolling({ immediate: true });
   $('#refreshTopics').onclick=loadTopics;
   $('#recordTopic').onchange=()=>{
@@ -4307,6 +4472,7 @@ async function init() {
   $('#refreshProfiles').onclick=()=>loadProfiles($('#robotProfileSelect').value);
   $('#robotProfileSelect').onchange=renderProfileDetail;
   $('#deleteProfile').onclick=async()=>{
+    if (configActionInFlight || isControlBusy()) return;
     const profileId=$('#robotProfileSelect').value;
     if(!profileId)return;
     const profile=profilesData.profiles.find(p=>p.id===profileId);
@@ -4316,6 +4482,10 @@ async function init() {
       ?`确认删除当前活动机器人配置 “${name}” (${profileId}) 及其全部模型和配置文件？\n注意：删除后当前活动配置将被清空。`
       :`确认删除机器人配置 “${name}” (${profileId}) 及其全部模型和配置文件？`;
     if(!confirm(msg))return;
+    if (configActionInFlight || isControlBusy()) return;
+    setConfigActionInFlight(true);
+    beginControlMutation();
+    syncControlBusyUi();
     try {
       const result=await api(`/api/robot-profiles/${encodeURIComponent(profileId)}`,{method:'DELETE'});
       if(result.cleared_active){
@@ -4326,6 +4496,11 @@ async function init() {
       toast(`已删除机器人配置：${name}`);
       await loadProfiles();
     } catch(error){toast(`删除失败：${error.message}`,true);}
+    finally {
+      setConfigActionInFlight(false);
+      endControlMutation();
+      syncControlBusyUi();
+    }
   };
   $('#activateProfile').onclick=()=>configAction(async()=>{
     const profileId=$('#robotProfileSelect').value;
@@ -4360,6 +4535,7 @@ async function init() {
     if (error?.payload?.config && typeof error.payload.config === 'object') {
       applySavedConfig(error.payload.config);
     } else {
+      clearPendingTopicRenames();
       const rollbackCfg = persistedConfig ? cloneConfig(persistedConfig) : prevConfig;
       if (rollbackCfg) {
         setConfig(rollbackCfg);

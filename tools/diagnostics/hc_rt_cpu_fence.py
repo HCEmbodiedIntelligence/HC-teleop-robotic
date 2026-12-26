@@ -13,7 +13,13 @@ import sys
 import time
 from pathlib import Path
 
-PROTECTED_COMMS = {"ecat_task", "humanoid_motion", "control-actor", "hc_tj_marvin_br"}
+PROTECTED_COMMS = {
+    "ecat_task",
+    "humanoid_motion",
+    "control-actor",
+    "hc_tj_marvin_br",
+    "controller_v2_3",
+}
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 if (_REPO_ROOT / "tools" / "runtime" / "cpu_topology.py").is_file():
@@ -52,6 +58,27 @@ def _format_cpu_set_fallback(cpus: set[int]) -> str:
     return ",".join(out)
 
 
+def _detect_effective_online_cpus() -> set[int]:
+    """Return effective online & cgroup-permitted CPU IDs."""
+    try:
+        from tools.runtime.process_policy import _detect_cgroup_cpuset, _detect_online_cpus
+
+        online = _detect_online_cpus()
+        cg = _detect_cgroup_cpuset()
+        return (online & cg) if (online and cg) else (online or cg)
+    except Exception:
+        pass
+    try:
+        online = _parse_cpu_list_fallback(
+            Path("/sys/devices/system/cpu/online").read_text(encoding="utf-8")
+        )
+        if online:
+            return online
+    except (OSError, ValueError):
+        pass
+    return set(range(max(1, int(os.cpu_count() or 1))))
+
+
 def _resolve_fence_policy() -> dict[str, object]:
     """Load fence CPU sets from unified cpu_topology.env (with standalone fallback)."""
     try:
@@ -59,6 +86,7 @@ def _resolve_fence_policy() -> dict[str, object]:
         topo = load_cpu_topology()
         return {
             "source_file": topo.source_file,
+            "min_cores": max(1, int(topo.min_cores)),
             "has_ethercat_master": topo.has_ethercat_master,
             "fence_daemon_cpu": topo.fence_daemon_cpu,
             "rt_exclusive_cores": set(topo.rt_exclusive_cpus),
@@ -129,10 +157,18 @@ def _resolve_fence_policy() -> dict[str, object]:
     dataset = _parse_cpu_list_fallback(os.environ.get("HC_DATASET_CPUS") or cfg.get("HC_DATASET_CPUS", "7"))
     media = _parse_cpu_list_fallback(os.environ.get("HC_MEDIA_CPUS") or cfg.get("HC_MEDIA_CPUS", "8-11"))
     safe_sys = _parse_cpu_list_fallback(os.environ.get("HC_SAFE_SYSTEM_CPUS") or cfg.get("HC_SAFE_SYSTEM_CPUS", "0,8-11"))
-    fence_cpu = int(os.environ.get("HC_FENCE_DAEMON_CPU") or cfg.get("HC_FENCE_DAEMON_CPU", "0"))
+    try:
+        fence_cpu = max(0, int(os.environ.get("HC_FENCE_DAEMON_CPU") or cfg.get("HC_FENCE_DAEMON_CPU", "0")))
+    except ValueError:
+        fence_cpu = 0
+    try:
+        min_cores = max(1, int(os.environ.get("HC_TOPOLOGY_MIN_CORES") or cfg.get("HC_TOPOLOGY_MIN_CORES", "12")))
+    except ValueError:
+        min_cores = 12
     all_managed = rt_excl | support | dataset | media | safe_sys | {fence_cpu}
     return {
         "source_file": src,
+        "min_cores": min_cores,
         "has_ethercat_master": has_ecat,
         "fence_daemon_cpu": fence_cpu,
         "rt_exclusive_cores": rt_excl,
@@ -147,8 +183,17 @@ def _resolve_fence_policy() -> dict[str, object]:
 
 def sweep_once(policy: dict[str, object] | None = None) -> int:
     pol = policy or _resolve_fence_policy()
-    cam_target: set[int] = pol["cam_target"]  # type: ignore[assignment]
-    safe_system_cores: set[int] = pol["safe_system_cores"]  # type: ignore[assignment]
+    min_cores = max(1, int(pol.get("min_cores", 12)))  # type: ignore[arg-type]
+    raw_online = pol.get("online_cores")
+    effective_online: set[int] = (
+        set(raw_online)  # type: ignore[arg-type]
+        if isinstance(raw_online, (set, frozenset, list, tuple))
+        else _detect_effective_online_cpus()
+    )
+    if len(effective_online) < min_cores:
+        return 0
+    cam_target: set[int] = set(pol["cam_target"]) & effective_online  # type: ignore[arg-type]
+    safe_system_cores: set[int] = set(pol["safe_system_cores"]) & effective_online  # type: ignore[arg-type]
     rt_exclusive_cores: set[int] = pol["rt_exclusive_cores"]  # type: ignore[assignment]
     system_forbidden_cores: set[int] = pol["system_forbidden_cores"]  # type: ignore[assignment]
 
@@ -169,9 +214,9 @@ def sweep_once(policy: dict[str, object] | None = None) -> int:
             cmdline = raw_cmd.replace(b"\x00", b" ").decode("utf-8", errors="replace")
             is_cam_drv = "camera_driver" in cmdline
             tids = [int(t) for t in os.listdir(p / "task") if t.isdigit()]
-            if is_cam_drv and len(tids) == 1 and pid_aff == cam_target:
+            if is_cam_drv and (not cam_target or (len(tids) == 1 and pid_aff == cam_target)):
                 continue
-            if not is_cam_drv and len(tids) == 1 and pid_aff <= safe_system_cores:
+            if not is_cam_drv and safe_system_cores and len(tids) == 1 and pid_aff <= safe_system_cores:
                 continue
             is_hc = (
                 (not is_cam_drv)
@@ -196,7 +241,7 @@ def sweep_once(policy: dict[str, object] | None = None) -> int:
             try:
                 cur = set(os.sched_getaffinity(tid))
                 if is_cam_drv:
-                    if cur != cam_target:
+                    if cam_target and cur != cam_target:
                         os.sched_setaffinity(tid, cam_target)
                         moved += 1
                     continue
@@ -206,8 +251,8 @@ def sweep_once(policy: dict[str, object] | None = None) -> int:
                 comm = (p / "task" / str(tid) / "comm").read_text(encoding="utf-8", errors="replace").strip()
                 if comm in PROTECTED_COMMS:
                     continue
-                nxt = cur - forbidden
-                if nxt:
+                nxt = (cur - forbidden) & effective_online
+                if nxt and nxt != cur:
                     os.sched_setaffinity(tid, nxt)
                     moved += 1
             except OSError:
@@ -264,7 +309,12 @@ def print_status() -> int:
 
 def main() -> None:
     pol = _resolve_fence_policy()
-    if hasattr(os, "sched_setaffinity"):
+    eff_online = _detect_effective_online_cpus()
+    if (
+        hasattr(os, "sched_setaffinity")
+        and len(eff_online) >= int(pol.get("min_cores", 12))  # type: ignore[arg-type]
+        and int(pol["fence_daemon_cpu"]) in eff_online  # type: ignore[arg-type]
+    ):
         try:
             os.sched_setaffinity(0, {int(pol["fence_daemon_cpu"])})  # type: ignore[arg-type]
         except OSError:

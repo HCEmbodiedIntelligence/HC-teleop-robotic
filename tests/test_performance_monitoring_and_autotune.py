@@ -1590,3 +1590,306 @@ def test_round8_v23_cpu_off_run_generic_controller_and_control_worker_off_affini
         control_worker.run_control_worker({}, {}, None, parent_liveness_cls=object)
         assert set_aff_calls == [], f"unexpected sched_setaffinity({set_aff_calls}) for HC_CONTROL_CPU={disabled_val!r}"
     assert host_ran[0] == 5
+
+
+def test_round9_topology_off_none_cgroup_v1_root_autotune_physical_gate_and_rt_fence(
+    tmp_path: Path, monkeypatch
+):
+    import builtins
+    from unittest.mock import mock_open
+    from middleware.core.control import control_worker
+    from middleware.core.media import camera_process
+    from middleware.core.recording import mcap_writer_worker, publication_capture
+    from tools.diagnostics import hc_rt_cpu_fence
+    from tools.runtime.cpu_topology import load_cpu_topology
+    from tools.runtime.process_policy import resolve_role_policy
+
+    repo_root = Path(__file__).resolve().parents[1]
+
+    # 1. [P1 二.1 & 三.4] HC_V23_CPU=off & HC_CONTROL_CPU=off -> load_cpu_topology returns None (never 2/3),
+    # process_policy marks solver_rt/control_rt disabled=True without degrading, artifact_worker handles None,
+    # and use_mode_first ignores auto-exported generic os.environ vars!
+    off_topo_file = tmp_path / "off_topo.env"
+    off_topo_file.write_text(
+        'HC_TOPOLOGY_MIN_CORES="12"\n'
+        'HC_V23_CPU="off"\n'
+        'HC_CONTROL_CPU="off"\n',
+        encoding="utf-8",
+    )
+    for k in list(os.environ):
+        if k.startswith("HC_"):
+            monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("HC_CPU_TOPOLOGY_FILE", str(off_topo_file))
+    loaded_off = load_cpu_topology(has_ethercat_master=False)
+    assert loaded_off.v23_cpu is None
+    assert loaded_off.control_cpu is None
+
+    twelve = set(range(12))
+    ctrl_pol = resolve_role_policy("control_rt", topology=loaded_off, online_cpus=twelve)
+    v23_pol = resolve_role_policy("solver_rt", topology=loaded_off, online_cpus=twelve)
+    art_pol = resolve_role_policy("artifact_worker", topology=loaded_off, online_cpus=twelve, allowed_cpus=twelve)
+    assert ctrl_pol.disabled is True and ctrl_pol.degraded is False and ctrl_pol.cpus == frozenset()
+    assert v23_pol.disabled is True and v23_pol.degraded is False and v23_pol.cpus == frozenset()
+    assert art_pol.cpus == frozenset({11})
+
+    # Env override HC_V23_CPU="off" also beats file HC_V23_CPU="2" and returns None!
+    pinned_file = tmp_path / "pinned_topo.env"
+    pinned_file.write_text('HC_V23_CPU="2"\nHC_CONTROL_CPU="3"\n', encoding="utf-8")
+    monkeypatch.setenv("HC_CPU_TOPOLOGY_FILE", str(pinned_file))
+    monkeypatch.setenv("HC_V23_CPU", "none")
+    monkeypatch.setenv("HC_CONTROL_CPU", "FALSE")
+    loaded_env_off = load_cpu_topology(has_ethercat_master=False)
+    assert loaded_env_off.v23_cpu is None
+    assert loaded_env_off.control_cpu is None
+    monkeypatch.delenv("HC_V23_CPU", raising=False)
+    monkeypatch.delenv("HC_CONTROL_CPU", raising=False)
+
+    # control_worker with NO HC_CONTROL_CPU in os.environ + HC_CONTROL_CPU="off" in topology file
+    # must NOT pin or strip CPU 3 even on a 12-core host!
+    monkeypatch.setenv("HC_CPU_TOPOLOGY_FILE", str(off_topo_file))
+    cw_aff_calls: list[set[int]] = []
+    monkeypatch.setattr(control_worker.os, "sched_getaffinity", lambda _pid: set(twelve), raising=False)
+    monkeypatch.setattr(
+        control_worker.os,
+        "sched_setaffinity",
+        lambda _pid, mask: cw_aff_calls.append(set(mask)),
+        raising=False,
+    )
+    monkeypatch.setattr("tools.runtime.process_policy._detect_online_cpus", lambda: set(twelve))
+    monkeypatch.setattr("tools.runtime.process_policy._detect_cgroup_cpuset", lambda: set(twelve))
+    real_open = builtins.open
+    monkeypatch.setattr(
+        builtins,
+        "open",
+        lambda p, *a, **kw: (
+            mock_open(read_data="0-11\n")()
+            if p == "/sys/devices/system/cpu/online"
+            else (mock_open(read_data="\n")() if p == "/sys/devices/system/cpu/isolated" else real_open(p, *a, **kw))
+        ),
+    )
+    assert control_worker._pin_control_actor_cpu() == (None, None, None)
+    assert cw_aff_calls == []
+    monkeypatch.setattr(builtins, "open", real_open)
+
+    # use_mode_first must NOT fall back to stale STD auto-exported os.environ vars when X1L activates
+    # and topology file omits HC_X1L_* keys!
+    empty_file = tmp_path / "empty_topo.env"
+    empty_file.write_text("# empty local override\n", encoding="utf-8")
+    monkeypatch.setenv("HC_CPU_TOPOLOGY_FILE", str(empty_file))
+    monkeypatch.setenv("HC_TOPOLOGY_DERIVED_MODE", "std")
+    monkeypatch.setenv("HC_TOPOLOGY_EXPLICIT_GENERIC", "0")
+    monkeypatch.setenv("HC_MARVIN_RT_CPU", "1")
+    monkeypatch.setenv("HC_RT_EXCLUSIVE_CPUS", "1-3")
+    monkeypatch.setenv("HC_SUPPORT_CPUS", "4-6")
+    monkeypatch.setenv("HC_X1_SUPPORT_CPUS", "4-6")
+    monkeypatch.setenv(
+        "HC_TOPOLOGY_AUTO_EXPORTS",
+        "HC_MARVIN_RT_CPU=1\nHC_RT_EXCLUSIVE_CPUS=1-3\nHC_SUPPORT_CPUS=4-6\nHC_X1_SUPPORT_CPUS=4-6",
+    )
+    x1l_from_std_env = load_cpu_topology(has_ethercat_master=True, prefer_mode_specific=True)
+    assert x1l_from_std_env.marvin_rt_cpu == 4
+    assert x1l_from_std_env.rt_exclusive_cpus == {1, 2, 3, 4}
+    assert x1l_from_std_env.support_cpus == {5, 6}
+
+    # 2. [P1 二.2, 二.4, 三.4] common_env.sh:
+    # - _hc_parse_cpu_spec rejects ",", "", "1,", ",1", and wildcard "*" without glob expansion!
+    # - Unset HOME under `set -euo pipefail` works via BASH_SOURCE[0] fallback!
+    # - Docker `--cgroupns=private` cgroup v1 root (`5:cpuset:/`) reads `${cg_root}/cpuset/cpuset.cpus`!
+    glob_dir = tmp_path / "glob_trap"
+    glob_dir.mkdir()
+    (glob_dir / "0").write_text("", encoding="utf-8")
+    (glob_dir / "1").write_text("", encoding="utf-8")
+
+    cg_v1_root = tmp_path / "cg_v1_private"
+    (cg_v1_root / "cpuset").mkdir(parents=True)
+    (cg_v1_root / "cpuset" / "cpuset.cpus").write_text("0-3\n", encoding="utf-8")
+    proc_cg_v1 = tmp_path / "proc_cgroup_v1_root"
+    proc_cg_v1.write_text("5:cpuset:/\n1:name=systemd:/\n", encoding="utf-8")
+    online_12_file = tmp_path / "online_12"
+    online_12_file.write_text("0-11\n", encoding="utf-8")
+
+    sh_check = r'''
+set -euo pipefail
+cd "$2"
+unset HOME
+source "$1/tools/runtime/common_env.sh"
+for bad in "" "," ",,," "1," ",1" "1,,2" "*" "?"; do
+  if _hc_parse_cpu_spec "$bad" >/dev/null 2>&1; then
+    echo "UNEXPECTED_OK:$bad"
+    exit 1
+  fi
+done
+FOUND_NO_ROOT="$(hc_find_cpu_topology_file "")"
+[[ -n "$FOUND_NO_ROOT" ]]
+export _HC_PROC_CGROUP_FILE="$3"
+export _HC_CGROUP_ROOT_DIR="$4"
+export _HC_CPU_ONLINE_FILE="$5"
+CG_SPEC="$(_hc_read_cgroup_cpuset_spec)"
+hc_load_cpu_topology ""
+printf '%s|%s\n' "$CG_SPEC" "$HC_TOPOLOGY_ACTIVE"
+'''
+    sh_res = subprocess.run(
+        [
+            "bash",
+            "-c",
+            sh_check,
+            "--",
+            str(repo_root),
+            str(glob_dir),
+            str(proc_cg_v1),
+            str(cg_v1_root),
+            str(online_12_file),
+        ],
+        env={k: v for k, v in os.environ.items() if not k.startswith("HC_") and k != "HOME"},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert sh_res.stdout.strip().splitlines()[-1] == "0-3|0"
+
+    # Direct invocation of run_generic_controller.sh (WITHOUT pre-sourcing common_env.sh!) loads
+    # runtime/cpu_topology.local.env and skips taskset when HC_V23_CPU is outside current affinity (e.g. CPU 99)!
+    fake_proj = tmp_path / "fake_proj_r9"
+    (fake_proj / "tools" / "runtime").mkdir(parents=True)
+    (fake_proj / "runtime").mkdir(parents=True)
+    (fake_proj / "adapters" / "v23" / "cpp" / "build").mkdir(parents=True)
+    for rel in ("tools/runtime/common_env.sh", "tools/runtime/motion_paths.sh", "run_generic_controller.sh"):
+        dst = fake_proj / rel
+        dst.write_text((repo_root / rel).read_text(encoding="utf-8"), encoding="utf-8")
+        dst.chmod(0o755)
+    (fake_proj / "runtime" / "cpu_topology.local.env").write_text(
+        'HC_TOPOLOGY_MIN_CORES="12"\nHC_V23_CPU="99"\n',
+        encoding="utf-8",
+    )
+    dummy_v23 = fake_proj / "adapters" / "v23" / "cpp" / "build" / "controller_v2_3_ros2_cpp"
+    dummy_v23.write_text("#!/usr/bin/env bash\nprintf 'DIRECT_OK:%s\\n' \"$1\"\n", encoding="utf-8")
+    dummy_v23.chmod(0o755)
+    dummy_cfg = tmp_path / "controller_r9.yml"
+    dummy_cfg.write_text("robot: x1\n", encoding="utf-8")
+    direct_res = subprocess.run(
+        [str(fake_proj / "run_generic_controller.sh"), "--run"],
+        env={
+            **{k: v for k, v in os.environ.items() if not k.startswith("HC_")},
+            "HC_MOTION_CPP_BIN": str(tmp_path / "missing_motion_bin"),
+            "HC_CONTROLLER_CONFIG": str(dummy_cfg),
+            "HC_ROBOT_CONFIG_ROOT": str(repo_root / "adapters" / "robots"),
+            "HC_ROBOT_NAME": "x1",
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert f"DIRECT_OK:{dummy_cfg}" in direct_res.stdout
+
+    # 3. [P1 二.3] Auto-exported topology vars when HC_TOPOLOGY_ACTIVE=0 do NOT break fallbacks in
+    # mcap_writer_worker, camera_process, or publication_capture!
+    for k in list(os.environ):
+        if k.startswith("HC_"):
+            monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("HC_TOPOLOGY_ACTIVE", "0")
+    monkeypatch.setenv("HC_RECORDING_CPUS", "8-11")
+    monkeypatch.setenv("HC_CONTROL_CPU", "3")
+    monkeypatch.setenv("HC_SUPPORT_CPUS", "4-6")
+    monkeypatch.setenv("HC_MEDIA_CPUS", "8-11")
+    monkeypatch.setenv("HC_WEBRTC_NICE", "-2")
+    monkeypatch.setenv(
+        "HC_TOPOLOGY_AUTO_EXPORTS",
+        "HC_RECORDING_CPUS=8-11\nHC_CONTROL_CPU=3\nHC_SUPPORT_CPUS=4-6\nHC_MEDIA_CPUS=8-11\nHC_WEBRTC_NICE=-2",
+    )
+    # 6-core host {0..5}: mcap_writer_worker falls back to "auto" -> {1, 2, 3, 4} (excludes 0 and max=5)!
+    assert mcap_writer_worker._resolve_recording_cpu_affinity(
+        {0, 1, 2, 3, 4, 5}, cpu_count=6, isolated_text=""
+    ) == {1, 2, 3, 4}
+    # Unpartitioned camera worker falls back to nice +5 instead of -2!
+    assert camera_process._resolve_camera_worker_nice() == 5
+    # Explicit user HC_WEBRTC_NICE=-4 is still honored even when HC_TOPOLOGY_ACTIVE=0!
+    monkeypatch.setenv("HC_WEBRTC_NICE", "-4")
+    assert camera_process._resolve_camera_worker_nice() == -4
+    # Malformed HC_SUPPORT_CPUS does not crash publication_capture._pin_recorder_thread!
+    monkeypatch.setenv("HC_SUPPORT_CPUS", "invalid-spec")
+    dummy_tap = publication_capture.PublicationCapture.__new__(publication_capture.PublicationCapture)
+    dummy_tap._pin_recorder_thread()
+
+    # 4. [P1 二.5] auto_tune_hardware: 4C/8T and 5C/10T keep HC_TOPOLOGY_MIN_CORES="12" & V23/CONTROL="off"
+    # (never cramming cameras/encoding/recording into a single hyperthread), and main() passes cgroup cpuset!
+    for phys_n in (4, 5):
+        sys_smt = tmp_path / f"sys_{phys_n}c_{phys_n * 2}t"
+        sys_smt.mkdir()
+        (sys_smt / "online").write_text(f"0-{phys_n * 2 - 1}\n", encoding="utf-8")
+        for p_idx in range(phys_n):
+            _write_sysfs_cpu(sys_smt, p_idx, core_id=p_idx, siblings=f"{p_idx},{p_idx + phys_n}", max_freq_khz=3_500_000)
+            _write_sysfs_cpu(sys_smt, p_idx + phys_n, core_id=p_idx, siblings=f"{p_idx},{p_idx + phys_n}", max_freq_khz=3_500_000)
+        t_smt = ath.detect_cpu_topology(sys_smt)
+        p_smt = ath.plan_resource_allocation(t_smt, has_ethercat=True)
+        assert p_smt["env"]["HC_TOPOLOGY_MIN_CORES"] == "12"
+        assert p_smt["env"]["HC_V23_CPU"] == "off"
+        assert p_smt["env"]["HC_CONTROL_CPU"] == "off"
+
+    seen_allowed_box: list[set[int] | None] = []
+    orig_detect_topo = ath.detect_cpu_topology
+    monkeypatch.setattr("tools.runtime.process_policy._detect_cgroup_cpuset", lambda: {0, 1})
+    monkeypatch.setattr(
+        ath,
+        "detect_cpu_topology",
+        lambda *a, allowed_cpus=None, **kw: (seen_allowed_box.append(allowed_cpus) or orig_detect_topo(sys_smt, allowed_cpus=allowed_cpus)),
+    )
+    assert ath.main(["--no-encoder-smoke", "--json"]) == 0
+    assert seen_allowed_box == [{0, 1}]
+
+    # 5. [P1 二.6] hc_rt_cpu_fence: PROTECTED_COMMS has controller_v2_3, sweep_once gates on min_cores,
+    # and empty cam_target (HC_MEDIA_CPUS=off) never calls sched_setaffinity(tid, set())!
+    assert "controller_v2_3" in hc_rt_cpu_fence.PROTECTED_COMMS
+    fence_set_calls: list[tuple[int, set[int]]] = []
+    monkeypatch.setattr(
+        hc_rt_cpu_fence.os,
+        "sched_setaffinity",
+        lambda pid, mask: fence_set_calls.append((pid, set(mask))),
+        raising=False,
+    )
+    # Online cores (4) < min_cores (12) -> immediate no-op!
+    assert (
+        hc_rt_cpu_fence.sweep_once(
+            {
+                "min_cores": 12,
+                "online_cores": {0, 1, 2, 3},
+                "cam_target": {8, 9, 10, 11},
+                "safe_system_cores": {0},
+                "rt_exclusive_cores": {1, 2, 3},
+                "system_forbidden_cores": {1, 2, 3},
+            }
+        )
+        == 0
+    )
+    assert fence_set_calls == []
+
+    # Fake /proc tree with camera_driver + controller_v2_3 under online=12, cam_target=set() (HC_MEDIA_CPUS=off):
+    fake_proc = tmp_path / "fake_proc"
+    cam_p = fake_proc / "101" / "task" / "101"
+    cam_p.mkdir(parents=True)
+    (fake_proc / "101" / "cmdline").write_bytes(b"/usr/bin/camera_driver\x00--fps=30\x00")
+    (cam_p / "comm").write_text("camera_driver\n", encoding="utf-8")
+    v23_p = fake_proc / "102" / "task" / "102"
+    v23_p.mkdir(parents=True)
+    (fake_proc / "102" / "cmdline").write_bytes(b"/opt/HC-teleop-robotic/adapters/v23/cpp/build/controller_v2_3_ros2_cpp\x00")
+    (v23_p / "comm").write_text("controller_v2_3\n", encoding="utf-8")
+
+    real_listdir = hc_rt_cpu_fence.os.listdir
+    monkeypatch.setattr(
+        hc_rt_cpu_fence.os,
+        "listdir",
+        lambda p: ["101", "102"] if str(p) == "/proc" else (["101"] if "101/task" in str(p) else (["102"] if "102/task" in str(p) else real_listdir(p))),
+    )
+    monkeypatch.setattr(hc_rt_cpu_fence, "Path", lambda p: fake_proc if str(p) == "/proc" else Path(p))
+    monkeypatch.setattr(hc_rt_cpu_fence.os, "sched_getaffinity", lambda tid: {2} if tid == 102 else {0, 1, 2, 3}, raising=False)
+    moved_n = hc_rt_cpu_fence.sweep_once(
+        {
+            "min_cores": 12,
+            "online_cores": set(range(12)),
+            "cam_target": set(),  # HC_MEDIA_CPUS=off -> empty set!
+            "safe_system_cores": {0, 8, 9, 10, 11},
+            "rt_exclusive_cores": {1, 2, 3},
+            "system_forbidden_cores": {1, 2, 3, 4, 5, 6, 7},
+        }
+    )
+    assert moved_n == 0
+    assert fence_set_calls == []

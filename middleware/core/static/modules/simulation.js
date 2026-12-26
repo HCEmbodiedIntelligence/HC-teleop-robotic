@@ -1,7 +1,9 @@
 import {
   $,
   $$,
+  cloneConfig,
   config,
+  persistedConfig,
   setSimulationLastState,
   simulationLastState,
 } from './state.js';
@@ -67,7 +69,8 @@ export async function simulationAction(action) {
       $$('[data-path^="simulation."]').forEach(input=>{options[input.dataset.path.split('.')[1]]=input.checked;});
       options.headless=true;
       await api('/api/simulation/options',{method:'PUT',body:JSON.stringify(options),signal:controller.signal});
-      if(config)config.simulation=options;
+      if(config)config.simulation=cloneConfig(options);
+      if(persistedConfig)persistedConfig.simulation=cloneConfig(options);
     }
     await api(`/api/simulation/${action}`,{method:'POST',signal:controller.signal});
     toast(action==='stop'?'仿真已停止，中间件继续运行':'正在启动当前机器人仿真，请查看运行状态');

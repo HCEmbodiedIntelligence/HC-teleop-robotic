@@ -43,7 +43,7 @@ def test_active_blockers_surfaces_arm_fault_and_intervention_fault_with_actions(
     assert [a["id"] for a in by_code["arm_driver_fault"]["actions"]] == ["clear_arms", "open_logs"]
     assert "intervention_fault" in by_code
     assert [a["id"] for a in by_code["intervention_fault"]["actions"]] == [
-        "recover_intervention",
+        "resume_safety",
         "reset_inference",
         "clear_arms",
     ]
@@ -51,6 +51,26 @@ def test_active_blockers_surfaces_arm_fault_and_intervention_fault_with_actions(
     assert "待推理端支持" in reset_action["label"]
     assert [a["id"] for a in by_code["safety_stop_active"]["actions"]] == [
         "resume_safety",
+        "clear_arms",
+    ]
+
+    # When software safety stop is NOT latched, intervention_fault routes primary action to recover_intervention.
+    unlatched = evaluate_active_blockers(
+        {
+            "runtime_mode": "teleop",
+            "safety_stop_active": False,
+            "safety_reason": "",
+            "ros": {
+                "state": "running",
+                "ownership": {"state": "FAULT", "reason": "feedback paused"},
+                "topic_health": {},
+            },
+        }
+    )
+    by_code_unlatched = {item["code"]: item for item in unlatched["items"]}
+    assert [a["id"] for a in by_code_unlatched["intervention_fault"]["actions"]] == [
+        "recover_intervention",
+        "reset_inference",
         "clear_arms",
     ]
 
@@ -2088,3 +2108,212 @@ def test_round7_intervention_safety_resume_source_ipc_splitbrain_restart_and_log
     diag._tail()
     second_scan_msgs = [e["message"] for e in diag._entries]
     assert any("live post-startup driver fault" in m for m in second_scan_msgs)
+
+
+def test_round9_safety_disabled_manual_estop_intervention_gate_and_stale_generation(tmp_path: Path):
+    import threading
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+    import middleware.core.app as app_module
+    from middleware.core.config import _probe_git_head_bytes
+    from middleware.core.control.control_ownership import ControlOwnership
+    from middleware.core.control.intervention_api import register_intervention_routes
+    from middleware.core.control.safety_controller import SafetyController
+
+    estop_calls: list[tuple[str, str]] = []
+    resume_calls: list[str] = []
+    emitted_events: list[tuple[dict, list[str]]] = []
+
+    ownership = ControlOwnership(recording_enabled=False)
+    ownership.peer("motion", "motion-1")
+    ownership.peer("teleop", "teleop-1")
+
+    cfg = validate_config(
+        {
+            "robot_profiles": {"active": ""},
+            "safety": {"enabled": False, "stop_on_startup": False, "stop_topic": "/control/emergency_stop"},
+            "vr": {"enabled": False},
+            "camera": {"enabled": False},
+            "ros": {"enabled": False},
+            "uploads": {"queue_directory": str(tmp_path / "uploads")},
+        }
+    )
+    store = ConfigStore(tmp_path / "config.yaml")
+    store.save(cfg)
+
+    rt = MiddlewareRuntime(cfg, tmp_path)
+    rt.control_runtime = SimpleNamespace(enabled=False, status=lambda: {"state": "unmanaged"})
+    output_enabled_box = [True]
+
+    def _emergency_stop(topic: str, reason: str):
+        output_enabled_box[0] = False
+        estop_calls.append((topic, reason))
+        if ownership.active:
+            ownership.fault(reason, estop=True)
+        return True
+
+    def _set_output(flag: bool):
+        output_enabled_box[0] = bool(flag)
+
+    rt.ros = SimpleNamespace(
+        isolated_control_process=False,
+        ownership=ownership,
+        control_ready=lambda: True,
+        recover_intervention=lambda: ownership.recover(control_ready=True),
+        resume_safety_during_intervention=lambda _topic: (
+            ownership.recover(control_ready=True) if ownership.state in {"FAULT", "ESTOP"} else None
+        ),
+        emergency_stop=_emergency_stop,
+        set_command_output_enabled=_set_output,
+        publish=lambda topic, _t, data: resume_calls.append(f"{topic}:{data}") or True,
+        status=lambda: {
+            "state": "running",
+            "ownership": ownership.snapshot(),
+            "command_mux": {"source": "vr", "output_enabled": output_enabled_box[0]},
+            "topic_health": {},
+        },
+        get_topic_health=lambda: {},
+    )
+    orig_emit = rt.emit
+    rt.emit = lambda ev, outs: (emitted_events.append((ev, list(outs))) or orig_emit(ev, outs))
+
+    # 1. [P0] Automatic software trigger (force=False) while safety.enabled=False -> complete no-op!
+    SafetyController.trigger_stop(rt, "vr pose timeout 620ms", force=False)
+    assert rt._safety_reason == ""
+    assert rt._safety_event_generation == 0
+    assert estop_calls == []
+    assert not any(ev.get("kind") == "safety_stop" for ev, _ in emitted_events)
+
+    async def exercise_http():
+        app = web.Application()
+        register_teleop_routes(app, store, rt)
+        register_intervention_routes(app, rt)
+        async def _status_handler(_req):
+            return web.json_response(rt.status())
+
+        app.router.add_get("/api/status", _status_handler)
+
+        async with TestClient(TestServer(app)) as client:
+            # Manual HTTP E-Stop MUST cut output even when safety.enabled=False!
+            r_stop = await client.post("/api/safety/stop", json={"reason": "operator clicked stop"})
+            assert r_stop.status == 202
+            assert output_enabled_box[0] is False
+            assert rt._safety_reason == "operator clicked stop"
+            assert estop_calls[-1] == ("/control/emergency_stop", "operator clicked stop")
+            st1 = await (await client.get("/api/status")).json()
+            gen1 = st1["safety_generation"]
+            assert isinstance(gen1, int) and gen1 >= 1
+
+            # 2. [P1] While _safety_reason is latched, intervention start_model / recover / return MUST reject 409!
+            own0 = ownership.snapshot()
+            r_en = await client.post(
+                "/api/control/intervention/enable",
+                json={"request_id": "en-1", "session_id": own0["session_id"], "expected_epoch": own0["epoch"]},
+            )
+            assert r_en.status == 202
+            own1 = ownership.snapshot()
+            r_start_blocked = await client.post(
+                "/api/control/intervention/start_model",
+                json={"request_id": "sm-blocked", "session_id": own1["session_id"], "expected_epoch": own1["epoch"]},
+            )
+            assert r_start_blocked.status == 409
+            assert "safety stop is active" in (await r_start_blocked.text())
+
+            ownership.fault("manual estop during session", estop=True)
+            own_estop = ownership.snapshot()
+            assert own_estop["state"] == "ESTOP"
+            r_rec_blocked = await client.post(
+                "/api/control/intervention/recover",
+                json={"request_id": "rec-blocked", "session_id": own_estop["session_id"], "expected_epoch": own_estop["epoch"]},
+            )
+            assert r_rec_blocked.status == 409
+            assert "safety stop is active" in (await r_rec_blocked.text())
+            assert ownership.state == "ESTOP"
+
+            # 3. [P1] Stale safety_generation on POST /api/safety/resume MUST be rejected with 409!
+            await client.post("/api/safety/stop", json={"reason": "newer stop"})
+            st2 = await (await client.get("/api/status")).json()
+            gen2 = st2["safety_generation"]
+            assert gen2 > gen1
+
+            r_stale_resume = await client.post(
+                "/api/safety/resume",
+                json={"reason": "delayed resume", "safety_generation": gen1},
+            )
+            assert r_stale_resume.status == 409
+            assert rt._safety_reason == "newer stop"
+            assert ownership.state == "ESTOP"
+
+            # Current safety_generation succeeds, recovers ESTOP -> HOLD, and clears _safety_reason!
+            r_fresh_resume = await client.post(
+                "/api/safety/resume",
+                json={"reason": "confirmed resume", "safety_generation": gen2},
+            )
+            assert r_fresh_resume.status == 202
+            assert rt._safety_reason == ""
+            assert ownership.state == "HOLD"
+
+            # Now start_model is permitted!
+            own_hold = ownership.snapshot()
+            r_start_ok = await client.post(
+                "/api/control/intervention/start_model",
+                json={"request_id": "sm-ok", "session_id": own_hold["session_id"], "expected_epoch": own_hold["epoch"]},
+            )
+            assert r_start_ok.status == 202
+
+    asyncio.run(exercise_http())
+
+    # Also verify WS jog_command op == 'estop' forces stop when safety.enabled=False!
+    async def exercise_ws_jog_estop():
+        orig_cls = app_module.MiddlewareRuntime
+        orig_start = rt.start
+        orig_stop = rt.stop
+        rt.start = lambda: asyncio.sleep(0)
+        rt.stop = lambda: asyncio.sleep(0)
+        app_module.MiddlewareRuntime = lambda *_a, **_kw: rt
+        try:
+            full_app = app_module.create_app(store)
+            async with TestClient(TestServer(full_app)) as client:
+                output_enabled_box[0] = True
+                rt._safety_reason = ""
+                before_stops = len(estop_calls)
+                async with client.ws_connect("/ws") as ws_conn:
+                    first_msg = await ws_conn.receive_json(timeout=2.0)
+                    assert first_msg["kind"] == "connected"
+                    await ws_conn.send_json(
+                        {"kind": "jog_command", "want_ack": True, "payload": {"op": "estop"}}
+                    )
+                    while True:
+                        msg = await ws_conn.receive_json(timeout=2.0)
+                        if msg.get("kind") == "jog_ack":
+                            assert msg["accepted"] is True
+                            break
+                assert len(estop_calls) == before_stops + 1
+                assert estop_calls[-1][1] == "waist_jog_panel_ws_estop"
+                assert output_enabled_box[0] is False
+                assert rt._safety_reason == "waist_jog_panel_ws_estop"
+        finally:
+            app_module.MiddlewareRuntime = orig_cls
+            rt.start = orig_start
+            rt.stop = orig_stop
+
+    asyncio.run(exercise_ws_jog_estop())
+
+    # 4. [P2] Concurrent multi-threaded _probe_git_head_bytes cache access under lock.
+    repo_file = Path(__file__).resolve()
+    probe_errors: list[BaseException] = []
+
+    def _worker():
+        try:
+            for _ in range(8):
+                st, _raw = _probe_git_head_bytes(repo_file)
+                assert st in {"ok", "untracked", "no_git", "error"}
+        except BaseException as exc:
+            probe_errors.append(exc)
+
+    threads = [threading.Thread(target=_worker) for _ in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10.0)
+    assert probe_errors == []

@@ -451,13 +451,34 @@ def plan_resource_allocation(
     rgb_threads = min(4, max(1, rec_cores // 2))
     depth_threads = min(2, max(1, rec_cores // 4))
 
-    min_cores_out = str(min(12, logical_count)) if logical_count >= 8 else "12"
-    v23_cpu_out = str(v23_cpu) if logical_count >= 8 else "off"
-    ctrl_cpu_out = str(ctrl_cpu) if logical_count >= 8 else "off"
-    if logical_count < 8:
-        plan_notes.append(
-            f"逻辑核心为 {logical_count} 个（少于 8），保持 HC_TOPOLOGY_MIN_CORES=12 以默认使用共享调度"
+    physical_count = int(
+        topology.get("physical_count")
+        or len(
+            {
+                (int(c.get("package_id", 0)), (c.get("siblings") or (c["cpu_id"],))[0])
+                for c in cpus_raw
+            }
         )
+        or logical_count
+    )
+    rem_non_rt = [cid for cid in all_ids if cid not in (sys_sibs | all_rt_reserved)]
+    hard_partition_viable = (
+        logical_count >= 8
+        and physical_count >= 6
+        and len(rem_non_rt) >= 2
+    )
+    min_cores_out = str(min(12, logical_count)) if hard_partition_viable else "12"
+    v23_cpu_out = str(v23_cpu) if hard_partition_viable else "off"
+    ctrl_cpu_out = str(ctrl_cpu) if hard_partition_viable else "off"
+    if not hard_partition_viable:
+        if logical_count < 8:
+            plan_notes.append(
+                f"逻辑核心为 {logical_count} 个（少于 8），保持 HC_TOPOLOGY_MIN_CORES=12 以默认使用共享调度"
+            )
+        else:
+            plan_notes.append(
+                f"物理核心 {physical_count} 个、非实时剩余线程 {len(rem_non_rt)} 个（硬分区需 >=6 物理核且 >=2 非实时剩余线程），保持 HC_TOPOLOGY_MIN_CORES=12 与 HC_V23_CPU/HC_CONTROL_CPU=off 以使用共享调度"
+            )
     env_map = {
         "HC_TOPOLOGY_MIN_CORES": min_cores_out,
         "HC_V23_CPU": v23_cpu_out,
@@ -679,7 +700,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    topo = detect_cpu_topology()
+    from tools.runtime.process_policy import _detect_cgroup_cpuset
+
+    topo = detect_cpu_topology(allowed_cpus=_detect_cgroup_cpuset() or None)
     enc = detect_video_encoders(smoke_test=not args.no_encoder_smoke)
     has_ecat = detect_ethercat_master()
     plan = plan_resource_allocation(topo, has_ethercat=has_ecat)

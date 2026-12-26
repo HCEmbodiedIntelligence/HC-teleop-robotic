@@ -171,16 +171,25 @@ class CameraProcessService:
 def _resolve_camera_worker_nice() -> int:
     """Resolve nice value for WebRTC camera worker processes."""
     import os
+    from tools.runtime.cpu_topology import is_auto_exported_topology_var
 
-    raw = os.environ.get("HC_WEBRTC_NICE", "").strip()
-    if raw:
+    topology_active = os.environ.get("HC_TOPOLOGY_ACTIVE", "").strip() == "1"
+    raw_nice = os.environ.get("HC_WEBRTC_NICE", "")
+    nice_str = raw_nice.strip()
+    if nice_str and (
+        topology_active or not is_auto_exported_topology_var("HC_WEBRTC_NICE", raw_nice)
+    ):
         try:
-            return max(-10, min(19, int(raw)))
+            return max(-10, min(19, int(nice_str)))
         except ValueError:
             pass
-    topology_active = os.environ.get("HC_TOPOLOGY_ACTIVE", "").strip() == "1"
-    media_cpus = os.environ.get("HC_MEDIA_CPUS", "").strip().lower()
-    if topology_active or media_cpus not in ("", "off", "none", "false"):
+    raw_media = os.environ.get("HC_MEDIA_CPUS", "")
+    media_cpus = raw_media.strip().lower()
+    explicit_media = (
+        media_cpus not in ("", "auto", "off", "none", "false")
+        and not is_auto_exported_topology_var("HC_MEDIA_CPUS", raw_media)
+    )
+    if topology_active or explicit_media:
         return -2
     return 5
 

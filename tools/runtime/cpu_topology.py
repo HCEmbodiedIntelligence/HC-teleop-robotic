@@ -68,7 +68,10 @@ def find_topology_env_file(repo_root: Path | None = None) -> Path | None:
     if explicit:
         candidates.append(Path(explicit))
     candidates.append(Path("/etc/hc-robot/cpu_topology.env"))
-    candidates.append(Path.home() / ".config" / "hc-robot" / "cpu_topology.env")
+    try:
+        candidates.append(Path.home() / ".config" / "hc-robot" / "cpu_topology.env")
+    except RuntimeError:
+        pass
     if repo_root is not None:
         rroot = Path(repo_root)
         candidates.append(rroot / "runtime" / "cpu_topology.local.env")
@@ -184,8 +187,8 @@ class CpuTopology:
     safe_system_cpus: set[int]
     rt_exclusive_cpus: set[int]
     ecat_cpu: int | None
-    v23_cpu: int
-    control_cpu: int
+    v23_cpu: int | None
+    control_cpu: int | None
     marvin_rt_cpu: int
     support_cpus: set[int]
     dataset_cpus: set[int]
@@ -247,6 +250,26 @@ def load_cpu_topology(
             return parsed
         return default
 
+    def _pick_optional_cpu(
+        *candidates: str | None,
+        default: int,
+        min_val: int = 0,
+    ) -> int | None:
+        for raw in candidates:
+            val = (raw or "").strip()
+            if not val or val.lower() == "auto":
+                continue
+            if val.lower() in {"off", "none", "false"}:
+                return None
+            try:
+                parsed = int(val)
+            except ValueError:
+                continue
+            if parsed < min_val:
+                continue
+            return parsed
+        return default
+
     ecat = detect_ethercat_master() if has_ethercat_master is None else bool(has_ethercat_master)
     min_cores = _pick_valid_int(
         os.environ.get("HC_TOPOLOGY_MIN_CORES"), cfg.get("HC_TOPOLOGY_MIN_CORES"), default=12, min_val=1
@@ -257,10 +280,10 @@ def load_cpu_topology(
     safe_sys = _pick_valid_cpu_set(
         os.environ.get("HC_SAFE_SYSTEM_CPUS"), cfg.get("HC_SAFE_SYSTEM_CPUS"), default="0,8-11"
     )
-    v23_cpu = _pick_valid_int(
+    v23_cpu = _pick_optional_cpu(
         os.environ.get("HC_V23_CPU"), cfg.get("HC_V23_CPU"), default=2, min_val=0
     )
-    control_cpu = _pick_valid_int(
+    control_cpu = _pick_optional_cpu(
         os.environ.get("HC_CONTROL_CPU"), cfg.get("HC_CONTROL_CPU"), default=3, min_val=0
     )
     dataset_cpus = _pick_valid_cpu_set(
@@ -305,7 +328,6 @@ def load_cpu_topology(
                 os.environ.get("HC_X1L_MARVIN_RT_CPU"),
                 _explicit_generic_env("HC_MARVIN_RT_CPU"),
                 cfg.get("HC_X1L_MARVIN_RT_CPU"),
-                os.environ.get("HC_MARVIN_RT_CPU"),
                 cfg.get("HC_MARVIN_RT_CPU"),
                 default=4,
                 min_val=0,
@@ -314,7 +336,6 @@ def load_cpu_topology(
                 os.environ.get("HC_X1L_RT_EXCLUSIVE_CPUS"),
                 _explicit_generic_env("HC_RT_EXCLUSIVE_CPUS"),
                 cfg.get("HC_X1L_RT_EXCLUSIVE_CPUS"),
-                os.environ.get("HC_RT_EXCLUSIVE_CPUS"),
                 cfg.get("HC_RT_EXCLUSIVE_CPUS"),
                 default="1-4",
             )
@@ -323,8 +344,6 @@ def load_cpu_topology(
                 _explicit_generic_env("HC_SUPPORT_CPUS"),
                 _explicit_generic_env("HC_X1_SUPPORT_CPUS"),
                 cfg.get("HC_X1L_SUPPORT_CPUS"),
-                os.environ.get("HC_SUPPORT_CPUS"),
-                os.environ.get("HC_X1_SUPPORT_CPUS"),
                 cfg.get("HC_SUPPORT_CPUS"),
                 cfg.get("HC_X1_SUPPORT_CPUS"),
                 default="5-6",
@@ -361,7 +380,6 @@ def load_cpu_topology(
                 os.environ.get("HC_STD_MARVIN_RT_CPU"),
                 _explicit_generic_env("HC_MARVIN_RT_CPU"),
                 cfg.get("HC_STD_MARVIN_RT_CPU"),
-                os.environ.get("HC_MARVIN_RT_CPU"),
                 cfg.get("HC_MARVIN_RT_CPU"),
                 default=1,
                 min_val=0,
@@ -370,7 +388,6 @@ def load_cpu_topology(
                 os.environ.get("HC_STD_RT_EXCLUSIVE_CPUS"),
                 _explicit_generic_env("HC_RT_EXCLUSIVE_CPUS"),
                 cfg.get("HC_STD_RT_EXCLUSIVE_CPUS"),
-                os.environ.get("HC_RT_EXCLUSIVE_CPUS"),
                 cfg.get("HC_RT_EXCLUSIVE_CPUS"),
                 default="1-3",
             )
@@ -379,8 +396,6 @@ def load_cpu_topology(
                 _explicit_generic_env("HC_SUPPORT_CPUS"),
                 _explicit_generic_env("HC_X1_SUPPORT_CPUS"),
                 cfg.get("HC_STD_SUPPORT_CPUS"),
-                os.environ.get("HC_SUPPORT_CPUS"),
-                os.environ.get("HC_X1_SUPPORT_CPUS"),
                 cfg.get("HC_SUPPORT_CPUS"),
                 cfg.get("HC_X1_SUPPORT_CPUS"),
                 default="4-6",

@@ -586,7 +586,7 @@
     const setTimer = options.setTimeout || global.setTimeout.bind(global);
     const clearTimer = options.clearTimeout || global.clearTimeout.bind(global);
     const model = new LogModel();
-    let timer = null, requestController = null, busy = false, refreshQueued = false, disposed = false, sessionsLoaded = false, lastSessionsAt = 0, filterTimer = null;
+    let timer = null, requestController = null, busy = false, refreshQueued = false, disposed = false, sessionsLoaded = false, lastSessionsAt = 0, filterTimer = null, lastKnownCurrentSession = '', followingCurrentSession = true;
     function element(tag, className, text) {
       const node = doc.createElement(tag);
       if (className) node.className = className;
@@ -928,12 +928,24 @@
           const result = await getJSON('/api/logs/sessions', controller.signal);
           if (generation !== model.generation || disposed) return;
           const saved = session.value;
+          const nextCurrent = String(result.current_session_id || '').trim();
+          const prevCurrent = lastKnownCurrentSession;
+          const currentRotated = Boolean(nextCurrent && prevCurrent && nextCurrent !== prevCurrent);
+          if (nextCurrent) lastKnownCurrentSession = nextCurrent;
           session.replaceChildren();
           (Array.isArray(result.sessions) ? result.sessions : []).forEach(item => {
             const option = element('option', '', (item.label || item.id) + (item.current ? ' · 当前' : '')); option.value = item.id; session.append(option);
           });
-          if (Array.from(session.options).some(item => item.value === saved)) session.value = saved;
-          else if (result.current_session_id) session.value = result.current_session_id;
+          const hasOption = val => Boolean(val && Array.from(session.options).some(item => item.value === val));
+          if ((followingCurrentSession || (currentRotated && saved === prevCurrent)) && hasOption(nextCurrent)) {
+            session.value = nextCurrent;
+            followingCurrentSession = true;
+          } else if (hasOption(saved)) {
+            session.value = saved;
+          } else if (hasOption(nextCurrent)) {
+            session.value = nextCurrent;
+            followingCurrentSession = true;
+          }
           if (model.session !== session.value) model.reset(session.value);
           generation = model.generation;
           sessionsLoaded = true; lastSessionsAt = Date.now(); updateDownload();
@@ -968,7 +980,10 @@
     }
     clearAllBtn.addEventListener('click', clearAllFocusErrors);
     restoreBtn.addEventListener('click', restoreClearedErrors);
-    session.addEventListener('change', resetView);
+    session.addEventListener('change', () => {
+      followingCurrentSession = !lastKnownCurrentSession || session.value === lastKnownCurrentSession;
+      resetView();
+    });
     level.addEventListener('change', resetView);
     subsystem.addEventListener('change', resetView);
     priority.addEventListener('change', () => { render(); });
@@ -982,6 +997,17 @@
     void refreshLogs();
     return {
       refresh: () => refreshLogs(true),
+      notifySessionId(nextId) {
+        const norm = String(nextId || '').trim();
+        if (!norm || norm === lastKnownCurrentSession) return;
+        sessionsLoaded = false;
+        if (followingCurrentSession && !disposed) {
+          if (visible()) {
+            if (busy) refreshQueued = true;
+            else void refreshLogs(true);
+          }
+        }
+      },
       clearFocus: clearAllFocusErrors,
       restoreFocus: restoreClearedErrors,
       model,
@@ -1051,10 +1077,15 @@
       if (record.node && record.node.parentNode) record.node.remove();
       if (markDismissed && record.fingerprint) {
         rememberDismissed(record.fingerprint);
+        const nextEntryId = Number(record.entryId) || 0;
         const isLogError = record.source === 'log' && record.subsystem && (record.level === 'error' || record.level === 'critical');
-        const isRecentSubBlocker = userDismissed && record.source === 'blocker' && record.subsystem && record.id === `blocker:recent_subsystem_error:${record.subsystem}`;
+        const isRecentSubBlocker = (
+          record.source === 'blocker'
+          && record.subsystem
+          && record.id === `blocker:recent_subsystem_error:${record.subsystem}`
+          && (userDismissed || nextEntryId > 0)
+        );
         if (isLogError || isRecentSubBlocker) {
-          const nextEntryId = Number(record.entryId) || 0;
           const prevSup = dismissedSubsystems.get(record.subsystem);
           const prevEntryId = (prevSup && typeof prevSup === 'object') ? (Number(prevSup.entryId) || 0) : 0;
           if (!(prevEntryId > 0 && nextEntryId > 0 && nextEntryId < prevEntryId)) {
@@ -1119,6 +1150,17 @@
       evictIfNeeded(normLevel);
       if (cards.size >= maxVisible) return false;
       if ((source || 'log') === 'log' && subsystem && (normLevel === 'error' || normLevel === 'critical')) {
+        const existingBlocker = cards.get(`blocker:recent_subsystem_error:${subsystem}`);
+        if (existingBlocker) {
+          const bId = Number(existingBlocker.entryId) || 0;
+          const lId = Number(entryId) || 0;
+          if (bId > 0 && lId > 0 && lId <= bId) {
+            return false;
+          }
+          if (existingBlocker.hasRecoveryActions && (!Array.isArray(cardActions) || !cardActions.length)) {
+            cardActions = existingBlocker.actions;
+          }
+        }
         dismissedSubsystems.delete(subsystem);
         removeCard(`blocker:recent_subsystem_error:${subsystem}`, false);
       }
@@ -1193,6 +1235,8 @@
         entryId: Number(entryId) || 0,
         rawLine: String(rawLine || ''),
         cleanedLine: String(cleanedLine || ''),
+        actions: items,
+        hasRecoveryActions: items.some(a => a && a.id && a.id !== 'open_logs'),
         autoDismissMs: sticky ? 0 : (normLevel === 'warning' ? warnAutoDismissMs : 0),
         paused: false,
         timer: null,
@@ -1273,6 +1317,7 @@
       if (hadPreviousSession) {
         clearAll();
       }
+      api.panel?.notifySessionId?.(normalized);
       pruneClearedCards();
       return true;
     }
@@ -1400,6 +1445,9 @@
       if ((sev === 'error' || sev === 'critical') && isLogSuppressedBySubsystem(sub, entry.id, rawLine, cleanedLine, detail)) {
         return false;
       }
+      const logActions = ((sev === 'error' || sev === 'critical') && sub === 'hardware')
+        ? [{id: 'open_logs', label: '查看运行日志', primary: true}, {id: 'clear_arms', label: '机械臂清错'}]
+        : undefined;
       return showCard({
         id,
         fingerprint: fp,
@@ -1410,6 +1458,7 @@
         source: 'log',
         subsystem: sub,
         sticky: sev === 'error' || sev === 'critical',
+        actions: logActions,
         entryId: Number(entry.id) || 0,
         rawLine,
         cleanedLine,

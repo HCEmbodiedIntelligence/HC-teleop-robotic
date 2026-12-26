@@ -3,8 +3,10 @@ import {
   $$,
   DEFAULT_TOPIC_DESCRIPTIONS,
   beginControlMutation,
+  clearPendingTopicRenames,
   cloneConfig,
   config,
+  configActionInFlight,
   controlMutationPending,
   datasetFormat,
   discoveredTopics,
@@ -12,6 +14,7 @@ import {
   persistedConfig,
   profilesData,
   setConfig,
+  setConfigActionInFlight,
   setControlMutationPending,
   setDatasetFormat,
   setPersistedConfig,
@@ -20,6 +23,7 @@ import {
   syncControlSourceState,
   titles,
   updateUploadPanel,
+  ws,
 } from './state.js';
 import {
   api,
@@ -33,6 +37,7 @@ import {
   connectWebSocket,
   isControlBusy,
   isPageVisible,
+  renderSafetyButton,
   renderStatus,
   syncControlBusyUi,
   toggleSafety,
@@ -91,7 +96,10 @@ export function route() {
 
 
 export async function init() {
-  if($('#stopButton'))$('#stopButton').onclick=toggleSafety;
+  if ($('#stopButton')) {
+    $('#stopButton').onclick = toggleSafety;
+    renderSafetyButton({});
+  }
   restoreDatasetDownloadJobs();
   bindInterventionControls();
   route();
@@ -123,7 +131,9 @@ export async function init() {
   } catch(error){setText('#cameraConfigError',`相机配置加载失败：${error.message}。请刷新页面重试。`);toast(error.message,true);}
   try {setProfilesData(await api('/api/robot-profiles'));renderProfiles();renderStandardTopics();renderRecordingRules();}
   catch(error){toast(error.message,true);}
-  connectWebSocket();
+  if (!ws || ws.readyState >= 2) {
+    connectWebSocket();
+  }
   updateStatusPolling({ immediate: true });
   $('#refreshTopics').onclick=loadTopics;
   $('#recordTopic').onchange=()=>{
@@ -136,6 +146,7 @@ export async function init() {
   $('#refreshProfiles').onclick=()=>loadProfiles($('#robotProfileSelect').value);
   $('#robotProfileSelect').onchange=renderProfileDetail;
   $('#deleteProfile').onclick=async()=>{
+    if (configActionInFlight || isControlBusy()) return;
     const profileId=$('#robotProfileSelect').value;
     if(!profileId)return;
     const profile=profilesData.profiles.find(p=>p.id===profileId);
@@ -145,6 +156,10 @@ export async function init() {
       ?`确认删除当前活动机器人配置 “${name}” (${profileId}) 及其全部模型和配置文件？\n注意：删除后当前活动配置将被清空。`
       :`确认删除机器人配置 “${name}” (${profileId}) 及其全部模型和配置文件？`;
     if(!confirm(msg))return;
+    if (configActionInFlight || isControlBusy()) return;
+    setConfigActionInFlight(true);
+    beginControlMutation();
+    syncControlBusyUi();
     try {
       const result=await api(`/api/robot-profiles/${encodeURIComponent(profileId)}`,{method:'DELETE'});
       if(result.cleared_active){
@@ -155,6 +170,11 @@ export async function init() {
       toast(`已删除机器人配置：${name}`);
       await loadProfiles();
     } catch(error){toast(`删除失败：${error.message}`,true);}
+    finally {
+      setConfigActionInFlight(false);
+      endControlMutation();
+      syncControlBusyUi();
+    }
   };
   $('#activateProfile').onclick=()=>configAction(async()=>{
     const profileId=$('#robotProfileSelect').value;
@@ -189,6 +209,7 @@ export async function init() {
     if (error?.payload?.config && typeof error.payload.config === 'object') {
       applySavedConfig(error.payload.config);
     } else {
+      clearPendingTopicRenames();
       const rollbackCfg = persistedConfig ? cloneConfig(persistedConfig) : prevConfig;
       if (rollbackCfg) {
         setConfig(rollbackCfg);

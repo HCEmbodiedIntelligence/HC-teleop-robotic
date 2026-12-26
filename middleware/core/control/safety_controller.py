@@ -214,13 +214,27 @@ class SafetyController:
         force: bool = False,
         cause_event_id: str | None = None,
     ) -> None:
+        cfg = getattr(runtime, "config", None)
+        safety_cfg = cfg.get("safety") if isinstance(cfg, dict) else None
+        safety_enabled = (
+            bool(safety_cfg.get("enabled", True))
+            if isinstance(safety_cfg, dict)
+            else True
+        )
+        if not force and not safety_enabled:
+            return
+        stop_topic = (
+            safety_cfg.get("stop_topic", "/control/emergency_stop")
+            if isinstance(safety_cfg, dict)
+            else "/control/emergency_stop"
+        )
         with getattr(runtime, "_safety_event_lock", nullcontext()):
             runtime._safety_event_generation = getattr(runtime, "_safety_event_generation", 0) + 1
             runtime._vr_release_receipt = None
             runtime._operator_button_claim = None
             runtime._safety_reason = reason
-            if runtime.ros is not None and (force or runtime.config["safety"].get("enabled", True)):
-                runtime.ros.emergency_stop(runtime.config["safety"]["stop_topic"], reason)
+            if runtime.ros is not None:
+                runtime.ros.emergency_stop(stop_topic, reason)
             cause = envelope("safety_trigger", "middleware", {"reason": reason})
             if cause_event_id:
                 cause["payload"]["cause_event_id"] = cause_event_id
@@ -345,9 +359,19 @@ class SafetyController:
         reason: str,
         *,
         expected_fence: Any = None,
+        expected_safety_generation: int | None = None,
         origin: str = "dashboard",
     ) -> bool:
         if getattr(runtime, "_stopping", False) or runtime.ros is None:
+            return False
+        cur_safety_generation = int(getattr(runtime, "_safety_event_generation", 0))
+        if (
+            expected_safety_generation is not None
+            and int(expected_safety_generation) != cur_safety_generation
+        ):
+            runtime._log(
+                "warning", "stale safety resume rejected after newer safety event"
+            )
             return False
         control_runtime = getattr(runtime, "control_runtime", None)
         if (
@@ -373,7 +397,12 @@ class SafetyController:
                     )
                 return False
         isolated = getattr(runtime.ros, "isolated_control_process", False) is True
-        safety_generation = getattr(runtime, "_safety_event_generation", 0)
+        safety_generation = int(getattr(runtime, "_safety_event_generation", 0))
+        if (
+            expected_safety_generation is not None
+            and int(expected_safety_generation) != safety_generation
+        ):
+            return False
         resumed_fence = None
         if isolated and runtime.ros.status().get("state") != "running":
             runtime._log("warning", "control core is not running; explicit resume rejected")
@@ -457,12 +486,16 @@ class SafetyController:
                     runtime._log("warning", str(exc))
                     return False
             else:
-                runtime.ros.set_command_output_enabled(True)
-                runtime.ros.publish(stop_topic, "std_msgs/msg/Bool", {"data": False})
-                source = runtime.config.get("ros", {}).get("command_mux", {}).get("source", "vr")
-                runtime.ros.publish(
-                    "/control/teleop/enabled", "std_msgs/msg/Bool", {"data": source == "vr"}
-                )
+                safety_lock_inline = getattr(runtime, "_safety_event_lock", None)
+                with (safety_lock_inline if safety_lock_inline is not None else nullcontext()):
+                    if safety_generation != getattr(runtime, "_safety_event_generation", 0):
+                        return False
+                    runtime.ros.set_command_output_enabled(True)
+                    runtime.ros.publish(stop_topic, "std_msgs/msg/Bool", {"data": False})
+                    source = runtime.config.get("ros", {}).get("command_mux", {}).get("source", "vr")
+                    runtime.ros.publish(
+                        "/control/teleop/enabled", "std_msgs/msg/Bool", {"data": source == "vr"}
+                    )
 
         def notify_resumed() -> None:
             runtime._operator_button_claim = None

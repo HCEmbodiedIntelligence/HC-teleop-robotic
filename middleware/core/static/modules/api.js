@@ -32,8 +32,7 @@ export async function submitAuthToken(token) {
   if (!loginResp.ok) return false;
   if (!wsConnected && typeof connectWebSocket === 'function' && typeof WebSocket === 'function') {
     try {
-      if (ws && ws.readyState < 2) ws.close();
-      else connectWebSocket();
+      connectWebSocket();
     } catch (_) {}
   }
   return true;
