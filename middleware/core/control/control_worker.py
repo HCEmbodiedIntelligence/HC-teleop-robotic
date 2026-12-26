@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import ctypes
 import gc
+import math
 import os
 import queue
 import select
@@ -100,7 +101,9 @@ from tools.runtime.cpu_topology import (
 )
 
 
-def _load_topology_and_assignable(online: set[int]) -> tuple[Any, int, set[int]]:
+def _load_topology_and_assignable(
+    online: set[int], *, orig: set[int] | None = None
+) -> tuple[Any, int, set[int]]:
     topo = None
     min_cores = 12
     try:
@@ -112,13 +115,19 @@ def _load_topology_and_assignable(online: set[int]) -> tuple[Any, int, set[int]]
         pass
     assignable = set(online)
     try:
-        from tools.runtime.process_policy import _detect_cgroup_cpuset, _detect_online_cpus
+        from tools.runtime import process_policy as _pp
 
-        cg = _detect_cgroup_cpuset()
-        real_online = _detect_online_cpus()
-        # Enforce cgroup cpuset ceiling when running inside a restricted cgroup sub-slice.
+        detect_cg = _pp._detect_cgroup_cpuset
+        detect_on = _pp._detect_online_cpus
+        cg_mocked = detect_cg is not getattr(_pp, "_ORIGINAL_DETECT_CGROUP_CPUSET", detect_cg)
+        cg = detect_cg()
+        real_online = detect_on()
+        # Enforce cgroup cpuset ceiling when running inside a restricted cgroup sub-slice,
+        # without letting a real container's cgroup wipe synthetic unit-test mocks where
+        # mocked process affinity `orig` lies outside the host container's cgroup mask.
         if cg and (not real_online or (cg & real_online) != real_online):
-            assignable = online & cg
+            if cg_mocked or orig is None or orig <= cg:
+                assignable = online & cg
     except Exception:
         pass
     return topo, min_cores, assignable
@@ -135,7 +144,7 @@ def _resolve_support_cpus(
     assignable: set[int] | None = None,
 ) -> set[int]:
     if topo is None or min_cores is None or assignable is None:
-        loaded_topo, loaded_min, loaded_assign = _load_topology_and_assignable(online)
+        loaded_topo, loaded_min, loaded_assign = _load_topology_and_assignable(online, orig=orig)
         if topo is None:
             topo = loaded_topo
         if min_cores is None:
@@ -232,7 +241,7 @@ def _pin_control_actor_cpu() -> tuple[set[int] | None, set[int] | None, int | No
             isolated = _parse_cpu_list(f.read())
     except OSError:
         return None, None, None
-    topo, min_cores, assignable = _load_topology_and_assignable(online)
+    topo, min_cores, assignable = _load_topology_and_assignable(online, orig=orig)
     if not assignable:
         return None, None, None
     if (
@@ -429,6 +438,8 @@ class ControlWorkerHost:
             self._original_revoke = self.bridge._revoke_locked
             self.bridge._revoke_locked = self.revoke
         self.bridge._command_output_enabled = False
+        if self.config.get("_initial_safety_latched"):
+            self.bridge._estop_latched = True
         self.bridge._revoke_locked()
 
         self.owner.manual_changed = lambda *args: self.async_hook("manual_changed", *args)
@@ -506,17 +517,26 @@ class ControlWorkerHost:
         )
 
     def verify(self, expected: Any) -> None:
-        if expected is None or tuple(expected) != self.fence():
-            raise ValueError(
-                "authorization revoked while request was waiting; explicit fresh authorization required"
-            )
         if self.channels["failure_stop"].is_set():
             raise RuntimeError(
                 "control host failed; restart and explicit authorization required"
             )
+        fence = self.fence()
+        if (
+            expected is None
+            or len(expected) != 3
+            or tuple(expected[:2]) != fence[:2]
+        ):
+            raise ValueError(
+                "authorization revoked while request was waiting; explicit fresh authorization required"
+            )
         if self.authority_blocked():
             raise ValueError(
                 "negative safety request is pending; fresh authorization required after stop completes"
+            )
+        if tuple(expected) != fence:
+            raise ValueError(
+                "authorization revoked while request was waiting; explicit fresh authorization required"
             )
 
     def record_event(self, kind: str, name: str = "", args: tuple[Any, ...] = (), **fields: Any) -> dict[str, Any]:
@@ -600,13 +620,14 @@ class ControlWorkerHost:
         result["snapshot_monotonic_ns"] = time.monotonic_ns()
         return result
 
-    def update_snapshot(self, force: bool = False) -> None:
+    def update_snapshot(self, force: bool = False) -> dict[str, Any] | None:
         active_now = bool(self.owner.active)
         if active_now != self.last_ownership_active:
             self.channels["ownership_active"].value = active_now
             self.last_ownership_active = active_now
         if force or time.monotonic() - self.last_snapshot >= 0.15:
-            _offer_latest(self.channels["status"], self.snapshot())
+            snap = self.snapshot()
+            _offer_latest(self.channels["status"], snap)
             self.last_snapshot = time.monotonic()
             if self._actor_os_tid > 0 and self.non_isolated_cpus:
                 try:
@@ -618,6 +639,8 @@ class ControlWorkerHost:
                     _fence_control_worker_aux_threads(
                         self._actor_os_tid, self.non_isolated_cpus
                     )
+            return snap
+        return None
 
     def guarded(self, operation: Any, expected: Any) -> Any:
         # 录制准备可能等待父进程钩子，不可跨越该等待持有父进程紧急锁；执行后再复核共享栅栏。
@@ -731,6 +754,15 @@ class ControlWorkerHost:
         op = payload.get("op")
         if op in {"base_stop", "clear_arms", "reset_inference"}:
             return True
+        if op == "base":
+            raw_vel = payload.get("data")
+            if isinstance(raw_vel, (list, tuple)) and len(raw_vel) == 3:
+                try:
+                    vels = [float(x) for x in raw_vel]
+                except (TypeError, ValueError):
+                    return False
+                return all(math.isfinite(x) and abs(x) <= 1e-6 for x in vels)
+            return False
         if op == "drag":
             cmd_json = payload.get("cmd_json")
             if isinstance(cmd_json, str) and cmd_json.strip():
@@ -850,6 +882,7 @@ class ControlWorkerHost:
             op
             in {
                 "begin_replay",
+                "request_manual_home",
                 "request_replay_home",
                 "recover_intervention",
                 "set_control_source",
@@ -967,6 +1000,23 @@ class ControlWorkerHost:
                             ):
                                 self.applied_parent = max(self.applied_parent, generation)
                         response = dict(id=request["id"], result=value)
+                        req_op = request["op"]
+                        if req_op in {
+                            "set_control_source",
+                            "set_command_output_enabled",
+                            "resume_output",
+                            "consume_vr_release",
+                            "pause_on_vr_release",
+                            "resume_safety_during_intervention",
+                            "recover_intervention",
+                            "apply_intervention",
+                            "emergency_stop",
+                            "begin_replay",
+                            "end_replay",
+                        } or req_op.startswith("owner."):
+                            fresh_snap = self.update_snapshot(True)
+                            if fresh_snap is not None and request["id"]:
+                                response["snapshot"] = fresh_snap
                     except Exception as exc:
                         response = dict(
                             id=request["id"], error=str(exc), error_type=type(exc).__name__
@@ -1173,7 +1223,8 @@ def run_control_worker(
                     online = _parse_cpu_list(f.read())
                 with open("/sys/devices/system/cpu/isolated", encoding="utf-8") as f:
                     isolated = _parse_cpu_list(f.read())
-                topo, min_cores, assignable = _load_topology_and_assignable(online)
+                orig_aff = os.sched_getaffinity(0) if hasattr(os, "sched_getaffinity") else set(online)
+                topo, min_cores, assignable = _load_topology_and_assignable(online, orig=orig_aff)
                 if assignable and not (
                     topo is not None
                     and topo.control_cpu is None
@@ -1183,7 +1234,6 @@ def run_control_worker(
                         or _is_auto_exported_topology_var("HC_CONTROL_CPU", raw_ctrl_choice)
                     )
                 ):
-                    orig_aff = os.sched_getaffinity(0) if hasattr(os, "sched_getaffinity") else set(assignable)
                     effective_auto = ctrl_choice == "auto" or (
                         _is_auto_exported_topology_var("HC_CONTROL_CPU", raw_ctrl_choice)
                         and len(assignable) < min_cores

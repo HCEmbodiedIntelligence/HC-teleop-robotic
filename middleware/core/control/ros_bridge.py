@@ -140,8 +140,10 @@ class RosBridge:
         self._mux_output_topic = str(
             mux_config.get("output_topic", "/action/joint_states")
         )
-        self._command_output_enabled = True
-        self._estop_latched = False
+        start_latched = bool(config.get("_initial_safety_latched", False))
+        self._command_output_enabled = not start_latched
+        self._estop_latched = start_latched
+        self._recovery_from_estop = False
         self._stop_topic = str(config.get("stop_topic") or "/control/emergency_stop")
         self._hardware_ready = False
         self._hardware_ready_last = -math.inf
@@ -357,16 +359,43 @@ class RosBridge:
             trackers = list(self._trackers.items())
         return {topic: tracker.status(now) for topic, tracker in trackers}
 
+    def _is_authoritative_control_topic(self, topic: str) -> bool:
+        t = str(topic or "").strip()
+        mux_cfg = self.config.get("command_mux", {}) if isinstance(self.config, dict) else {}
+        return t in {
+            "/control/joint_cmd",
+            SERVO_J_COMMANDED_STATE,
+            GRIP_TARGETS,
+            str(mux_cfg.get("hardware_enable_topic", "/control/hardware/enabled")),
+            "/control/hardware/enabled",
+            str(mux_cfg.get("motion_permit_topic", "/control/motion/permit")),
+            "/control/motion/permit",
+            str(mux_cfg.get("control_source_topic", "/control/source")),
+            "/control/source",
+        }
+
+    def _publish_blocked_by_safety_locked(self, topic: str, msg_type: str, data: dict[str, Any]) -> bool:
+        if not self._estop_latched and self._command_output_enabled:
+            return False
+        t = str(topic or "").strip()
+        if not (self._ownership_control_topic(t) or t == "/io_teleop/joint_cmd"):
+            return False
+        return not self._actor_negative_command("publish", (t, msg_type, data))
+
     def publish(self, topic: str, msg_type: str, data: dict[str, Any]) -> bool:
         if (
-            str(topic) in ("/control/joint_cmd", SERVO_J_COMMANDED_STATE, GRIP_TARGETS)
+            self._is_authoritative_control_topic(topic)
             or "/msg/" not in str(msg_type)
+            or not isinstance(data, dict)
         ):
             return False
         if self.ownership.active and self._ownership_control_topic(topic):
             return False
         if self._is_final_joint_command(topic):
             return False
+        with self._lock:
+            if self._publish_blocked_by_safety_locked(topic, msg_type, data):
+                return False
         return self._enqueue("publish", (topic, msg_type, data))
 
     def submit_jog_command(self, payload: dict[str, Any]) -> bool:
@@ -648,6 +677,8 @@ class RosBridge:
     def emergency_stop(self, topic: str, reason: str) -> bool:
         with self._lock:
             self._estop_latched = True
+            self._recovery = None
+            self._recovery_from_estop = False
             if topic:
                 self._stop_topic = str(topic)
             self.ownership.fault(reason, estop=True)
@@ -778,9 +809,11 @@ class RosBridge:
     def _handover_control_ready_locked(self) -> bool:
         return HandoverHoldController.handover_control_ready_locked(self)
 
-    def recover_intervention(self, stop_topic: str | None = None) -> None:
+    def recover_intervention(
+        self, stop_topic: str | None = None, *, _from_safety_resume: bool = False
+    ) -> None:
         with self._lock:
-            if getattr(self, "_estop_latched", False):
+            if getattr(self, "_estop_latched", False) and not _from_safety_resume:
                 raise ValueError(
                     "safety stop is active; clear emergency stop before recovering intervention"
                 )
@@ -802,6 +835,7 @@ class RosBridge:
                 raise ValueError("恢复前需要新鲜静止反馈，并松开正在使用的 Grip")
             if not getattr(self, "_recovery", None):
                 self._recovery = (control.token, time.monotonic())
+                self._recovery_from_estop = bool(getattr(self, "_estop_latched", False))
                 self._enqueue("ownership_recover", self._recovery)
 
     def resume_safety_during_intervention(
@@ -814,23 +848,21 @@ class RosBridge:
             control = self.ownership
             if not control.active:
                 return {"pending_recovery": False, "state": control.state}
-            prev_latched = bool(getattr(self, "_estop_latched", False))
-            self._estop_latched = False
             self._recovery_stop_topic = topic
-            try:
-                if control.state in {"FAULT", "ESTOP"}:
-                    self.recover_intervention(stop_topic=topic)
-                    pending = bool(
-                        getattr(self, "_recovery", None)
-                        and control.state in {"FAULT", "ESTOP"}
-                    )
-                    return {"pending_recovery": pending, "state": control.state}
-            except Exception:
-                self._estop_latched = prev_latched
-                raise
+            if control.state in {"FAULT", "ESTOP"}:
+                # Keep _estop_latched intact until OwnershipRosWiring.tick() confirms
+                # hardware readiness and completes ownership.recover(); on 2s timeout,
+                # tick() re-latches _estop_latched and republishes /control/emergency_stop=True.
+                self.recover_intervention(stop_topic=topic, _from_safety_resume=True)
+                pending = bool(
+                    getattr(self, "_recovery", None)
+                    and control.state in {"FAULT", "ESTOP"}
+                )
+                return {"pending_recovery": pending, "state": control.state}
             # In HOLD or active AUTO/MANUAL/TAKEOVER/RETURNING, unlatch ROS emergency stop
             # and hardware enable without interrupting running control or deadlocking HOLD
             # on hardware_ready before E-Stop clears.
+            self._estop_latched = False
             self._enqueue("resume_intervention_estop", (topic, control.token))
             return {"pending_recovery": False, "state": control.state}
 

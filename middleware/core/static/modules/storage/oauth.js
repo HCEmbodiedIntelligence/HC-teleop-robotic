@@ -1,4 +1,4 @@
-import { el, findProvider, post, refreshStatus } from './model.js';
+import { el, findProvider, openStorageDialog, post, refreshStatus } from './model.js';
 import { openCenteredPopup, renderLoginWorkspace } from './login_workspace.js';
 
 // Standalone OAuth dialog state
@@ -91,7 +91,7 @@ export function openOAuthDialog(target) {
   el('storageOAuthExchangeBtn').textContent = (isCookieTarget || isAliyunWebTarget)
     ? '保存登录（自动读取 Firefox / 保存粘贴）'
     : '保存登录（获取 Access Token）';
-  el('storageOAuthDialog').showModal();
+  openStorageDialog(el('storageOAuthDialog'));
 }
 
 async function beginOAuthFlow(mode) {

@@ -54,6 +54,16 @@ def bundle_encode_cpus(job: dict) -> frozenset[int]:
         effective_online = set(_artifact_online_cpus) | allowed_set
         if len(effective_online) < topo.min_cores:
             effective_online.update(range(topo.min_cores))
+        if (
+            topo.recording_cpus
+            and os.environ.get('HC_TOPOLOGY_ACTIVE', '').strip() != '0'
+            and not (allowed_set & set(topo.recording_cpus))
+            and allowed_set in {
+                set(topo.media_cpus) & effective_online,
+                set(topo.support_cpus) & effective_online,
+            }
+        ):
+            allowed_set |= set(topo.recording_cpus) & effective_online
         policy = resolve_role_policy(
             'artifact_worker',
             online_cpus=effective_online,
@@ -131,7 +141,6 @@ def _init_artifact_worker_scheduling(
     if os.name != 'posix':
         return
     try:
-        from pathlib import Path
         from tools.runtime.cpu_topology import load_cpu_topology, parse_cpu_list
         from tools.runtime.process_policy import (
             _detect_cgroup_cpuset,
@@ -139,7 +148,8 @@ def _init_artifact_worker_scheduling(
             apply_process_role,
         )
 
-        online = parse_cpu_list(Path(online_path).read_text(encoding='utf-8'))
+        with open(online_path, encoding='utf-8') as f:
+            online = parse_cpu_list(f.read())
         if online_path == '/sys/devices/system/cpu/online':
             cg = _detect_cgroup_cpuset()
             real_online = _detect_online_cpus()
@@ -149,8 +159,22 @@ def _init_artifact_worker_scheduling(
         proc_name = mp.current_process().name if process_name is None else process_name
         # Save the inherited mask before pinning the reader. Never grant
         # encoders CPUs excluded by taskset or the launcher's cpuset.
+        # When the launcher starts middleware inside HC_MEDIA_CPUS / HC_SUPPORT_CPUS
+        # while HC_RECORDING_CPUS is configured as a separate pool, include the
+        # bounded recording pool so SCHED_IDLE transcode encoders can use it.
         if proc_name == 'hc-artifact-worker' and len(online) >= topo.min_cores and hasattr(os, 'sched_getaffinity'):
-            _artifact_cpus = frozenset(os.sched_getaffinity(0)) & online
+            inherited = frozenset(os.sched_getaffinity(0)) & online
+            launcher_media = frozenset(topo.media_cpus) & online
+            launcher_support = frozenset(topo.support_cpus) & online
+            if (
+                inherited
+                and os.environ.get('HC_TOPOLOGY_ACTIVE', '').strip() != '0'
+                and (inherited == launcher_media or inherited == launcher_support)
+                and topo.recording_cpus
+            ):
+                _artifact_cpus = frozenset(inherited | (frozenset(topo.recording_cpus) & online))
+            else:
+                _artifact_cpus = inherited
             _artifact_online_cpus = frozenset(online)
         else:
             _artifact_cpus = frozenset()

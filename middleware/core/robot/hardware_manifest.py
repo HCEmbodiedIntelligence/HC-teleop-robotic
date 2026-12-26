@@ -1,6 +1,7 @@
 """Live hardware manifest inference and profile-vs-hardware mismatch detection from ROS observations."""
 from __future__ import annotations
 
+import re
 import time
 from typing import Any
 
@@ -30,12 +31,51 @@ def _detect_model_from_joints(joint_names: list[str] | tuple[str, ...] | set[str
     return None
 
 
+_PUBLIC_ARM_JOINT_RE = re.compile(r"^(?:left|right)_joint_\d+$")
+
+
+def _arm_joints_satisfied(
+    expected_joints: list[str],
+    obs_set: set[str],
+    *,
+    reject_extra_public_arms: bool = False,
+) -> tuple[bool, list[str]]:
+    missing_arms = [j for j in expected_joints if j not in obs_set]
+    if not missing_arms:
+        if reject_extra_public_arms:
+            exp_set = set(expected_joints)
+            extra = [j for j in sorted(obs_set) if _PUBLIC_ARM_JOINT_RE.fullmatch(j) and j not in exp_set]
+            if extra:
+                return False, extra
+        return True, []
+    left_group = [j for j in expected_joints if j.endswith("_L") or "left" in j.lower()]
+    right_group = [j for j in expected_joints if j.endswith("_R") or "right" in j.lower()]
+    complete_arm = (
+        (bool(left_group) and all(j in obs_set for j in left_group))
+        or (bool(right_group) and all(j in obs_set for j in right_group))
+    )
+    if complete_arm and reject_extra_public_arms:
+        exp_set = set(expected_joints)
+        extra = [j for j in sorted(obs_set) if _PUBLIC_ARM_JOINT_RE.fullmatch(j) and j not in exp_set]
+        if extra:
+            return False, extra
+    matched_arms = len(expected_joints) - len(missing_arms)
+    enough_partial = (
+        complete_arm
+        if (left_group or right_group)
+        else matched_arms >= max(1, (len(expected_joints) + 1) // 2)
+    )
+    return enough_partial, missing_arms
+
+
 def _detect_profile_mismatch(
     *,
     active_profile_id: str,
     expected_arm_joints: list[str],
     expected_waist_joints: list[str],
     observed_joint_names: list[str],
+    expected_public_arm_joints: list[str] = (),  # type: ignore[assignment]
+    expected_public_waist_joints: list[str] = (),  # type: ignore[assignment]
 ) -> dict[str, Any] | None:
     profile = str(active_profile_id or "").strip().lower()
     expected_model = _detect_model_from_joints(expected_waist_joints) or (
@@ -43,48 +83,46 @@ def _detect_profile_mismatch(
     )
     observed_model = _detect_model_from_joints(observed_joint_names)
     if (
-        expected_model in {"x1", "x1l"}
-        and observed_model in {"x1", "x1l"}
+        observed_model in {"x1", "x1l"}
+        and (expected_model is not None or bool(profile))
         and expected_model != observed_model
     ):
         return {
             "kind": "model_signature_mismatch",
-            "expected_profile": profile or expected_model,
-            "expected_model": expected_model,
+            "expected_profile": profile or (expected_model or ""),
+            "expected_model": expected_model or profile,
             "observed_model": observed_model,
             "message": (
                 f"当前激活配置为 {profile or expected_model}，但实机硬件特征为 {observed_model}，"
                 "请切换对应机器人配置后再控制"
             ),
         }
-    if expected_arm_joints and observed_joint_names:
+    if (expected_arm_joints or expected_public_arm_joints) and observed_joint_names:
         obs_set = set(observed_joint_names)
-        missing_arms = [j for j in expected_arm_joints if j not in obs_set]
-        if missing_arms:
-            left_group = [j for j in expected_arm_joints if j.endswith("_L") or "left" in j.lower()]
-            right_group = [j for j in expected_arm_joints if j.endswith("_R") or "right" in j.lower()]
-            complete_arm = (
-                (bool(left_group) and all(j in obs_set for j in left_group))
-                or (bool(right_group) and all(j in obs_set for j in right_group))
+        model_ok = False
+        missing_model: list[str] = []
+        if expected_arm_joints:
+            model_ok, missing_model = _arm_joints_satisfied(expected_arm_joints, obs_set)
+        if not model_ok and expected_public_arm_joints:
+            pub_ok, pub_diff = _arm_joints_satisfied(
+                list(expected_public_arm_joints),
+                obs_set,
+                reject_extra_public_arms=True,
             )
-            matched_arms = len(expected_arm_joints) - len(missing_arms)
-            # Allow full single-arm bringup/debugging when an entire side group is present;
-            # flag partial/wrong-robot observations (e.g. only 3/14 joints matching).
-            enough_partial = (
-                complete_arm
-                if (left_group or right_group)
-                else matched_arms >= max(1, (len(expected_arm_joints) + 1) // 2)
-            )
-            if not enough_partial:
-                return {
-                    "kind": "missing_expected_arm_joints",
-                    "expected_profile": profile,
-                    "missing_joints": missing_arms[:14],
-                    "message": (
-                        f"实机关节反馈缺少配置 {profile} 期望的 {len(missing_arms)} 个手臂关节，"
-                        f"例如 {', '.join(missing_arms[:4])}"
-                    ),
-                }
+            if pub_ok:
+                return None
+            if not expected_arm_joints:
+                missing_model = pub_diff
+        if not model_ok:
+            return {
+                "kind": "missing_expected_arm_joints",
+                "expected_profile": profile,
+                "missing_joints": missing_model[:14],
+                "message": (
+                    f"实机关节反馈缺少配置 {profile} 期望的 {len(missing_model)} 个手臂关节，"
+                    f"例如 {', '.join(missing_model[:4])}"
+                ),
+            }
     return None
 
 
@@ -93,6 +131,8 @@ def infer_manifest_from_observations(
     active_profile_id: str = "",
     expected_arm_joints: list[str] | tuple[str, ...] = (),
     expected_waist_joints: list[str] | tuple[str, ...] = (),
+    expected_public_arm_joints: list[str] | tuple[str, ...] = (),
+    expected_public_waist_joints: list[str] | tuple[str, ...] = (),
     observed_joint_names: list[str] | tuple[str, ...] = (),
     drag_status: dict[str, Any] | None = None,
     teleop_capabilities: dict[str, Any] | None = None,
@@ -121,38 +161,57 @@ def infer_manifest_from_observations(
     live_caps = None if caps_stale else teleop_capabilities
     exp_arms = [str(n) for n in expected_arm_joints if n]
     exp_waist = [str(n) for n in expected_waist_joints if n]
+    pub_arms = [str(n) for n in expected_public_arm_joints if n]
+    pub_waist = [str(n) for n in expected_public_waist_joints if n]
 
     controllable: dict[str, bool] = {}
     enabled: dict[str, bool] = {}
     sources: list[str] = []
 
     if isinstance(live_drag, dict):
-        left_obj = live_drag.get("left")
-        right_obj = live_drag.get("right")
-        if isinstance(left_obj, dict) and isinstance(left_obj.get("control_enabled"), bool):
-            l_en = bool(left_obj.get("enabled", True))
-            enabled["left_arm"] = l_en
-            controllable["left_arm"] = l_en and left_obj["control_enabled"]
-        if isinstance(right_obj, dict) and isinstance(right_obj.get("control_enabled"), bool):
-            r_en = bool(right_obj.get("enabled", True))
-            enabled["right_arm"] = r_en
-            controllable["right_arm"] = r_en and right_obj["control_enabled"]
-        if isinstance(live_drag.get("waist_control_enabled"), bool):
-            w_en = bool(live_drag.get("waist_enabled", True))
+        robot_connected = live_drag.get("robot_connected")
+        if robot_connected is False:
+            for grp in ("left_arm", "right_arm"):
+                enabled[grp] = False
+                controllable[grp] = False
+            if (
+                isinstance(live_drag.get("waist_enabled"), bool)
+                or isinstance(live_drag.get("waist_control_enabled"), bool)
+            ):
+                enabled["waist"] = False
+                controllable["waist"] = False
+        for key, grp in (("left", "left_arm"), ("right", "right_arm")):
+            obj = live_drag.get(key)
+            if isinstance(obj, dict):
+                has_en = isinstance(obj.get("enabled"), bool)
+                has_ctrl = isinstance(obj.get("control_enabled"), bool)
+                if has_en or has_ctrl:
+                    g_en = bool(obj.get("enabled", True)) and (robot_connected is not False)
+                    g_ctrl = (bool(obj["control_enabled"]) if has_ctrl else g_en) and g_en
+                    enabled[grp] = g_en
+                    controllable[grp] = g_ctrl
+        has_w_en = isinstance(live_drag.get("waist_enabled"), bool)
+        has_w_ctrl = isinstance(live_drag.get("waist_control_enabled"), bool)
+        if has_w_en or has_w_ctrl:
+            w_en = bool(live_drag.get("waist_enabled", True)) and (robot_connected is not False)
+            w_ctrl = (bool(live_drag["waist_control_enabled"]) if has_w_ctrl else w_en) and w_en
             enabled["waist"] = w_en
-            controllable["waist"] = w_en and live_drag["waist_control_enabled"]
+            controllable["waist"] = w_ctrl
         if controllable:
             sources.append("drag_status")
 
     if isinstance(live_caps, dict):
+        drag_disconnected = isinstance(live_drag, dict) and live_drag.get("robot_connected") is False
         for raw_key, value in live_caps.items():
             if raw_key == "source":
                 continue
             if isinstance(value, bool):
                 canon = _GROUP_ALIASES.get(str(raw_key), str(raw_key))
                 # Never allow static/configured teleop capabilities to override a live
-                # hardware driver disabled or read-only report from /status/arms/drag.
-                if canon in enabled and not enabled[canon]:
+                # hardware driver disabled, disconnected, or read-only report from /status/arms/drag.
+                if drag_disconnected and canon in {"left_arm", "right_arm", "waist"}:
+                    controllable[canon] = False
+                elif canon in enabled and not enabled[canon]:
                     controllable[canon] = False
                 elif canon in controllable:
                     controllable[canon] = bool(controllable[canon] and value)
@@ -168,6 +227,8 @@ def infer_manifest_from_observations(
         expected_arm_joints=exp_arms,
         expected_waist_joints=exp_waist,
         observed_joint_names=obs_joints,
+        expected_public_arm_joints=pub_arms,
+        expected_public_waist_joints=pub_waist,
     )
 
     return {

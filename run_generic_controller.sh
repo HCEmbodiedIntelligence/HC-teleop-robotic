@@ -5,6 +5,8 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="${SCRIPT_DIR}"
 _HC_CALLER_V23_SET="${HC_V23_CPU+1}"
 _HC_CALLER_V23_RAW="${HC_V23_CPU-}"
+_HC_CALLER_V23_RTPRIO_SET="${HC_V23_RTPRIO+1}"
+_HC_CALLER_SUPPORT_SET="${HC_SUPPORT_CPUS+1}"
 source "${PROJECT_ROOT}/tools/runtime/common_env.sh"
 hc_init_runtime_paths "${PROJECT_ROOT}"
 hc_load_cpu_topology "${PROJECT_ROOT}"
@@ -143,12 +145,26 @@ if [[ "${USE_V23_CPP}" != "0" && ( -x "${MOTION_CPP_BIN}" || -x "${V23_CPP_BIN}"
     echo "controller environment ready (C++17 Pinocchio): binary=${CONTROLLER_COMMAND[0]}, reconstructed_v23=cpp"
     exit 0
   fi
+  V23_CPU="$(_resolve_v23_cpu)"
   if [[ -x "${MOTION_CPP_BIN}" ]]; then
-    # humanoid_motion_control_node internally fences FastDDS threads to HC_SUPPORT_CPUS (4-5)
-    # and pins ONLY its single-threaded real-time executor TID to HC_V23_CPU (CPU 2).
+    # humanoid_motion_control_node internally fences FastDDS threads to HC_SUPPORT_CPUS
+    # and pins ONLY its single-threaded real-time executor TID to HC_V23_CPU.
+    # When topology is inactive (<min_cores / restricted cgroup) or V23 pinning is disabled,
+    # explicitly pass HC_V23_CPU=off and disable auto SCHED_FIFO / support fencing so
+    # rt_thread_utils.hpp does not hard-pin CPU 2 or enable RT scheduling on shared cores.
+    if [[ -n "${V23_CPU}" ]]; then
+      export HC_V23_CPU="${V23_CPU}"
+    else
+      export HC_V23_CPU="off"
+      if [[ -z "${_HC_CALLER_V23_RTPRIO_SET}" ]] || hc_is_auto_exported_topology_var "HC_V23_RTPRIO" "${HC_V23_RTPRIO:-}"; then
+        export HC_V23_RTPRIO="0"
+      fi
+    fi
+    if [[ "${HC_TOPOLOGY_ACTIVE:-0}" != "1" ]] && ( [[ -z "${_HC_CALLER_SUPPORT_SET}" ]] || hc_is_auto_exported_topology_var "HC_SUPPORT_CPUS" "${HC_SUPPORT_CPUS:-}" ); then
+      export HC_SUPPORT_CPUS="off"
+    fi
     exec "${CONTROLLER_COMMAND[@]}"
   fi
-  V23_CPU="$(_resolve_v23_cpu)"
   if [[ -n "${V23_CPU}" ]]; then
     exec taskset -c "${V23_CPU}" "${CONTROLLER_COMMAND[@]}"
   fi

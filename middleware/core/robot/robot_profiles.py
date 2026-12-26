@@ -687,10 +687,19 @@ class RobotProfileManager:
             raise RobotProfileError(f"robot profile not found: {profile_id}")
         arm_teleop = profile_dir / "arm_teleop.yaml"
         if arm_teleop.is_file():
-            with arm_teleop.open("r", encoding="utf-8") as stream:
-                cfg = yaml.safe_load(stream) or {}
-            control = cfg.get("control", {})
-            body = cfg.get("body", {})
+            try:
+                with arm_teleop.open("r", encoding="utf-8") as stream:
+                    cfg = yaml.safe_load(stream)
+            except (OSError, yaml.YAMLError) as exc:
+                raise RobotProfileError(
+                    f"invalid arm_teleop.yaml in profile {profile_id}: {exc}"
+                ) from exc
+            if not isinstance(cfg, dict):
+                cfg = {}
+            raw_control = cfg.get("control")
+            control = raw_control if isinstance(raw_control, dict) else {}
+            raw_body = cfg.get("body")
+            body = raw_body if isinstance(raw_body, dict) else {}
             return {
                 "vr_frame": STANDARD_TOPICS["vr_frame"],
                 "joint_state": control.get(

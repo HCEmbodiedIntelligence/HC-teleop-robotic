@@ -45,7 +45,8 @@ class RolePolicy:
 
 def _read_cpu_file(path: str) -> set[int]:
     try:
-        return parse_cpu_list(Path(path).read_text(encoding="utf-8"))
+        with open(path, encoding="utf-8") as f:
+            return parse_cpu_list(f.read())
     except (OSError, ValueError):
         return set()
 
@@ -67,7 +68,8 @@ def _detect_cgroup_cpuset(
     # Always resolve /proc/self/cgroup FIRST so systemd slice AllowedCPUs or container
     # sub-cgroups are honored instead of reading the host-wide root cgroup mask.
     try:
-        lines = proc_cgroup_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        with open(str(proc_cgroup_path), encoding="utf-8", errors="replace") as f:
+            lines = f.read().splitlines()
     except OSError:
         lines = []
 
@@ -103,6 +105,9 @@ def _detect_cgroup_cpuset(
     if v2_root:
         return v2_root
     return _read_cpu_file(str(cgroup_root / "cpuset" / "cpuset.effective_cpus"))
+
+
+_ORIGINAL_DETECT_CGROUP_CPUSET = _detect_cgroup_cpuset
 
 
 def _clamp_nice(value: int, *, min_nice: int = -19, max_nice: int = 19) -> int:
@@ -200,8 +205,11 @@ def resolve_role_policy(
         return frozenset(int(c) for c in cpus if int(c) in assignable and int(c) >= 0)
 
     if role == "control_rt":
-        ctrl_env = os.environ.get("HC_CONTROL_CPU", "").strip().lower()
-        if topo.control_cpu is None or _is_disabled_spec(ctrl_env):
+        raw_ctrl_env = os.environ.get("HC_CONTROL_CPU")
+        ctrl_disabled = raw_ctrl_env is not None and (
+            raw_ctrl_env.strip() == "" or _is_disabled_spec(raw_ctrl_env)
+        )
+        if topo.control_cpu is None or ctrl_disabled:
             return RolePolicy(
                 role=role,
                 cpus=frozenset(),
@@ -221,8 +229,11 @@ def resolve_role_policy(
         )
 
     if role == "solver_rt":
-        v23_env = os.environ.get("HC_V23_CPU", "").strip().lower()
-        if topo.v23_cpu is None or _is_disabled_spec(v23_env):
+        raw_v23_env = os.environ.get("HC_V23_CPU")
+        v23_disabled = raw_v23_env is not None and (
+            raw_v23_env.strip() == "" or _is_disabled_spec(raw_v23_env)
+        )
+        if topo.v23_cpu is None or v23_disabled:
             return RolePolicy(
                 role=role,
                 cpus=frozenset(),

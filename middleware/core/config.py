@@ -510,6 +510,23 @@ def validate_config(config: dict[str, Any]) -> dict[str, Any]:
     if type(value["ros"].get('isolated_control_process')) is not bool:
         raise ConfigError('ros.isolated_control_process must be boolean')
 
+    safety = value.get("safety")
+    if not isinstance(safety, dict):
+        raise ConfigError("safety must be an object")
+    raw_stop_topic = safety.get("stop_topic", "/control/emergency_stop")
+    if not isinstance(raw_stop_topic, str):
+        raise ConfigError("safety.stop_topic must be a string")
+    stop_topic = raw_stop_topic.strip() or "/control/emergency_stop"
+    if (
+        not stop_topic.startswith("/")
+        or stop_topic == "/"
+        or len(stop_topic) > 256
+        or "//" in stop_topic
+        or not re.fullmatch(r"/[A-Za-z0-9_~/{}-]+", stop_topic)
+    ):
+        raise ConfigError("safety.stop_topic must be a valid absolute ROS topic starting with /")
+    safety["stop_topic"] = stop_topic
+
     command_mux = value["ros"].get("command_mux")
     if not isinstance(command_mux, dict):
         raise ConfigError("ros.command_mux must be an object")
@@ -657,7 +674,6 @@ def validate_config(config: dict[str, Any]) -> dict[str, Any]:
         "event_topic",
     ):
         value["vr"].pop(obsolete, None)
-    value["safety"]["stop_topic"] = "/control/emergency_stop"
 
     subscriptions = value["ros"].get("subscriptions", [])
     if not isinstance(subscriptions, list):
@@ -1077,7 +1093,7 @@ def _probe_git_head_bytes(path: Path) -> tuple[str, bytes | None]:
         )
     except (OSError, ValueError, subprocess.SubprocessError):
         return ("error", None)
-    if show_proc.returncode == 0 and show_proc.stdout:
+    if show_proc.returncode == 0:
         status, result = "ok", show_proc.stdout
     else:
         stderr_lower = (show_proc.stderr or b"").decode("utf-8", errors="replace").lower()
@@ -1085,8 +1101,6 @@ def _probe_git_head_bytes(path: Path) -> tuple[str, bytes | None]:
             hint in stderr_lower
             for hint in ("does not exist", "exists on disk, but not in", "invalid object name", "ambiguous argument 'head'")
         ):
-            status, result = "untracked", None
-        elif show_proc.returncode == 0:
             status, result = "untracked", None
         else:
             # e.g. git fatal: detected dubious ownership / index lock / repo corruption
@@ -1184,7 +1198,7 @@ def resolve_safety_tuning_defaults(
                             defaults[f"safety.{k}"] = safety[k]
                     raw_vr = mw.get("vr")
                     vr_cfg = raw_vr if isinstance(raw_vr, dict) else {}
-                    vr_hz = _bounded_float(vr_cfg.get("web_pose_hz"), low=1.0, high=60.0)
+                    vr_hz = _bounded_float(vr_cfg.get("web_pose_hz"), low=1e-6, high=60.0)
                     if vr_hz is not None:
                         defaults["vr.web_pose_hz"] = vr_hz
                     raw_ros = mw.get("ros")
@@ -1203,10 +1217,10 @@ def resolve_safety_tuning_defaults(
                             if type(inter.get(bkey)) is bool:
                                 defaults[f"ros.intervention.{bkey}"] = inter[bkey]
                         float_bounds = (
-                            ("first_point_jump_rad", 0.05, 6.2832),
-                            ("max_target_error_rad", 0.05, 6.2832),
-                            ("max_arm_velocity_rad_s", 0.05, 20.0),
-                            ("max_arm_acceleration_rad_s2", 0.1, 100.0),
+                            ("first_point_jump_rad", 1e-6, 6.2832),
+                            ("max_target_error_rad", 1e-6, 6.2832),
+                            ("max_arm_velocity_rad_s", 1e-6, 20.0),
+                            ("max_arm_acceleration_rad_s2", 1e-6, 100.0),
                             ("peer_heartbeat_timeout_sec", 0.3, 5.0),
                         )
                         for fkey, low, high in float_bounds:

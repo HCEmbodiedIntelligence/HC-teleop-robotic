@@ -1,7 +1,9 @@
 import {
   $,
   $$,
+  closeSafeDialog,
   datasetFormat,
+  openSafeDialog,
   profilesData,
 } from './state.js';
 import { api, toast } from './api.js';
@@ -273,7 +275,7 @@ export function openDatasetEditDialog(file) {
 
   datasetEditTags = Array.isArray(file.tags) ? [...file.tags] : [];
   renderDatasetEditTagChips();
-  dialog.showModal();
+  openSafeDialog(dialog);
 }
 
 export async function saveDatasetEdit(event) {
@@ -315,7 +317,7 @@ export async function saveDatasetEdit(event) {
     });
     updateDatasetEntryInCache(id, res.item);
     currentEditDataset = null;
-    dialog?.close?.();
+    closeSafeDialog(dialog);
     toast(res.renamed ? `已重命名并更新：${res.item?.filename || newFilename}` : `已保存数据集信息：${res.item?.filename || newFilename}`);
     await loadDatasets();
   } catch (error) {
@@ -347,7 +349,7 @@ export function openDatasetBatchEditDialog() {
   if ($('#datasetBatchAddTags')) $('#datasetBatchAddTags').value = '';
   if ($('#datasetBatchRemoveTags')) $('#datasetBatchRemoveTags').value = '';
   if ($('#datasetBatchEditError')) $('#datasetBatchEditError').textContent = '';
-  dialog.showModal();
+  openSafeDialog(dialog);
 }
 
 export async function saveDatasetBatchEdit(event) {
@@ -392,7 +394,7 @@ export async function saveDatasetBatchEdit(event) {
     });
     const okCount = res.updated?.length || 0;
     const failCount = res.failed?.length || 0;
-    dialog?.close?.();
+    closeSafeDialog(dialog);
     toast(`已批量更新 ${okCount} 个数据集${failCount ? `，失败 ${failCount} 个` : ''}`, failCount > 0 && okCount === 0);
     await loadDatasets();
   } catch (error) {
@@ -861,7 +863,7 @@ export function showDatasetDetails(file) {
   }
 
   renderDatasetVideos(file);
-  dialog.showModal();
+  openSafeDialog(dialog);
 }
 
 export function openStartReplayDialog(file) {
@@ -871,5 +873,5 @@ export function openStartReplayDialog(file) {
   $('#startReplayFilename').value = file.filename;
   const profileLabel = file.profile_display_name || file.profile_id || '未知（旧数据）';
   $('#startReplayMeta').textContent = `数据集：${file.filename} · 机器人：${profileLabel} · 时长 ${file.duration_human || '--'} · ${(file.message_count || 0).toLocaleString()} 条消息`;
-  dialog.showModal();
+  openSafeDialog(dialog);
 }

@@ -344,10 +344,17 @@ def _raw_recording_process(
     else:
         from tools.runtime.process_policy import apply_process_role
 
-        role = "recording_reader_shared" if reader_group in {"small", "poses", "camera_meta"} else "recording_reader_media"
-        policy = apply_process_role(role)
-        if not policy.applied_affinity and not policy.disabled:
-            _apply_recording_cpu_affinity()
+        if reader_group in {"small", "poses", "camera_meta"}:
+            pinned = apply_dataset_affinity(include_media=True)
+            policy = apply_process_role(
+                "recording_reader_shared", apply_affinity=False, apply_nice=True
+            )
+            if not pinned and not policy.disabled:
+                _apply_recording_cpu_affinity()
+        else:
+            policy = apply_process_role("recording_reader_media")
+            if not policy.applied_affinity and not policy.disabled:
+                _apply_recording_cpu_affinity()
     # A custom capture may explicitly select a raw program input. Only inferred
     # ordinary Servo items use accepted-command mirrors.
     config = {**config, 'public_servo_recording_topics': {

@@ -95,13 +95,17 @@ class VrPoseHandler:
             ros is not None and getattr(ros, "ownership", None) and ros.ownership.active
         )
         safety_latched = bool(getattr(self._runtime, "_safety_reason", ""))
-        if a_down and (not intervention_active or safety_latched):
+        is_hand_mode = str(input_mode or "").strip().lower() == "hand"
+        if a_down and (
+            not intervention_active
+            or (safety_latched and not is_hand_mode)
+        ):
             if intervention_active and safety_latched:
                 # 防止同一帧 /vrdata 的 A 键同时被下游解析为 resume_requested=True 而一步跨越 HOLD 直接进入 AUTO。
                 self._suppress_intervention_a_until_release = True
             reason = (
                 "VR hand tracking session started"
-                if input_mode == "hand"
+                if is_hand_mode
                 else "VR controller A button pressed"
             )
             self._runtime._dispatch_safety_resume(reason, origin="vr")

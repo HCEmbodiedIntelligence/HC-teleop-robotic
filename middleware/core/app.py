@@ -9,6 +9,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import secrets
@@ -38,7 +39,7 @@ from .control.intervention_api import register_intervention_routes
 from .control.ros_bridge import RosBridge
 from .control.safety_controller import SafetyController
 from .control.system_metrics import SystemPerformanceSampler, summarize_runtime_performance
-from .control.teleop_api import register_teleop_routes
+from .control.teleop_api import external_publish_rejection, register_teleop_routes
 from .robot.hardware_manifest import infer_manifest_from_observations
 from .diagnostic_logs import DiagnosticLogHandler, DiagnosticLogs, register_log_routes
 from .media.camera_api import build_camera_services, register_camera_routes
@@ -174,7 +175,7 @@ class MiddlewareRuntime:
         self.session_profile_metadata: dict[str, str] = {}
         self.control_runtime = None
         self._control_watch_task = None
-        self._manifest_yaml_cache: tuple[tuple[str, int, int], list[str], list[str]] | None = None
+        self._manifest_yaml_cache: tuple[Any, list[str], list[str], list[str], list[str]] | None = None
         self._diag_summary_cache: tuple[tuple[int, int], list[dict[str, Any]]] | None = None
         self._perf_sampler = SystemPerformanceSampler()
 
@@ -311,6 +312,11 @@ class MiddlewareRuntime:
         self.config["ros"]["stop_topic"] = str(
             self.config.get("safety", {}).get("stop_topic", "/control/emergency_stop")
         )
+        control_enabled = self.control_runtime is not None and self.control_runtime.enabled
+        stop_on_startup = bool(self.config.get("safety", {}).get("stop_on_startup", True))
+        self.config["ros"]["_initial_safety_latched"] = bool(
+            self._safety_reason or control_enabled or stop_on_startup
+        )
         self.ros = control_bridge_class(self.config["ros"])(
             self.config["ros"],
             self.emit,
@@ -381,17 +387,19 @@ class MiddlewareRuntime:
         )
         self.vr.on_native_owner = lambda: SafetyController.revoke_operator_button(self, local_owner=True)
         self.vr.on_owner_release = lambda: SafetyController.pause_on_vr_release(self)
-        self.ros.start()
-        self.recording_ros.start()
-        self.vr.start()
+        await asyncio.to_thread(self.ros.start)
+        await asyncio.to_thread(self.recording_ros.start)
+        await asyncio.to_thread(self.vr.start)
         for camera in self.cameras.values():
-            camera.start()
+            await asyncio.to_thread(camera.start)
         self._log("info", "runtime started")
         control_enabled = self.control_runtime is not None and self.control_runtime.enabled
         if control_enabled:
             self._on_safety_event(
                 "loading control configuration; explicit resume required", force=True
             )
+        elif self._safety_reason:
+            self._on_safety_event(self._safety_reason, force=True)
         elif self.config["safety"].get("stop_on_startup", True):
             self._on_safety_event("middleware startup", force=True)
         self._safety_sync_task = asyncio.create_task(self._sync_safety_state())
@@ -630,15 +638,27 @@ class MiddlewareRuntime:
         active_id = str(profile_meta.get("profile_id") or self.config.get("robot_profiles", {}).get("active") or "")
         exp_arms: list[str] = []
         exp_waist: list[str] = []
+        pub_arms: list[str] = []
+        pub_waist: list[str] = []
         try:
             pdir = selected_profile(self.config, self.config_dir)
             teleop_path = pdir / "arm_teleop.yaml"
+            api_path = pdir / "robot_api.yaml"
             if teleop_path.is_file():
                 stat = teleop_path.stat()
-                cache_key = (str(teleop_path), stat.st_mtime_ns, stat.st_size)
+                api_sig = None
+                if api_path.is_file():
+                    api_stat = api_path.stat()
+                    api_sig = (str(api_path), api_stat.st_mtime_ns, api_stat.st_size)
+                cache_key = (str(teleop_path), stat.st_mtime_ns, stat.st_size, api_sig)
                 cached = self._manifest_yaml_cache
                 if cached is not None and cached[0] == cache_key:
-                    exp_arms, exp_waist = list(cached[1]), list(cached[2])
+                    exp_arms, exp_waist, pub_arms, pub_waist = (
+                        list(cached[1]),
+                        list(cached[2]),
+                        list(cached[3]),
+                        list(cached[4]),
+                    )
                 else:
                     import yaml
 
@@ -648,12 +668,41 @@ class MiddlewareRuntime:
                         loaded = {}
                     teleop = loaded if isinstance(loaded, dict) else {}
                     arms_cfg = teleop.get("arms") if isinstance(teleop.get("arms"), dict) else {}
+                    side_arm_counts: dict[str, int] = {}
                     for side in ("right", "left"):
                         side_cfg = arms_cfg.get(side) if isinstance(arms_cfg.get(side), dict) else {}
-                        exp_arms.extend(side_cfg.get("joint_names") or ())
+                        side_joints = list(side_cfg.get("joint_names") or ())
+                        exp_arms.extend(side_joints)
+                        side_arm_counts[side] = len(side_joints)
                     body_cfg = teleop.get("body") if isinstance(teleop.get("body"), dict) else {}
                     exp_waist.extend(body_cfg.get("waist_joint_names") or ())
-                    self._manifest_yaml_cache = (cache_key, list(exp_arms), list(exp_waist))
+                    if api_sig is not None:
+                        try:
+                            api_loaded = yaml.safe_load(api_path.read_text(encoding="utf-8")) or {}
+                        except yaml.YAMLError:
+                            api_loaded = {}
+                        api_groups = api_loaded.get("groups") if isinstance(api_loaded, dict) else None
+                        if isinstance(api_groups, dict):
+                            for side in ("right", "left"):
+                                gspec = api_groups.get(f"{side}_arm")
+                                if isinstance(gspec, dict) and side_arm_counts.get(side, 0) > 0:
+                                    prefix = str(gspec.get("public_name_prefix") or f"{side}_joint_")
+                                    pub_arms.extend(
+                                        f"{prefix}{idx}" for idx in range(1, side_arm_counts[side] + 1)
+                                    )
+                            wspec = api_groups.get("waist")
+                            if isinstance(wspec, dict) and exp_waist:
+                                wprefix = str(wspec.get("public_name_prefix") or "waist_joint_")
+                                pub_waist.extend(
+                                    f"{wprefix}{idx}" for idx in range(1, len(exp_waist) + 1)
+                                )
+                    self._manifest_yaml_cache = (
+                        cache_key,
+                        list(exp_arms),
+                        list(exp_waist),
+                        list(pub_arms),
+                        list(pub_waist),
+                    )
         except (OSError, ValueError, TypeError, AttributeError):
             pass
         ros = self.ros
@@ -684,6 +733,8 @@ class MiddlewareRuntime:
             active_profile_id=active_id,
             expected_arm_joints=exp_arms,
             expected_waist_joints=exp_waist,
+            expected_public_arm_joints=pub_arms,
+            expected_public_waist_joints=pub_waist,
             observed_joint_names=obs_names,
             observed_joint_age_s=obs_age_s,
             drag_status=drag,
@@ -699,7 +750,29 @@ class MiddlewareRuntime:
             if self.recording_ros
             else {"state": "stopped", "topic_health": {}}
         )
-        ros_status = self.ros.status() if self.ros else {"state": "stopped"}
+        # Ensure safety_generation, safety_reason, and ros.command_mux.output_enabled
+        # come from a consistent generation (no torn pre-resume output_enabled tagged
+        # with post-resume safety_generation).
+        safety_lock = getattr(self, "_safety_event_lock", None)
+        ros_status: dict[str, Any] = {"state": "stopped"}
+        safety_reason = self._safety_reason
+        safety_generation = int(getattr(self, "_safety_event_generation", 0))
+        for _attempt in range(3):
+            if safety_lock is not None:
+                with safety_lock:
+                    gen_before = int(getattr(self, "_safety_event_generation", 0))
+            else:
+                gen_before = int(getattr(self, "_safety_event_generation", 0))
+            ros_status = self.ros.status() if self.ros else {"state": "stopped"}
+            if safety_lock is not None:
+                with safety_lock:
+                    safety_reason = self._safety_reason
+                    safety_generation = int(getattr(self, "_safety_event_generation", 0))
+            else:
+                safety_reason = self._safety_reason
+                safety_generation = int(getattr(self, "_safety_event_generation", 0))
+            if safety_generation == gen_before:
+                break
         ros_status["topic_health"] = {
             **ros_status.get("topic_health", {}),
             **recording_executor_status.get("topic_health", {}),
@@ -776,9 +849,9 @@ class MiddlewareRuntime:
             "control_backend": os.environ.get("HC_CONTROL_BACKEND") or None,
             "uptime_seconds": round(time.time() - self.started_at, 1),
             "websocket_clients": len(self.websockets),
-            "safety_stop_active": bool(self._safety_reason),
-            "safety_reason": self._safety_reason,
-            "safety_generation": int(getattr(self, "_safety_event_generation", 0)),
+            "safety_stop_active": bool(safety_reason),
+            "safety_reason": safety_reason,
+            "safety_generation": safety_generation,
             "ros": ros_status,
             "recording_executor": recording_executor_status,
             "vr": self.vr.status() if self.vr else {"state": "stopped"},
@@ -1112,8 +1185,11 @@ def _build_simulation_guard_middleware(
                 raise web.HTTPConflict(text=conflict[1])
             async with simulation.lock:
                 conflict = runtime_mutation_conflict(runtime)
-                if conflict is not None and request.path != "/api/config":
-                    raise web.HTTPConflict(text=conflict[1])
+                if conflict is not None:
+                    if request.path != "/api/config":
+                        raise web.HTTPConflict(text=conflict[1])
+                    # Let put_config return its structured JSON 409 without stopping simulation.
+                    return await handler(request)
                 stop_required = True
                 if request.path == "/api/config":
                     try:
@@ -1139,7 +1215,9 @@ def _build_simulation_guard_middleware(
     return serialize_simulation_changes
 
 
-async def _stream_simulation_frames(simulation: SimulationService) -> None:
+async def _stream_simulation_frames(
+    simulation: SimulationService, broadcaster: WebSocketBroadcaster | None = None
+) -> None:
     last_frame = None
     while True:
         await asyncio.sleep(1.0 / 30.0)
@@ -1153,7 +1231,10 @@ async def _stream_simulation_frames(simulation: SimulationService) -> None:
         }
         for viewer in tuple(simulation.viewers):
             try:
-                await asyncio.wait_for(viewer.send_json(event), timeout=0.5)
+                if broadcaster is not None:
+                    await broadcaster.send_json(viewer, event, timeout=0.5)
+                else:
+                    await asyncio.wait_for(viewer.send_json(event), timeout=0.5)
             except (ConnectionError, RuntimeError, asyncio.TimeoutError):
                 simulation.set_viewer(viewer, False)
                 try:
@@ -1350,10 +1431,11 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
                         isinstance(p_server, dict)
                         and isinstance(p_server.get("auth"), dict)
                         and p_server["auth"].get("token") == "***"
-                        and isinstance(cur_auth, dict)
-                        and "token" in cur_auth
                     ):
-                        p_server["auth"]["token"] = cur_auth["token"]
+                        if isinstance(cur_auth, dict) and cur_auth.get("token"):
+                            p_server["auth"]["token"] = cur_auth["token"]
+                        else:
+                            p_server["auth"]["token"] = ""
                 return candidate
 
             async with runtime._restart_lock:
@@ -1425,7 +1507,7 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
             if not ok:
                 return ws
             async def _ws_reply(payload: dict[str, Any]) -> None:
-                await asyncio.wait_for(ws.send_json(payload), timeout=1.0)
+                await runtime.broadcaster.send_json(ws, payload, timeout=1.0)
 
             jog_watchdog_task = asyncio.create_task(_jog_watchdog())
             async for message in ws:
@@ -1473,21 +1555,22 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
                                 if want_ack:
                                     await _ws_reply({"kind": "jog_ack", "accepted": True})
                             else:
+                                prev_jog_base_moving = jog_base_moving
+                                is_nz = False
                                 if op == "base":
                                     raw_d = payload.get("data")
                                     try:
                                         is_nz = (
                                             isinstance(raw_d, (list, tuple))
                                             and len(raw_d) == 3
+                                            and all(math.isfinite(float(x)) for x in raw_d)
                                             and any(abs(float(x)) > 1e-6 for x in raw_d)
                                         )
                                     except (TypeError, ValueError):
                                         is_nz = False
-                                    jog_base_moving = bool(is_nz)
-                                    if jog_base_moving:
+                                    if is_nz:
+                                        jog_base_moving = True
                                         jog_last_base_mono = time.monotonic()
-                                elif op == "base_stop":
-                                    jog_base_moving = False
                                 submit_fn = (
                                     getattr(runtime.ros, "submit_jog_command", None)
                                     if runtime.ros
@@ -1498,8 +1581,16 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
                                     if callable(submit_fn)
                                     else False
                                 )
-                                if not accepted and op == "base":
-                                    jog_base_moving = False
+                                if op == "base":
+                                    if accepted:
+                                        jog_base_moving = bool(is_nz)
+                                        if jog_base_moving:
+                                            jog_last_base_mono = time.monotonic()
+                                    else:
+                                        jog_base_moving = prev_jog_base_moving
+                                elif op == "base_stop":
+                                    if accepted:
+                                        jog_base_moving = False
                                 if want_ack:
                                     await _ws_reply({"kind": "jog_ack", "accepted": accepted})
                         elif data.get("kind") == "ros_publish":
@@ -1543,9 +1634,23 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
                                     }
                                 )
                                 continue
+                            rejected = external_publish_rejection(
+                                runtime, topic, msg_type, payload
+                            )
+                            if rejected is not None:
+                                await _ws_reply(
+                                    {
+                                        "kind": "publish_ack",
+                                        "accepted": False,
+                                        "error": rejected[1],
+                                    }
+                                )
+                                continue
                             accepted = bool(
                                 runtime.ros
-                                and runtime.ros.publish(topic, msg_type, payload)
+                                and await asyncio.to_thread(
+                                    runtime.ros.publish, topic, msg_type, payload
+                                )
                             )
                             await _ws_reply({"kind": "publish_ack", "accepted": accepted})
                     except (asyncio.TimeoutError, ConnectionError, RuntimeError):
@@ -1657,7 +1762,9 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
                     finally:
                         if child_socket is not None:
                             child_socket.close()
-            viewer_sender = asyncio.create_task(_stream_simulation_frames(simulation))
+            viewer_sender = asyncio.create_task(
+                _stream_simulation_frames(simulation, runtime.broadcaster)
+            )
             status_pusher = asyncio.create_task(_stream_status_updates())
         except BaseException:
             # aiohttp does not complete normal startup/cleanup if a startup

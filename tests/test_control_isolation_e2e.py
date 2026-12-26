@@ -449,3 +449,51 @@ def test_isolated_intervention_estop_and_fault_safety_resume_unlatches_parent_an
         loopback.node.destroy_subscription(estop_sub)
         loopback.node.destroy_subscription(hw_sub)
         loopback.node.destroy_publisher(ack_pub)
+
+
+def test_blind_review2_isolated_estop_publish_block_zero_base_and_source_snapshot(loopback):
+    from std_msgs.msg import Float64MultiArray
+    from middleware.core.control.control_proxies import IsolatedRosBridge
+
+    base_cmds: list[list[float]] = []
+    base_sub = loopback.node.create_subscription(
+        Float64MultiArray,
+        '/action/base/command',
+        lambda m: base_cmds.append([float(x) for x in m.data]),
+        20,
+    )
+    emitted: list[tuple[dict, list[str]]] = []
+    proxy = IsolatedRosBridge(config(), lambda ev, outs: emitted.append((ev, outs)))
+    try:
+        proxy.start()
+        wait_until(lambda: proxy.control_ready())
+
+        # P1-4: Switch from motion (output_enabled=True) -> vr must IMMEDIATELY update parent snapshot
+        # (output_enabled=False, source='vr') without waiting 150ms!
+        proxy.set_control_source('motion')
+        proxy.set_command_output_enabled(True)
+        assert proxy.status()['command_mux']['output_enabled'] is True
+        proxy.set_control_source('vr')
+        st_immediately = proxy.status()
+        assert st_immediately['command_mux']['source'] == 'vr'
+        assert st_immediately['command_mux']['output_enabled'] is False
+
+        # P0-2: Under latched E-Stop, IsolatedRosBridge.publish() blocks authoritative & positive control topics!
+        proxy.emergency_stop('/control/emergency_stop', 'e2e estop publish gate')
+        assert proxy.publish('/control/hardware/enabled', 'std_msgs/msg/Bool', {'data': True}) is False
+        assert proxy.publish('/control/emergency_stop', 'std_msgs/msg/Bool', {'data': False}) is False
+        assert proxy.publish('/control/teleop/enabled', 'std_msgs/msg/Bool', {'data': True}) is False
+        assert proxy.publish('/teleop/arm/home', 'std_msgs/msg/Bool', {'data': True}) is False
+
+        # P1-3: Even with a revoked fence (pending negative generation), zero-velocity base [0,0,0] brake MUST succeed!
+        proxy._client.revoke_intent()
+        assert proxy.submit_jog_command({'op': 'base', 'data': [0.0, 0.0, 0.0]}) is True
+        wait_until(lambda: any(cmd == [0.0, 0.0, 0.0] for cmd in base_cmds))
+        # Non-zero base velocity MUST still be rejected under revoked fence!
+        assert proxy.submit_jog_command({'op': 'base', 'data': [0.3, 0.0, 0.0]}) is False
+        # P2-6: request_manual_home() MUST be rejected when fence is revoked!
+        with pytest.raises((ValueError, RuntimeError)):
+            proxy.request_manual_home()
+    finally:
+        proxy.stop()
+        loopback.node.destroy_subscription(base_sub)

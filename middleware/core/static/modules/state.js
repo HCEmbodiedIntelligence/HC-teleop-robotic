@@ -180,9 +180,111 @@ export function cloneConfig(value) {
     : JSON.parse(JSON.stringify(value));
 }
 export function setConfig(value) { config = value; }
-export function setPersistedConfig(value) {
+export function setPersistedConfig(value, { preserveTopicRenames = false } = {}) {
   persistedConfig = value && typeof value === 'object' ? cloneConfig(value) : null;
-  pendingTopicRenames.clear();
+  if (!preserveTopicRenames) pendingTopicRenames.clear();
+}
+
+const _openSafeDialogs = new Set();
+
+function _syncSafeDialogBackdrop() {
+  if (typeof document === 'undefined' || !document.body) return;
+  for (const dlg of [..._openSafeDialogs]) {
+    if (!dlg || (!dlg.open && !dlg.hasAttribute?.('open')) || dlg.isConnected === false) {
+      _openSafeDialogs.delete(dlg);
+    }
+  }
+  const hasOpen = _openSafeDialogs.size > 0;
+  document.body.classList?.toggle?.('hc-dialog-open', hasOpen);
+  let backdrop = document.getElementById?.('hcDialogBackdrop');
+  if (hasOpen) {
+    if (!backdrop && typeof document.createElement === 'function') {
+      backdrop = document.createElement('div');
+      backdrop.id = 'hcDialogBackdrop';
+      backdrop.className = 'hc-dialog-backdrop';
+      backdrop.setAttribute?.('aria-hidden', 'true');
+      document.body.appendChild?.(backdrop);
+    }
+    if (backdrop) backdrop.hidden = false;
+  } else if (backdrop) {
+    backdrop.hidden = true;
+  }
+}
+
+let _safeDialogEscBound = false;
+function _ensureSafeDialogEsc() {
+  if (_safeDialogEscBound || typeof document === 'undefined' || typeof document.addEventListener !== 'function') return;
+  _safeDialogEscBound = true;
+  document.addEventListener('keydown', event => {
+    if (event.key !== 'Escape' || _openSafeDialogs.size === 0) return;
+    const list = [..._openSafeDialogs];
+    const top = list[list.length - 1];
+    if (!top) return;
+    let cancelled = false;
+    try {
+      if (typeof Event === 'function' && typeof top.dispatchEvent === 'function') {
+        const ev = new Event('cancel', { cancelable: true });
+        cancelled = !top.dispatchEvent(ev);
+      }
+    } catch (_) {}
+    if (!cancelled) closeSafeDialog(top);
+  });
+}
+
+export function openSafeDialog(dialog) {
+  if (!dialog) return false;
+  _ensureSafeDialogEsc();
+  dialog.classList?.add?.('hc-modal-dialog');
+  dialog.setAttribute?.('aria-modal', 'true');
+  if (!dialog._hcSafeCloseBound && typeof dialog.addEventListener === 'function') {
+    dialog._hcSafeCloseBound = true;
+    dialog.addEventListener('close', () => {
+      _openSafeDialogs.delete(dialog);
+      dialog.classList?.remove?.('hc-modal-dialog');
+      _syncSafeDialogBackdrop();
+    });
+  }
+  // Never call dialog.showModal(): native top-layer showModal() marks the entire
+  // document outside <dialog> (including #stopButton) HTML5 inert and unclickable.
+  if (typeof dialog.show === 'function') {
+    try {
+      if (!dialog.open) dialog.show();
+    } catch (_) {}
+  }
+  if (!dialog.open) {
+    dialog.setAttribute?.('open', '');
+    try { dialog.open = true; } catch (_) {}
+  }
+  _openSafeDialogs.add(dialog);
+  _syncSafeDialogBackdrop();
+  return true;
+}
+
+export function closeSafeDialog(dialog) {
+  if (!dialog) return;
+  _openSafeDialogs.delete(dialog);
+  dialog.classList?.remove?.('hc-modal-dialog');
+  try {
+    if (typeof dialog.close === 'function') {
+      if (dialog.open) dialog.close();
+    } else {
+      dialog.open = false;
+      dialog.removeAttribute?.('open');
+    }
+  } catch (_) {
+    try { dialog.open = false; } catch (_) {}
+    try { dialog.removeAttribute?.('open'); } catch (_) {}
+  }
+  _syncSafeDialogBackdrop();
+}
+
+if (typeof globalThis !== 'undefined') {
+  globalThis.hcOpenDialog = openSafeDialog;
+  globalThis.hcCloseDialog = closeSafeDialog;
+}
+if (typeof window !== 'undefined') {
+  window.hcOpenDialog = openSafeDialog;
+  window.hcCloseDialog = closeSafeDialog;
 }
 export function syncControlSourceState(source, { forceInput = false } = {}) {
   const normalized = String(source || '').trim().toLowerCase();

@@ -1146,17 +1146,35 @@
         }
         return false;
       }
-      if (existing) removeCard(id, false);
+      if (existing) {
+        const exId = Number(existing.entryId) || 0;
+        const inId = Number(entryId) || 0;
+        if (exId > 0 && inId > 0 && inId < exId) return false;
+        removeCard(id, false);
+      }
       if ((source || 'log') === 'log' && subsystem && (normLevel === 'error' || normLevel === 'critical')) {
         const existingBlocker = cards.get(`blocker:recent_subsystem_error:${subsystem}`);
         if (existingBlocker) {
           const bId = Number(existingBlocker.entryId) || 0;
           const lId = Number(entryId) || 0;
-          if (bId > 0 && lId > 0 && lId <= bId) {
+          if (bId > 0 && lId > 0 && lId < bId) {
             return false;
           }
-          if (existingBlocker.hasRecoveryActions && (!Array.isArray(cardActions) || !cardActions.length)) {
-            cardActions = existingBlocker.actions;
+          if (existingBlocker.hasRecoveryActions) {
+            const existingActions = Array.isArray(existingBlocker.actions) ? existingBlocker.actions : [];
+            if (!Array.isArray(cardActions) || !cardActions.length) {
+              cardActions = existingActions;
+            } else {
+              const seenIds = new Set(cardActions.map(a => a && a.id).filter(Boolean));
+              const merged = [...cardActions];
+              for (const act of existingActions) {
+                if (act && act.id && !seenIds.has(act.id)) {
+                  seenIds.add(act.id);
+                  merged.push(act);
+                }
+              }
+              cardActions = merged;
+            }
           }
         }
         dismissedSubsystems.delete(subsystem);
@@ -1581,11 +1599,26 @@
     const unsubscribe = subscribeClearedChange(doc, changedSession => {
       if (!lastSessionId || changedSession === lastSessionId) applyBadge();
     });
+    let polling = false;
+    let activeController = null;
     async function poll() {
-      if (disposed) return;
+      if (disposed || polling) return;
+      polling = true;
+      let fetchTimer = null;
+      let controller = null;
       try {
         if (!doc.hidden) {
-          const response = await fetcher('/api/logs?limit=1&level=error&priority=0', {headers: {'Accept': 'application/json'}});
+          const fetchOpts = {headers: {'Accept': 'application/json'}};
+          const timeoutMs = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : 4000;
+          if (typeof global.AbortController === 'function') {
+            controller = new global.AbortController();
+            activeController = controller;
+            fetchOpts.signal = controller.signal;
+            fetchTimer = global.setTimeout(() => {
+              try { controller.abort(); } catch (_) {}
+            }, timeoutMs);
+          }
+          const response = await fetcher('/api/logs?limit=1&level=error&priority=0', fetchOpts);
           if (disposed) return;
           if (response.ok) {
             const data = await response.json();
@@ -1595,7 +1628,6 @@
               nextSession
               && (retiredBadgeSessions.has(nextSession) || Boolean(alertCenter?.isRetiredSession?.(nextSession)))
             ) {
-              if (!disposed) timer = global.setTimeout(poll, options.interval || 5000);
               return;
             }
             if (lastSessionId && nextSession && nextSession !== lastSessionId) {
@@ -1622,8 +1654,13 @@
           }
         }
       } catch (_) { /* the connection indicator already reports middleware loss */ }
-      if (!disposed) {
-        timer = global.setTimeout(poll, options.interval || 5000);
+      finally {
+        if (fetchTimer !== null) global.clearTimeout(fetchTimer);
+        if (activeController === controller) activeController = null;
+        polling = false;
+        if (!disposed) {
+          timer = global.setTimeout(poll, options.interval || 5000);
+        }
       }
     }
     void poll();
@@ -1632,6 +1669,10 @@
       dispose() {
         disposed = true;
         unsubscribe();
+        if (activeController) {
+          try { activeController.abort(); } catch (_) {}
+          activeController = null;
+        }
         if (timer) {
           global.clearTimeout(timer);
           timer = null;

@@ -169,29 +169,33 @@ def register_runtime_upload_routes(
                 data_directory=runtime.recorder.directory,
             )
             old = runtime.uploads
-            if old is not None:
-                stopped = await asyncio.to_thread(old.stop)
-                if not stopped.get("stopped"):
-                    raise UploadError("ARTIFACT_BUSY", "上传请求尚未结束，请稍后重试")
             try:
-                saved = await asyncio.to_thread(store.update, _update_uploads)
-            except Exception:
                 if old is not None:
-                    old.start()
+                    stopped = await asyncio.to_thread(old.stop)
+                    if not stopped.get("stopped"):
+                        raise UploadError("ARTIFACT_BUSY", "上传请求尚未结束，请稍后重试")
+                try:
+                    saved = await asyncio.to_thread(store.update, _update_uploads)
+                except Exception:
+                    if old is not None:
+                        old.start()
+                    raise
+                if old is not None:
+                    await asyncio.to_thread(old.close)
+                runtime.config["uploads"] = copy.deepcopy(saved["uploads"])
+                runtime.uploads = candidate
+                runtime.upload_error = None
+                runtime.recorder.upload_service = candidate
+                runtime.recorder.binding_snapshot = (
+                    candidate.binding_snapshot
+                    if body["enabled"] and body["auto_enqueue"]
+                    else None
+                )
+                candidate.start()
+                return candidate.status()
+            except Exception:
+                await asyncio.to_thread(candidate.close)
                 raise
-            if old is not None:
-                await asyncio.to_thread(old.close)
-            runtime.config["uploads"] = copy.deepcopy(saved["uploads"])
-            runtime.uploads = candidate
-            runtime.upload_error = None
-            runtime.recorder.upload_service = candidate
-            runtime.recorder.binding_snapshot = (
-                candidate.binding_snapshot
-                if body["enabled"] and body["auto_enqueue"]
-                else None
-            )
-            candidate.start()
-            return candidate.status()
 
     register_upload_routes(app, proxy, update_settings=update_upload_settings)
 

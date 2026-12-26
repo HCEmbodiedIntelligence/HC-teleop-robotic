@@ -1,6 +1,43 @@
 // Storage status and providers live in memory. Keep credentials on the server.
 export const el = id => document.getElementById(id);
 
+export function openStorageDialog(dialog) {
+  if (!dialog) return;
+  if (typeof window !== 'undefined' && typeof window.hcOpenDialog === 'function') {
+    window.hcOpenDialog(dialog);
+    return;
+  }
+  dialog.classList?.add?.('hc-modal-dialog');
+  dialog.setAttribute?.('aria-modal', 'true');
+  if (typeof dialog.show === 'function') {
+    try { if (!dialog.open) dialog.show(); } catch (_) {}
+  }
+  if (!dialog.open) {
+    dialog.setAttribute?.('open', '');
+    try { dialog.open = true; } catch (_) {}
+  }
+}
+
+export function closeStorageDialog(dialog) {
+  if (!dialog) return;
+  if (typeof window !== 'undefined' && typeof window.hcCloseDialog === 'function') {
+    window.hcCloseDialog(dialog);
+    return;
+  }
+  dialog.classList?.remove?.('hc-modal-dialog');
+  try {
+    if (typeof dialog.close === 'function') {
+      if (dialog.open) dialog.close();
+    } else {
+      dialog.open = false;
+      dialog.removeAttribute?.('open');
+    }
+  } catch (_) {
+    try { dialog.open = false; } catch (_) {}
+    try { dialog.removeAttribute?.('open'); } catch (_) {}
+  }
+}
+
 export const CATEGORY_LABELS = {
   all: '全部',
   object_storage: '对象存储',

@@ -1,9 +1,11 @@
 import {
+  closeStorageDialog,
   el,
   findTarget,
   formatBytes,
   get,
   notifyToast,
+  openStorageDialog,
   post,
   refreshStatus,
   setBanner,
@@ -88,7 +90,7 @@ export function openBrowseDialog(targetId, initialPath, onPick) {
   browseTargetId = targetId;
   browseOnPick = onPick;
   el('storageBrowseNewFolder').value = '';
-  el('storageBrowseDialog').showModal();
+  openStorageDialog(el('storageBrowseDialog'));
   void loadBrowseDir(initialPath || '/');
 }
 
@@ -153,15 +155,15 @@ export async function openUploadDialog(preselected = []) {
       picker.textContent = `加载本地数据集失败：${err.message}`;
     }
   }
-  el('storageUploadDialog').showModal();
+  openStorageDialog(el('storageUploadDialog'));
 }
 
 export function bindUploadDialogs() {
   // Browse dialog events
-  el('storageBrowseClose').onclick = () => el('storageBrowseDialog').close();
+  el('storageBrowseClose').onclick = () => closeStorageDialog(el('storageBrowseDialog'));
   el('storageBrowsePickBtn').onclick = () => {
     const picked = browsePath || '/';
-    el('storageBrowseDialog').close();
+    closeStorageDialog(el('storageBrowseDialog'));
     if (typeof browseOnPick === 'function') browseOnPick(picked);
   };
   el('storageBrowseMkdirBtn').onclick = async () => {

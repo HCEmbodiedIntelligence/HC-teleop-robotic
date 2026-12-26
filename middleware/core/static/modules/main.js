@@ -5,6 +5,7 @@ import {
   beginControlMutation,
   clearPendingTopicRenames,
   cloneConfig,
+  closeSafeDialog,
   config,
   configActionInFlight,
   controlMutationPending,
@@ -12,6 +13,8 @@ import {
   discoveredTopics,
   endControlMutation,
   getPath,
+  openSafeDialog,
+  pendingTopicRenames,
   persistedConfig,
   profilesData,
   setConfig,
@@ -38,6 +41,7 @@ import {
   connectWebSocket,
   isControlBusy,
   isPageVisible,
+  refreshStatus,
   renderSafetyButton,
   renderStatus,
   syncControlBusyUi,
@@ -58,6 +62,7 @@ import {
   configureProfileDialog,
   loadProfiles,
   renderConfig,
+  renderConfigInterface,
   renderProfileDetail,
   renderProfiles,
   renderStandardTopics,
@@ -142,7 +147,7 @@ export async function init() {
     if(match?.types?.length)renderRecordTypeOptions(match.types[0]);
   };
   $('#addRecording').onclick=()=>openRecordingEditor();
-  $('#closeRecordingEdit').onclick=$('#cancelRecordingEdit').onclick=()=>$('#recordingEditDialog').close();
+  $('#closeRecordingEdit').onclick=$('#cancelRecordingEdit').onclick=()=>closeSafeDialog($('#recordingEditDialog'));
   $('#recordingEditForm').onsubmit=saveRecordingEditor;
   $('#refreshProfiles').onclick=()=>loadProfiles($('#robotProfileSelect').value);
   $('#robotProfileSelect').onchange=renderProfileDetail;
@@ -263,22 +268,52 @@ export async function init() {
     if(changed) renderCameraCompatibilityHint();
   };
   const applySavedConfig=(nextCfg, scope='all', dirtyCameraDom=null)=>{
-    setPersistedConfig(nextCfg);
+    if (scope === 'config' && config && typeof config === 'object') {
+      setPersistedConfig(nextCfg, { preserveTopicRenames: true });
+      const merged = cloneConfig(nextCfg);
+      if (config.camera !== undefined) merged.camera = cloneConfig(config.camera);
+      if (config.ros && typeof config.ros === 'object') {
+        if (!merged.ros || typeof merged.ros !== 'object') merged.ros = {};
+        if (config.ros.recording !== undefined) merged.ros.recording = cloneConfig(config.ros.recording);
+        if (Array.isArray(config.ros.subscriptions)) merged.ros.subscriptions = cloneConfig(config.ros.subscriptions);
+      }
+      setConfig(merged);
+      const configRoot = $('#config');
+      const cfgInputs = configRoot
+        ? $$('[data-path]', configRoot)
+        : $$('[data-path]').filter(el => !String(el?.dataset?.path || '').startsWith('camera.'));
+      for (const input of cfgInputs) {
+        const val = getPath(merged, input.dataset.path);
+        if (input.type === 'checkbox') input.checked = Boolean(val);
+        else input.value = val ?? '';
+        if (input.dataset) delete input.dataset.dirty;
+      }
+      renderConfigInterface();
+      return;
+    }
     if (scope === 'cameras' && config && typeof config === 'object') {
+      setPersistedConfig(nextCfg, { preserveTopicRenames: true });
       const merged = cloneConfig(config);
       merged.camera = cloneConfig(nextCfg?.camera || {});
-      if (Array.isArray(nextCfg?.ros?.subscriptions)) {
+      const enabledCamTopics = new Set(
+        (Array.isArray(nextCfg?.camera?.streams) ? nextCfg.camera.streams : [])
+          .filter(stream => stream?.enabled && stream?.topic)
+          .map(stream => String(stream.topic))
+      );
+      for (const [oldTopic, newTopic] of [...pendingTopicRenames.entries()]) {
+        if (enabledCamTopics.has(newTopic)) pendingTopicRenames.delete(oldTopic);
+      }
+      if (Array.isArray(nextCfg?.ros?.subscriptions) && enabledCamTopics.size) {
         if (!merged.ros || typeof merged.ros !== 'object') merged.ros = {};
         const curSubs = Array.isArray(merged.ros.subscriptions) ? merged.ros.subscriptions : [];
         for (const sub of nextCfg.ros.subscriptions) {
-          if (sub?.topic && !curSubs.some(item => item?.topic === sub.topic)) {
+          if (sub?.topic && enabledCamTopics.has(sub.topic) && !curSubs.some(item => item?.topic === sub.topic)) {
             curSubs.push(cloneConfig(sub));
           }
         }
         merged.ros.subscriptions = curSubs;
       }
       setConfig(merged);
-      clearPendingTopicRenames();
       $$('[data-path]').forEach(input => {
         if (!String(input?.dataset?.path || '').startsWith('camera.')) return;
         const val = getPath(merged, input.dataset.path);
@@ -291,6 +326,7 @@ export async function init() {
       renderStandardTopics();
       return;
     }
+    setPersistedConfig(nextCfg);
     if (scope === 'recording' && config && typeof config === 'object') {
       const merged = cloneConfig(config);
       if (!merged.ros || typeof merged.ros !== 'object') merged.ros = {};
@@ -320,16 +356,25 @@ export async function init() {
     if (error?.payload?.config && typeof error.payload.config === 'object') {
       applySavedConfig(error.payload.config, scope, dirtyCameraDom);
     } else {
-      clearPendingTopicRenames();
       const rollbackCfg = persistedConfig ? cloneConfig(persistedConfig) : prevConfig;
       if (rollbackCfg) {
-        if (scope === 'cameras' && prevConfig) {
+        if (scope === 'config' && prevConfig) {
+          const merged = cloneConfig(rollbackCfg);
+          if (prevConfig.camera !== undefined) merged.camera = cloneConfig(prevConfig.camera);
+          if (prevConfig.ros && typeof prevConfig.ros === 'object') {
+            if (!merged.ros || typeof merged.ros !== 'object') merged.ros = {};
+            if (prevConfig.ros.recording !== undefined) merged.ros.recording = cloneConfig(prevConfig.ros.recording);
+            if (Array.isArray(prevConfig.ros.subscriptions)) merged.ros.subscriptions = cloneConfig(prevConfig.ros.subscriptions);
+          }
+          setConfig(merged);
+        } else if (scope === 'cameras' && prevConfig) {
           const merged = cloneConfig(prevConfig);
           merged.camera = cloneConfig(rollbackCfg.camera || {});
           setConfig(merged);
           renderCameraStreams();
           renderCameraCompatibilityHint();
         } else {
+          clearPendingTopicRenames();
           setConfig(rollbackCfg);
           renderRecordingRules();
           renderStandardTopics();
@@ -424,7 +469,7 @@ export async function init() {
         body: JSON.stringify({ force, selection }),
       });
       toast(`已开始话题录制：${result.path}`);
-      renderStatus(await api('/api/status'));
+      await refreshStatus({ background: true });
     } catch (error) {
       toast(`启动录制失败：${error.message}`, true);
     }
@@ -465,10 +510,10 @@ export async function init() {
               tbody.append(tr);
             }
             $('#confirmForceStartBtn').onclick = async () => {
-              dialog.close();
+              closeSafeDialog(dialog);
               await triggerStartRecording(true);
             };
-            dialog.showModal();
+            openSafeDialog(dialog);
             return;
           }
         }
@@ -484,7 +529,7 @@ export async function init() {
         const result=await api('/api/recording/stop',{method:'POST'});
         window.platformRecordingStopped?.();
         toast(`话题录制已停止，本次共录制 ${result.status?.messages||0} 条消息`);
-        renderStatus(await api('/api/status'));
+        await refreshStatus({ background: true });
       } catch(error){toast(`停止录制失败：${error.message}`,true);}
     };
   }
@@ -557,8 +602,8 @@ export async function init() {
   if($('#datasetFilterReset')) {
     $('#datasetFilterReset').onclick = resetDatasetFilters;
   }
-  if($('#closeDatasetEdit')) $('#closeDatasetEdit').onclick = () => $('#datasetEditDialog')?.close?.();
-  if($('#cancelDatasetEdit')) $('#cancelDatasetEdit').onclick = () => $('#datasetEditDialog')?.close?.();
+  if($('#closeDatasetEdit')) $('#closeDatasetEdit').onclick = () => closeSafeDialog($('#datasetEditDialog'));
+  if($('#cancelDatasetEdit')) $('#cancelDatasetEdit').onclick = () => closeSafeDialog($('#datasetEditDialog'));
   if($('#datasetEditAddTagBtn')) {
     $('#datasetEditAddTagBtn').onclick = () => addDatasetEditTags($('#datasetEditTagInput')?.value || '');
   }
@@ -583,8 +628,8 @@ export async function init() {
       if ($('#datasetBatchRobotValue')) $('#datasetBatchRobotValue').hidden = $('#datasetBatchRobotMode').value !== 'set';
     };
   }
-  if($('#closeDatasetBatchEdit')) $('#closeDatasetBatchEdit').onclick = () => $('#datasetBatchEditDialog')?.close?.();
-  if($('#cancelDatasetBatchEdit')) $('#cancelDatasetBatchEdit').onclick = () => $('#datasetBatchEditDialog')?.close?.();
+  if($('#closeDatasetBatchEdit')) $('#closeDatasetBatchEdit').onclick = () => closeSafeDialog($('#datasetBatchEditDialog'));
+  if($('#cancelDatasetBatchEdit')) $('#cancelDatasetBatchEdit').onclick = () => closeSafeDialog($('#datasetBatchEditDialog'));
   if($('#datasetBatchEditForm')) $('#datasetBatchEditForm').onsubmit = saveDatasetBatchEdit;
 
   $$('[data-dataset-format]').forEach(button => {
@@ -708,9 +753,9 @@ export async function init() {
             mode,
           }),
         });
-        $('#startReplayDialog').close();
+        closeSafeDialog($('#startReplayDialog'));
         toast(`已开始重放 ${filename} (${speed}x) · 遥操作已自动暂停以防冲突`);
-        renderStatus(await api('/api/status'));
+        await refreshStatus({ background: true });
       } catch (err) {
         toast(`启动重放失败：${err.message}`, true);
       }
@@ -722,7 +767,7 @@ export async function init() {
       const isPaused = $('#pauseResumeReplayBtn').textContent.includes('继续');
       try {
         await api(isPaused ? '/api/replay/resume' : '/api/replay/pause', { method: 'POST' });
-        renderStatus(await api('/api/status'));
+        await refreshStatus({ background: true });
       } catch (err) {
         toast(`操作失败：${err.message}`, true);
       }
@@ -734,7 +779,7 @@ export async function init() {
       try {
         await api('/api/replay/stop', { method: 'POST' });
         toast('重放已停止');
-        renderStatus(await api('/api/status'));
+        await refreshStatus({ background: true });
       } catch (err) {
         toast(`停止失败：${err.message}`, true);
       }
@@ -755,7 +800,7 @@ export async function init() {
       } finally {
         delete replayHomeBtn.dataset.pending;
         replayHomeBtn.disabled = false;
-        try { renderStatus(await api('/api/status')); } catch (_) {}
+        await refreshStatus({ background: true });
       }
     };
   }
@@ -774,7 +819,7 @@ export async function init() {
             loop: $('#replayLoopToggle').checked,
           }),
         });
-        renderStatus(await api('/api/status'));
+        await refreshStatus({ background: true });
       } catch (err) {
         toast(`更改倍速失败：${err.message}`, true);
       }
@@ -796,7 +841,7 @@ export async function init() {
             loop,
           }),
         });
-        renderStatus(await api('/api/status'));
+        await refreshStatus({ background: true });
       } catch (err) {
         toast(`更改循环模式失败：${err.message}`, true);
       }
@@ -828,7 +873,7 @@ export async function init() {
       endControlMutation();
       syncControlBusyUi();
       for(const b of buttons)b.classList.toggle('active',b.dataset.source===targetActive);
-      try { renderStatus(await api('/api/status')); } catch (_) {}
+      await refreshStatus({ background: true });
     }
   };
   if($('#sourceVr'))$('#sourceVr').onclick=()=>setControlSource('vr');

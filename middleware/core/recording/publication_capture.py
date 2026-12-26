@@ -273,6 +273,8 @@ class PublicationCapture:
             assignable = set(online)
             min_cores = 12
             topo_support: set[int] = set()
+            topo_rt_reserved: set[int] = set()
+            topo_loaded = False
             is_auto_export_fn = None
             try:
                 from tools.runtime.cpu_topology import (
@@ -283,22 +285,29 @@ class PublicationCapture:
 
                 is_auto_export_fn = is_auto_exported_topology_var
                 topo = load_cpu_topology(prefer_mode_specific=True)
+                topo_loaded = True
                 min_cores = max(1, int(topo.min_cores))
                 topo_support = set(topo.support_cpus)
+                topo_rt_reserved = set(topo.rt_exclusive_cpus)
+                if topo.marvin_rt_cpu is not None:
+                    topo_rt_reserved.add(topo.marvin_rt_cpu)
                 cg = _detect_cgroup_cpuset()
                 real_online = _detect_online_cpus()
                 if cg and (not real_online or (cg & real_online) != real_online):
                     assignable = online & cg
             except Exception:
                 pass
-            enough_cores = len(assignable) >= min_cores
+            enough_cores = (
+                len(assignable) >= min_cores
+                and os.environ.get('HC_TOPOLOGY_ACTIVE', '').strip() != '0'
+            )
             raw_spec = os.environ.get('HC_SUPPORT_CPUS')
             spec = (raw_spec or '').strip().lower()
             if (
                 raw_spec is not None
                 and callable(is_auto_export_fn)
                 and is_auto_export_fn('HC_SUPPORT_CPUS', raw_spec)
-                and (not enough_cores or os.environ.get('HC_TOPOLOGY_ACTIVE', '').strip() == '0')
+                and not enough_cores
             ):
                 spec = 'auto'
             target = set()
@@ -317,11 +326,16 @@ class PublicationCapture:
                         target.add(int(part))
                 target &= assignable
             elif enough_cores:
-                cand = topo_support & assignable
+                cand = (topo_support & assignable) - topo_rt_reserved
                 if cand:
-                    target = {min(cand)} if 5 not in cand else {5}
-                elif min_cores >= 12:
-                    target = {5} if 5 in assignable else {4, 5} & assignable
+                    target = {5} if 5 in cand else {min(cand)}
+                elif not topo_loaded and min_cores >= 12:
+                    # Fallback only if cpu_topology failed to load; never fall back to CPU 4
+                    # (HC_X1L_MARVIN_RT_CPU).
+                    if 5 in assignable:
+                        target = {5}
+                    elif 6 in assignable:
+                        target = {6}
             if target:
                 os.sched_setaffinity(0, target)
         except (OSError, ValueError):

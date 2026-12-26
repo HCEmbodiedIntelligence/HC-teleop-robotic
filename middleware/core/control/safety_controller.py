@@ -343,7 +343,8 @@ class SafetyController:
                 if not current():
                     runtime._on_safety_event("platform authorization ended during handoff", force=True)
                     return False, "platform authorization expired"
-                runtime._operator_button_claim = (authorized, receipt[0], fence, False)
+                runtime._safety_event_generation = int(getattr(runtime, "_safety_event_generation", 0)) + 1
+                runtime._operator_button_claim = (authorized, runtime._safety_event_generation, fence, False)
                 runtime._safety_reason = ""
                 runtime.emit(envelope("safety_resume", "middleware", {"reason": "voluntary operator handoff"}),
                              ["websocket", "udp"])
@@ -485,6 +486,17 @@ class SafetyController:
                             "warning",
                             "intervention fault recovery timed out; safety stop remains active",
                         )
+                        if (
+                            runtime.ros is not None
+                            and safety_generation == getattr(runtime, "_safety_event_generation", 0)
+                        ):
+                            try:
+                                runtime.ros.emergency_stop(
+                                    stop_topic,
+                                    str(getattr(runtime, "_safety_reason", "") or "intervention fault recovery timed out"),
+                                )
+                            except Exception:
+                                pass
                         return False
         if not handled_by_intervention and runtime.ros is not None:
             if isolated:
@@ -506,8 +518,34 @@ class SafetyController:
                     runtime.ros.publish(
                         "/control/teleop/enabled", "std_msgs/msg/Bool", {"data": source == "vr"}
                     )
+                    runtime._safety_event_generation = int(getattr(runtime, "_safety_event_generation", 0)) + 1
+                    runtime._operator_button_claim = None
+                    runtime._vr_release_receipt = None
+                    runtime._safety_reason = ""
+                    if runtime.player is not None:
+                        runtime.player.acknowledge_reset()
+                    denied_vr = SafetyController.runtime_vr_denied_reason(runtime)
+                    outputs = ["websocket", "udp"] if (from_vr and not denied_vr) else ["websocket"]
+                    runtime.emit(
+                        envelope("safety_resume", "middleware", {"reason": reason}),
+                        outputs,
+                    )
+                    if denied_vr and getattr(runtime, "vr", None) is not None:
+                        runtime.vr.send_event(
+                            envelope(
+                                "safety_stop",
+                                "middleware",
+                                {
+                                    "reason": denied_vr,
+                                    "control_locked": True,
+                                    "state_snapshot": True,
+                                },
+                            )
+                        )
+                    return True
 
         def notify_resumed() -> None:
+            runtime._safety_event_generation = int(getattr(runtime, "_safety_event_generation", 0)) + 1
             runtime._operator_button_claim = None
             runtime._vr_release_receipt = None
             runtime._safety_reason = ""
@@ -577,21 +615,28 @@ class SafetyController:
     def dispatch_resume(
         runtime: Any, reason: str, *, origin: str = "dashboard"
     ) -> None:
-        if getattr(runtime.ros, "isolated_control_process", False) is not True:
-            runtime._on_safety_resume(reason, origin=origin)
+        if getattr(runtime, "_stopping", False) or runtime.ros is None:
             return
-        fence = runtime.ros.authorization_fence()
-        if runtime._stopping or runtime._control_commands is None:
+        isolated = getattr(runtime.ros, "isolated_control_process", False) is True
+        fence = runtime.ros.authorization_fence() if isolated else None
+        executor = getattr(runtime, "_control_commands", None)
+        slots = getattr(runtime, "_control_command_slots", None)
+        if executor is None:
+            if not isolated:
+                runtime._on_safety_resume(reason, origin=origin)
             return
-        if not runtime._control_command_slots.acquire(blocking=False):
+        if slots is not None and not slots.acquire(blocking=False):
             runtime._log("warning", "control command queue is full; press A again to resume")
             return
         try:
-            future = runtime._control_commands.submit(
-                runtime._on_safety_resume, reason, expected_fence=fence, origin=origin
-            )
+            kwargs: dict[str, Any] = {"origin": origin}
+            if isolated:
+                kwargs["expected_fence"] = fence
+            future = executor.submit(runtime._on_safety_resume, reason, **kwargs)
         except RuntimeError:
-            runtime._control_command_slots.release()
+            if slots is not None:
+                slots.release()
             return
-        future.add_done_callback(lambda _: runtime._control_command_slots.release())
+        if slots is not None:
+            future.add_done_callback(lambda _: slots.release())
 

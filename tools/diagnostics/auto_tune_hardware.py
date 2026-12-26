@@ -22,6 +22,9 @@ import time
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+_DEPS_DIR = Path(os.environ.get("HC_TELEOP_DEPS_DIR") or (REPO_ROOT / ".deps"))
+if _DEPS_DIR.is_dir() and str(_DEPS_DIR) not in sys.path:
+    sys.path.insert(0, str(_DEPS_DIR))
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
@@ -103,18 +106,25 @@ def detect_cpu_topology(
 
     # Choose one homogeneous capacity metric across all online CPUs so different units
     # (kHz vs CPPC perf vs normalized 1024 capacity) are never compared against each other.
+    # Prefer kernel architectural cpu_capacity when it differentiates heterogeneous cores
+    # (essential for ARM big.LITTLE where IPC differs much more than max frequency).
     capacity_source = "none"
-    for key, label in (
-        ("cpufreq_khz", "cpufreq"),
-        ("cppc_perf", "acpi_cppc"),
-        ("cpu_capacity", "cpu_capacity"),
-    ):
-        if raw_records and all(r[key] > 0 for r in raw_records):
-            capacity_source = label
-            metric_key = key
-            break
-    else:
-        metric_key = ""
+    metric_key = ""
+    if raw_records and all(r["cpu_capacity"] > 0 for r in raw_records):
+        cap_vals = {r["cpu_capacity"] for r in raw_records}
+        if len(cap_vals) >= 2:
+            capacity_source = "cpu_capacity"
+            metric_key = "cpu_capacity"
+    if not metric_key:
+        for key, label in (
+            ("cpufreq_khz", "cpufreq"),
+            ("cppc_perf", "acpi_cppc"),
+            ("cpu_capacity", "cpu_capacity"),
+        ):
+            if raw_records and all(r[key] > 0 for r in raw_records):
+                capacity_source = label
+                metric_key = key
+                break
 
     scores = [r[metric_key] for r in raw_records if metric_key and r[metric_key] > 0]
     unique_scores = sorted(set(scores))
@@ -123,19 +133,18 @@ def detect_cpu_topology(
     p_cutoff = 0
     heterogeneous = False
     if len(unique_scores) >= 2 and min_score > 0:
-        best_gap_ratio = 1.0
-        best_idx = 0
-        for idx in range(len(unique_scores) - 1):
+        # Walk DOWN from the top tier and pick the HIGHEST significant gap (>= 18%) so
+        # 3-tier Core Ultra (P + E + LP-E, where E/LP-E > P/E) still separates true P-cores
+        # from E/LP-E, while preserving 10-16% Intel Turbo Boost Max favored P-cores in P.
+        top_gap_cutoff = 0
+        for idx in range(len(unique_scores) - 2, -1, -1):
             gap_ratio = unique_scores[idx + 1] / max(1, unique_scores[idx])
-            if gap_ratio > best_gap_ratio:
-                best_gap_ratio = gap_ratio
-                best_idx = idx
-        # Use largest relative frequency/capacity gap (>= 18%) to separate true P-cores
-        # (including both normal P-cores and Intel Turbo Boost Max 3.0 favored P-cores)
-        # from E-cores, without mislabeling normal P-cores as E-cores on 10-16% Turbo Max steps.
-        if best_gap_ratio >= 1.18:
+            if gap_ratio >= 1.18:
+                top_gap_cutoff = unique_scores[idx + 1]
+                break
+        if top_gap_cutoff > 0:
             heterogeneous = True
-            p_cutoff = unique_scores[best_idx + 1]
+            p_cutoff = top_gap_cutoff
         elif (max_score / max(1, min_score)) >= 1.22:
             heterogeneous = True
             p_cutoff = int(max_score * 0.85)
@@ -429,28 +438,41 @@ def plan_resource_allocation(
         rem = [cid for cid in all_ids if cid not in (sys_sibs | rt_reserved)]
         if not rem:
             rem = [cid for cid in all_ids if cid not in rt_reserved] or [sys_cpu]
-        # Prefer P-cores for support, E-cores / higher IDs for wide media & recording pool.
-        rem_p = [cid for cid in rem if by_id.get(cid, {}).get("tier", "P") == "P"]
-        rem_e = [cid for cid in rem if by_id.get(cid, {}).get("tier", "P") == "E"]
-        ordered = rem_p + rem_e
-        if len(ordered) >= 6:
-            support = set(ordered[:2])
-            dataset = {ordered[2]}
-            media = set(ordered[3:])
-        elif len(ordered) >= 3:
-            support = {ordered[0]}
-            dataset = {ordered[1]}
-            media = set(ordered[2:])
-        elif len(ordered) >= 2:
-            support = {ordered[0]}
-            dataset = {ordered[0]}
-            # Avoid squeezing all camera/WebRTC/recording work onto a single SMT sibling thread
-            # (e.g. 6C/12T where only 1 non-system physical core = 2 threads remains outside RT).
-            media = (set(ordered) | sys_sibs) - rt_reserved
+        # Group remaining logical CPUs by physical core so SMT sibling threads stay in the
+        # same pool and heavy media/recording never shares a physical core with dataset/support.
+        phys_map: dict[tuple[int, int], list[int]] = {}
+        for cid in rem:
+            info = by_id.get(cid)
+            if info:
+                pkey = (int(info.get("package_id", 0)), int((info.get("siblings") or (cid,))[0]))
+            else:
+                pkey = (0, cid)
+            phys_map.setdefault(pkey, []).append(cid)
+        phys_groups = [sorted(g) for g in phys_map.values()]
+        phys_groups.sort(
+            key=lambda g: (
+                0 if by_id.get(g[0], {}).get("tier", "P") == "P" else 1,
+                g[0],
+            )
+        )
+        if len(phys_groups) >= 6:
+            support = {c for g in phys_groups[:2] for c in g}
+            dataset = set(phys_groups[2])
+            media = {c for g in phys_groups[3:] for c in g}
+        elif len(phys_groups) >= 3:
+            support = set(phys_groups[0])
+            dataset = set(phys_groups[1])
+            media = {c for g in phys_groups[2:] for c in g}
+        elif len(phys_groups) == 2:
+            support = set(phys_groups[0])
+            dataset = set(phys_groups[0])
+            # Keep media on the second physical core; if non-SMT (1 thread), include sys_sibs for headroom.
+            second = set(phys_groups[1])
+            media = second if len(second) >= 2 else ((set(rem) | sys_sibs) - rt_reserved)
         else:
-            support = set(ordered)
-            dataset = set(ordered)
-            media = set(ordered) | sys_sibs
+            support = set(rem)
+            dataset = set(rem)
+            media = (set(rem) | sys_sibs) - rt_reserved
         return support, dataset, media
 
     # Carve shared dataset & media pools outside the union of STD and X1L RT cores so one
@@ -460,7 +482,7 @@ def plan_resource_allocation(
         plan_notes.append(
             "Non-RT CPU pool is tight; support and dataset roles share cores and media pool is limited to remaining threads (8+ physical cores recommended for concurrent X1L control and heavy transcoding)."
         )
-    freed_non_ecat = (x1l_rt_set - std_rt_set) - std_rt_reserved
+    freed_non_ecat = x1l_rt_reserved - std_rt_reserved
     std_support = (freed_non_ecat | x1l_support) - std_rt_reserved
     if not std_support:
         std_support = set(x1l_support)
@@ -506,11 +528,11 @@ def plan_resource_allocation(
         "HC_V23_CPU": v23_cpu_out,
         "HC_CONTROL_CPU": ctrl_cpu_out,
         "HC_STD_MARVIN_RT_CPU": str(std_marvin),
-        "HC_STD_RT_EXCLUSIVE_CPUS": format_cpu_set(std_rt_set),
+        "HC_STD_RT_EXCLUSIVE_CPUS": format_cpu_set(std_rt_reserved),
         "HC_STD_SUPPORT_CPUS": format_cpu_set(std_support),
         "HC_X1L_ECAT_CPU": str(ecat_cpu),
         "HC_X1L_MARVIN_RT_CPU": str(x1l_marvin),
-        "HC_X1L_RT_EXCLUSIVE_CPUS": format_cpu_set(x1l_rt_set),
+        "HC_X1L_RT_EXCLUSIVE_CPUS": format_cpu_set(x1l_rt_reserved),
         "HC_X1L_SUPPORT_CPUS": format_cpu_set(x1l_support),
         "HC_DATASET_CPUS": format_cpu_set(dataset_pool),
         "HC_MEDIA_CPUS": format_cpu_set(media_pool),
@@ -591,7 +613,7 @@ def run_micro_benchmark(
             except Exception:
                 pass
 
-    target_dir = work_dir if work_dir is not None else (REPO_ROOT / "runtime")
+    target_dir = work_dir if work_dir is not None else Path(tempfile.gettempdir())
     target_dir.mkdir(parents=True, exist_ok=True)
     chunk = b"\x5a" * (1024 * 1024)  # 1 MiB
     chunks = 16

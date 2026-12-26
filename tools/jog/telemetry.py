@@ -143,6 +143,12 @@ def ws_telemetry_worker(session_info: JogSession, ros_node, bg_stop: threading.E
                                         if pkt.get("kind") in ("connected", "status") and isinstance(
                                             payload, dict
                                         ):
+                                            if "safety_generation" in payload:
+                                                obs_gen = getattr(
+                                                    http_client, "observe_safety_generation", None
+                                                )
+                                                if callable(obs_gen):
+                                                    obs_gen(payload.get("safety_generation"))
                                             if "jog_ws_control" in payload:
                                                 set_sup = getattr(
                                                     ros_node,

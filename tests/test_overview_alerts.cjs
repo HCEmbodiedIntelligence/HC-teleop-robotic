@@ -2529,24 +2529,27 @@ test('round8: first-paint E-Stop, abort in-flight resume on E-Stop, single WS ac
     assert.equal(center.size(), 1);
     assert.ok(docL.querySelector('#alertPopupStack button[data-action-id="clear_arms"]'), '[机械臂清错] must render');
 
-    // 5s watchBadge poll arrives for the SAME id=50 (before 9s auto-dismiss): pause hover so only 5s poll runs,
-    // verify card is NOT replaced by an actionless card and [机械臂清错] remains present!
+    // 5s watchBadge poll arrives for the SAME id=50 (before 9s auto-dismiss):
+    // upgrades the transient 9s warning card in-place into a sticky error card while keeping [机械臂清错]!
     const cardEl = docL.querySelector('#alertPopupStack .alert-popup');
     cardEl.dispatchEvent(new domLogs.window.Event('mouseenter'));
     emitErr50 = true;
     timers.fireAll();
     await settle();
     assert.equal(center.size(), 1);
-    assert.ok(docL.querySelector('#alertPopupStack button[data-action-id="clear_arms"]'), 'watchBadge must not strip [机械臂清错]');
+    const upgradedCard = docL.querySelector('#alertPopupStack .alert-popup');
+    assert.ok(upgradedCard.classList.contains('error'), 'same entryId=50 log error must upgrade 9s warning card to sticky error card');
+    assert.ok(docL.querySelector('#alertPopupStack button[data-action-id="clear_arms"]'), 'watchBadge upgrade must preserve [机械臂清错]');
 
-    // Unpause -> 9s auto-dismiss fires -> subsequent watchBadge polls for id=50 must NOT pop a second time!
-    cardEl.dispatchEvent(new domLogs.window.Event('mouseleave'));
+    // Sticky error card does NOT auto-dismiss after 9s; user closing it suppresses subsequent watchBadge polls for id=50!
     timers.fireAll();
     await settle();
+    assert.equal(center.size(), 1, 'upgraded sticky error card must not auto-dismiss after 9s');
+    docL.querySelector('#alertPopupStack .alert-popup-close').click();
     assert.equal(center.size(), 0);
     timers.fireAll();
     await settle();
-    assert.equal(center.size(), 0, 'auto-dismissed entryId=50 must not pop a second time on later watchBadge poll');
+    assert.equal(center.size(), 0, 'dismissed entryId=50 must not pop a second time on later watchBadge poll');
   } finally {
     if (badgeWatcher) badgeWatcher.dispose();
     panel.dispose();
@@ -2601,7 +2604,8 @@ test('blind-review1: resume_safety post-202 status window keeps #stopButton in E
       ],
     });
     assert.equal(center.size(), 3);
-    // Same entryId=50 arrives via 5s watchBadge pushLogEntry -> must NOT evict topic_warn_1 or topic_warn_2!
+    // Same entryId=50 arrives via 5s watchBadge pushLogEntry -> upgrades warning card in-place into sticky error
+    // card BEFORE evictIfNeeded so topic_warn_1 and topic_warn_2 are NEVER evicted!
     const pushed = center.pushLogEntry({
       id: 50,
       level: 'error',
@@ -2610,7 +2614,19 @@ test('blind-review1: resume_safety post-202 status window keeps #stopButton in E
       message: 'servo fault 50',
       time: '2026-12-26T22:00:00Z',
     });
-    assert.equal(pushed, false);
+    assert.equal(pushed, true);
+    assert.equal(center.size(), 3);
+    assert.ok(domCards.window.document.querySelector('#alertPopupStack .alert-popup.error'));
+    // Older entryId=49 is still ignored without evicting anything
+    const pushedOlder = center.pushLogEntry({
+      id: 49,
+      level: 'error',
+      subsystem: 'hardware',
+      source: 'marvin',
+      message: 'older servo fault 49',
+      time: '2026-12-26T21:59:00Z',
+    });
+    assert.equal(pushedOlder, false);
     assert.equal(center.size(), 3);
     const titles = Array.from(
       domCards.window.document.querySelectorAll('#alertPopupStack .alert-popup-title')
@@ -2823,6 +2839,276 @@ test('blind-review1: resume_safety post-202 status window keeps #stopButton in E
     assert.equal(wristSelect.value, '/cam/wrist/compressed');
     await doc.querySelector('#saveRecording').onclick();
     assert.equal(doc.querySelector('[data-camera-select="d405_left"]').value, '/cam/wrist/compressed');
+  } finally {
+    dom.window.close();
+  }
+});
+
+test('blind-review2: non-showModal dialogs keep #stopButton clickable, TimeoutError reconciles status, null status fetch keeps button state, #saveConfig/#saveCameras stay isolated, and poll guards prevent stacking', async () => {
+  const vm = require('node:vm');
+  const ROOT = path.resolve(__dirname, '..');
+  const html = fs.readFileSync(path.join(ROOT, 'middleware/core/static/index.html'), 'utf8');
+  const appSrc = fs.readFileSync(path.join(ROOT, 'middleware/core/static/app.js'), 'utf8');
+  const dom = new JSDOM(html, {url: 'http://192.168.8.10:7876/#overview', pretendToBeVisual: true});
+  const doc = dom.window.document;
+
+  let showModalCalls = 0;
+  dom.window.HTMLDialogElement.prototype.showModal = function () {
+    showModalCalls += 1;
+    this.open = true;
+  };
+  dom.window.HTMLDialogElement.prototype.show = function () {
+    this.open = true;
+    this.setAttribute('open', '');
+  };
+  dom.window.HTMLDialogElement.prototype.close = function () {
+    this.open = false;
+    this.removeAttribute('open');
+    this.dispatchEvent(new dom.window.Event('close'));
+  };
+
+  let outputEnabled = false;
+  let safetyGen = 10;
+  let failConfigSave = false;
+  let resumeHang = false;
+  let status401 = false;
+  let holdSimFetch = null;
+  let simFetchCount = 0;
+  let statusFetchResolvers = [];
+  let holdStatusQueue = false;
+
+  let savedCfg = {
+    server: {host: '0.0.0.0', port: 7876, auth: {token: '***'}},
+    safety: {enabled: true, stop_on_startup: true, stop_topic: '/control/emergency_stop'},
+    vr: {web_pose_hz: 30},
+    robot_profiles: {root: 'adapters/robots', active: 'x1'},
+    simulation: {headless: true},
+    camera: {
+      enabled: true,
+      codec: 'H264',
+      fec: {enabled: false},
+      streams: [
+        {id: 'head', enabled: true, topic: '/cam/head/compressed', codec: 'H264'},
+        {id: 'overhead', enabled: false, topic: '', codec: 'H264'},
+        {id: 'd405_left', enabled: false, topic: '', codec: 'H264'},
+        {id: 'd405_right', enabled: false, topic: '', codec: 'H264'},
+      ],
+    },
+    ros: {
+      domain_id: 14,
+      command_mux: {source: 'vr', hardware_ready_timeout_sec: 0.5},
+      intervention: {peer_heartbeat_timeout_sec: 0.5},
+      recording: {directory: 'runtime/topic_recordings', format: 'mcap', lerobot_fps: 15, lerobot_task: '默认任务'},
+      subscriptions: [
+        {topic: '/cam/head/compressed', type: 'sensor_msgs/msg/CompressedImage', outputs: ['record']},
+        {topic: '/custom/imu', type: 'sensor_msgs/msg/Imu', outputs: ['record']},
+        {topic: '/custom/wrench', type: 'geometry_msgs/msg/WrenchStamped', outputs: ['record']},
+      ],
+    },
+  };
+
+  const wsInstances = [];
+  class FakeWS {
+    constructor() {
+      this.readyState = 1;
+      wsInstances.push(this);
+      setTimeout(() => { if (this.onopen) this.onopen(); }, 0);
+    }
+    send() {}
+    close() { this.readyState = 3; }
+  }
+
+  const ctx = vm.createContext({
+    window: dom.window,
+    document: doc,
+    location: dom.window.location,
+    localStorage: dom.window.localStorage,
+    FormData: dom.window.FormData,
+    Event: dom.window.Event,
+    AbortController,
+    WebSocket: FakeWS,
+    requestAnimationFrame: fn => setTimeout(fn, 0),
+    setTimeout,
+    clearTimeout,
+    setInterval: () => 1,
+    clearInterval: () => {},
+    console,
+    fetch: async (url, options = {}) => {
+      const method = (options.method || 'GET').toUpperCase();
+      if (url === '/api/auth/status') {
+        return {ok: true, status: 200, json: async () => ({auth_required: true, authenticated: true})};
+      }
+      if (url === '/api/simulation') {
+        simFetchCount += 1;
+        if (holdSimFetch) {
+          await new Promise(resolve => { holdSimFetch.release = resolve; });
+        }
+        return {ok: true, status: 200, json: async () => ({state: 'stopped', available: true, logs: [], runtime_mode: 'simulation'})};
+      }
+      if (url === '/api/config' && method === 'GET') {
+        return {ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(savedCfg))};
+      }
+      if (url === '/api/config' && method === 'PUT') {
+        if (failConfigSave) {
+          return {ok: false, status: 400, text: async () => JSON.stringify({error: 'bad domain'})};
+        }
+        savedCfg = JSON.parse(options.body);
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            config: JSON.parse(JSON.stringify(savedCfg)),
+            control_runtime: {state: 'running', profile_id: 'x1'},
+          }),
+        };
+      }
+      if (url === '/api/robot-profiles') {
+        return {ok: true, status: 200, json: async () => ({active: 'x1', profiles: [{id: 'x1', display_name: 'X1', schema: 'v1'}], standard_topics: {}})};
+      }
+      if (url === '/api/safety/resume') {
+        if (resumeHang) {
+          return new Promise((_resolve, reject) => {
+            options.signal?.addEventListener?.('abort', () => {
+              const e = new Error('aborted');
+              e.name = 'AbortError';
+              reject(e);
+            });
+          });
+        }
+        outputEnabled = true;
+        safetyGen += 1;
+        return {ok: true, status: 202, json: async () => ({accepted: true})};
+      }
+      if (url === '/api/safety/stop') {
+        outputEnabled = false;
+        safetyGen += 1;
+        return {ok: true, status: 202, json: async () => ({accepted: true})};
+      }
+      if (url === '/api/status') {
+        if (status401) {
+          return {ok: false, status: 401, text: async () => JSON.stringify({code: 'AUTH_REQUIRED'})};
+        }
+        const snapGen = safetyGen;
+        const snapOut = outputEnabled;
+        const makeResp = () => ({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            safety_generation: snapGen,
+            safety_stop_active: !snapOut,
+            active_blockers: {session_id: 'sess-b2-1', state: snapOut ? 'ready' : 'blocked', items: []},
+            ros: {state: 'running', domain_id: 14, command_mux: {source: 'vr', output_enabled: snapOut}, ownership: {state: 'OFF'}},
+            vr: {state: 'running'},
+            camera: {state: 'disabled'},
+          }),
+        });
+        if (holdStatusQueue) {
+          return new Promise(resolve => { statusFetchResolvers.push(() => resolve(makeResp())); });
+        }
+        return makeResp();
+      }
+      return {ok: true, status: 200, json: async () => ({})};
+    },
+  });
+  ctx.globalThis = ctx;
+  dom.window.fetch = ctx.fetch;
+
+  const settle = async () => {
+    for (let i = 0; i < 6; i++) await new Promise(r => setTimeout(r, 5));
+  };
+
+  try {
+    vm.runInContext(appSrc.replace(/\binit\(\);?\s*$/, ''), ctx);
+    await vm.runInContext('init()', ctx);
+    await settle();
+
+    // 1. [P1-7] Opening dialogs NEVER calls showModal(), sets body.hc-dialog-open + #hcDialogBackdrop,
+    // keeps #stopButton clickable, and Escape closes the dialog cleanly!
+    doc.querySelector('#openImportProfile').onclick();
+    const importDlg = doc.querySelector('#importProfileDialog');
+    assert.equal(importDlg.open, true);
+    assert.equal(showModalCalls, 0, 'dialogs must NEVER call showModal()');
+    assert.ok(doc.body.classList.contains('hc-dialog-open'));
+    assert.ok(doc.getElementById('hcDialogBackdrop') && !doc.getElementById('hcDialogBackdrop').hidden);
+    doc.dispatchEvent(new dom.window.KeyboardEvent('keydown', {key: 'Escape'}));
+    assert.equal(importDlg.open, false);
+    assert.ok(!doc.body.classList.contains('hc-dialog-open'));
+
+    // 2. [P2-1 & P1-7] Concurrent fetchStatusSnapshot returning null during stop settlement MUST NOT
+    // overwrite #stopButton to "急停状态未知", and 401 during settlement MUST NOT pop #hcAuthDialog!
+    outputEnabled = true;
+    safetyGen = 11;
+    await vm.runInContext("renderStatus({safety_generation: 11, safety_stop_active: false, active_blockers: {session_id: 'sess-b2-1', state: 'ready', items: []}, ros: {state: 'running', domain_id: 14, command_mux: {source: 'vr', output_enabled: true}, ownership: {state: 'OFF'}}})", ctx);
+    assert.equal(doc.querySelector('#stopButton').textContent, '急停');
+    holdStatusQueue = true;
+    statusFetchResolvers = [];
+    const stopTask = doc.querySelector('#stopButton').onclick();
+    await settle();
+    // Simulate WS safety_stop kicking off a newer concurrent refreshStatus (fetchId N+1)
+    wsInstances[0].onmessage({data: JSON.stringify({kind: 'safety_stop', payload: {}})});
+    await settle();
+    assert.equal(statusFetchResolvers.length, 2);
+    // Resolve N+1 FIRST, then resolve N (which returns null from fetchStatusSnapshot)!
+    statusFetchResolvers[1]();
+    await settle();
+    statusFetchResolvers[0]();
+    holdStatusQueue = false;
+    await stopTask;
+    assert.equal(doc.querySelector('#stopButton').textContent, '解除急停', 'concurrent null settlement fetch must not reset #stopButton to 急停状态未知');
+
+    // Settlement 401 must NOT pop #hcAuthDialog (background: true)!
+    outputEnabled = true;
+    safetyGen = 13;
+    await vm.runInContext("renderStatus({safety_generation: 13, safety_stop_active: false, active_blockers: {session_id: 'sess-b2-1', state: 'ready', items: []}, ros: {state: 'running', domain_id: 14, command_mux: {source: 'vr', output_enabled: true}, ownership: {state: 'OFF'}}})", ctx);
+    status401 = true;
+    await doc.querySelector('#stopButton').onclick();
+    assert.equal(doc.getElementById('hcAuthDialog'), null, '401 during safety settlement must not open blocking auth dialog');
+    assert.equal(showModalCalls, 0);
+    status401 = false;
+
+    // 3. [P2-2] loadSimulation({ background: true }) re-entrancy guard prevents stacking!
+    const beforeSim = simFetchCount;
+    holdSimFetch = {};
+    const pSim1 = vm.runInContext('loadSimulation({ background: true })', ctx);
+    const pSim2 = vm.runInContext('loadSimulation({ background: true })', ctx);
+    const pSim3 = vm.runInContext('loadSimulation({ background: true })', ctx);
+    await settle();
+    assert.equal(simFetchCount - beforeSim, 1, 'concurrent background loadSimulation ticks must not stack');
+    holdSimFetch.release();
+    holdSimFetch = null;
+    await Promise.all([pSim1, pSim2, pSim3]);
+
+    // 4. [P2-3] #saveConfig preserves unsaved #topics edits (both success & failure);
+    // #saveCameras does NOT flush non-camera pendingTopicRenames or resurrect unsaved deleted recording topics!
+    doc.querySelector('#topicRecordingLerobotTask').value = '未保存任务A';
+    // Unsaved delete of /custom/wrench and unsaved rename of /custom/imu -> /custom/imu_v2
+    vm.runInContext(`
+      config.ros.subscriptions = config.ros.subscriptions.filter(s => s.topic !== '/custom/wrench');
+      const imuSub = config.ros.subscriptions.find(s => s.topic === '/custom/imu');
+      imuSub.topic = '/custom/imu_v2';
+      recordTopicRename('/custom/imu', '/custom/imu_v2');
+    `, ctx);
+    // Save #saveConfig (success) -> unsaved #topics edits stay intact!
+    await doc.querySelector('#saveConfig').onclick();
+    assert.equal(doc.querySelector('#topicRecordingLerobotTask').value, '未保存任务A');
+    assert.ok(!vm.runInContext("config.ros.subscriptions.some(s => s.topic === '/custom/wrench')", ctx));
+    assert.equal(vm.runInContext("pendingTopicRenames.get('/custom/imu')", ctx), '/custom/imu_v2');
+
+    // Save #saveConfig (validation failure 400) -> unsaved #topics edits STILL stay intact!
+    failConfigSave = true;
+    await doc.querySelector('#saveConfig').onclick();
+    failConfigSave = false;
+    assert.equal(doc.querySelector('#topicRecordingLerobotTask').value, '未保存任务A');
+    assert.ok(!vm.runInContext("config.ros.subscriptions.some(s => s.topic === '/custom/wrench')", ctx));
+    assert.equal(vm.runInContext("pendingTopicRenames.get('/custom/imu')", ctx), '/custom/imu_v2');
+
+    // Save #saveCameras -> MUST NOT flush /custom/imu -> /custom/imu_v2 rename OR resurrect deleted /custom/wrench!
+    await doc.querySelector('#saveCameras').onclick();
+    assert.ok(!savedCfg.ros.subscriptions.some(s => s.topic === '/custom/imu_v2'), '#saveCameras must not flush unrelated custom topic rename');
+    assert.ok(savedCfg.ros.subscriptions.some(s => s.topic === '/custom/imu'));
+    assert.ok(!vm.runInContext("config.ros.subscriptions.some(s => s.topic === '/custom/wrench')", ctx), '#saveCameras must not resurrect deleted recording topic');
+    assert.equal(vm.runInContext("pendingTopicRenames.get('/custom/imu')", ctx), '/custom/imu_v2');
   } finally {
     dom.window.close();
   }

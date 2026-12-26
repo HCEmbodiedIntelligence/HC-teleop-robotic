@@ -236,6 +236,32 @@ def sweep_once(policy: dict[str, object] | None = None) -> int:
     rt_exclusive_cores: set[int] = pol["rt_exclusive_cores"]  # type: ignore[assignment]
     system_forbidden_cores: set[int] = pol["system_forbidden_cores"]  # type: ignore[assignment]
 
+    hc_markers: list[str] = [
+        "/HC_X1/",
+        "/HC-teleop-robotic/",
+        "middleware.core.",
+        "multiprocessing.spawn",
+        "multiprocessing.resource_tracker",
+        "omnihand_o10_rs485_bridge",
+        "joint_driver_redis",
+        "/test_redis",
+        "humanoid_motion_control_node",
+        "controller_v2_3_ros2_cpp",
+        "control_v2_3_ros2.py",
+        "hc_tj_marvin_bridge",
+        "openarmx_hc_robot_adapter",
+        "humanoid_driver_runtime_node",
+    ]
+    if (_REPO_ROOT / "tools" / "runtime" / "cpu_topology.py").is_file():
+        repo_str = str(_REPO_ROOT)
+        if repo_str not in hc_markers:
+            hc_markers.append(repo_str)
+        if _REPO_ROOT.name and f"/{_REPO_ROOT.name}/" not in hc_markers:
+            hc_markers.append(f"/{_REPO_ROOT.name}/")
+    env_root = os.environ.get("HC_TELEOP_ROOT", "").strip()
+    if env_root and env_root not in hc_markers:
+        hc_markers.append(env_root)
+
     moved = 0
     for entry in os.listdir("/proc"):
         if not entry.isdigit():
@@ -260,19 +286,7 @@ def sweep_once(policy: dict[str, object] | None = None) -> int:
             is_hc = (
                 (not is_cam_drv)
                 and (not cmdline.startswith(("sshd:", "bash -c")))
-                and any(
-                    k in cmdline
-                    for k in (
-                        "/HC_X1/",
-                        "/HC-teleop-robotic/",
-                        "middleware.core.",
-                        "multiprocessing.spawn",
-                        "multiprocessing.resource_tracker",
-                        "omnihand_o10_rs485_bridge",
-                        "joint_driver_redis",
-                        "/test_redis",
-                    )
-                )
+                and any(k in cmdline for k in hc_markers)
             )
         except OSError:
             continue

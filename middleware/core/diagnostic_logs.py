@@ -26,7 +26,7 @@ from aiohttp import web
 
 _SECRET = re.compile(r'(?:^|[_-])(token|password|passwd|secret|authorization|credential|api[_-]?key)(?:$|[_-])', re.I)
 _TEXT_SECRET = re.compile(r'''(?ix)
- (?P<prefix>["']?[\w-]*(?:token|password|passwd|secret|authorization|api[_-]?key)["']?\s*[:=]\s*)
+ (?<![\w-])(?P<prefix>["']?[\w-]*(?:token|password|passwd|secret|authorization|api[_-]?key)["']?\s*[:=]\s*)
  (?:"[^"\n]*"|'[^'\n]*'|(?:Bearer|Basic)\s+[^\s,;}]+|[^\s,;}]+)
  ''')
 _CLI_SECRET = re.compile(r'(?i)(--[\w-]*(?:token|password|secret|api-key)\s+)(\S+)')
@@ -59,7 +59,9 @@ _NOISE_SUBSTRINGS = (
     'H264: extProfile =',
 )
 _HIGH_BRACKET_LEVEL_RE = re.compile(
-    r'\[(?:WARN(?:ING)?|ERR(?:OR)?|FATAL|CRITICAL)(?:\]|:)', re.I
+    r'\[(?P<lvl>WARN(?:ING)?|ERR(?:OR)?|FATAL|CRITICAL)'
+    r'(?:\]|:(?!\s*(?:0+(?:\.0+)?|none|null|false|ok|no)(?:\s*[,\]])))',
+    re.I,
 )
 _LOW_PREFIX_BRACKET_LEVEL_RE = re.compile(
     r'(?:^|\n)\s*(?:\[\d[^\]]*\]\s*)*\[(?:DEBUG|INFO)(?:\]|:)', re.I
@@ -67,10 +69,13 @@ _LOW_PREFIX_BRACKET_LEVEL_RE = re.compile(
 _HC_DIAG_ECHO_RE = re.compile(r'\[HC-DIAG\s+(?:DEBUG|INFO|WARNING|ERROR|CRITICAL)\]')
 _MODULE_BRACKET_LEVEL_RE = re.compile(
     r'\[(?!(?i:0|no|zero|none|without)\s+(?i:err(?:or)?|warn(?:ing)?)\s*\])(?:'
-    r'[A-Za-z0-9_./ -]+:\s*(?P<colon_lvl>(?i:DEBUG|INFO|WARN(?:ING)?|ERR(?:OR)?|FATAL|CRITICAL))'
+    r'[A-Za-z0-9_./-]+(?:\s+[A-Za-z0-9_./-]+){0,4}:\s*(?P<colon_lvl>(?i:DEBUG|INFO|WARN(?:ING)?|ERR(?:OR)?|FATAL|CRITICAL))'
     r'|[A-Za-z0-9_./-]+\s+(?P<space_lvl>DEBUG|INFO|WARN(?:ING)?|ERR(?:OR)?|FATAL|CRITICAL)'
-    r'|(?:[A-Z0-9_./-]{2,}|[A-Za-z0-9_./-]*[_./0-9-][A-Za-z0-9_./-]*)\s+(?P<title_lvl>Debug|Info|Warn(?:ing)?|Err(?:or)?|Fatal|Critical)'
+    r'|(?:[A-Z0-9_./-]{2,}|[A-Za-z]*[_./0-9-][A-Za-z0-9_./-]*)\s+(?P<title_lvl>Debug|Info|Warn(?:ing)?|Err(?:or)?|Fatal|Critical)'
     r')\s*\]'
+)
+_TRACEBACK_END_RE = re.compile(
+    r'^(?:[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Fault|Interrupt|Exit|Warning)|BaseException|StopIteration|KeyboardInterrupt|SystemExit)(?:\s*:.*|\s*$)'
 )
 _UNBRACKETED_EXC_RE = re.compile(
     r'(?:^|\n)\s*(?:'
@@ -467,7 +472,10 @@ class DiagnosticLogs:
         self.external_roots = [(re.sub(r'[^a-zA-Z0-9_-]', '_', str(label))[:32], Path(base).absolute())
                                for label, base in external_roots]
         self.current_root = path.parent if path.name == 'middleware' else path
-        self.current_session_id = self._session_id(self.current_root)
+        self._boot_nonce = os.urandom(8).hex()
+        self.current_session_id = hashlib.sha256(
+            f'{self.current_root}:{self._boot_nonce}'.encode()
+        ).hexdigest()[:20]
         self.journal = path / 'diagnostic_events.jsonl'
         self._queue = queue.Queue(maxsize=max(1, int(queue_size)))
         self._entries = deque(maxlen=self.max_entries)
@@ -579,6 +587,8 @@ class DiagnosticLogs:
                 pass
         candidates.sort(key=lambda p: p.name, reverse=True)
         for path in candidates[:32]:
+            if path == self.current_root:
+                continue
             paths[self._session_id(path)] = path
         return paths
 
@@ -775,7 +785,7 @@ class DiagnosticLogs:
                 pass
         candidate_levels: list[str] = []
         for high_match in _HIGH_BRACKET_LEVEL_RE.finditer(text):
-            candidate_levels.append(high_match[0][1:-1].lower())
+            candidate_levels.append(high_match.group('lvl').lower())
         for low_match in _LOW_PREFIX_BRACKET_LEVEL_RE.finditer(text):
             token = low_match[0].rsplit('[', 1)[-1][:-1].lower()
             candidate_levels.append(token)
@@ -953,6 +963,7 @@ class DiagnosticLogs:
                                 skip_orphan_cont = True
                         state = {'inode': stat.st_ino, 'offset': start_offset,
                                  'line': 0, 'partial': b'', 'pending': [], 'pending_line': 1,
+                                 'in_traceback': False,
                                  'preexisting': preexisting, 'preexisting_end': preexisting_end,
                                  'align_line': need_align, 'skip_orphan_cont': skip_orphan_cont}
                         self._tails[path] = state
@@ -986,14 +997,26 @@ class DiagnosticLogs:
                         line_cursor += len(raw) + 1
                         state['line'] += 1
                         text = raw.decode('utf-8', 'replace')[:16384]
-                        is_orphan_cont = bool(text[:1].isspace() or text.startswith(('During handling', 'The above exception')))
-                        # A fresh 'Traceback ' begins a new exception block and must never be
-                        # swallowed as an orphan continuation after mid-file seek alignment.
-                        continuation = bool(is_orphan_cont or text.startswith('Traceback '))
+                        is_indented = bool(text[:1].isspace())
+                        is_chained_sep = text.startswith(('During handling', 'The above exception'))
+                        is_tb_start = text.startswith('Traceback ')
+                        is_orphan_cont = bool(is_indented or is_chained_sep)
                         if state.get('skip_orphan_cont'):
                             if is_orphan_cont and not state['pending']:
                                 continue
                             state['skip_orphan_cont'] = False
+                        if is_indented or is_chained_sep:
+                            continuation = True
+                        elif is_tb_start:
+                            last_non_empty = next((ln for ln in reversed(state['pending']) if ln.strip()), '')
+                            continuation = bool(
+                                state['pending']
+                                and last_non_empty.startswith(('During handling', 'The above exception'))
+                            )
+                        elif state.get('in_traceback') and _TRACEBACK_END_RE.match(text):
+                            continuation = True
+                        else:
+                            continuation = False
                         if (
                             state.get('preexisting')
                             and line_start_offset >= state.get('preexisting_end', 0)
@@ -1007,6 +1030,10 @@ class DiagnosticLogs:
                         if not state['pending']:
                             state['pending_line'] = state['line']
                         state['pending'].append(text)
+                        if is_tb_start:
+                            state['in_traceback'] = True
+                        elif state.get('in_traceback') and not is_indented and not is_chained_sep:
+                            state['in_traceback'] = False
                         if sum(map(len, state['pending'])) > 32768:
                             self._flush_raw(path, state, root, label)
                     if not chunk and state['pending']:
@@ -1030,6 +1057,7 @@ class DiagnosticLogs:
     def _flush_raw(self, path, state, root=None, label=None):
         text = '\n'.join(state['pending'])
         state['pending'] = []
+        state['in_traceback'] = False
         if label:
             line_epoch = _extract_log_epoch(text)
             if line_epoch is not None and line_epoch < self._started_at - _EXTERNAL_HISTORY_GRACE_SECONDS:
@@ -1251,7 +1279,8 @@ class DiagnosticLogs:
                     except OSError:
                         continue
         entries, incidents = self._causes(entries, session)
-        summary = self._summary(entries)
+        floor_id = self._recent_error_floor_id if session == self.current_session_id else 0
+        summary = self._summary(entries, min_recent_id=floor_id)
         subsystem = str(subsystem or '')[:64]
         q = str(q).lower()[:256]
         def matches(entry):

@@ -265,6 +265,7 @@ class RosBridgeRunner:
                 if (
                     bridge._ready_locked(time.monotonic())
                     and bridge._command_output_enabled
+                    and not getattr(bridge, "_estop_latched", False)
                     and not bridge._actor_output_blocked()
                     and not bridge._replay_active
                     and bridge._command_source in {"vr", "motion"}
@@ -750,6 +751,7 @@ class RosBridgeRunner:
 
     def _teardown(self) -> None:
         bridge = self.bridge
+        obs_still_alive = False
         if bridge._control_actor_mode:
             with bridge._lock:
                 bridge._command_output_enabled = False
@@ -764,12 +766,17 @@ class RosBridgeRunner:
             bridge._actor_wake = None
             bridge._actor_flush_commands = None
             if self.executor is not None:
-                self.executor.shutdown(timeout_sec=5.0)
+                try:
+                    self.executor.shutdown(timeout_sec=5.0)
+                except Exception:
+                    pass
             if bridge._qos_event_observer is not None:
                 try:
                     bridge._qos_event_observer.close()
                 except Exception:
-                    pass
+                    obs_still_alive = bool(
+                        (bridge._qos_event_observer.status() or {}).get("thread_alive")
+                    )
             if self.executor is not None:
                 seen_nodes = set()
                 for actor_node in (
@@ -781,7 +788,10 @@ class RosBridgeRunner:
                     self.node,
                 ):
                     if actor_node is not None and id(actor_node) not in seen_nodes:
-                        self.executor.remove_node(actor_node)
+                        try:
+                            self.executor.remove_node(actor_node)
+                        except Exception:
+                            pass
                         seen_nodes.add(id(actor_node))
             if self.wake_guard is not None and hasattr(
                 self.node, "destroy_guard_condition"
@@ -819,14 +829,28 @@ class RosBridgeRunner:
             try:
                 bridge._qos_event_observer.close()
             except Exception:
-                pass
+                obs_still_alive = bool(
+                    (bridge._qos_event_observer.status() or {}).get("thread_alive")
+                )
         if self.dataset_process is not None:
-            self.dataset_process.close()
+            try:
+                self.dataset_process.close()
+            except Exception:
+                pass
             bridge._set_status(dataset_process=dict(state="stopped"))
         if self.robot_api_boundary is not None:
-            self.robot_api_boundary.close()
+            try:
+                self.robot_api_boundary.close()
+            except Exception:
+                pass
         if bridge._control_clock is not None:
-            bridge._control_clock.close()
+            try:
+                bridge._control_clock.close()
+            except Exception:
+                pass
+        from ..recording.ros_recording_executor import _salvage_node_waitables
+
+        destroyed_nodes: set[int] = set()
         for ex, n in (
             (self.telemetry_executor, self.telemetry_node),
             (self.camera_executor, self.camera_node),
@@ -840,11 +864,27 @@ class RosBridgeRunner:
                     ex.remove_node(n)
                 except Exception:
                     pass
-            if n is not None:
+            if n is not None and id(n) not in destroyed_nodes and not obs_still_alive:
+                destroyed_nodes.add(id(n))
+                try:
+                    _salvage_node_waitables(n, bridge._qos_event_observer)
+                except Exception:
+                    pass
                 try:
                     n.destroy_node()
                 except Exception:
-                    pass
+                    # Fallback: destroy remaining publishers/subscriptions individually so
+                    # one orphaned endpoint cannot leak the rest of the node's handles.
+                    for pub in list(getattr(n, "publishers", ()) or ()):
+                        try:
+                            n.destroy_publisher(pub)
+                        except Exception:
+                            pass
+                    for sub in list(getattr(n, "subscriptions", ()) or ()):
+                        try:
+                            n.destroy_subscription(sub)
+                        except Exception:
+                            pass
         if self.context is not None:
             try:
                 self.context.try_shutdown()

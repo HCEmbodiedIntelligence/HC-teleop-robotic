@@ -162,7 +162,7 @@ test('api handles 401 AUTH_REQUIRED by prompting once, posting /api/auth/login, 
 });
 
 
-test('api uses accessible native <dialog> showModal when DOM supports it, handles invalid retry, and succeeds', async () => {
+test('api opens non-top-layer <dialog> (never showModal so #stopButton stays clickable), handles invalid retry, and succeeds', async () => {
   const { ctx, doc } = setup({ stubApi: false });
   let authed = false;
   let removed = false;
@@ -207,8 +207,10 @@ test('api uses accessible native <dialog> showModal when DOM supports it, handle
 
   const pending = vm.runInContext("api('/api/config')", ctx);
   await new Promise(r => setImmediate(r));
-  assert.equal(shownModal, true);
+  assert.equal(fakeDialog.open, true);
+  assert.equal(shownModal, false, 'must never call showModal() which makes #stopButton HTML5 inert');
   assert.equal(fakeDialog.attrs['aria-labelledby'], 'hcAuthTitle');
+  assert.equal(fakeDialog.attrs['aria-modal'], 'true');
 
   // Wrong token keeps modal open and shows error message
   children['#hcAuthTokenInput'].value = 'bad-tok';

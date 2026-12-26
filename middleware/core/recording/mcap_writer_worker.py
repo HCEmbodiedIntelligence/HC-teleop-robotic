@@ -72,16 +72,18 @@ def _resolve_recording_cpu_affinity(
             assignable = set(allowed)
 
     total_cpus = cpu_count if cpu_count is not None else (os.cpu_count() or len(assignable))
+    topo = None
+    try:
+        topo = _load_cpu_topology(prefer_mode_specific=True)
+    except Exception:
+        topo = None
     topology_active_env = os.environ.get("HC_TOPOLOGY_ACTIVE", "").strip()
     if topology_active_env == "1":
         topology_active = True
     elif topology_active_env == "0":
         topology_active = False
     else:
-        try:
-            min_cores = max(1, int(_load_cpu_topology(prefer_mode_specific=True).min_cores))
-        except Exception:
-            min_cores = 12
+        min_cores = max(1, int(topo.min_cores)) if topo is not None else 12
         host_avail = len(allowed) if explicit_allowed else len(assignable)
         topology_active = total_cpus >= min_cores and host_avail >= min_cores
 
@@ -113,7 +115,8 @@ def _resolve_recording_cpu_affinity(
 
     if isolated_text is None:
         try:
-            isolated_text = Path("/sys/devices/system/cpu/isolated").read_text(encoding="utf-8")
+            with open("/sys/devices/system/cpu/isolated", encoding="utf-8") as f:
+                isolated_text = f.read()
         except OSError:
             isolated_text = ""
     try:
@@ -121,7 +124,29 @@ def _resolve_recording_cpu_affinity(
     except ValueError:
         isolated_cpus = set()
 
+    if topology_active and topo is not None:
+        pool = allowed if explicit_allowed else assignable
+        if topo.recording_cpus:
+            topo_cand = (pool & set(topo.recording_cpus)) - isolated_cpus
+            if control_cpu_env is not None:
+                ctrl_override = control_cpu_env.strip().lower()
+                if ctrl_override not in {"auto", "off", "none", "false", ""}:
+                    try:
+                        topo_cand.discard(int(ctrl_override))
+                    except ValueError:
+                        pass
+            if topo_cand:
+                return topo_cand if topo_cand != allowed else None
+        elif recording_cpus_env is None:
+            # cpu_topology.local.env explicitly disabled HC_RECORDING_CPUS (e.g. "off").
+            return None
+
     control_cpus = set(isolated_cpus)
+    if topology_active and topo is not None:
+        control_cpus.update(topo.rt_exclusive_cpus)
+        for rt_cpu in (topo.marvin_rt_cpu, topo.v23_cpu, topo.control_cpu):
+            if rt_cpu is not None:
+                control_cpus.add(rt_cpu)
     raw_ctrl_choice = (
         os.environ.get("HC_CONTROL_CPU", "auto")
         if control_cpu_env is None
@@ -137,7 +162,7 @@ def _resolve_recording_cpu_affinity(
     if ctrl_choice == "auto":
         if isolated_cpus:
             control_cpus.add(3 if 3 in isolated_cpus else max(isolated_cpus))
-        else:
+        elif not (topology_active and topo is not None and control_cpus):
             control_cpus.add(max(allowed))
     elif ctrl_choice not in {"off", "none", "false", ""}:
         try:

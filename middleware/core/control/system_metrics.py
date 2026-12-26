@@ -136,10 +136,10 @@ class SystemPerformanceSampler:
             }
         now_at = float(self._clock())
         prev_at = self._prev_cores_at
-        self._prev_cores_at = now_at
         prev = self._prev_cores
-        self._prev_cores = current
         if not prev:
+            self._prev_cores_at = now_at
+            self._prev_cores = current
             return {
                 "sampled": False,
                 "core_count": len(current),
@@ -151,6 +151,22 @@ class SystemPerformanceSampler:
             }
         elapsed_sec = max(0.0, now_at - prev_at) if prev_at is not None else 0.0
         elapsed_ticks = elapsed_sec * _CLK_TCK
+        if prev_at is not None and elapsed_ticks < 1.0:
+            # Sub-jiffy sample(force=True) call: keep _prev_cores baseline intact so we
+            # don't wipe the window or produce noisy 0-tick samples.
+            if self._cached is not None and isinstance(self._cached.get("cpu"), dict):
+                return dict(self._cached["cpu"])
+            return {
+                "sampled": False,
+                "core_count": len(current),
+                "avg_pct": 0.0,
+                "peak_core": None,
+                "peak_pct": 0.0,
+                "peak_iowait_pct": 0.0,
+                "hot_cores": [],
+            }
+        self._prev_cores_at = now_at
+        self._prev_cores = current
         per_core: list[tuple[int, float, float]] = []
         for cpu_id in sorted(current):
             cur_busy, cur_total, cur_iowait = current[cpu_id]
@@ -167,10 +183,11 @@ class SystemPerformanceSampler:
             d_total: float = float(d_busy + d_idle + d_iowait)
             if raw_d_idle < 0 or raw_d_iowait < 0:
                 # Linux nohz_full tickless kernels can step idle/iowait backwards by a few jiffies
-                # when exiting idle; use monotonic elapsed ticks as the denominator floor so an
-                # idle core with d_busy=1..2 and regressed idle is never misreported as 100% saturated.
-                if elapsed_ticks >= max(1.0, float(d_busy + d_iowait)):
-                    d_total = max(d_total, elapsed_ticks)
+                # when exiting idle; use monotonic elapsed ticks as the denominator floor while
+                # allowing 2 jiffies of rounding slack so a 100% loaded core with d_busy == ceil(elapsed_ticks)
+                # is retained instead of dropped.
+                if elapsed_ticks >= 1.0 and (elapsed_ticks + 2.0) >= float(d_busy + d_iowait):
+                    d_total = max(d_total, elapsed_ticks, float(d_busy + d_iowait))
                 else:
                     continue
             if d_total <= 0:

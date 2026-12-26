@@ -1,9 +1,11 @@
 import {
   $,
   STANDARD_ROS_TYPES,
+  closeSafeDialog,
   config,
   discoveredTopics,
   latestTopicHealth,
+  openSafeDialog,
   profilesData,
   recordTopicRename,
   setDiscoveredTopics,
@@ -218,7 +220,7 @@ export function openRecordingEditor(item=null) {
   renderRecordTypeOptions(item?.type||'');
   if(!item)$('#recordType').value='';
   $('#recordingEditError').textContent='';
-  $('#recordingEditDialog').showModal();
+  openSafeDialog($('#recordingEditDialog'));
 }
 
 export function saveRecordingEditor(event) {
@@ -249,7 +251,7 @@ export function saveRecordingEditor(event) {
     });
     renderRecordingRules(); renderStandardTopics(); renderCameraTopicOptions();
   } else setTopicRecording(topic,type,true,maxHz,description);
-  $('#recordingEditDialog').close();
+  closeSafeDialog($('#recordingEditDialog'));
   toast('已更新；点击“保存录制配置”写入文件');
 }
 

@@ -2200,3 +2200,249 @@ printf 'v23=%s' "$(_resolve_v23_cpu)"
     topo_non0 = ath.detect_cpu_topology(sys_tm3, allowed_cpus=set(range(4, 12)))
     plan_non0 = ath.plan_resource_allocation(topo_non0)
     assert plan_non0["env"]["HC_FENCE_DAEMON_CPU"] == "4"
+
+
+def test_blind_review2_topology_autotune_metrics_camera_and_controller(tmp_path: Path, monkeypatch):
+    import builtins
+    import inspect
+    import os
+    import subprocess
+    import time
+    from unittest.mock import mock_open
+
+    from middleware.core.control.system_metrics import SystemPerformanceSampler
+    from middleware.core.media.camera_process import CameraProcessService
+    from middleware.core.recording import background_process as bg
+    from middleware.core.recording import mcap_writer_worker as mww
+    from middleware.core.recording import publication_capture as pub_cap
+    from middleware.core.recording import ros_recording_executor as rre
+    from tools.diagnostics import auto_tune_hardware as ath
+    from tools.diagnostics import hc_rt_cpu_fence
+    from tools.runtime.cpu_topology import load_cpu_topology, parse_cpu_list
+    from tools.runtime.process_policy import resolve_role_policy
+
+    repo_root = Path(__file__).resolve().parents[1]
+
+    # 1. [P1-10 & P2-9] auto_tune_hardware:
+    # (a) HC_{STD,X1L}_RT_EXCLUSIVE_CPUS MUST include SMT sibling threads of RT cores!
+    # (b) _split_remaining MUST keep SMT sibling pairs on the same physical core together!
+    sys_smt = tmp_path / "sys_smt_16"
+    sys_smt.mkdir()
+    (sys_smt / "online").write_text("0-15\n", encoding="utf-8")
+    for core_idx in range(8):
+        a, b = 2 * core_idx, 2 * core_idx + 1
+        _write_sysfs_cpu(sys_smt, a, core_id=core_idx, siblings=f"{a},{b}", max_freq_khz=4_500_000)
+        _write_sysfs_cpu(sys_smt, b, core_id=core_idx, siblings=f"{a},{b}", max_freq_khz=4_500_000)
+    topo_smt = ath.detect_cpu_topology(sys_smt)
+    plan_smt = ath.plan_resource_allocation(topo_smt)
+    std_rt_excl = parse_cpu_list(plan_smt["env"]["HC_STD_RT_EXCLUSIVE_CPUS"])
+    x1l_rt_excl = parse_cpu_list(plan_smt["env"]["HC_X1L_RT_EXCLUSIVE_CPUS"])
+    sib_map = {c["cpu_id"]: set(c["siblings"]) for c in topo_smt["cpus"]}
+    for cid in list(std_rt_excl):
+        assert sib_map[cid] <= std_rt_excl, f"missing SMT sibling of RT core {cid} in HC_STD_RT_EXCLUSIVE_CPUS"
+    for cid in list(x1l_rt_excl):
+        assert sib_map[cid] <= x1l_rt_excl, f"missing SMT sibling of RT core {cid} in HC_X1L_RT_EXCLUSIVE_CPUS"
+    # Verify media, dataset, support pools never split an SMT sibling pair across pools!
+    media_pool = parse_cpu_list(plan_smt["env"]["HC_MEDIA_CPUS"])
+    dataset_pool = parse_cpu_list(plan_smt["env"]["HC_DATASET_CPUS"])
+    support_pool = parse_cpu_list(plan_smt["env"]["HC_STD_SUPPORT_CPUS"])
+    for pool in (media_pool, dataset_pool, support_pool):
+        for cid in pool:
+            assert sib_map[cid] <= pool, f"SMT pair {sib_map[cid]} split across pools!"
+
+    # (c) ARM big.LITTLE (heterogeneous cpu_capacity) & Intel Core Ultra 3-tier (P + E + LP-E)!
+    sys_arm = tmp_path / "sys_arm"
+    sys_arm.mkdir()
+    (sys_arm / "online").write_text("0-7\n", encoding="utf-8")
+    for cid in range(4):
+        _write_sysfs_cpu(sys_arm, cid, core_id=cid, siblings=f"{cid}", max_freq_khz=2_400_000)
+        (sys_arm / f"cpu{cid}" / "cpu_capacity").write_text("1024\n", encoding="utf-8")
+    for cid in range(4, 8):
+        _write_sysfs_cpu(sys_arm, cid, core_id=cid, siblings=f"{cid}", max_freq_khz=1_800_000)
+        (sys_arm / f"cpu{cid}" / "cpu_capacity").write_text("512\n", encoding="utf-8")
+    topo_arm = ath.detect_cpu_topology(sys_arm)
+    assert topo_arm["heterogeneous"] is True
+    assert topo_arm["p_cores"] == [0, 1, 2, 3]
+    assert topo_arm["e_cores"] == [4, 5, 6, 7]
+
+    sys_ultra = tmp_path / "sys_ultra"
+    sys_ultra.mkdir()
+    (sys_ultra / "online").write_text("0-15\n", encoding="utf-8")
+    # 6 P-cores @ 5.1GHz, 8 E-cores @ 3.8GHz, 2 LP-E cores @ 2.5GHz
+    for cid in range(6):
+        _write_sysfs_cpu(sys_ultra, cid, core_id=cid, siblings=f"{cid}", max_freq_khz=5_100_000)
+    for cid in range(6, 14):
+        _write_sysfs_cpu(sys_ultra, cid, core_id=cid, siblings=f"{cid}", max_freq_khz=3_800_000)
+    for cid in range(14, 16):
+        _write_sysfs_cpu(sys_ultra, cid, core_id=cid, siblings=f"{cid}", max_freq_khz=2_500_000)
+    topo_ultra = ath.detect_cpu_topology(sys_ultra)
+    assert topo_ultra["p_cores"] == [0, 1, 2, 3, 4, 5]
+    assert topo_ultra["e_cores"] == list(range(6, 16))
+
+    # (d) P3-12: --benchmark default work_dir is temp dir (NOT REPO_ROOT/runtime)
+    bench_src = inspect.getsource(ath.run_micro_benchmark)
+    assert "tempfile.gettempdir" in bench_src
+
+    # 2. [P1-11] run_generic_controller.sh in MOTION_CPP_BIN branch MUST export HC_V23_CPU=off,
+    # HC_V23_RTPRIO=0, HC_SUPPORT_CPUS=off when HC_TOPOLOGY_ACTIVE=0!
+    fake_proj = tmp_path / "proj_p11"
+    (fake_proj / "tools" / "runtime").mkdir(parents=True)
+    (fake_proj / "middleware").mkdir(parents=True)
+    (fake_proj / "install_motion" / "humanoid_motion_server" / "lib" / "humanoid_motion_server").mkdir(parents=True)
+    (fake_proj / "adapters" / "robots" / "x1").mkdir(parents=True)
+    for rel in ("tools/runtime/common_env.sh", "tools/runtime/motion_paths.sh", "run_generic_controller.sh"):
+        dst = fake_proj / rel
+        dst.write_bytes((repo_root / rel).read_bytes())
+        dst.chmod(0o755)
+    (fake_proj / "adapters" / "robots" / "x1" / "controller_v23.yml").write_text("joints: []\n", encoding="utf-8")
+    stub_bin = fake_proj / "install_motion" / "humanoid_motion_server" / "lib" / "humanoid_motion_server" / "humanoid_motion_control_node"
+    stub_bin.write_text(
+        "#!/usr/bin/env bash\n"
+        'printf "V23=%s RT=%s SUP=%s TOPO=%s\\n" "${HC_V23_CPU:-}" "${HC_V23_RTPRIO:-}" "${HC_SUPPORT_CPUS:-}" "${HC_TOPOLOGY_ACTIVE:-}"\n',
+        encoding="utf-8",
+    )
+    stub_bin.chmod(0o755)
+    env_p11 = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": str(tmp_path),
+        "HC_ROBOT_CONFIG_ROOT": str(fake_proj / "adapters" / "robots"),
+        "HC_ROBOT_NAME": "x1",
+        "HC_TOPOLOGY_MIN_CORES": "999",  # forces HC_TOPOLOGY_ACTIVE=0 regardless of host core count
+        "HC_MOTION_CPP_BIN": str(stub_bin),
+        "HC_CONTROLLER_CONFIG": str(fake_proj / "adapters" / "robots" / "x1" / "controller_v23.yml"),
+    }
+    res_p11 = subprocess.run(
+        [str(fake_proj / "run_generic_controller.sh"), "--run"],
+        env=env_p11,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "V23=off RT=0 SUP=off TOPO=0" in res_p11.stdout, res_p11.stdout
+
+    # 3. [P1-12] Split HC_MEDIA_CPUS=8-9 + HC_RECORDING_CPUS=10-11 keeps SCHED_IDLE transcode pool working;
+    # mcap_writer_worker auto mode uses topo.recording_cpus and never intrudes on RT cores 1..4;
+    # publication_capture honors HC_SUPPORT_CPUS=off in topology file and never falls back to CPU 4!
+    split_env = tmp_path / "split_media_rec.env"
+    split_env.write_text("HC_MEDIA_CPUS=8-9\nHC_RECORDING_CPUS=10-11\n", encoding="utf-8")
+    for k in list(os.environ):
+        if k.startswith("HC_"):
+            monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("HC_CPU_TOPOLOGY_FILE", str(split_env))
+    monkeypatch.setattr("tools.runtime.process_policy._detect_online_cpus", lambda: set(range(12)))
+    monkeypatch.setattr("tools.runtime.process_policy._detect_cgroup_cpuset", lambda: set(range(12)))
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _pid: {8, 9}, raising=False)
+    monkeypatch.setattr(os, "sched_setaffinity", lambda _pid, _mask: None, raising=False)
+    monkeypatch.setattr(bg, "_ensure_min_nice", lambda _t=10: None)
+    online_12 = tmp_path / "online_12_p12"
+    online_12.write_text("0-11\n", encoding="utf-8")
+    bg._init_artifact_worker_scheduling(process_name="hc-artifact-worker", online_path=str(online_12))
+    assert bg.bundle_encode_cpus({"local_robot": {"profile_id": "x1l"}}) == frozenset({10, 11})
+
+    # mcap_writer_worker in auto mode on 12-core host without isolcpus uses topo.recording_cpus (never RT 1..4)!
+    rec_aff = mww._resolve_recording_cpu_affinity(
+        allowed=set(range(12)),
+        cpu_count=12,
+        isolated_text="",
+        control_cpu_env="auto",
+        recording_cpus_env="auto",
+    )
+    assert rec_aff == {10, 11}
+    assert rec_aff.isdisjoint({1, 2, 3, 4})
+
+    # publication_capture respects HC_SUPPORT_CPUS=off in cpu_topology.local.env (no fallback to CPU 4/5)!
+    sup_off_env = tmp_path / "sup_off.env"
+    sup_off_env.write_text("HC_SUPPORT_CPUS=off\n", encoding="utf-8")
+    monkeypatch.setenv("HC_CPU_TOPOLOGY_FILE", str(sup_off_env))
+    pub_pins: list[set[int]] = []
+    monkeypatch.setattr(os, "sched_setaffinity", lambda _pid, mask: pub_pins.append(set(mask)), raising=False)
+    real_open = builtins.open
+    monkeypatch.setattr(
+        builtins,
+        "open",
+        lambda p, *a, **kw: (
+            mock_open(read_data="0-11\n")() if p == "/sys/devices/system/cpu/online" else real_open(p, *a, **kw)
+        ),
+    )
+    try:
+        dummy_cap = pub_cap.PublicationCapture.__new__(pub_cap.PublicationCapture)
+        dummy_cap._pin_recorder_thread()
+        assert pub_pins == [], f"expected no pinning when HC_SUPPORT_CPUS=off in topology file, got {pub_pins}"
+    finally:
+        monkeypatch.setattr(builtins, "open", real_open)
+
+    # 4. [P2-8] system_metrics: 100% busy core with 1-jiffy nohz_full idle rollback is NOT dropped,
+    # and sub-jiffy sample(force=True) preserves _prev_cores baseline!
+    p_stat = tmp_path / "proc_p28"
+    (p_stat / "pressure").mkdir(parents=True)
+    (p_stat / "stat").write_text(
+        "cpu  100 0 0 1000 0 0 0 0\n"
+        "cpu0 100 0 0 1000 0 0 0 0\n",
+        encoding="utf-8",
+    )
+    clk = [100.0]
+    sp = SystemPerformanceSampler(p_stat, min_interval_sec=0.0, clock=lambda: clk[0])
+    sp.sample()
+    # Sub-jiffy force=True (elapsed = 0.002s < 1 jiffy): must preserve _prev_cores baseline!
+    clk[0] = 100.002
+    (p_stat / "stat").write_text(
+        "cpu  100 0 0 1000 0 0 0 0\n"
+        "cpu0 100 0 0 1000 0 0 0 0\n",
+        encoding="utf-8",
+    )
+    snap_sub = sp.sample(force=True)
+    assert snap_sub["cpu"]["sampled"] is False
+    # Now 1.0s later from baseline (100 ticks), cpu0 is 100% busy (d_busy=101, 1-jiffy idle rollback 1000->999)!
+    clk[0] = 101.0
+    (p_stat / "stat").write_text(
+        "cpu  201 0 0 999 0 0 0 0\n"
+        "cpu0 201 0 0 999 0 0 0 0\n",
+        encoding="utf-8",
+    )
+    snap_full = sp.sample()
+    assert snap_full["cpu"]["sampled"] is True
+    assert snap_full["cpu"]["peak_pct"] >= 99.0, snap_full["cpu"]
+
+    # 5. [P2-9] Empty string HC_V23_CPU="" / HC_CONTROL_CPU="" disables pinning consistently,
+    # and auto-exported env vars do NOT shadow hot-reloaded cpu_topology.local.env!
+    hot_env = tmp_path / "hot.env"
+    hot_env.write_text("HC_MEDIA_CPUS=6-7\n", encoding="utf-8")
+    monkeypatch.setenv("HC_CPU_TOPOLOGY_FILE", str(hot_env))
+    monkeypatch.setenv("HC_MEDIA_CPUS", "8-11")
+    monkeypatch.setenv("HC_TOPOLOGY_AUTO_EXPORTS", "HC_MEDIA_CPUS=8-11")
+    hot_topo = load_cpu_topology()
+    assert hot_topo.media_cpus == {6, 7}, "auto-exported env var must not shadow hot-reloaded topology file"
+
+    monkeypatch.setenv("HC_V23_CPU", "")
+    monkeypatch.setenv("HC_CONTROL_CPU", "")
+    empty_topo = load_cpu_topology()
+    assert empty_topo.v23_cpu is None
+    assert empty_topo.control_cpu is None
+    pol_ctrl_empty = resolve_role_policy("control_rt", online_cpus=set(range(12)), allowed_cpus=set(range(12)))
+    assert pol_ctrl_empty.cpus == frozenset()
+    pol_v23_empty = resolve_role_policy("solver_rt", online_cpus=set(range(12)), allowed_cpus=set(range(12)))
+    assert pol_v23_empty.cpus == frozenset()
+
+    # 6. [P3-12] hc_rt_cpu_fence repo-path agnostic HC marker, CameraProcessService stale resets peers/RTT,
+    # and ros_recording_executor calls apply_dataset_affinity!
+    fence_src = inspect.getsource(hc_rt_cpu_fence.sweep_once)
+    assert "_REPO_ROOT" in fence_src and "HC_TELEOP_ROOT" in fence_src
+    cam_stale = CameraProcessService.__new__(CameraProcessService)
+    cam_stale._lock = __import__("threading").Lock()
+    cam_stale._process = None
+    cam_stale._status = {
+        "state": "running",
+        "peers": 3,
+        "webrtc_rtt_ms": 18.5,
+        "webrtc_source_age_ms": 22.0,
+        "webrtc_encode_ms": 9.1,
+        "webrtc_output_fps": 30.0,
+    }
+    cam_stale._status_at = time.monotonic() - 10.0  # stale!
+    cam_stale.config = {"topic": "/cam/head", "stream_id": "head"}
+    st_cam = cam_stale.status()
+    assert st_cam["peers"] == 0
+    assert st_cam["webrtc_rtt_ms"] is None
+    assert st_cam["webrtc_source_age_ms"] is None
+    assert st_cam["webrtc_encode_ms"] == 0.0
+    assert "apply_dataset_affinity(" in inspect.getsource(rre._raw_recording_process)

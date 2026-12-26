@@ -2,9 +2,11 @@ import {
   $,
   $$,
   cloneConfig,
+  closeSafeDialog,
   config,
   configActionInFlight,
   getPath,
+  openSafeDialog,
   pendingTopicRenames,
   persistedConfig,
   profilesData,
@@ -111,11 +113,24 @@ export function collectConfig(scope = 'all') {
     const camInputs = $$('[data-path]').filter(el => String(el?.dataset?.path || '').startsWith('camera.'));
     readDataPathInputs(draft, camInputs);
     collectCameraStreams(draft);
+    const enabledCamTopics = new Set(
+      (Array.isArray(draft.camera?.streams) ? draft.camera.streams : [])
+        .filter(stream => stream?.enabled && stream?.topic)
+        .map(stream => String(stream.topic))
+    );
+    const renameCamTopics = new Set(enabledCamTopics);
+    for (const s of [
+      ...(Array.isArray(config?.camera?.streams) ? config.camera.streams : []),
+      ...(Array.isArray(persistedConfig?.camera?.streams) ? persistedConfig.camera.streams : []),
+    ]) {
+      if (s?.enabled && s?.topic) renameCamTopics.add(String(s.topic));
+    }
     const liveSubs = Array.isArray(config?.ros?.subscriptions) ? config.ros.subscriptions : [];
-    if (liveSubs.length) {
+    if (liveSubs.length && renameCamTopics.size) {
       if (!draft.ros || typeof draft.ros !== 'object') draft.ros = {};
       if (!Array.isArray(draft.ros.subscriptions)) draft.ros.subscriptions = [];
       for (const [oldTopic, newTopic] of pendingTopicRenames.entries()) {
+        if (!renameCamTopics.has(newTopic) && !renameCamTopics.has(oldTopic)) continue;
         const oldStillLive = liveSubs.some(item => item?.topic === oldTopic);
         const liveMatch = liveSubs.find(item => item?.topic === newTopic);
         if (!oldStillLive && liveMatch) {
@@ -127,13 +142,10 @@ export function collectConfig(scope = 'all') {
           }
         }
       }
-      if (Array.isArray(draft.camera?.streams)) {
-        for (const stream of draft.camera.streams) {
-          if (!stream?.enabled || !stream?.topic) continue;
-          if (!draft.ros.subscriptions.some(item => item?.topic === stream.topic)) {
-            const match = liveSubs.find(item => item?.topic === stream.topic);
-            if (match) draft.ros.subscriptions.push(cloneConfig(match));
-          }
+      for (const topic of enabledCamTopics) {
+        if (!draft.ros.subscriptions.some(item => item?.topic === topic)) {
+          const match = liveSubs.find(item => item?.topic === topic);
+          if (match) draft.ros.subscriptions.push(cloneConfig(match));
         }
       }
     }
@@ -299,11 +311,11 @@ export function configureProfileDialog() {
   };
   const close=()=>{
     clearError();
-    dialog.close();
+    closeSafeDialog(dialog);
   };
   $('#openImportProfile').onclick=()=>{
     clearError();
-    dialog.showModal();
+    openSafeDialog(dialog);
   };
   $('#closeImportProfile').onclick=close;
   $('#cancelImportProfile').onclick=close;

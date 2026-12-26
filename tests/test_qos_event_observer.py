@@ -452,3 +452,101 @@ def test_real_rclpy_salvaged_waitables_spin_cleanly_under_mutually_exclusive_gro
         node.destroy_node()
         if ctx.ok():
             ctx.shutdown()
+
+
+def test_blind_review2_qos_observer_and_runner_teardown_fixes(fake, monkeypatch):
+    from middleware.core.control.ros_bridge_runner import RosBridgeRunner
+
+    # 1. [P1-13] QosEventObserver resets _cb_iter after draining exact batch size and on refresh()!
+    reset_events: list[str] = []
+
+    class TrackingExecutor(Executor):
+        def __init__(self, context):
+            super().__init__(context)
+            self._cb_iter = iter([1, 2, 3])
+            self.wait_calls = 0
+
+        def wait_for_ready_callbacks(self, **kwargs):
+            self.wait_calls += 1
+            if self.wait_calls == 1:
+                def _task():
+                    pass
+                _task.exception = lambda: None
+                return _task, None, None
+            raise module.TimeoutException()
+
+    monkeypatch.setattr(module, "SingleThreadedExecutor", TrackingExecutor)
+    observer = module.QosEventObserver([fake.owner], enabled=True)
+    try:
+        assert observer.start()
+        time.sleep(0.05)
+        # After draining exact len(self._entries)==1 ready task without raising TimeoutException,
+        # _run() MUST reset _cb_iter to None so C-level QoSEvent in_use is never held across 100ms sleep!
+        assert observer._executor._cb_iter is None
+        # Setting a fake _cb_iter and calling refresh() with a newly added endpoint handler MUST also reset _cb_iter!
+        observer._executor._cb_iter = iter([9])
+        new_handler = Handler(fake.group, fake.default.event_type, fake.default.callback)
+        fake.endpoint.event_handlers.append(new_handler)
+        fake.owner.waitables.append(new_handler)
+        observer.refresh()
+        assert observer._executor._cb_iter is None
+    finally:
+        observer.close()
+
+    # 2. [P1-13] Abnormal _run() exit skips mutating a spinning owner's CallbackGroup.entities (deferred to close())!
+    class CrashingExecutor(Executor):
+        def wait_for_ready_callbacks(self, **kwargs):
+            raise RuntimeError("boom in diagnostic thread")
+
+    monkeypatch.setattr(module, "SingleThreadedExecutor", CrashingExecutor)
+    fake.owner.executor = SimpleNamespace()  # simulate actively spinning owner executor
+    obs_crash = module.QosEventObserver([fake.owner], enabled=True)
+    assert obs_crash.start()
+    obs_crash._thread.join(timeout=1.0)
+    # Waitable stays detached from spinning owner until explicit close()!
+    assert fake.default not in fake.owner.waitables
+    assert "boom in diagnostic thread" in obs_crash.status()["error"]
+    obs_crash.close()
+    assert fake.default in fake.owner.waitables
+
+    # 3. [P1-13] RosBridgeRunner._teardown() skips destroy_node() when qos_observer.close() times out,
+    # and catches Actor remove_node ValueError without aborting teardown!
+    destroyed_nodes: list[str] = []
+
+    class _FakeNode:
+        def __init__(self, name: str):
+            self.name = name
+            self.publishers = ["pub1"]
+            self.subscriptions = []
+
+        def destroy_node(self):
+            destroyed_nodes.append(self.name)
+
+    node_main = _FakeNode("main")
+    state_box = {"state": "running"}
+    runner_bridge = SimpleNamespace(
+        _control_actor_mode=True,
+        _lock=threading.RLock(),
+        _command_output_enabled=True,
+        _revoke_locked=lambda: None,
+        _publish_hardware_enable_locked=lambda *_a: None,
+        _actor_wake=None,
+        _actor_flush_commands=None,
+        _permit_sender=None,
+        _control_clock=None,
+        _qos_event_observer=SimpleNamespace(
+            close=lambda: (_ for _ in ()).throw(RuntimeError("endpoint destruction deferred")),
+            status=lambda: {"thread_alive": True},
+        ),
+        status=lambda: dict(state_box),
+        _set_status=lambda **kw: state_box.update(kw),
+    )
+    runner = RosBridgeRunner(runner_bridge)
+    runner.node = node_main
+    runner.executor = SimpleNamespace(
+        remove_node=lambda _n: (_ for _ in ()).throw(ValueError("already removed")),
+        shutdown=lambda **_kw: None,
+    )
+    runner._teardown()
+    assert destroyed_nodes == [], "must skip destroy_node() while qos_observer thread is still alive"
+    assert state_box["state"] == "stopped"

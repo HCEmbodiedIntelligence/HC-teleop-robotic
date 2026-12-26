@@ -265,11 +265,13 @@ def load_cpu_topology(
         min_val: int = 0,
     ) -> int | None:
         for raw in candidates:
-            val = (raw or "").strip()
-            if not val or val.lower() == "auto":
+            if raw is None:
                 continue
-            if val.lower() in {"off", "none", "false"}:
+            val = raw.strip()
+            if val == "" or val.lower() in {"off", "none", "false"}:
                 return None
+            if val.lower() == "auto":
+                continue
             try:
                 parsed = int(val)
             except ValueError:
@@ -279,31 +281,69 @@ def load_cpu_topology(
             return parsed
         return default
 
+    def _explicit_env(name: str) -> str | None:
+        val = os.environ.get(name)
+        if val is None or is_auto_exported_topology_var(name, val):
+            return None
+        return val
+
+    def _auto_env(name: str) -> str | None:
+        val = os.environ.get(name)
+        if val is not None and is_auto_exported_topology_var(name, val):
+            return val
+        return None
+
     ecat = detect_ethercat_master() if has_ethercat_master is None else bool(has_ethercat_master)
     min_cores = _pick_valid_int(
-        os.environ.get("HC_TOPOLOGY_MIN_CORES"), cfg.get("HC_TOPOLOGY_MIN_CORES"), default=12, min_val=1
+        _explicit_env("HC_TOPOLOGY_MIN_CORES"),
+        cfg.get("HC_TOPOLOGY_MIN_CORES"),
+        _auto_env("HC_TOPOLOGY_MIN_CORES"),
+        default=12,
+        min_val=1,
     )
     fence_cpu = _pick_valid_int(
-        os.environ.get("HC_FENCE_DAEMON_CPU"), cfg.get("HC_FENCE_DAEMON_CPU"), default=0, min_val=0
+        _explicit_env("HC_FENCE_DAEMON_CPU"),
+        cfg.get("HC_FENCE_DAEMON_CPU"),
+        _auto_env("HC_FENCE_DAEMON_CPU"),
+        default=0,
+        min_val=0,
     )
     safe_sys = _pick_valid_cpu_set(
-        os.environ.get("HC_SAFE_SYSTEM_CPUS"), cfg.get("HC_SAFE_SYSTEM_CPUS"), default="0,8-11"
+        _explicit_env("HC_SAFE_SYSTEM_CPUS"),
+        cfg.get("HC_SAFE_SYSTEM_CPUS"),
+        _auto_env("HC_SAFE_SYSTEM_CPUS"),
+        default="0,8-11",
     )
     v23_cpu = _pick_optional_cpu(
-        os.environ.get("HC_V23_CPU"), cfg.get("HC_V23_CPU"), default=2, min_val=0
+        _explicit_env("HC_V23_CPU"),
+        cfg.get("HC_V23_CPU"),
+        _auto_env("HC_V23_CPU"),
+        default=2,
+        min_val=0,
     )
     control_cpu = _pick_optional_cpu(
-        os.environ.get("HC_CONTROL_CPU"), cfg.get("HC_CONTROL_CPU"), default=3, min_val=0
+        _explicit_env("HC_CONTROL_CPU"),
+        cfg.get("HC_CONTROL_CPU"),
+        _auto_env("HC_CONTROL_CPU"),
+        default=3,
+        min_val=0,
     )
     dataset_cpus = _pick_valid_cpu_set(
-        os.environ.get("HC_DATASET_CPUS"), cfg.get("HC_DATASET_CPUS"), default="7"
+        _explicit_env("HC_DATASET_CPUS"),
+        cfg.get("HC_DATASET_CPUS"),
+        _auto_env("HC_DATASET_CPUS"),
+        default="7",
     )
     media_cpus = _pick_valid_cpu_set(
-        os.environ.get("HC_MEDIA_CPUS"), cfg.get("HC_MEDIA_CPUS"), default="8-11"
+        _explicit_env("HC_MEDIA_CPUS"),
+        cfg.get("HC_MEDIA_CPUS"),
+        _auto_env("HC_MEDIA_CPUS"),
+        default="8-11",
     )
     recording_cpus = _pick_valid_cpu_set(
-        os.environ.get("HC_RECORDING_CPUS"),
+        _explicit_env("HC_RECORDING_CPUS"),
         cfg.get("HC_RECORDING_CPUS"),
+        _auto_env("HC_RECORDING_CPUS"),
         default=format_cpu_set(media_cpus) or "8-11",
     )
 
@@ -334,108 +374,132 @@ def load_cpu_topology(
 
     if ecat:
         ecat_cpu: int | None = _pick_valid_int(
-            os.environ.get("HC_X1L_ECAT_CPU"), cfg.get("HC_X1L_ECAT_CPU"), default=1, min_val=0
+            _explicit_env("HC_X1L_ECAT_CPU"),
+            cfg.get("HC_X1L_ECAT_CPU"),
+            _auto_env("HC_X1L_ECAT_CPU"),
+            default=1,
+            min_val=0,
         )
         if use_mode_first:
             marvin_cpu = _pick_valid_int(
-                os.environ.get("HC_X1L_MARVIN_RT_CPU"),
+                _explicit_env("HC_X1L_MARVIN_RT_CPU"),
                 _explicit_generic_env("HC_MARVIN_RT_CPU"),
                 cfg.get("HC_X1L_MARVIN_RT_CPU"),
                 cfg.get("HC_MARVIN_RT_CPU"),
+                _auto_env("HC_X1L_MARVIN_RT_CPU"),
                 default=4,
                 min_val=0,
             )
             rt_excl = _pick_valid_cpu_set(
-                os.environ.get("HC_X1L_RT_EXCLUSIVE_CPUS"),
+                _explicit_env("HC_X1L_RT_EXCLUSIVE_CPUS"),
                 _explicit_generic_env("HC_RT_EXCLUSIVE_CPUS"),
                 cfg.get("HC_X1L_RT_EXCLUSIVE_CPUS"),
                 cfg.get("HC_RT_EXCLUSIVE_CPUS"),
+                _auto_env("HC_X1L_RT_EXCLUSIVE_CPUS"),
                 default="1-4",
             )
             support_cpus = _pick_valid_cpu_set(
-                os.environ.get("HC_X1L_SUPPORT_CPUS"),
+                _explicit_env("HC_X1L_SUPPORT_CPUS"),
                 _explicit_generic_env("HC_SUPPORT_CPUS"),
                 _explicit_generic_env("HC_X1_SUPPORT_CPUS"),
                 cfg.get("HC_X1L_SUPPORT_CPUS"),
                 cfg.get("HC_SUPPORT_CPUS"),
                 cfg.get("HC_X1_SUPPORT_CPUS"),
+                _auto_env("HC_X1L_SUPPORT_CPUS"),
                 default="5-6",
             )
         else:
             marvin_cpu = _pick_valid_int(
-                os.environ.get("HC_MARVIN_RT_CPU"),
+                _explicit_env("HC_MARVIN_RT_CPU"),
                 cfg.get("HC_MARVIN_RT_CPU"),
-                os.environ.get("HC_X1L_MARVIN_RT_CPU"),
+                _explicit_env("HC_X1L_MARVIN_RT_CPU"),
                 cfg.get("HC_X1L_MARVIN_RT_CPU"),
+                _auto_env("HC_MARVIN_RT_CPU"),
+                _auto_env("HC_X1L_MARVIN_RT_CPU"),
                 default=4,
                 min_val=0,
             )
             rt_excl = _pick_valid_cpu_set(
-                os.environ.get("HC_RT_EXCLUSIVE_CPUS"),
+                _explicit_env("HC_RT_EXCLUSIVE_CPUS"),
                 cfg.get("HC_RT_EXCLUSIVE_CPUS"),
-                os.environ.get("HC_X1L_RT_EXCLUSIVE_CPUS"),
+                _explicit_env("HC_X1L_RT_EXCLUSIVE_CPUS"),
                 cfg.get("HC_X1L_RT_EXCLUSIVE_CPUS"),
+                _auto_env("HC_RT_EXCLUSIVE_CPUS"),
+                _auto_env("HC_X1L_RT_EXCLUSIVE_CPUS"),
                 default="1-4",
             )
             support_cpus = _pick_valid_cpu_set(
-                os.environ.get("HC_SUPPORT_CPUS"),
-                os.environ.get("HC_X1_SUPPORT_CPUS"),
+                _explicit_env("HC_SUPPORT_CPUS"),
+                _explicit_env("HC_X1_SUPPORT_CPUS"),
                 cfg.get("HC_SUPPORT_CPUS"),
                 cfg.get("HC_X1_SUPPORT_CPUS"),
-                os.environ.get("HC_X1L_SUPPORT_CPUS"),
+                _explicit_env("HC_X1L_SUPPORT_CPUS"),
                 cfg.get("HC_X1L_SUPPORT_CPUS"),
+                _auto_env("HC_SUPPORT_CPUS"),
+                _auto_env("HC_X1_SUPPORT_CPUS"),
+                _auto_env("HC_X1L_SUPPORT_CPUS"),
                 default="5-6",
             )
     else:
         ecat_cpu = None
         if use_mode_first:
             marvin_cpu = _pick_valid_int(
-                os.environ.get("HC_STD_MARVIN_RT_CPU"),
+                _explicit_env("HC_STD_MARVIN_RT_CPU"),
                 _explicit_generic_env("HC_MARVIN_RT_CPU"),
                 cfg.get("HC_STD_MARVIN_RT_CPU"),
                 cfg.get("HC_MARVIN_RT_CPU"),
+                _auto_env("HC_STD_MARVIN_RT_CPU"),
                 default=1,
                 min_val=0,
             )
             rt_excl = _pick_valid_cpu_set(
-                os.environ.get("HC_STD_RT_EXCLUSIVE_CPUS"),
+                _explicit_env("HC_STD_RT_EXCLUSIVE_CPUS"),
                 _explicit_generic_env("HC_RT_EXCLUSIVE_CPUS"),
                 cfg.get("HC_STD_RT_EXCLUSIVE_CPUS"),
                 cfg.get("HC_RT_EXCLUSIVE_CPUS"),
+                _auto_env("HC_STD_RT_EXCLUSIVE_CPUS"),
                 default="1-3",
             )
             support_cpus = _pick_valid_cpu_set(
-                os.environ.get("HC_STD_SUPPORT_CPUS"),
+                _explicit_env("HC_STD_SUPPORT_CPUS"),
                 _explicit_generic_env("HC_SUPPORT_CPUS"),
                 _explicit_generic_env("HC_X1_SUPPORT_CPUS"),
                 cfg.get("HC_STD_SUPPORT_CPUS"),
                 cfg.get("HC_SUPPORT_CPUS"),
                 cfg.get("HC_X1_SUPPORT_CPUS"),
+                _auto_env("HC_STD_SUPPORT_CPUS"),
                 default="4-6",
             )
         else:
             marvin_cpu = _pick_valid_int(
-                os.environ.get("HC_MARVIN_RT_CPU"),
+                _explicit_env("HC_MARVIN_RT_CPU"),
                 cfg.get("HC_MARVIN_RT_CPU"),
-                os.environ.get("HC_STD_MARVIN_RT_CPU"),
+                _explicit_env("HC_STD_MARVIN_RT_CPU"),
                 cfg.get("HC_STD_MARVIN_RT_CPU"),
+                _auto_env("HC_MARVIN_RT_CPU"),
+                _auto_env("HC_STD_MARVIN_RT_CPU"),
                 default=1,
                 min_val=0,
             )
             rt_excl = _pick_valid_cpu_set(
-                os.environ.get("HC_RT_EXCLUSIVE_CPUS"),
+                _explicit_env("HC_RT_EXCLUSIVE_CPUS"),
                 cfg.get("HC_RT_EXCLUSIVE_CPUS"),
-                os.environ.get("HC_STD_RT_EXCLUSIVE_CPUS"),
+                _explicit_env("HC_STD_RT_EXCLUSIVE_CPUS"),
                 cfg.get("HC_STD_RT_EXCLUSIVE_CPUS"),
+                _auto_env("HC_RT_EXCLUSIVE_CPUS"),
+                _auto_env("HC_STD_RT_EXCLUSIVE_CPUS"),
                 default="1-3",
             )
             support_cpus = _pick_valid_cpu_set(
-                os.environ.get("HC_SUPPORT_CPUS"),
-                os.environ.get("HC_X1_SUPPORT_CPUS"),
+                _explicit_env("HC_SUPPORT_CPUS"),
+                _explicit_env("HC_X1_SUPPORT_CPUS"),
                 cfg.get("HC_SUPPORT_CPUS"),
                 cfg.get("HC_X1_SUPPORT_CPUS"),
-                os.environ.get("HC_STD_SUPPORT_CPUS"),
+                _explicit_env("HC_STD_SUPPORT_CPUS"),
                 cfg.get("HC_STD_SUPPORT_CPUS"),
+                _auto_env("HC_SUPPORT_CPUS"),
+                _auto_env("HC_X1_SUPPORT_CPUS"),
+                _auto_env("HC_STD_SUPPORT_CPUS"),
                 default="4-6",
             )
 
@@ -459,30 +523,30 @@ def load_cpu_topology(
         recording_cpus=recording_cpus,
         system_forbidden_cpus=sys_forbidden,
         v23_nice=_pick_valid_int(
-            os.environ.get("HC_V23_NICE"), cfg.get("HC_V23_NICE"), default=-15, min_val=-20, max_val=19
+            _explicit_env("HC_V23_NICE"), cfg.get("HC_V23_NICE"), _auto_env("HC_V23_NICE"), default=-15, min_val=-20, max_val=19
         ),
         v23_rtprio=_pick_valid_int(
-            os.environ.get("HC_V23_RTPRIO"), cfg.get("HC_V23_RTPRIO"), default=42, min_val=0, max_val=99
+            _explicit_env("HC_V23_RTPRIO"), cfg.get("HC_V23_RTPRIO"), _auto_env("HC_V23_RTPRIO"), default=42, min_val=0, max_val=99
         ),
         control_nice=_pick_valid_int(
-            os.environ.get("HC_CONTROL_NICE"), cfg.get("HC_CONTROL_NICE"), default=-15, min_val=-20, max_val=19
+            _explicit_env("HC_CONTROL_NICE"), cfg.get("HC_CONTROL_NICE"), _auto_env("HC_CONTROL_NICE"), default=-15, min_val=-20, max_val=19
         ),
         control_rtprio=_pick_valid_int(
-            os.environ.get("HC_CONTROL_RTPRIO"), cfg.get("HC_CONTROL_RTPRIO"), default=40, min_val=0, max_val=99
+            _explicit_env("HC_CONTROL_RTPRIO"), cfg.get("HC_CONTROL_RTPRIO"), _auto_env("HC_CONTROL_RTPRIO"), default=40, min_val=0, max_val=99
         ),
         marvin_nice=_pick_valid_int(
-            os.environ.get("HC_MARVIN_NICE"), cfg.get("HC_MARVIN_NICE"), default=-15, min_val=-20, max_val=19
+            _explicit_env("HC_MARVIN_NICE"), cfg.get("HC_MARVIN_NICE"), _auto_env("HC_MARVIN_NICE"), default=-15, min_val=-20, max_val=19
         ),
         marvin_rtprio=_pick_valid_int(
-            os.environ.get("HC_MARVIN_RTPRIO"), cfg.get("HC_MARVIN_RTPRIO"), default=45, min_val=0, max_val=99
+            _explicit_env("HC_MARVIN_RTPRIO"), cfg.get("HC_MARVIN_RTPRIO"), _auto_env("HC_MARVIN_RTPRIO"), default=45, min_val=0, max_val=99
         ),
         camera_nice=_pick_valid_int(
-            os.environ.get("HC_CAMERA_NICE"), cfg.get("HC_CAMERA_NICE"), default=-3, min_val=-20, max_val=19
+            _explicit_env("HC_CAMERA_NICE"), cfg.get("HC_CAMERA_NICE"), _auto_env("HC_CAMERA_NICE"), default=-3, min_val=-20, max_val=19
         ),
         recording_nice=_pick_valid_int(
-            os.environ.get("HC_RECORDING_NICE"), cfg.get("HC_RECORDING_NICE"), default=5, min_val=-20, max_val=19
+            _explicit_env("HC_RECORDING_NICE"), cfg.get("HC_RECORDING_NICE"), _auto_env("HC_RECORDING_NICE"), default=5, min_val=-20, max_val=19
         ),
         webrtc_nice=_pick_valid_int(
-            os.environ.get("HC_WEBRTC_NICE"), cfg.get("HC_WEBRTC_NICE"), default=-2, min_val=-20, max_val=19
+            _explicit_env("HC_WEBRTC_NICE"), cfg.get("HC_WEBRTC_NICE"), _auto_env("HC_WEBRTC_NICE"), default=-2, min_val=-20, max_val=19
         ),
     )

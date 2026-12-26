@@ -2481,9 +2481,13 @@ def test_blind_review1_safety_interlocks_token_redaction_conflicts_and_ws_resili
     )
     res_iv = bridge.resume_safety_during_intervention("/custom/estop")
     assert res_iv["pending_recovery"] is True
-    assert bridge._estop_latched is False
+    # P1-1: _estop_latched stays True while async hardware recovery is still pending (never prematurely cleared!)
+    assert bridge._estop_latched is True
+    assert bridge._recovery_from_estop is True
     assert bridge._recovery_stop_topic == "/custom/estop"
     bridge._recovery = None
+    bridge._recovery_from_estop = False
+    bridge._estop_latched = False
     bridge.ownership.disable()
 
     # Concurrent disable() race during SafetyController.resume falls through to normal OFF resume path
@@ -2672,8 +2676,8 @@ def test_blind_review1_safety_interlocks_token_redaction_conflicts_and_ws_resili
     start_src = inspect.getsource(app_module.MiddlewareRuntime.start)
     assert '_on_safety_event("middleware startup", force=True)' in start_src
 
-    # 5. [P2-4.3 & P3-3] WebSocketBroadcaster NaN/Inf sanitization, bounded handshake flush, CancelledError cleanup,
-    # and JogClient.safety_resume forwarding safety_generation!
+    # 5. [P2-4.3, P2-5 & P3-3] WebSocketBroadcaster NaN/Inf sanitization, bounded handshake flush, CancelledError cleanup,
+    # and JogClient.safety_resume forwarding observed safety_generation WITHOUT a pre-resume GET /api/status (TOCTOU safe)!
     from tools.jog.client import MiddlewareHttpClient
 
     jog_reqs: list[tuple[str, str, dict | None]] = []
@@ -2682,14 +2686,20 @@ def test_blind_review1_safety_interlocks_token_redaction_conflicts_and_ws_resili
     def _fake_jog_req(method: str, path: str, payload: dict | None = None, timeout: float = 2.5):
         jog_reqs.append((method, path, payload))
         if method == "GET" and path == "/api/status":
-            return {"safety_generation": 9}
+            return {"safety_generation": 9, "ros": {"state": "running", "command_mux": {"output_enabled": False}}}
         return {"accepted": True}
 
     jc._request = _fake_jog_req  # type: ignore[method-assign]
+    jc.get_safety_snapshot()
+    jog_reqs.clear()
     jc.safety_resume()
     assert jog_reqs == [
-        ("GET", "/api/status", None),
         ("POST", "/api/safety/resume", {"reason": "waist_jog_panel_resume", "safety_generation": 9}),
+    ]
+    jog_reqs.clear()
+    jc.safety_resume(safety_generation=7)
+    assert jog_reqs == [
+        ("POST", "/api/safety/resume", {"reason": "waist_jog_panel_resume", "safety_generation": 7}),
     ]
 
     async def exercise_ws_broadcaster():
@@ -2734,3 +2744,539 @@ def test_blind_review1_safety_interlocks_token_redaction_conflicts_and_ws_resili
         assert cws not in wb._handshaking
 
     asyncio.run(exercise_ws_broadcaster())
+
+
+def test_blind_review2_safety_gating_manifest_logs_profiles_uploads_and_ws(tmp_path: Path, monkeypatch):
+    import asyncio
+    import concurrent.futures
+    import subprocess
+    import sys
+    import threading
+    import time
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+
+    import yaml
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from middleware.core import app as app_module
+    from middleware.core import config as cfg_mod
+    from middleware.core.config import ConfigError, ConfigStore, validate_config
+    from middleware.core.control.command_dispatcher import CommandDispatcher
+    from middleware.core.control.control_worker import ControlWorkerHost
+    from middleware.core.control.ownership_ros_wire import OwnershipRosWiring
+    from middleware.core.control.ros_bridge import RosBridge
+    from middleware.core.control.safety_controller import SafetyController
+    from middleware.core.diagnostic_logs import DiagnosticLogs
+    from middleware.core.media.vr_pose_handler import VrPoseHandler
+    from middleware.core.media.ws_broadcaster import WebSocketBroadcaster
+    from middleware.core.robot.hardware_manifest import infer_manifest_from_observations
+    from middleware.core.robot.robot_profiles import RobotProfileError, RobotProfileManager
+    from middleware.core.uploads.upload_integration import register_runtime_upload_routes
+    from middleware.core.protocol import (
+        ControllerInput,
+        HEAD_TRACKED_FLAG,
+        LEFT_TRACKED_FLAG,
+        Pose,
+        PosePacket,
+        RIGHT_TRACKED_FLAG,
+    )
+
+    # 1. [P0-1] SafetyController.resume() MUST increment _safety_event_generation in inline mode!
+    emitted: list[tuple[dict, list[str]]] = []
+    cfg_p01 = validate_config({"safety": {"enabled": True, "stop_on_startup": True}, "ros": {"enabled": False}})
+    rt = app_module.MiddlewareRuntime(cfg_p01, tmp_path)
+    rt.emit = lambda ev, outs: emitted.append((ev, list(outs)))  # type: ignore[method-assign]
+    bridge = RosBridge(cfg_p01["ros"], lambda *_a: None)
+    bridge._command_output_enabled = False
+    bridge._estop_latched = True
+    rt.ros = bridge
+    rt._safety_reason = "estop active"
+    rt._safety_event_generation = 7
+    assert SafetyController.resume(rt, "dashboard resume", origin="dashboard") is True
+    assert rt._safety_event_generation == 8
+    assert rt._safety_reason == ""
+    assert bridge._command_output_enabled is True
+
+    # 2. [P0-2] RosBridge.publish(), CommandDispatcher.drain_commands(), and HTTP /api/ros/publish block
+    # authoritative control topics and positive control/motion topics during latched E-Stop!
+    bridge._estop_latched = True
+    bridge._command_output_enabled = False
+    bridge._state = "running"
+    pub_calls: list[tuple[str, str, dict]] = []
+    bridge._enqueue = lambda cmd, *args: pub_calls.append((cmd, *args)) or True  # type: ignore[assignment]
+    for blocked_topic, blocked_type, blocked_payload in (
+        ("/control/hardware/enabled", "std_msgs/msg/Bool", {"data": True}),
+        ("/control/motion/permit", "std_msgs/msg/String", {"data": "{}"}),
+        ("/control/emergency_stop", "std_msgs/msg/Bool", {"data": False}),
+        ("/control/teleop/enabled", "std_msgs/msg/Bool", {"data": True}),
+        ("/teleop/arm/home", "std_msgs/msg/Bool", {"data": True}),
+        ("/action/base/command", "std_msgs/msg/Float64MultiArray", {"data": [0.5, 0.0, 0.0]}),
+    ):
+        assert bridge.publish(blocked_topic, blocked_type, blocked_payload) is False, blocked_topic
+    # Negative stop commands MUST still be permitted under E-Stop!
+    assert bridge.publish("/control/emergency_stop", "std_msgs/msg/Bool", {"data": True}) is True
+    assert bridge.publish("/action/base/command", "std_msgs/msg/Float64MultiArray", {"data": [0.0, 0.0, 0.0]}) is True
+    assert len(pub_calls) == 2
+
+    # CommandDispatcher.actor_negative_command also enforces 3-element finite zero-vel base check!
+    assert CommandDispatcher.actor_negative_command(bridge, "publish", ("/action/base/command", "std_msgs/msg/Float64MultiArray", {"data": [0.0, 0.0, 0.0]})) is True
+    assert CommandDispatcher.actor_negative_command(bridge, "publish", ("/action/base/command", "std_msgs/msg/Float64MultiArray", {"data": [0.2, 0.0, 0.0]})) is False
+    assert CommandDispatcher.actor_negative_command(bridge, "publish", ("/action/base/command", "std_msgs/msg/Float64MultiArray", {"data": [float("nan"), 0.0, 0.0]})) is False
+    assert CommandDispatcher.actor_negative_command(bridge, "publish", ("/control/emergency_stop", "std_msgs/msg/Bool", {"data": False})) is False
+    assert CommandDispatcher.actor_negative_command(bridge, "publish", ("/control/emergency_stop", "std_msgs/msg/Bool", {"data": True})) is True
+
+    # 3. [P0-3] MiddlewareRuntime with stop_on_startup=False preserves latched _safety_reason across restart(),
+    # and initializes RosBridge with _initial_safety_latched=True BEFORE ros.start()!
+    from middleware.core.recording.topic_recorder import TopicRecorder
+
+    cfg_no_startup = validate_config({"safety": {"enabled": True, "stop_on_startup": False}, "ros": {"enabled": False}})
+    rt_restart = app_module.MiddlewareRuntime(cfg_no_startup, tmp_path)
+    rt_restart._safety_reason = "operator pressed estop before config save"
+    rec_r = TopicRecorder({"directory": str(tmp_path / "rec_r")}, tmp_path)
+    rt_restart.recorder = rec_r
+    try:
+        rt_restart._wire_ros_and_recorder(rec_r)
+        assert rt_restart.config["ros"]["_initial_safety_latched"] is True
+        assert rt_restart.ros._command_output_enabled is False
+        assert rt_restart.ros._estop_latched is True
+    finally:
+        rec_r.shutdown()
+    # Also verify startup window for stop_on_startup=True latches RosBridge BEFORE ros.start()!
+    cfg_yes_startup = validate_config({"safety": {"enabled": True, "stop_on_startup": True}, "ros": {"enabled": False}})
+    rt_start = app_module.MiddlewareRuntime(cfg_yes_startup, tmp_path)
+    rec_s = TopicRecorder({"directory": str(tmp_path / "rec_s")}, tmp_path)
+    rt_start.recorder = rec_s
+    try:
+        rt_start._wire_ros_and_recorder(rec_s)
+        assert rt_start.ros._command_output_enabled is False
+        assert rt_start.ros._estop_latched is True
+    finally:
+        rec_s.shutdown()
+
+    # 4. [P1-1] OwnershipRosWiring.tick() 2.0s recovery timeout re-latches _estop_latched=True & republishes /control/emergency_stop=True!
+    b_p11 = RosBridge({"enabled": False}, lambda *_a: None)
+    b_p11.ownership.required_peers = ()
+    b_p11.ownership.enable(preparing_capture=False, dagger_enabled=True)
+    b_p11._estop_latched = True
+    b_p11._command_output_enabled = False
+    b_p11.ownership.fault("estop test", estop=True)
+    b_p11._recovery_from_estop = True
+    b_p11._recovery_stop_topic = "/custom/estop"
+    b_p11._recovery = (b_p11.ownership.token, time.monotonic() - 2.5)  # expired 2.0s recovery deadline
+    b_p11._ready_locked = lambda _now: False  # hardware still not ready
+    sent_wire: list[tuple[str, bool]] = []
+
+    class _MockBool:
+        def __init__(self, data: bool):
+            self.data = data
+
+    class _MockPub:
+        def __init__(self, topic: str):
+            self.topic = topic
+
+        def publish(self, msg):
+            sent_wire.append((self.topic, bool(msg.data)))
+
+    monkeypatch.setitem(sys.modules, "std_msgs", SimpleNamespace(msg=SimpleNamespace(Bool=_MockBool)))
+    monkeypatch.setitem(sys.modules, "std_msgs.msg", SimpleNamespace(Bool=_MockBool))
+    b_p11._publisher = lambda _node, _pubs, topic, _mtype, _cls: _MockPub(topic)  # type: ignore[method-assign]
+    b_p11._publish_hardware_enable_locked = lambda _node, _pubs, en: sent_wire.append(("/control/hardware/enabled", bool(en)))  # type: ignore[method-assign]
+    wiring_p11 = OwnershipRosWiring.__new__(OwnershipRosWiring)
+    wiring_p11.bridge = b_p11
+    wiring_p11.node = SimpleNamespace()
+    wiring_p11.publishers = {}
+    wiring_p11.send_permit = lambda *_a, **_kw: None  # type: ignore[method-assign]
+    wiring_p11.tick()
+    assert b_p11._recovery is None
+    assert b_p11._estop_latched is True
+    assert ("/custom/estop", True) in sent_wire
+    assert ("/control/hardware/enabled", False) in sent_wire
+
+    # 5. [P1-2] Bare-hand virtual A button MUST NOT auto-resume software E-Stop during active DAgger intervention!
+    vr_resumes_p12: list[tuple[str, str]] = []
+    b_p12 = RosBridge({"enabled": False}, lambda *_a: None)
+    b_p12.ownership.required_peers = ()
+    b_p12.ownership.enable(preparing_capture=False, dagger_enabled=True)
+    b_p12.ownership.fault("estop during dagger", estop=True)
+    b_p12._estop_latched = True
+    b_p12._command_output_enabled = False
+    rt_p12 = app_module.MiddlewareRuntime(validate_config({}), tmp_path)
+    rt_p12.ros = b_p12
+    rt_p12._safety_reason = "estop during dagger"
+    rt_p12._dispatch_safety_resume = lambda reason, *, origin="vr": vr_resumes_p12.append((reason, origin))  # type: ignore[method-assign]
+    rt_p12.emit = lambda *_a, **_kw: None  # type: ignore[method-assign]
+    handler_p12 = VrPoseHandler(rt_p12)
+    pose_zero = Pose((0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0))
+    hand_pkt = PosePacket(
+        protocol_version=2,
+        sequence=1,
+        vr_timestamp=1.0,
+        flags=HEAD_TRACKED_FLAG | LEFT_TRACKED_FLAG | RIGHT_TRACKED_FLAG,
+        head=pose_zero,
+        left=pose_zero,
+        right=pose_zero,
+        left_input=ControllerInput(),
+        right_input=ControllerInput(held_mask=1, pressed_mask=1),
+    )
+    handler_p12.handle(hand_pkt, pose_dict={"input_mode": "hand"})
+    assert vr_resumes_p12 == [], "hand-tracking virtual A must NOT auto-resume during active intervention E-Stop"
+    ctrl_pkt = PosePacket(
+        protocol_version=2,
+        sequence=2,
+        vr_timestamp=1.02,
+        flags=HEAD_TRACKED_FLAG | LEFT_TRACKED_FLAG | RIGHT_TRACKED_FLAG,
+        head=pose_zero,
+        left=pose_zero,
+        right=pose_zero,
+        left_input=ControllerInput(),
+        right_input=ControllerInput(held_mask=1, pressed_mask=1),
+    )
+    handler_p12.handle(ctrl_pkt, pose_dict={"input_mode": "controller"})
+    assert vr_resumes_p12 == [("VR controller A button pressed", "vr")]
+
+    # 6. [P1-3] ControlWorkerHost._is_non_motion_jog_payload allows zero-vel base [0,0,0] and rejects non-zero/NaN!
+    assert ControlWorkerHost._is_non_motion_jog_payload({"op": "base", "data": [0, 0, 0]}) is True
+    assert ControlWorkerHost._is_non_motion_jog_payload({"op": "base", "data": [0.0, -0.0, 0.0]}) is True
+    assert ControlWorkerHost._is_non_motion_jog_payload({"op": "base", "data": [0.1, 0.0, 0.0]}) is False
+    assert ControlWorkerHost._is_non_motion_jog_payload({"op": "base", "data": [float("nan"), 0.0, 0.0]}) is False
+    assert ControlWorkerHost._is_non_motion_jog_payload({"op": "base", "data": [0.0, 0.0]}) is False
+
+    # 7. [P1-5] SafetyController.dispatch_resume() in non-isolated mode offloads to _control_commands executor!
+    resume_thread_ids: list[int] = []
+    done_ev = threading.Event()
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    try:
+        rt_p15 = SimpleNamespace(
+            _stopping=False,
+            _control_commands=pool,
+            ros=SimpleNamespace(isolated_control_process=False),
+            _on_safety_resume=lambda *_a, **_kw: (resume_thread_ids.append(threading.get_ident()), done_ev.set()),
+            _log=lambda *_a, **_kw: None,
+        )
+        caller_tid = threading.get_ident()
+        SafetyController.dispatch_resume(rt_p15, "vr A resume", origin="vr")
+        assert done_ev.wait(2.0)
+        assert resume_thread_ids == [resume_thread_ids[0]]
+        assert resume_thread_ids[0] != caller_tid, "non-isolated dispatch_resume must not block VrGateway caller thread"
+    finally:
+        pool.shutdown(wait=True)
+
+    # 8. [P1-6 & P3-11 & P0-2 HTTP & P2-6 teleop_home] HTTP integration tests:
+    # - 409 on PUT /api/config during active recording does NOT call simulation.stop()!
+    # - PUT /api/config with redacted "***" when auth is env-only does NOT persist literal "***" to disk!
+    # - POST /api/ros/publish returns 403/409 for authoritative/positive topics under E-Stop!
+    # - POST /api/teleop/home returns 503 when ros is stopped and 409 when publish returns False!
+    async def run_http_checks():
+        cfg_file = tmp_path / "http_cfg.yaml"
+        store = ConfigStore(cfg_file)
+        rt_http = app_module.MiddlewareRuntime(validate_config({"ros": {"enabled": False}}), tmp_path)
+        rt_http.start = AsyncMock()  # type: ignore[method-assign]
+        rt_http.stop = AsyncMock()  # type: ignore[method-assign]
+        rt_http.restart = AsyncMock()  # type: ignore[method-assign]
+        rt_http.recorder = SimpleNamespace(is_recording=lambda: True, status=lambda: {"recording": True})
+        rt_http._safety_reason = "estop"
+        mock_ros = SimpleNamespace(
+            ownership=SimpleNamespace(active=False),
+            _estop_latched=True,
+            status=lambda: {"state": "running", "command_mux": {"source": "vr", "output_enabled": False, "hardware_ready": True}},
+            publish=Mock(return_value=False),
+            request_manual_home=Mock(return_value=False),
+        )
+        rt_http.ros = mock_ros
+        sim_stop_mock = AsyncMock()
+        mock_sim = SimpleNamespace(
+            state="running",
+            processes=[object()],
+            lock=asyncio.Lock(),
+            stop=sim_stop_mock,
+            status=lambda: {"state": "running", "available": True, "logs": []},
+            viewers=set(),
+            latest_frame=None,
+            profile_id="x1",
+            set_viewer=lambda *_a, **_kw: None,
+        )
+        monkeypatch.setattr(app_module, "MiddlewareRuntime", lambda *_a, **_kw: rt_http)
+        monkeypatch.setattr(app_module, "SimulationService", lambda *_a, **_kw: mock_sim)
+        monkeypatch.setenv("HC_AUTH_TOKEN", "env-secret-token")
+        app = app_module.create_app(store)
+        async with TestClient(TestServer(app)) as client:
+            # P1-6: PUT /api/config during active recording returns 409 and does NOT stop running simulation!
+            new_cfg = validate_config(store.value)
+            new_cfg["ros"]["domain_id"] = 29
+            resp_409 = await client.put("/api/config", json=new_cfg)
+            assert resp_409.status == 409
+            sim_stop_mock.assert_not_awaited()
+
+            # P0-2: POST /api/ros/publish rejects authoritative and positive topics under E-Stop!
+            r_auth = await client.post(
+                "/api/ros/publish",
+                json={"topic": "/control/hardware/enabled", "type": "std_msgs/msg/Bool", "data": {"data": True}},
+            )
+            assert r_auth.status == 403
+            r_estop_clr = await client.post(
+                "/api/ros/publish",
+                json={"topic": "/control/emergency_stop", "type": "std_msgs/msg/Bool", "data": {"data": False}},
+            )
+            assert r_estop_clr.status == 403
+            r_pos = await client.post(
+                "/api/ros/publish",
+                json={"topic": "/control/teleop/enabled", "type": "std_msgs/msg/Bool", "data": {"data": True}},
+            )
+            assert r_pos.status == 409
+            mock_ros.publish.assert_not_called()
+
+            # P2-6: teleop_home returns 409 when publish returns False, and 503 when ros is stopped!
+            rt_http._safety_reason = ""
+            mock_ros._estop_latched = False
+            mock_ros.status = lambda: {"state": "running", "command_mux": {"source": "vr", "output_enabled": True, "hardware_ready": True}}
+            r_home_rej = await client.post("/api/teleop/home")
+            assert r_home_rej.status == 409
+            mock_ros.status = lambda: {"state": "stopped", "command_mux": {"source": "vr"}}
+            r_home_503 = await client.post("/api/teleop/home")
+            assert r_home_503.status == 503
+
+            # P3-11: PUT /api/config with redacted "***" when auth is env-only does NOT persist "***" to disk!
+            rt_http.recorder = SimpleNamespace(is_recording=lambda: False, status=lambda: {"recording": False})
+            store.value.setdefault("server", {}).setdefault("auth", {})["token"] = ""
+            store.save(store.value)
+            submitted = validate_config(store.value)
+            submitted["server"]["auth"]["token"] = "***"
+            r_save = await client.put("/api/config", json=submitted)
+            assert r_save.status == 200
+            persisted_on_disk = yaml.safe_load(cfg_file.read_text(encoding="utf-8"))
+            assert persisted_on_disk["server"]["auth"]["token"] == ""
+
+    asyncio.run(run_http_checks())
+
+    # 9. [P1-7 & P2-7] DiagnosticLogs unique per-boot session_id, snapshot floor_id, [err: 0], linear regex, Traceback boundary!
+    fixed_logs = tmp_path / "fixed_logs"
+    fixed_logs.mkdir()
+    d1 = DiagnosticLogs(tmp_path, str(fixed_logs))
+    d2 = DiagnosticLogs(tmp_path, str(fixed_logs))
+    try:
+        assert d1.current_session_id != d2.current_session_id
+        d1._append(d1._normalize({"kind": "error", "source": "middleware", "level": "error", "message": "stale boot error"}))
+        d1._recent_error_floor_id = 999999
+        snap = d1.snapshot()
+        assert all(int(row.get("recent_errors") or 0) == 0 for row in snap["summary"])
+        # [INFO] ... [err: 0] must NOT be classified as error!
+        e_ok = d1._raw_entry("[INFO] [driver]: arm status ok [err: 0]", "driver.log", 1)
+        assert e_ok[0]["level"] == "info"
+        e_ok2 = d1._raw_entry("[INFO] [driver]: arm status ok [error: none]", "driver.log", 2)
+        assert e_ok2[0]["level"] == "info"
+        e_bad = d1._raw_entry("[ERROR] [driver]: servo fault [err: 5]", "driver.log", 3)
+        assert e_bad[0]["level"] == "error"
+        # Long bracket line must not trigger quadratic regex backtracking!
+        t0 = time.monotonic()
+        long_line = "[" + ("A" * 8000) + " !not-bracket"
+        d1._raw_entry(long_line, "driver.log", 4)
+        assert (time.monotonic() - t0) < 0.2
+        # Standalone Traceback flushes preceding [INFO] and keeps trailing Exception attached!
+        tb_file = fixed_logs / "middleware.log"
+        tb_file.write_text(
+            "2026-12-26 10:00:00 [INFO] normal startup message\n"
+            "Traceback (most recent call last):\n"
+            '  File "x.py", line 10, in run\n'
+            "    boom()\n"
+            "RuntimeError: fatal boom\n",
+            encoding="utf-8",
+        )
+        d1._tail()
+        d1._tail()  # flush pending buffer after EOF
+        with d1._lock:
+            tb_entries = [e for e in d1._entries if e.get("file") == "middleware.log"]
+        assert len(tb_entries) >= 2
+        assert any(e["level"] == "info" and "Traceback" not in e["message"] for e in tb_entries)
+        assert any(
+            e["level"] == "error"
+            and "Traceback (most recent call last):" in e["message"]
+            and "RuntimeError: fatal boom" in e["message"]
+            for e in tb_entries
+        )
+    finally:
+        d1.close()
+        d2.close()
+
+    # 10. [P1-8 & P2-10] hardware_manifest unified public joint names (openarmx, HC_REALMAN),
+    # expected_model=None X1 waist mismatch detection, and /status/arms/drag writable protection!
+    m_openarmx = infer_manifest_from_observations(
+        active_profile_id="openarmx",
+        expected_arm_joints=[f"openarmx_left_joint{i}" for i in range(1, 8)] + [f"openarmx_right_joint{i}" for i in range(1, 8)],
+        expected_public_arm_joints=[f"left_joint_{i}" for i in range(1, 8)] + [f"right_joint_{i}" for i in range(1, 8)],
+        observed_joint_names=[f"left_joint_{i}" for i in range(1, 8)] + [f"right_joint_{i}" for i in range(1, 8)],
+    )
+    assert m_openarmx["profile_mismatch"] is None
+    m_realman_ok = infer_manifest_from_observations(
+        active_profile_id="HC_REALMAN",
+        expected_arm_joints=[f"left_joint{i}" for i in range(1, 7)] + [f"right_joint{i}" for i in range(1, 7)],
+        expected_public_arm_joints=[f"left_joint_{i}" for i in range(1, 7)] + [f"right_joint_{i}" for i in range(1, 7)],
+        observed_joint_names=[f"left_joint_{i}" for i in range(1, 7)] + [f"right_joint_{i}" for i in range(1, 7)],
+    )
+    assert m_realman_ok["profile_mismatch"] is None
+    # 7-DOF public names observed on 6-DOF HC_REALMAN MUST detect mismatch!
+    m_realman_bad = infer_manifest_from_observations(
+        active_profile_id="HC_REALMAN",
+        expected_arm_joints=[f"left_joint{i}" for i in range(1, 7)] + [f"right_joint{i}" for i in range(1, 7)],
+        expected_public_arm_joints=[f"left_joint_{i}" for i in range(1, 7)] + [f"right_joint_{i}" for i in range(1, 7)],
+        observed_joint_names=[f"left_joint_{i}" for i in range(1, 8)] + [f"right_joint_{i}" for i in range(1, 8)],
+    )
+    assert m_realman_bad["profile_mismatch"] is not None
+    # openarmx (expected_model=None) seeing X1 waist signature MUST detect model_signature_mismatch!
+    m_openarmx_x1_waist = infer_manifest_from_observations(
+        active_profile_id="openarmx",
+        expected_arm_joints=[f"openarmx_left_joint{i}" for i in range(1, 8)],
+        expected_public_arm_joints=[f"left_joint_{i}" for i in range(1, 8)],
+        observed_joint_names=[f"left_joint_{i}" for i in range(1, 8)] + ["leg_1", "leg_2", "zhi"],
+    )
+    assert m_openarmx_x1_waist["profile_mismatch"] is not None
+    assert m_openarmx_x1_waist["profile_mismatch"]["kind"] == "model_signature_mismatch"
+    # /status/arms/drag with enabled=False (no control_enabled) or robot_connected=False must NOT become writable via /status/teleop!
+    m_drag_off = infer_manifest_from_observations(
+        active_profile_id="x1",
+        drag_status={"left": {"enabled": False}, "right": {"enabled": False}},
+        teleop_capabilities={"left_arm": True, "right_arm": True},
+    )
+    assert m_drag_off["controllable_groups"]["left_arm"] is False
+    assert m_drag_off["controllable_groups"]["right_arm"] is False
+    m_drag_disconn = infer_manifest_from_observations(
+        active_profile_id="x1",
+        drag_status={"robot_connected": False, "left": {"enabled": True, "control_enabled": True}},
+        teleop_capabilities={"left_arm": True, "right_arm": True},
+    )
+    assert m_drag_disconn["controllable_groups"]["left_arm"] is False
+    assert m_drag_disconn["controllable_groups"]["right_arm"] is False
+
+    # 11. [P1-13 & P2-10] Custom safety.stop_topic preserved, strict factory tuning defaults preserved,
+    # 0-byte git tracked file != untracked, robot_profiles null/invalid YAML safety, upload worker cleanup on error,
+    # and WebSocketBroadcaster per-connection send_lock!
+    cfg_custom_stop = validate_config({"safety": {"stop_topic": "/custom/estop_1"}})
+    assert cfg_custom_stop["safety"]["stop_topic"] == "/custom/estop_1"
+    for bad_stop in ("no_leading_slash", "/", "/bad//double", "/bad space"):
+        with pytest.raises(ConfigError):
+            validate_config({"safety": {"stop_topic": bad_stop}})
+
+    strict_root = tmp_path / "strict_robots"
+    (strict_root / "tinybot").mkdir(parents=True)
+    (strict_root / "tinybot" / "middleware.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "ros": {
+                    "intervention": {
+                        "first_point_jump_rad": 0.02,
+                        "max_target_error_rad": 0.03,
+                        "max_arm_velocity_rad_s": 0.02,
+                        "max_arm_acceleration_rad_s2": 0.04,
+                    }
+                }
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    strict_res = cfg_mod.resolve_safety_tuning_defaults(
+        validate_config({"robot_profiles": {"root": str(strict_root), "active": "tinybot"}}),
+        tmp_path,
+        profile_override="tinybot",
+    )
+    assert strict_res["defaults"]["ros.intervention.first_point_jump_rad"] == 0.02
+    assert strict_res["defaults"]["ros.intervention.max_target_error_rad"] == 0.03
+    assert strict_res["defaults"]["ros.intervention.max_arm_velocity_rad_s"] == 0.02
+
+    # Git tracked 0-byte middleware.yaml returns ("ok", b"") rather than "untracked"!
+    zero_repo = tmp_path / "zero_git_repo"
+    zero_mw = zero_repo / "adapters" / "robots" / "zbot" / "middleware.yaml"
+    zero_mw.parent.mkdir(parents=True)
+    zero_mw.write_bytes(b"")
+    subprocess.run(["git", "init", "-q"], cwd=zero_repo, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=zero_repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=zero_repo, check=True)
+    subprocess.run(["git", "add", "adapters/robots/zbot/middleware.yaml"], cwd=zero_repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "empty mw"], cwd=zero_repo, check=True)
+    st_zero, bytes_zero = cfg_mod._probe_git_head_bytes(zero_mw)
+    assert st_zero == "ok" and bytes_zero == b""
+
+    # RobotProfileManager.get_profile_topics() handles null sections and malformed YAML gracefully!
+    prof_root = tmp_path / "prof_edge"
+    (prof_root / "nullbot").mkdir(parents=True)
+    (prof_root / "nullbot" / "arm_teleop.yaml").write_text("control: null\nbody: null\n", encoding="utf-8")
+    (prof_root / "badbot").mkdir(parents=True)
+    (prof_root / "badbot" / "arm_teleop.yaml").write_text("control: [unterminated\n", encoding="utf-8")
+    mgr = RobotProfileManager(prof_root)
+    assert isinstance(mgr.get_profile_topics("nullbot"), dict)
+    with pytest.raises(RobotProfileError):
+        mgr.get_profile_topics("badbot")
+
+    # register_runtime_upload_routes -> update_upload_settings closes candidate UploadService if store.update() fails!
+    async def check_upload_no_leak():
+        from aiohttp import web as _web
+
+        closed_candidates: list[object] = []
+
+        class _FakeUploadService:
+            def __init__(self, *_a, **_kw):
+                self.closed = False
+
+            def close(self):
+                self.closed = True
+                closed_candidates.append(self)
+
+            def start(self):
+                pass
+
+            def status(self):
+                return {"enabled": True}
+
+        monkeypatch.setattr("middleware.core.uploads.upload_service.UploadService", _FakeUploadService)
+        fake_store = SimpleNamespace(
+            path=tmp_path / "u_cfg.yaml",
+            value=validate_config({}),
+            update=lambda _fn: (_ for _ in ()).throw(RuntimeError("disk full")),
+        )
+        fake_rt = SimpleNamespace(
+            _restart_lock=asyncio.Lock(),
+            recorder=SimpleNamespace(
+                status=lambda: {"recording": False},
+                artifact_state_dir=tmp_path,
+                directory=tmp_path,
+            ),
+            platform=None,
+            uploads=None,
+            config=validate_config({}),
+        )
+        u_app = _web.Application()
+        register_runtime_upload_routes(u_app, fake_store, fake_rt)  # type: ignore[arg-type]
+        async with TestClient(TestServer(u_app)) as u_client:
+            resp = await u_client.post(
+                "/api/uploads/settings", json={"enabled": True, "auto_enqueue": False}
+            )
+            assert resp.status >= 400
+        assert len(closed_candidates) == 1 and closed_candidates[0].closed is True
+
+    asyncio.run(check_upload_no_leak())
+
+    # WebSocketBroadcaster serializes concurrent send_json + _send_one on same WS!
+    async def check_ws_send_lock():
+        in_send = False
+        overlap = False
+
+        class _OverlapCheckWs:
+            async def send_str(self, _s: str):
+                nonlocal in_send, overlap
+                if in_send:
+                    overlap = True
+                in_send = True
+                await asyncio.sleep(0.02)
+                in_send = False
+
+        ws_obj = _OverlapCheckWs()
+        wb = WebSocketBroadcaster(send_timeout=1.0)
+        wb.clients.add(ws_obj)  # type: ignore[arg-type]
+        await asyncio.gather(
+            wb.send_json(ws_obj, {"type": "a"}),  # type: ignore[arg-type]
+            wb._send_one(ws_obj, '{"type":"b"}'),  # type: ignore[arg-type]
+            wb.send_json(ws_obj, {"type": "c"}),  # type: ignore[arg-type]
+        )
+        assert overlap is False
+
+    asyncio.run(check_ws_send_lock())

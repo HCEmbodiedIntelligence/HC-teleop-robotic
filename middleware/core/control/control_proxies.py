@@ -8,7 +8,7 @@ import time
 from types import SimpleNamespace
 from typing import Any
 
-from .control_worker import _OWNER_METHODS, _READONLY_ROS_TOPICS
+from .control_worker import ControlWorkerHost, _OWNER_METHODS, _READONLY_ROS_TOPICS
 
 _HOOKS = {"manual_changed", "dagger_changed", "open_segment", "close_segment", "capture_ready"}
 _CONTROL_PREFIXES = ("/control/", "/internal/", "/teleop/", "/action/", "/hc_teleop/")
@@ -421,13 +421,33 @@ class IsolatedRosBridge:
         return self._client.authorization_fence()
 
     def publish(self, topic: str, msg_type: str, data: dict[str, Any], *, expected_fence: Any = None) -> Any:
-        if str(topic).startswith(_CONTROL_PREFIXES) or str(topic) == "/io_teleop/joint_cmd":
-            if str(topic).endswith("/emergency_stop") and data.get("data") is True:
-                return self.emergency_stop(topic, "explicit emergency stop publication")
-            return self._client.call(
-                "publish", topic, msg_type, data, expected_fence=expected_fence
-            )
-        return self._telemetry.publish(topic, msg_type, data)
+        t = str(topic or "").strip()
+        if not isinstance(data, dict) or "/msg/" not in str(msg_type):
+            return False
+        mux_cfg = self.config.get("command_mux", {}) if isinstance(self.config, dict) else {}
+        stop_topic = str(self.config.get("stop_topic", "/control/emergency_stop"))
+        if t in {
+            "/control/joint_cmd",
+            str(mux_cfg.get("hardware_enable_topic", "/control/hardware/enabled")),
+            "/control/hardware/enabled",
+            str(mux_cfg.get("motion_permit_topic", "/control/motion/permit")),
+            "/control/motion/permit",
+            str(mux_cfg.get("control_source_topic", "/control/source")),
+            "/control/source",
+        }:
+            return False
+        if t == stop_topic or t == "/control/emergency_stop" or t.endswith("/emergency_stop"):
+            if data.get("data") is True:
+                return self.emergency_stop(t, "explicit emergency stop publication")
+            return False
+        if t.startswith(_CONTROL_PREFIXES) or t == "/io_teleop/joint_cmd":
+            try:
+                return self._client.call(
+                    "publish", t, msg_type, data, expected_fence=expected_fence
+                )
+            except (ValueError, RuntimeError):
+                return False
+        return self._telemetry.publish(t, msg_type, data)
 
     def publish_raw(self, topic: str, msg_type: str, raw_data: Any, *, expected_fence: Any = None) -> Any:
         if str(topic).startswith(_CONTROL_PREFIXES) or str(topic) == "/io_teleop/joint_cmd":
@@ -440,24 +460,7 @@ class IsolatedRosBridge:
 
     @staticmethod
     def _is_non_motion_jog_payload(payload: Any) -> bool:
-        if not isinstance(payload, dict):
-            return False
-        op = payload.get("op")
-        if op in {"base_stop", "clear_arms", "reset_inference"}:
-            return True
-        if op == "drag":
-            cmd_json = payload.get("cmd_json")
-            if isinstance(cmd_json, str) and cmd_json.strip():
-                try:
-                    import json as _json
-
-                    parsed = _json.loads(cmd_json)
-                    return isinstance(parsed, dict) and not any(
-                        bool(v) for v in parsed.values()
-                    )
-                except ValueError:
-                    return False
-        return False
+        return ControlWorkerHost._is_non_motion_jog_payload(payload)
 
     def submit_jog_command(self, payload: dict[str, Any], *, expected_fence: Any = None) -> bool:
         non_motion = self._is_non_motion_jog_payload(payload)

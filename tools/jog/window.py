@@ -368,6 +368,7 @@ class WaistJogWindow(JogPanelLayout):
         if action == "disable" and self.session.drag_tracker.any_drag_enabled():
             self.ros_node.publish_drag_command(ArmDragStateTracker.build_command_json(both=False))
         token = self.edit_pass.text() if action == "login" else ""
+        observed_gen = getattr(self.session.http_client, "observed_safety_generation", None)
         self._pending_action = cancelled = threading.Event()
 
         def work():
@@ -381,7 +382,7 @@ class WaistJogWindow(JogPanelLayout):
                 elif action == "estop":
                     result = self.session.http_client.emergency_stop()
                 elif action == "resume":
-                    result = self.session.http_client.safety_resume()
+                    result = self.session.http_client.safety_resume(safety_generation=observed_gen)
                 else:
                     result = self.session.http_client.intervention_action(action, cancelled)
                 if action != "login" and result.get("accepted") is not True:
@@ -444,6 +445,7 @@ class WaistJogWindow(JogPanelLayout):
         self._stop_all_jogs()
         with self.ros_node.lock:
             prev_seq = int(self.session.drag_tracker.clear_seq)
+        observed_gen = getattr(self.session.http_client, "observed_safety_generation", None)
         payload_json = ArmDragStateTracker.build_clear_errors_json(side)
         self._pending_action = cancelled = threading.Event()
         self._set_message(f"正在向{label}发送清错并恢复指令，请稍候...")
@@ -478,7 +480,7 @@ class WaistJogWindow(JogPanelLayout):
                             or not self.session.engine.hardware_ready
                         )
                     if need_resume:
-                        res = self.session.http_client.safety_resume()
+                        res = self.session.http_client.safety_resume(safety_generation=observed_gen)
                         if res.get("accepted") is not True:
                             ok_msg = f"{ok_msg}（请再点击「① 解除安全锁」）"
             except Exception as exc:

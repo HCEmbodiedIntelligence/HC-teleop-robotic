@@ -34,10 +34,15 @@ export async function toggleSimulationView() {
 }
 export let simulationBusy=false;
 export let simulationActionError='';
+let simulationLoadInFlightCount = 0;
 
 export async function loadSimulation({ background = false } = {}) {
+  if (background && simulationLoadInFlightCount > 0) return;
+  simulationLoadInFlightCount += 1;
   try {
-    const value=await api('/api/simulation', background ? { _background: true } : {});
+    const opts = { _timeoutMs: 4000 };
+    if (background) opts._background = true;
+    const value=await api('/api/simulation', opts);
     setSimulationLastState(value);simulationView?.updateState(value);renderRuntimeDomain(value);
     const states={stopped:'已停止',starting:'启动中',running:'运行中',stopping:'停止中',failed:'启动失败 / 已退出'};
     if(!simulationBusy)$('#simulationState').textContent=states[value.state]||value.state;
@@ -52,6 +57,8 @@ export async function loadSimulation({ background = false } = {}) {
     renderRuntimeDomain(null);
     $('#simulationError').textContent=`无法读取仿真状态：${error.message}`;
     for(const id of ['startSimulation','restartSimulation','stopSimulation']) $('#'+id).disabled=true;
+  } finally {
+    simulationLoadInFlightCount = Math.max(0, simulationLoadInFlightCount - 1);
   }
 }
 export async function simulationAction(action) {

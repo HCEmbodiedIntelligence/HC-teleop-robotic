@@ -130,6 +130,7 @@ class CameraProcessService:
                         'receiver_metrics_source', 'receiver_loss_pattern'}:
                     status[key] = None
         if stale or inactive_state:
+            status["peers"] = 0
             for key in (
                 "capture_fps",
                 "decoded_fps",
@@ -137,10 +138,30 @@ class CameraProcessService:
                 "webrtc_submit_fps",
                 "webrtc_output_fps",
                 "webrtc_encode_ms",
+                "webrtc_frame_age_ms",
+                "webrtc_submit_to_transport_ms",
+                "webrtc_submit_to_transport_p50_ms",
                 "webrtc_submit_to_transport_p95_ms",
                 "webrtc_submit_to_transport_p99_ms",
+                "webrtc_capture_to_submit_ms",
+                "webrtc_capture_to_submit_p95_ms",
+                "webrtc_capture_to_encode_ms",
+                "webrtc_bitrate_mbps",
             ):
-                status[key] = 0.0
+                if key in status or key in (
+                    "capture_fps",
+                    "decoded_fps",
+                    "webrtc_send_fps",
+                    "webrtc_submit_fps",
+                    "webrtc_output_fps",
+                    "webrtc_encode_ms",
+                    "webrtc_submit_to_transport_p95_ms",
+                    "webrtc_submit_to_transport_p99_ms",
+                ):
+                    status[key] = 0.0
+            for null_key in ("webrtc_rtt_ms", "webrtc_source_age_ms"):
+                if null_key in status:
+                    status[null_key] = None
         return status
 
     def latest(self):

@@ -924,9 +924,16 @@ class CommandDispatcher:
                 topic == "/action/base/command"
                 and kind == "std_msgs/msg/Float64MultiArray"
                 and isinstance(data, dict)
-                and all(abs(float(v)) <= 1e-6 for v in (data.get("data") or ()))
             ):
-                return True
+                raw_vel = data.get("data")
+                if isinstance(raw_vel, (list, tuple)) and len(raw_vel) == 3:
+                    try:
+                        vels = [float(v) for v in raw_vel]
+                    except (TypeError, ValueError):
+                        return False
+                    if all(math.isfinite(v) and abs(v) <= 1e-6 for v in vels):
+                        return True
+                return False
             if (
                 topic == "/control/arms/drag"
                 and kind == "std_msgs/msg/String"
@@ -946,9 +953,35 @@ class CommandDispatcher:
         if command != "publish":
             return False
         topic, kind, data = args
+        if not isinstance(data, dict):
+            return False
+        if topic in {"/control/arms/clear_errors", "/control/motion/reset"}:
+            return True
+        if topic == "/action/base/command" and kind == "std_msgs/msg/Float64MultiArray":
+            raw_vel = data.get("data")
+            if isinstance(raw_vel, (list, tuple)) and len(raw_vel) == 3:
+                try:
+                    vels = [float(v) for v in raw_vel]
+                except (TypeError, ValueError):
+                    return False
+                if all(math.isfinite(v) and abs(v) <= 1e-6 for v in vels):
+                    return True
+            return False
+        if topic == "/control/arms/drag" and kind == "std_msgs/msg/String":
+            try:
+                import json as _json
+
+                parsed_drag = _json.loads(str(data.get("data") or "{}"))
+                if isinstance(parsed_drag, dict) and not any(
+                    bool(v) for v in parsed_drag.values()
+                ):
+                    return True
+            except Exception:
+                return False
+        stop_topic = bridge.config.get("stop_topic", "/control/emergency_stop")
         return kind == "std_msgs/msg/Bool" and (
             (
-                topic == bridge.config.get("stop_topic", "/control/emergency_stop")
+                (topic == stop_topic or topic == "/control/emergency_stop" or str(topic).endswith("/emergency_stop"))
                 and data.get("data") is True
             )
             or (
@@ -1060,12 +1093,14 @@ class CommandDispatcher:
                         if (
                             args != getattr(bridge, "_recovery", None)
                             or args[0] != bridge.ownership.token
+                            or bridge._actor_output_blocked()
                         ):
                             continue
                         from std_msgs.msg import Bool
 
                         recover_stop_topic = str(
                             getattr(bridge, "_recovery_stop_topic", "")
+                            or getattr(bridge, "_stop_topic", "")
                             or "/control/emergency_stop"
                         )
                         bridge._publisher(
@@ -1084,6 +1119,7 @@ class CommandDispatcher:
                             not bridge.ownership.active
                             or bridge.ownership.state in {"FAULT", "ESTOP"}
                             or bridge.ownership.token != expected_token
+                            or getattr(bridge, "_estop_latched", False)
                             or bridge._actor_output_blocked()
                         ):
                             continue
@@ -1105,8 +1141,15 @@ class CommandDispatcher:
                     ):
                         continue
                     if command == "publish":
+                        if bridge._is_authoritative_control_topic(topic):
+                            continue
                         if bridge.ownership.active and bridge._ownership_control_topic(topic):
                             continue
+                        with bridge._lock:
+                            if bridge._publish_blocked_by_safety_locked(
+                                topic, msg_type_name, data
+                            ):
+                                continue
                     else:
                         requires_auto = False
                         if str(topic) == "/action/base/command" and isinstance(data, dict):
@@ -1249,7 +1292,13 @@ class CommandDispatcher:
         bridge: Any, node: Any, publishers: dict[tuple[str, str], Any], enabled: bool
     ) -> None:
         enabled = bool(enabled)
-        if enabled and bridge._actor_output_blocked():
+        if enabled and (
+            bridge._actor_output_blocked()
+            or (
+                getattr(bridge, "_estop_latched", False)
+                and not getattr(bridge, "_recovery", None)
+            )
+        ):
             return
         now = time.monotonic()
         sent_state = (bridge._output_epoch, enabled)

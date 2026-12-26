@@ -61,6 +61,7 @@ class WebSocketBroadcaster:
     ) -> None:
         self.clients: set[web.WebSocketResponse] = set()
         self._handshaking: dict[web.WebSocketResponse, deque[str]] = {}
+        self._send_locks: dict[web.WebSocketResponse, asyncio.Lock] = {}
         self.pending: dict[str, dict[str, Any]] = {}
         self._state_queue: deque[dict[str, Any]] = deque()
         self._max_queue_size = max(1, int(max_queue_size))
@@ -103,9 +104,33 @@ class WebSocketBroadcaster:
             # send_str 可能同步完成；让出事件循环以免遥测持续回填饿死 RTP/定时器。
             await asyncio.sleep(0)
 
+    def send_lock(self, ws: web.WebSocketResponse) -> asyncio.Lock:
+        lock = self._send_locks.get(ws)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._send_locks[ws] = lock
+        return lock
+
+    async def send_json(
+        self,
+        ws: web.WebSocketResponse,
+        payload: dict[str, Any],
+        *,
+        timeout: float | None = None,
+    ) -> None:
+        safe_payload = {k: v for k, v in payload.items() if k != "_raw"}
+        eff_timeout = self._send_timeout if timeout is None else max(0.01, float(timeout))
+        async with self.send_lock(ws):
+            if hasattr(ws, "send_str"):
+                message = _dumps_strict_json(safe_payload)
+                await asyncio.wait_for(ws.send_str(message), timeout=eff_timeout)
+            else:
+                await asyncio.wait_for(ws.send_json(safe_payload), timeout=eff_timeout)
+
     async def _send_one(self, ws: web.WebSocketResponse, message: str) -> web.WebSocketResponse | None:
         try:
-            await asyncio.wait_for(ws.send_str(message), timeout=self._send_timeout)
+            async with self.send_lock(ws):
+                await asyncio.wait_for(ws.send_str(message), timeout=self._send_timeout)
             return None
         except Exception:
             return ws
@@ -127,11 +152,13 @@ class WebSocketBroadcaster:
     def begin_handshake(self, ws: web.WebSocketResponse) -> None:
         """Register client before sending its initial snapshot, buffering discrete events."""
         self._handshaking[ws] = deque(maxlen=64)
+        self._send_locks.setdefault(ws, asyncio.Lock())
         self.clients.add(ws)
 
     def discard(self, ws: web.WebSocketResponse) -> None:
         """Remove a client and any handshake buffer."""
         self._handshaking.pop(ws, None)
+        self._send_locks.pop(ws, None)
         self.clients.discard(ws)
 
     async def finish_handshake(
@@ -141,7 +168,8 @@ class WebSocketBroadcaster:
         safe_event = {k: v for k, v in connected_event.items() if k != "_raw"}
         try:
             connected_msg = _dumps_strict_json(safe_event)
-            await asyncio.wait_for(ws.send_str(connected_msg), timeout=self._send_timeout)
+            async with self.send_lock(ws):
+                await asyncio.wait_for(ws.send_str(connected_msg), timeout=self._send_timeout)
         except asyncio.CancelledError:
             self.discard(ws)
             raise
@@ -224,6 +252,7 @@ class WebSocketBroadcaster:
         clients = tuple(self.clients)
         self.clients.clear()
         self._handshaking.clear()
+        self._send_locks.clear()
         if not clients:
             return
         await asyncio.gather(

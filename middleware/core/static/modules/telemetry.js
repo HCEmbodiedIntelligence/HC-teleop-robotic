@@ -373,9 +373,9 @@ export async function executeBlockerAction(actionId) {
   syncControlBusyUi();
   let shouldRefresh = false;
   let handledResumeSettlement = false;
+  const resumeStopSeq = clientSafetyStopSeq;
   try {
     if (actionId === 'resume_safety') {
-      const resumeStopSeq = clientSafetyStopSeq;
       const resumeController = typeof AbortController === 'function' ? new AbortController() : null;
       if (activeSafetyResumeAbort) {
         try { activeSafetyResumeAbort.abort(); } catch (_) {}
@@ -395,7 +395,7 @@ export async function executeBlockerAction(actionId) {
           ...(resumeController ? {signal: resumeController.signal} : {}),
         });
       } catch (err) {
-        if (err?.name === 'AbortError' || resumeStopSeq !== clientSafetyStopSeq || safetyStopInFlight) {
+        if (resumeController?.signal?.aborted || resumeStopSeq !== clientSafetyStopSeq || safetyStopInFlight) {
           handledResumeSettlement = true;
           return;
         }
@@ -413,13 +413,12 @@ export async function executeBlockerAction(actionId) {
       handledResumeSettlement = true;
       bumpStatusMutationSeq();
       try {
-        const status = await fetchStatusSnapshot({ timeoutMs: 4000, allowDuringMutation: true });
+        const status = await fetchStatusSnapshot({ background: true, timeoutMs: 4000, allowDuringMutation: true });
         blockerResumeInFlight = false;
         blockerActionPending = false;
         endControlMutation();
-        if (!safetyStopInFlight && resumeStopSeq === clientSafetyStopSeq) {
-          if (status) renderStatus(status);
-          else renderSafetyButton({});
+        if (!safetyStopInFlight && resumeStopSeq === clientSafetyStopSeq && status) {
+          renderStatus(status);
         }
         syncControlBusyUi();
       } catch (statusErr) {
@@ -485,22 +484,23 @@ export async function executeBlockerAction(actionId) {
     if (actionId === 'resume_safety') {
       handledResumeSettlement = true;
       bumpStatusMutationSeq();
-      toast(humanizeInterventionError(error.message), true);
+      if (!safetyStopInFlight && resumeStopSeq === clientSafetyStopSeq) {
+        toast(humanizeInterventionError(error.message), true);
+      }
       try {
-        const status = await fetchStatusSnapshot({ timeoutMs: 4000, allowDuringMutation: true });
+        const status = await fetchStatusSnapshot({ background: true, timeoutMs: 4000, allowDuringMutation: true });
         blockerResumeInFlight = false;
         blockerActionPending = false;
         endControlMutation();
-        if (!safetyStopInFlight) {
-          if (status) renderStatus(status);
-          else renderSafetyButton({});
+        if (!safetyStopInFlight && resumeStopSeq === clientSafetyStopSeq && status) {
+          renderStatus(status);
         }
         syncControlBusyUi();
       } catch (_) {
         blockerResumeInFlight = false;
         blockerActionPending = false;
         endControlMutation();
-        if (!safetyStopInFlight) renderSafetyButton({});
+        if (!safetyStopInFlight && resumeStopSeq === clientSafetyStopSeq) renderSafetyButton({});
         syncControlBusyUi();
       }
       return;
@@ -793,11 +793,10 @@ export async function toggleSafety() {
       bumpStatusMutationSeq();
       // Never infer the new state from the click or a successful POST.
       try {
-        const status = await fetchStatusSnapshot({ timeoutMs: 4000, allowDuringMutation: true });
+        const status = await fetchStatusSnapshot({ background: true, timeoutMs: 4000, allowDuringMutation: true });
         safetyStopInFlight = false;
         updateSafetyPendingFlag();
         if (status) renderStatus(status);
-        else renderSafetyButton({});
         syncControlBusyUi();
       } catch (error) {
         safetyStopInFlight = false;
@@ -814,7 +813,7 @@ export async function toggleSafety() {
   if (Date.now() - safetyStatusReceivedAt > 3000) {
     renderSafetyButton({});
     try {
-      const fresh = await fetchStatusSnapshot({ timeoutMs: 4000 });
+      const fresh = await fetchStatusSnapshot({ background: true, timeoutMs: 4000 });
       if (fresh) renderStatus(fresh);
     } catch (error) {
       toast(error.message, true);
@@ -844,7 +843,7 @@ export async function toggleSafety() {
       ...(resumeController ? {signal: resumeController.signal} : {}),
     });
   } catch (error) {
-    if (!(error?.name === 'AbortError' || resumeStopSeq !== clientSafetyStopSeq || safetyStopInFlight)) {
+    if (!(resumeController?.signal?.aborted || resumeStopSeq !== clientSafetyStopSeq || safetyStopInFlight)) {
       toast(error.message, true);
     }
   } finally {
@@ -861,13 +860,12 @@ export async function toggleSafety() {
     } else {
       bumpStatusMutationSeq();
       try {
-        const status = await fetchStatusSnapshot({ timeoutMs: 4000, allowDuringMutation: true });
+        const status = await fetchStatusSnapshot({ background: true, timeoutMs: 4000, allowDuringMutation: true });
         safetyResumeInFlight = false;
         updateSafetyPendingFlag();
         endControlMutation();
-        if (!safetyStopInFlight && resumeStopSeq === clientSafetyStopSeq) {
-          if (status) renderStatus(status);
-          else renderSafetyButton({});
+        if (!safetyStopInFlight && resumeStopSeq === clientSafetyStopSeq && status) {
+          renderStatus(status);
         }
         syncControlBusyUi();
       } catch (error) {

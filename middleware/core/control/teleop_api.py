@@ -5,6 +5,7 @@ import asyncio
 from contextlib import nullcontext
 import copy
 import json
+import math
 import time
 from typing import Any
 
@@ -12,7 +13,100 @@ from aiohttp import web
 
 from ..config import ConfigStore
 from ..protocol import envelope
+from ..robot.robot_api import GRIP_TARGETS, SERVO_J_COMMANDED_STATE
 from .safety_controller import SafetyController
+
+
+_CONTROL_TOPIC_PREFIXES = ("/control/", "/internal/", "/teleop/", "/action/", "/hc_teleop/")
+
+
+def _is_safe_negative_publish(
+    topic: str, msg_type: str, data: dict[str, Any], *, stop_topic: str
+) -> bool:
+    if topic in {"/teleop/recording_state", "/control/arms/clear_errors", "/control/motion/reset"}:
+        return True
+    if msg_type == "std_msgs/msg/Bool":
+        if (
+            topic == stop_topic
+            or topic == "/control/emergency_stop"
+            or topic.endswith("/emergency_stop")
+        ) and data.get("data") is True:
+            return True
+        if topic == "/control/teleop/enabled" and data.get("data") is False:
+            return True
+    if topic == "/action/base/command" and msg_type == "std_msgs/msg/Float64MultiArray":
+        raw_vel = data.get("data")
+        if isinstance(raw_vel, (list, tuple)) and len(raw_vel) == 3:
+            try:
+                vels = [float(x) for x in raw_vel]
+            except (TypeError, ValueError):
+                return False
+            return all(math.isfinite(x) and abs(x) <= 1e-6 for x in vels)
+    if topic == "/control/arms/drag" and msg_type == "std_msgs/msg/String":
+        try:
+            parsed = json.loads(str(data.get("data") or "{}"))
+            return isinstance(parsed, dict) and not any(bool(v) for v in parsed.values())
+        except ValueError:
+            return False
+    return False
+
+
+def external_publish_rejection(
+    runtime: Any, topic: str, msg_type: str, data: dict[str, Any]
+) -> tuple[int, str] | None:
+    """Reject external generic ROS publish to authoritative safety topics or positive control topics during E-Stop."""
+    t = str(topic or "").strip()
+    mt = str(msg_type or "").strip()
+    if not t.startswith("/") or "/msg/" not in mt or not isinstance(data, dict):
+        return (400, "invalid ROS topic, msg_type, or payload")
+    cfg = getattr(runtime, "config", None) or {}
+    ros_cfg = cfg.get("ros") if isinstance(cfg, dict) else {}
+    mux_cfg = ros_cfg.get("command_mux") if isinstance(ros_cfg, dict) else {}
+    safety_cfg = cfg.get("safety") if isinstance(cfg, dict) else {}
+    stop_topic = str(
+        (safety_cfg.get("stop_topic") if isinstance(safety_cfg, dict) else None)
+        or "/control/emergency_stop"
+    )
+    hw_enable_topic = str(
+        (mux_cfg.get("hardware_enable_topic") if isinstance(mux_cfg, dict) else None)
+        or "/control/hardware/enabled"
+    )
+    permit_topic = str(
+        (mux_cfg.get("motion_permit_topic") if isinstance(mux_cfg, dict) else None)
+        or "/control/motion/permit"
+    )
+    source_topic = str(
+        (mux_cfg.get("control_source_topic") if isinstance(mux_cfg, dict) else None)
+        or "/control/source"
+    )
+    if t in {
+        "/control/joint_cmd",
+        SERVO_J_COMMANDED_STATE,
+        GRIP_TARGETS,
+        hw_enable_topic,
+        "/control/hardware/enabled",
+        permit_topic,
+        "/control/motion/permit",
+        source_topic,
+        "/control/source",
+    }:
+        return (403, f"authoritative control topic {t} cannot be written via generic publish")
+    if t == stop_topic or t == "/control/emergency_stop" or t.endswith("/emergency_stop"):
+        if data.get("data") is not True:
+            return (403, "cannot clear emergency stop via generic publish; use /api/safety/resume")
+        return None
+    ros = getattr(runtime, "ros", None)
+    ros_status = ros.status() if ros is not None and callable(getattr(ros, "status", None)) else {}
+    mux_status = ros_status.get("command_mux") if isinstance(ros_status, dict) else {}
+    safety_active = bool(
+        getattr(runtime, "_safety_reason", "")
+        or (ros is not None and getattr(ros, "_estop_latched", False))
+        or (isinstance(mux_status, dict) and mux_status.get("output_enabled") is False)
+    )
+    if safety_active and (t.startswith(_CONTROL_TOPIC_PREFIXES) or t == "/io_teleop/joint_cmd"):
+        if not _is_safe_negative_publish(t, mt, data, stop_topic=stop_topic):
+            return (409, f"control topic {t} blocked while safety stop or output lock is active")
+    return None
 
 
 def register_teleop_routes(
@@ -52,7 +146,11 @@ def register_teleop_routes(
             raise web.HTTPBadRequest(text="topic, type and object data are required")
         if runtime.ros is None or runtime.ros.status()["state"] != "running":
             raise web.HTTPServiceUnavailable(text="ROS bridge is not running")
-        accepted = runtime.ros.publish(data["topic"], data["type"], data["data"])
+        rejected = external_publish_rejection(runtime, data["topic"], data["type"], data["data"])
+        if rejected is not None:
+            status_code, err_msg = rejected
+            return web.json_response({"accepted": False, "error": err_msg}, status=status_code)
+        accepted = bool(await asyncio.to_thread(runtime.ros.publish, data["topic"], data["type"], data["data"]))
         return web.json_response({"accepted": accepted}, status=202 if accepted else 429)
 
     async def emergency_stop(request: web.Request) -> web.Response:
@@ -155,37 +253,49 @@ def register_teleop_routes(
             return False
         if bool(getattr(runtime, "_safety_reason", "")):
             return False
+        if runtime.ros is not None and getattr(runtime.ros, "_estop_latched", False):
+            return False
         ros_status = runtime.ros.status() if runtime.ros is not None else {}
         mux = ros_status.get("command_mux") if isinstance(ros_status, dict) else None
-        out_enabled = mux.get("output_enabled") if isinstance(mux, dict) else None
-        if out_enabled is False:
+        if isinstance(mux, dict) and "output_enabled" in mux and mux.get("output_enabled") is not True:
             return False
         return True
 
     async def teleop_home(_request: web.Request) -> web.Response:
         if getattr(runtime, "_safety_reason", ""):
             raise web.HTTPConflict(text="安全停机仍有效，请先解除急停后再回零")
-        if runtime.ros and runtime.ros.ownership.active:
-            if not runtime.ros.request_manual_home():
+        ros_status = runtime.ros.status() if runtime.ros is not None else None
+        if runtime.ros is None or (
+            isinstance(ros_status, dict)
+            and "state" in ros_status
+            and ros_status.get("state") != "running"
+        ):
+            raise web.HTTPServiceUnavailable(text="ROS bridge is not running")
+        if runtime.ros.ownership.active:
+            try:
+                accepted_manual = bool(await asyncio.to_thread(runtime.ros.request_manual_home))
+            except (ValueError, RuntimeError):
+                accepted_manual = False
+            if not accepted_manual:
                 raise web.HTTPConflict(
                     text="请先握住右 Grip 完成人工接管，确认硬件就绪后再回零"
                 )
             return web.json_response({"accepted": True}, status=202)
-        ros_status = runtime.ros.status() if runtime.ros else {}
         command_mux = ros_status.get("command_mux", {}) if isinstance(ros_status, dict) else {}
-        source = (
-            command_mux.get("source", "vr")
-            if runtime.ros
-            else store.value.get("ros", {}).get("command_mux", {}).get("source", "vr")
-        )
+        source = command_mux.get("source", "vr")
         if source != "vr":
             raise web.HTTPConflict(text="回零仅在 VR/IK 控制源下可用")
-        if runtime.ros is not None and command_mux.get("hardware_ready") is False:
+        if command_mux.get("hardware_ready") is False:
             raise web.HTTPConflict(text="硬件未就绪，暂不能回零")
-        if runtime.ros is not None and command_mux.get("output_enabled") is False:
+        if command_mux.get("output_enabled") is False:
             raise web.HTTPConflict(text="控制输出未开启，请先解除急停或恢复控制后再回零")
-        if runtime.ros is not None:
-            runtime.ros.publish("/teleop/arm/home", "std_msgs/msg/Bool", {"data": True})
+        accepted = bool(
+            await asyncio.to_thread(
+                runtime.ros.publish, "/teleop/arm/home", "std_msgs/msg/Bool", {"data": True}
+            )
+        )
+        if not accepted:
+            raise web.HTTPConflict(text="回零指令未被控制核心接收，请检查控制状态后重试")
         return web.json_response({"accepted": True}, status=202)
 
     async def set_control_source(request: web.Request) -> web.Response:

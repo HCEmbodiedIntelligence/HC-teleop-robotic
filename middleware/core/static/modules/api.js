@@ -1,7 +1,9 @@
 import {
   $,
   beginControlMutation,
+  closeSafeDialog,
   endControlMutation,
+  openSafeDialog,
   setConfigActionInFlight,
   setText,
   ws,
@@ -45,7 +47,7 @@ export function authenticateWithDialog() {
   const existing = document.getElementById?.('hcAuthDialog');
   if (existing) existing.remove?.();
   const dialog = document.createElement('dialog');
-  if (typeof dialog.showModal !== 'function') return null;
+  if (typeof dialog.show !== 'function' && typeof dialog.showModal !== 'function') return null;
   dialog.id = 'hcAuthDialog';
   dialog.setAttribute('aria-labelledby', 'hcAuthTitle');
   dialog.style.width = 'min(440px, calc(100vw - 32px))';
@@ -81,7 +83,7 @@ export function authenticateWithDialog() {
     const finish = ok => {
       if (settled) return;
       settled = true;
-      try { if (dialog.open) dialog.close(); } catch (_) {}
+      closeSafeDialog(dialog);
       dialog.remove?.();
       resolve(ok);
     };
@@ -114,7 +116,7 @@ export function authenticateWithDialog() {
         if (submitBtn) submitBtn.disabled = false;
       }
     });
-    dialog.showModal();
+    openSafeDialog(dialog);
   });
 }
 
@@ -158,6 +160,7 @@ export async function api(url, options={}) {
     request.headers = {'Content-Type':'application/json', ...(request.headers||{})};
   }
   let timeoutTimer = null;
+  let timedOut = false;
   let onParentAbort = null;
   const parentSignal = request.signal;
   if (timeoutMs > 0 && typeof AbortController === 'function') {
@@ -173,6 +176,7 @@ export async function api(url, options={}) {
       }
     }
     timeoutTimer = setTimeout(() => {
+      timedOut = true;
       try { timedController.abort(); } catch (_) {}
     }, timeoutMs);
     request.signal = timedController.signal;
@@ -180,6 +184,14 @@ export async function api(url, options={}) {
   let response;
   try {
     response = await fetch(url, request);
+  } catch (err) {
+    if (timedOut && !parentSignal?.aborted) {
+      const timeoutErr = new Error(`请求超时（${Math.max(1, Math.round(timeoutMs / 1000))}s），请检查连接或稍后重试`);
+      timeoutErr.name = 'TimeoutError';
+      timeoutErr.isTimeout = true;
+      throw timeoutErr;
+    }
+    throw err;
   } finally {
     if (timeoutTimer !== null) clearTimeout(timeoutTimer);
     if (onParentAbort && parentSignal && typeof parentSignal.removeEventListener === 'function') {

@@ -73,7 +73,8 @@ class QosEventObserver:
                            error='', running=False, thread_alive=False, poll_interval_ms=100)
 
     def _update(self, **fields):
-        self._state = {**self._state, **fields}
+        with self._lock:
+            self._state = {**self._state, **fields}
 
     @staticmethod
     def _is_default_incompatible(handler):
@@ -165,6 +166,7 @@ class QosEventObserver:
                 handler.callback_group = self._group
                 self._group.add_entity(handler)
                 with self._exec_lock:
+                    self._reset_executor_iterator_locked()
                     self._handler_meta[handler] = meta
                     self._observer.add_waitable(handler)
                 attached += 1
@@ -343,6 +345,8 @@ class QosEventObserver:
                         raise failure
                     if meta is not None:
                         self._record_mismatch(entity, meta=meta)
+                with self._exec_lock:
+                    self._reset_executor_iterator_locked()
                 self._stop.wait(.1)
         except (ExternalShutdownException, ShutdownException):
             pass
@@ -350,17 +354,27 @@ class QosEventObserver:
             self._update(error=str(exc))
             logging.getLogger(__name__).warning('QoS observer stopped; restoring original handlers: %s', exc)
         finally:
+            with self._exec_lock:
+                self._reset_executor_iterator_locked()
             self._update(running=False)
             if not self._closing:
-                # No diagnostic callback can still be executing on this thread.
-                # An observer failure falls back to the original control-node
-                # handlers instead of silently removing QoS warnings.
-                self._restore()
+                # Never mutate CallbackGroup.entities / node.waitables on an owner
+                # whose ROS executor is actively spinning on another thread; defer
+                # those entries to close()/detach_endpoint() after owner stop.
+                self._restore(skip_spinning_owners=True)
 
-    def _restore(self):
+    @staticmethod
+    def _owner_executor_active(owner):
+        ex = getattr(owner, 'executor', None)
+        return ex is not None and not bool(getattr(ex, '_is_shutdown', False))
+
+    def _restore(self, *, skip_spinning_owners=False):
         with self._lock:
             remaining = []
             for owner, handler, original_group in reversed(self._entries):
+                if skip_spinning_owners and self._owner_executor_active(owner):
+                    remaining.append((owner, handler, original_group))
+                    continue
                 try:
                     with self._exec_lock:
                         self._reset_executor_iterator_locked()
