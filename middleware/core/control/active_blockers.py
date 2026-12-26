@@ -99,6 +99,7 @@ def evaluate_active_blockers(
     diagnostics_summary: list[dict[str, Any]] | None = None,
     hardware_manifest: dict[str, Any] | None = None,
     drag_status: dict[str, Any] | None = None,
+    session_id: str = "",
 ) -> dict[str, Any]:
     """Compute a prioritized, human-readable list of active blockers for UI and CLI."""
     items: list[dict[str, Any]] = []
@@ -350,7 +351,9 @@ def evaluate_active_blockers(
             recent_actions.append({"id": "clear_arms", "label": "机械臂清错"})
         latest_err_id = (
             int(latest["id"])
-            if isinstance(latest, dict) and isinstance(latest.get("id"), int)
+            if isinstance(latest, dict)
+            and not isinstance(latest.get("id"), bool)
+            and isinstance(latest.get("id"), int)
             else None
         )
         items.append(
@@ -376,9 +379,12 @@ def evaluate_active_blockers(
         state = "ready"
         headline = "系统就绪，未检测到阻塞项"
 
-    return {
+    out: dict[str, Any] = {
         "state": state,
         "headline": headline,
         "items": items,
         "updated_at": time.time(),
     }
+    if session_id:
+        out["session_id"] = str(session_id)
+    return out

@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const {JSDOM} = require('jsdom');
-const {createAlertCenter, watchBadge} = require('../middleware/core/static/diagnostic_logs.js');
+const {createAlertCenter, mount, watchBadge} = require('../middleware/core/static/diagnostic_logs.js');
 
 const response = body => ({ok: true, json: async () => body});
 const settle = () => new Promise(resolve => setImmediate(resolve));
@@ -1296,6 +1296,211 @@ test('round4: dismissing 1Hz recent_subsystem_error card suppresses subsequent 5
     center.dispose();
     global.setTimeout = origSetTimeout;
     global.clearTimeout = origClearTimeout;
+    dom.window.close();
+  }
+});
+
+test('round5: recent_subsystem_error does not re-pop on 5-minute count decay and syncs with Logs page focus clear & session reload', async () => {
+  const dom = new JSDOM(
+    '<a data-page="logs"></a><div id="diagnosticLogsPanel"></div><div id="alertPopupStack"></div>',
+    {url: 'http://localhost/#overview'},
+  );
+  const doc = dom.window.document;
+  Object.defineProperty(doc, 'hidden', {get: () => false});
+  const stack = doc.getElementById('alertPopupStack');
+  const timers = createMockTimers();
+  const center = createAlertCenter(stack, {
+    window: dom.window,
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout,
+    maxVisible: 3,
+  });
+
+  // Case A: 5-minute sliding-window count decay ("2 条错误" -> "1 条错误", same latest_error_id: 42).
+  center.syncBlockers({
+    session_id: 's-decay',
+    state: 'warning',
+    items: [{
+      code: 'recent_subsystem_error',
+      severity: 'warning',
+      subsystem: 'hardware',
+      title: 'hardware 子系统近期有 2 条错误',
+      detail: 'servo fault 42',
+      latest_error_id: 42,
+    }],
+  });
+  assert.equal(center.size(), 1);
+  // While still visible (e.g. hovered), title updates in place if count changes without re-creating card.
+  center.syncBlockers({
+    session_id: 's-decay',
+    state: 'warning',
+    items: [{
+      code: 'recent_subsystem_error',
+      severity: 'warning',
+      subsystem: 'hardware',
+      title: 'hardware 子系统近期有 1 条错误',
+      detail: 'servo fault 42',
+      latest_error_id: 42,
+    }],
+  });
+  assert.equal(center.size(), 1);
+  assert.match(stack.querySelector('.alert-popup-title').textContent, /1 条错误/);
+
+  // Re-seed with count=2, let 9s auto-dismiss expire, then decay count 2 -> 1 at t=5min.
+  center.clear();
+  center.syncBlockers({
+    session_id: 's-decay',
+    state: 'warning',
+    items: [{
+      code: 'recent_subsystem_error',
+      severity: 'warning',
+      subsystem: 'hardware',
+      title: 'hardware 子系统近期有 2 条错误',
+      detail: 'servo fault 42',
+      latest_error_id: 42,
+    }],
+  });
+  assert.equal(center.size(), 1);
+  timers.fireAll(); // 9s warning auto-dismiss
+  assert.equal(center.size(), 0);
+
+  // Older error id 41 slides out of 5-min window; latest_error_id is still 42 -> MUST NOT re-pop!
+  center.syncBlockers({
+    session_id: 's-decay',
+    state: 'warning',
+    items: [{
+      code: 'recent_subsystem_error',
+      severity: 'warning',
+      subsystem: 'hardware',
+      title: 'hardware 子系统近期有 1 条错误',
+      detail: 'servo fault 42',
+      latest_error_id: 42,
+    }],
+  });
+  assert.equal(center.size(), 0);
+
+  // Genuinely new error id 43 arrives -> pops immediately.
+  center.syncBlockers({
+    session_id: 's-decay',
+    state: 'warning',
+    items: [{
+      code: 'recent_subsystem_error',
+      severity: 'warning',
+      subsystem: 'hardware',
+      title: 'hardware 子系统近期有 2 条错误',
+      detail: 'servo fault 43',
+      latest_error_id: 43,
+    }],
+  });
+  assert.equal(center.size(), 1);
+
+  // Case B: Pre-saved localStorage cleared state suppresses 1Hz syncBlockers before watchBadge polls,
+  // and clicking "一键清错" on the Logs panel immediately prunes active floating recent_subsystem_error cards.
+  dom.window.localStorage.setItem(
+    'hc_diag_cleared_v1:s-clear',
+    JSON.stringify({allBeforeId: 50, bySubsystem: {vr: 60}}),
+  );
+  // Session switches from s-decay -> s-clear via 1Hz syncBlockers first:
+  // id 50 (<= allBeforeId 50) and vr id 60 (<= bySubsystem.vr 60) must NOT pop!
+  center.syncBlockers({
+    session_id: 's-clear',
+    state: 'warning',
+    items: [
+      {
+        code: 'recent_subsystem_error',
+        severity: 'warning',
+        subsystem: 'hardware',
+        title: 'hardware 子系统近期有 1 条错误',
+        detail: 'old cleared fault 50',
+        latest_error_id: 50,
+      },
+      {
+        code: 'recent_subsystem_error',
+        severity: 'warning',
+        subsystem: 'vr',
+        title: 'vr 子系统近期有 1 条错误',
+        detail: 'cleared vr fault 60',
+        latest_error_id: 60,
+      },
+    ],
+  });
+  assert.equal(center.size(), 0);
+
+  // Newer hardware error id 55 (> 50) pops as expected.
+  center.syncBlockers({
+    session_id: 's-clear',
+    state: 'warning',
+    items: [{
+      code: 'recent_subsystem_error',
+      severity: 'warning',
+      subsystem: 'hardware',
+      title: 'hardware 子系统近期有 1 条错误',
+      detail: 'fresh fault 55',
+      latest_error_id: 55,
+    }],
+  });
+  assert.equal(center.size(), 1);
+
+  // Mount Logs panel for session s-clear and click "一键清错" -> active card for id 55 disappears immediately
+  // and subsequent 1Hz syncBlockers for id 55 stays suppressed.
+  const logsPayload = {
+    session_id: 's-clear',
+    cursor: 55,
+    entries: [{
+      id: 55,
+      time: '2026-12-26T04:00:00.000Z',
+      level: 'error',
+      source: 'hardware/marvin',
+      subsystem: 'hardware',
+      kind: 'fault',
+      message: 'fresh fault 55',
+    }],
+    priority_entries: [],
+    incidents: [],
+    summary: [{
+      subsystem: 'hardware',
+      total: 1,
+      errors: 1,
+      warnings: 0,
+      recent_errors: 1,
+      latest_error: {id: 55, level: 'error', source: 'hardware/marvin', message: 'fresh fault 55'},
+    }],
+  };
+  const panel = mount(doc.getElementById('diagnosticLogsPanel'), {
+    fetch: (url) => {
+      if (String(url).includes('/api/logs/sessions')) {
+        return Promise.resolve(response({current_session_id: 's-clear', sessions: [{id: 's-clear', current: true}]}));
+      }
+      return Promise.resolve(response(logsPayload));
+    },
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout,
+  });
+  try {
+    await panel.refresh();
+    await settle();
+    const clearBtn = doc.querySelector('.diagnostic-log-clear-btn');
+    assert.ok(clearBtn && !clearBtn.hidden);
+    clearBtn.click();
+    // Floating card for id 55 is pruned immediately via subscribeClearedChange!
+    assert.equal(center.size(), 0);
+    // Subsequent 1Hz status push for id 55 stays suppressed.
+    center.syncBlockers({
+      session_id: 's-clear',
+      state: 'warning',
+      items: [{
+        code: 'recent_subsystem_error',
+        severity: 'warning',
+        subsystem: 'hardware',
+        title: 'hardware 子系统近期有 1 条错误',
+        detail: 'fresh fault 55',
+        latest_error_id: 55,
+      }],
+    });
+    assert.equal(center.size(), 0);
+  } finally {
+    if (panel && panel.dispose) panel.dispose();
+    center.dispose();
     dom.window.close();
   }
 });

@@ -742,6 +742,7 @@ class MiddlewareRuntime:
             diagnostics_summary=diag_summary,
             hardware_manifest=manifest,
             drag_status=live_drag_for_blockers,
+            session_id=str(getattr(diagnostics, "current_session_id", "") or ""),
         )
         return payload
 

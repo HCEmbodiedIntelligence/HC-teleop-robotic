@@ -413,10 +413,17 @@ def apply_process_role(
     *,
     apply_affinity: bool = True,
     apply_nice: bool = True,
+    online_cpus: set[int] | None = None,
+    allowed_cpus: set[int] | None = None,
     repo_root: Path | None = None,
 ) -> RolePolicy:
     """Apply resolved CPU affinity and nice priority best-effort to the current process/thread."""
-    policy = resolve_role_policy(role, repo_root=repo_root)
+    policy = resolve_role_policy(
+        role,
+        online_cpus=online_cpus,
+        allowed_cpus=allowed_cpus,
+        repo_root=repo_root,
+    )
     did_affinity = False
     did_nice = False
     degraded = policy.degraded

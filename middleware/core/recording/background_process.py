@@ -22,6 +22,7 @@ class BackgroundProcessStopped(BackgroundProcessError):
 
 _stop_requested = None
 _artifact_cpus: frozenset[int] = frozenset()
+_artifact_online_cpus: frozenset[int] = frozenset()
 
 
 def bundle_encode_cpus(job: dict) -> frozenset[int]:
@@ -33,7 +34,7 @@ def bundle_encode_cpus(job: dict) -> frozenset[int]:
         return frozenset()
     if os.environ.get('HC_TRANSCODE_CPUS', '').strip().lower() not in ('', 'auto'):
         return frozenset()
-    from tools.runtime.cpu_topology import parse_cpu_list
+    from tools.runtime.cpu_topology import load_cpu_topology, parse_cpu_list
     from tools.runtime.process_policy import resolve_role_policy
 
     rec_override = os.environ.get('HC_RECORDING_CPUS', '').strip().lower()
@@ -44,7 +45,20 @@ def bundle_encode_cpus(job: dict) -> frozenset[int]:
         except ValueError:
             return frozenset()
     try:
-        policy = resolve_role_policy('artifact_worker', allowed_cpus=set(_artifact_cpus))
+        # _artifact_cpus is only populated once _init_artifact_worker_scheduling() has
+        # verified len(online) >= topo.min_cores (or when injected by test fixtures).
+        # Pass a spanning online_cpus set so small CI hosts do not truncate allowed_cpus,
+        # while allowed_cpus=set(_artifact_cpus) strictly bounds assignable cores.
+        topo = load_cpu_topology(prefer_mode_specific=True)
+        allowed_set = set(_artifact_cpus)
+        effective_online = set(_artifact_online_cpus) | allowed_set
+        if len(effective_online) < topo.min_cores:
+            effective_online.update(range(topo.min_cores))
+        policy = resolve_role_policy(
+            'artifact_worker',
+            online_cpus=effective_online,
+            allowed_cpus=allowed_set,
+        )
     except (OSError, ValueError):
         return frozenset()
     return policy.transcode_pool_cpus
@@ -113,7 +127,7 @@ def _init_artifact_worker_scheduling(
     process_name: str | None = None,
     online_path: str = '/sys/devices/system/cpu/online',
 ) -> None:
-    global _artifact_cpus
+    global _artifact_cpus, _artifact_online_cpus
     if os.name != 'posix':
         return
     try:
@@ -122,13 +136,17 @@ def _init_artifact_worker_scheduling(
         from tools.runtime.process_policy import apply_process_role
 
         online = parse_cpu_list(Path(online_path).read_text(encoding='utf-8'))
-        topo = load_cpu_topology()
+        topo = load_cpu_topology(prefer_mode_specific=True)
         proc_name = mp.current_process().name if process_name is None else process_name
         # Save the inherited mask before pinning the reader. Never grant
         # encoders CPUs excluded by taskset or the launcher's cpuset.
         if proc_name == 'hc-artifact-worker' and len(online) >= topo.min_cores and hasattr(os, 'sched_getaffinity'):
             _artifact_cpus = frozenset(os.sched_getaffinity(0)) & online
-        policy = apply_process_role('artifact_worker')
+            _artifact_online_cpus = frozenset(online)
+        else:
+            _artifact_cpus = frozenset()
+            _artifact_online_cpus = frozenset()
+        policy = apply_process_role('artifact_worker', online_cpus=set(online))
         if not policy.applied_nice:
             _ensure_min_nice(10)
     except (OSError, ValueError):

@@ -1003,6 +1003,7 @@
     const dismissedKeys = new Set();
     const dismissedSubsystems = new Map();
     const maxDismissedKeys = 256;
+    let currentSessionId = String(options.sessionId || '').trim();
     const levelLabels = {blocked: '阻塞', critical: '严重', error: '报错', warning: '告警'};
     const severityRank = {warning: 1, error: 2, critical: 3, blocked: 3};
 
@@ -1097,7 +1098,18 @@
       const fp = fingerprint || `${id}:${normLevel}:${title}:${detail}`;
       if (dismissedKeys.has(fp)) return false;
       const existing = cards.get(id);
-      if (existing && existing.fingerprint === fp) return false;
+      if (existing && existing.fingerprint === fp) {
+        const nextTitle = String(title || '');
+        if (nextTitle && existing.title !== nextTitle) {
+          existing.title = nextTitle;
+          const titleEl = existing.node && existing.node.querySelector('.alert-popup-title');
+          if (titleEl) {
+            titleEl.textContent = clip(nextTitle, 80);
+            titleEl.title = nextTitle;
+          }
+        }
+        return false;
+      }
       if (existing) removeCard(id, false);
       evictIfNeeded(normLevel);
       if (cards.size >= maxVisible) return false;
@@ -1201,7 +1213,52 @@
       return supCands.some(sc => entryCands.some(ec => ec.includes(sc) || sc.includes(ec)));
     }
 
+    function pruneClearedCards() {
+      if (!currentSessionId || !doc) return;
+      const cleared = loadClearedState(doc, currentSessionId);
+      if (!hasAnyCleared(cleared)) return;
+      for (const [cardId, record] of Array.from(cards.entries())) {
+        const sub = record.subsystem || 'middleware';
+        const cutoff = clearedCutoffForSubsystem(sub, cleared);
+        if (cutoff <= 0) continue;
+        const isSubBlocker = record.source === 'blocker' && cardId === `blocker:recent_subsystem_error:${sub}`;
+        const isLogCard = record.source === 'log';
+        if ((isSubBlocker || isLogCard) && record.entryId > 0 && record.entryId <= cutoff) {
+          removeCard(cardId, false, false);
+        }
+      }
+    }
+
+    function clearAll() {
+      for (const id of Array.from(cards.keys())) removeCard(id, false);
+      dismissedKeys.clear();
+      dismissedSubsystems.clear();
+    }
+
+    function setSessionId(nextId) {
+      const normalized = String(nextId || '').trim();
+      if (!normalized || normalized === currentSessionId) return;
+      const hadPreviousSession = Boolean(currentSessionId);
+      currentSessionId = normalized;
+      if (hadPreviousSession) {
+        clearAll();
+      }
+      pruneClearedCards();
+    }
+
+    const unsubscribeCleared = subscribeClearedChange(doc, (changedSession) => {
+      const normChanged = String(changedSession || '').trim();
+      if (!currentSessionId && normChanged) currentSessionId = normChanged;
+      if (normChanged && normChanged === currentSessionId) {
+        pruneClearedCards();
+      }
+    });
+
     function syncBlockers(blockers) {
+      if (blockers && typeof blockers.session_id === 'string' && blockers.session_id.trim()) {
+        setSessionId(blockers.session_id);
+      }
+      const cleared = (currentSessionId && doc) ? loadClearedState(doc, currentSessionId) : null;
       const items = blockers && Array.isArray(blockers.items) ? blockers.items : [];
       const activeIds = new Set();
       const activeFingerprints = new Set();
@@ -1214,7 +1271,12 @@
         const id = `blocker:${code}:${sub}`;
         const title = String(item.title || '系统阻塞');
         const detail = String(item.detail || '');
+        const itemErrId = Number(item.latest_error_id) || 0;
         if (code === 'recent_subsystem_error' && sub) {
+          const cutoff = cleared ? clearedCutoffForSubsystem(sub, cleared) : 0;
+          if (itemErrId > 0 && cutoff > 0 && itemErrId <= cutoff) {
+            return;
+          }
           for (const existing of cards.values()) {
             if (existing.source === 'log' && existing.subsystem === sub && (existing.level === 'error' || existing.level === 'critical')) {
               return;
@@ -1225,7 +1287,6 @@
             if (!sup || typeof sup !== 'object') {
               return;
             }
-            const itemErrId = Number(item.latest_error_id) || 0;
             const supId = Number(sup.entryId) || 0;
             if (itemErrId > 0 && supId > 0) {
               if (itemErrId <= supId) {
@@ -1242,7 +1303,12 @@
           }
         }
         const itemActions = Array.isArray(item.actions) ? item.actions : [];
-        const fp = `${id}:${sev}:${title}:${detail}:${itemActions.map(a => a && a.id || '').join(',')}`;
+        // Use latest_error_id (or detail) rather than sliding-window count title so 5-minute
+        // decay (e.g. "2 条错误" -> "1 条错误" with the same latest_error_id) does not re-pop.
+        const fpIdentity = code === 'recent_subsystem_error'
+          ? String(itemErrId || detail)
+          : `${title}:${detail}`;
+        const fp = `${id}:${sev}:${fpIdentity}:${itemActions.map(a => a && a.id || '').join(',')}`;
         activeIds.add(id);
         activeFingerprints.add(fp);
         showCard({
@@ -1281,6 +1347,11 @@
         ? (explained.hint || cleaned)
         : (cleaned || '请切换至运行日志页查看详情');
       const sub = String(entry.subsystem || 'middleware');
+      const entryId = Number(entry.id) || 0;
+      if (entryId > 0 && currentSessionId && doc) {
+        const cutoff = clearedCutoffForSubsystem(sub, loadClearedState(doc, currentSessionId));
+        if (cutoff > 0 && entryId <= cutoff) return false;
+      }
       const id = `log:${sub}:${explained ? explained.groupKey : (entry.kind || sev)}`;
       const fp = `${id}:${entry.id || ''}`;
       if (dismissedKeys.has(fp)) return false;
@@ -1318,6 +1389,11 @@
         ? (explained.hint || cleaned)
         : (cleaned || '请切换至运行日志页查看详情');
       const sub = String(entry.subsystem || 'middleware');
+      const entryId = Number(entry.id) || 0;
+      if (entryId > 0 && currentSessionId && doc) {
+        const cutoff = clearedCutoffForSubsystem(sub, loadClearedState(doc, currentSessionId));
+        if (cutoff > 0 && entryId <= cutoff) return false;
+      }
       const id = `log:${sub}:${explained ? explained.groupKey : (entry.kind || sev)}`;
       const fp = `${id}:${entry.id || ''}`;
       if (dismissedKeys.has(fp)) return false;
@@ -1334,13 +1410,11 @@
       pushLogEntry,
       isLogEntryBlockedByCapacity,
       setActionHandler,
-      clear() {
-        for (const id of Array.from(cards.keys())) removeCard(id, false);
-        dismissedKeys.clear();
-        dismissedSubsystems.clear();
-      },
+      setSessionId,
+      clear: clearAll,
       size: () => cards.size,
       dispose() {
+        unsubscribeCleared();
         for (const id of Array.from(cards.keys())) removeCard(id, false);
       },
     };
@@ -1418,9 +1492,14 @@
               baselineReady = false;
               seenErrorIds.clear();
               seenWarningIds.clear();
-              alertCenter?.clear?.();
+              if (typeof alertCenter?.setSessionId === 'function') {
+                alertCenter.setSessionId(nextSession);
+              } else {
+                alertCenter?.clear?.();
+              }
             }
             lastSessionId = nextSession;
+            if (nextSession) alertCenter?.setSessionId?.(nextSession);
             lastSummary = Array.isArray(data.summary) ? data.summary : [];
             applyBadge();
             notifyNewEntries();

@@ -342,6 +342,7 @@ def test_auto_tune_8_core_activates_policy_and_has_no_mode_switch_overlap(tmp_pa
 
     monkeypatch.delenv("HC_TRANSCODE_CPUS", raising=False)
     monkeypatch.setattr(bg, "_artifact_cpus", frozenset(), raising=False)
+    monkeypatch.setattr(bg, "_artifact_online_cpus", frozenset(), raising=False)
     monkeypatch.setattr(os, "sched_getaffinity", lambda _pid: set(range(8)), raising=False)
     monkeypatch.setattr("tools.runtime.process_policy.apply_process_role", lambda role, **_kw: resolve_role_policy(role, online_cpus=online_8, allowed_cpus=online_8))
     monkeypatch.setattr(bg, "_ensure_min_nice", lambda _target=10: None)
