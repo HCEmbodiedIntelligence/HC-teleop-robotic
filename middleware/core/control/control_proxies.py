@@ -8,7 +8,7 @@ import time
 from types import SimpleNamespace
 from typing import Any
 
-from .control_worker import _OWNER_METHODS, _READONLY_ROS_TOPICS
+from .control_worker import ControlWorkerHost, _OWNER_METHODS, _READONLY_ROS_TOPICS
 
 _HOOKS = {"manual_changed", "dagger_changed", "open_segment", "close_segment", "capture_ready"}
 _CONTROL_PREFIXES = ("/control/", "/internal/", "/teleop/", "/action/", "/hc_teleop/")
@@ -328,11 +328,87 @@ class IsolatedRosBridge:
             "slow_command_stages",
             "control_contention_samples",
             "control_process",
+            "recovery_pending",
             "authorization_fence",
             "snapshot_monotonic_ns",
         ):
             if key in core:
                 result[key] = core[key]
+        if isinstance(core, dict) and isinstance(core.get("qos_events"), dict):
+            core_qos = core["qos_events"]
+            local_qos = result.get("qos_events") if isinstance(result.get("qos_events"), dict) else {}
+            if not local_qos:
+                result["qos_events"] = dict(core_qos)
+            else:
+                merged_map: dict[tuple[str, str, str], dict[str, Any]] = {}
+                for src in (local_qos, core_qos):
+                    for item in src.get("mismatches") or ():
+                        if not isinstance(item, dict):
+                            continue
+                        mkey = (
+                            str(item.get("topic") or ""),
+                            str(item.get("endpoint_kind") or ""),
+                            str(item.get("event_type") or ""),
+                        )
+                        cur_count = int(item.get("count") or item.get("total_count") or 0)
+                        prev = merged_map.get(mkey)
+                        if prev is None:
+                            entry = dict(item)
+                            entry["count"] = cur_count
+                            merged_map[mkey] = entry
+                        else:
+                            prev["count"] = int(prev.get("count") or 0) + cur_count
+                            cur_first = item.get("first_seen")
+                            prev_first = prev.get("first_seen")
+                            if isinstance(cur_first, (int, float)) and cur_first > 0 and (
+                                not isinstance(prev_first, (int, float)) or prev_first <= 0 or cur_first < prev_first
+                            ):
+                                prev["first_seen"] = cur_first
+                            cur_last = item.get("last_seen")
+                            prev_last = prev.get("last_seen")
+                            if isinstance(cur_last, (int, float)) and (
+                                not isinstance(prev_last, (int, float)) or cur_last > prev_last
+                            ):
+                                prev["last_seen"] = cur_last
+                            prev_node = str(prev.get("node") or "").strip()
+                            cur_node = str(item.get("node") or "").strip()
+                            if cur_node:
+                                nodes = [n for n in prev_node.split(",") if n]
+                                if cur_node not in nodes:
+                                    nodes.append(cur_node)
+                                prev["node"] = ",".join(nodes)
+                merged_mismatches = list(merged_map.values())
+                mismatch_total = sum(int(m.get("count") or 0) for m in merged_mismatches)
+                merged_error = "; ".join(
+                    dict.fromkeys(
+                        part
+                        for part in (
+                            str(local_qos.get("error") or "").strip(),
+                            str(core_qos.get("error") or "").strip(),
+                        )
+                        if part
+                    )
+                )
+                merged_qos = {
+                    **local_qos,
+                    **core_qos,
+                    "enabled": bool(local_qos.get("enabled") or core_qos.get("enabled")),
+                    "running": bool(local_qos.get("running") or core_qos.get("running")),
+                    "thread_alive": bool(local_qos.get("thread_alive") or core_qos.get("thread_alive")),
+                    "moved": int(local_qos.get("moved") or 0) + int(core_qos.get("moved") or 0),
+                    "moved_total": int(local_qos.get("moved_total") or 0) + int(core_qos.get("moved_total") or 0),
+                    "restored": int(local_qos.get("restored") or 0) + int(core_qos.get("restored") or 0),
+                    "error": merged_error,
+                    "active": bool(core_qos.get("active") or local_qos.get("active") or merged_mismatches),
+                    "mismatches": merged_mismatches,
+                    "mismatch_topics": len(merged_mismatches),
+                    "mismatch_total": mismatch_total,
+                }
+                if "total_events" in core_qos or "total_events" in local_qos:
+                    merged_qos["total_events"] = mismatch_total
+                else:
+                    merged_qos.pop("total_events", None)
+                result["qos_events"] = merged_qos
         result["isolated_control_process"] = True
         if core.get("state") != "running":
             result.update(state=core.get("state", "starting"), error=core.get("error"))
@@ -345,13 +421,33 @@ class IsolatedRosBridge:
         return self._client.authorization_fence()
 
     def publish(self, topic: str, msg_type: str, data: dict[str, Any], *, expected_fence: Any = None) -> Any:
-        if str(topic).startswith(_CONTROL_PREFIXES) or str(topic) == "/io_teleop/joint_cmd":
-            if str(topic).endswith("/emergency_stop") and data.get("data") is True:
-                return self.emergency_stop(topic, "explicit emergency stop publication")
-            return self._client.call(
-                "publish", topic, msg_type, data, expected_fence=expected_fence
-            )
-        return self._telemetry.publish(topic, msg_type, data)
+        t = str(topic or "").strip()
+        if not isinstance(data, dict) or "/msg/" not in str(msg_type):
+            return False
+        mux_cfg = self.config.get("command_mux", {}) if isinstance(self.config, dict) else {}
+        stop_topic = str(self.config.get("stop_topic", "/control/emergency_stop"))
+        if t in {
+            "/control/joint_cmd",
+            str(mux_cfg.get("hardware_enable_topic", "/control/hardware/enabled")),
+            "/control/hardware/enabled",
+            str(mux_cfg.get("motion_permit_topic", "/control/motion/permit")),
+            "/control/motion/permit",
+            str(mux_cfg.get("control_source_topic", "/control/source")),
+            "/control/source",
+        }:
+            return False
+        if t == stop_topic or t == "/control/emergency_stop" or t.endswith("/emergency_stop"):
+            if data.get("data") is True:
+                return self.emergency_stop(t, "explicit emergency stop publication")
+            return False
+        if t.startswith(_CONTROL_PREFIXES) or t == "/io_teleop/joint_cmd":
+            try:
+                return self._client.call(
+                    "publish", t, msg_type, data, expected_fence=expected_fence
+                )
+            except (ValueError, RuntimeError):
+                return False
+        return self._telemetry.publish(t, msg_type, data)
 
     def publish_raw(self, topic: str, msg_type: str, raw_data: Any, *, expected_fence: Any = None) -> Any:
         if str(topic).startswith(_CONTROL_PREFIXES) or str(topic) == "/io_teleop/joint_cmd":
@@ -362,9 +458,13 @@ class IsolatedRosBridge:
             return self._client.submit_replay_raw(topic, msg_type, raw_data)
         return self._telemetry.publish_raw(topic, msg_type, raw_data)
 
+    @staticmethod
+    def _is_non_motion_jog_payload(payload: Any) -> bool:
+        return ControlWorkerHost._is_non_motion_jog_payload(payload)
+
     def submit_jog_command(self, payload: dict[str, Any], *, expected_fence: Any = None) -> bool:
-        is_brake = isinstance(payload, dict) and payload.get("op") == "base_stop"
-        fence = None if is_brake else (expected_fence or self.authorization_fence())
+        non_motion = self._is_non_motion_jog_payload(payload)
+        fence = None if non_motion else (expected_fence or self.authorization_fence())
         try:
             return bool(
                 self._client.call("submit_jog_command", payload, expected_fence=fence)
@@ -381,6 +481,17 @@ class IsolatedRosBridge:
             "replay_delivery_complete",
             "begin_replay",
             "request_manual_home",
+        }
+    )
+
+    _TELEMETRY_READONLY_ATTRS = frozenset(
+        {
+            "_latest_observed_joint_names",
+            "_latest_observed_joints_mono",
+            "_latest_drag_status",
+            "_latest_drag_status_mono",
+            "_latest_teleop_capabilities",
+            "_latest_teleop_capabilities_mono",
         }
     )
 
@@ -406,6 +517,12 @@ class IsolatedRosBridge:
     def __getattr__(self, name: str) -> Any:
         if name in self._SIMPLE_FORWARD_OPS:
             return lambda: self._client.call(name)
+        if name in self._TELEMETRY_READONLY_ATTRS:
+            try:
+                telemetry = object.__getattribute__(self, "_telemetry")
+            except AttributeError:
+                return None
+            return getattr(telemetry, name, None)
         raise AttributeError(name)
 
     def publish_replay_servo(self, group: str, raw_data: bytes) -> bool:
@@ -441,6 +558,15 @@ class IsolatedRosBridge:
 
     def recover_intervention(self, *, expected_fence: Any = None) -> Any:
         return self._rpc("recover_intervention", expected_fence=expected_fence)
+
+    def resume_safety_during_intervention(
+        self, stop_topic: str = "/control/emergency_stop", *, expected_fence: Any = None
+    ) -> Any:
+        return self._rpc(
+            "resume_safety_during_intervention",
+            stop_topic,
+            expected_fence=expected_fence,
+        )
 
     def set_control_source(self, source: str) -> Any:
         source = str(source).strip().lower()

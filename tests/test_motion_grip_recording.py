@@ -232,7 +232,11 @@ def test_motion_dagger_capture_retains_grip_clock_and_routes_manual_receipt(tmp_
     timer = node.create_timer(.01, send_body)
     try:
         recorder.prepare_corrections(meta, mode)
-        until(lambda: recorder.corrections.status()['ready'] and pubs[STATE].get_subscription_count())
+        until(
+            lambda: recorder.corrections.status()['ready']
+            and pubs[STATE].get_subscription_count()
+            and sampler.publisher.get_subscription_count()
+        )
         if mode == 'full_session':
             until(lambda: pubs[topic].get_subscription_count() and pubs[SERVO_J_COMMANDED_STATE].get_subscription_count())
         for group, grip in profile.binary_grips.items():

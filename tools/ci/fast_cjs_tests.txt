@@ -4,6 +4,7 @@ tests/test_control_pipeline.cjs
 tests/test_dataset_frontend.cjs
 tests/test_diagnostic_logs.cjs
 tests/test_intervention_frontend.cjs
+tests/test_overview_alerts.cjs
 tests/test_platform_connection_errors.cjs
 tests/test_platform_frontend.cjs
 tests/test_profile_middleware_frontend.cjs

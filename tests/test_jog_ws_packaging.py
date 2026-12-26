@@ -86,7 +86,7 @@ def test_ros_bridge_submit_jog_command_authority_and_channels(monkeypatch):
     ]
     assert bridge.submit_jog_command({"op": "clear_arms", "cmd_json": '{"side":"right"}'}) is True
     assert bridge._enqueued[-1] == (
-        "publish",
+        "jog_publish",
         ("/control/arms/clear_errors", "std_msgs/msg/String", {"data": '{"side":"right"}'}),
     )
 

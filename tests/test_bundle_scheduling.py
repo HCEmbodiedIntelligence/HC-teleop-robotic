@@ -20,6 +20,7 @@ def media_pool(monkeypatch, tmp_path):
     topology.write_text("HC_RECORDING_CPUS=8-11\nHC_MEDIA_CPUS=8-11\n")
     monkeypatch.setenv("HC_CPU_TOPOLOGY_FILE", str(topology))
     monkeypatch.setattr(bg, "_artifact_cpus", frozenset(range(12)), raising=False)
+    monkeypatch.setattr(bg, "_artifact_online_cpus", frozenset(), raising=False)
 
 
 def test_x1l_bundle_uses_only_inherited_media_cores(media_pool, monkeypatch):
@@ -36,7 +37,11 @@ def test_x1l_bundle_uses_only_inherited_media_cores(media_pool, monkeypatch):
 
 
 def test_non_x1l_or_explicit_affinity_keeps_previous_policy(media_pool, monkeypatch):
-    assert not bg.bundle_encode_cpus({"local_robot": {"profile_id": "x1"}})
+    # Unified humanoid capabilities enable idle-pool transcoding for both x1 and x1l;
+    # non-humanoid profiles and explicit HC_TRANSCODE_CPUS overrides keep the legacy policy.
+    assert bg.bundle_encode_cpus({"local_robot": {"profile_id": "x1"}}) == {8, 9, 10, 11}
+    assert not bg.bundle_encode_cpus({"local_robot": {"profile_id": "hc_realman"}})
+    assert not bg.bundle_encode_cpus({"local_robot": {"profile_id": "openarmx"}})
     assert not bg.bundle_encode_cpus({})
     for spec in ("11", "8-9", "off", "false", "none"):
         monkeypatch.setenv("HC_TRANSCODE_CPUS", spec)
@@ -77,3 +82,54 @@ def test_only_stream_thread_sets_idle_policy(media_pool, monkeypatch):
     monkeypatch.setattr(os, "sched_setscheduler", denied)
     bg.configure_bundle_encoder(cpus)
     assert len(calls) == 2  # With no idle priority, keep the existing mask.
+
+
+def test_bundle_encode_cpus_and_worker_init_succeed_on_4_core_ci_host(media_pool, monkeypatch, tmp_path):
+    # Simulate GitHub Actions 4-core runner (/sys/devices/system/cpu/online == 0-3).
+    monkeypatch.setattr("tools.runtime.process_policy._detect_online_cpus", lambda: {0, 1, 2, 3})
+    monkeypatch.setattr("tools.runtime.process_policy._detect_cgroup_cpuset", lambda: {0, 1, 2, 3})
+
+    # Fixture-injected _artifact_cpus (both full 12-core and 4-core taskset slices) must not be
+    # truncated by the 4-core host's /sys/devices/system/cpu/online.
+    assert bg.bundle_encode_cpus(X1L) == {8, 9, 10, 11}
+    monkeypatch.setattr(bg, "_artifact_cpus", frozenset({7, 9, 10, 11}))
+    monkeypatch.setenv("HC_RECORDING_CPUS", "1-10")
+    assert bg.bundle_encode_cpus(X1L) == {9, 10}
+    monkeypatch.delenv("HC_RECORDING_CPUS")
+
+    # _init_artifact_worker_scheduling must forward the parsed online_path CPUs into
+    # apply_process_role and persist _artifact_online_cpus for bundle_encode_cpus.
+    pinned: list[frozenset[int]] = []
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _pid: {8, 9, 10, 11}, raising=False)
+    monkeypatch.setattr(
+        os,
+        "sched_setaffinity",
+        lambda _pid, mask: pinned.append(frozenset(mask)),
+        raising=False,
+    )
+    monkeypatch.setattr(bg, "_ensure_min_nice", lambda _target=10: None)
+
+    online_12 = tmp_path / "online_12"
+    online_12.write_text("0-11\n", encoding="utf-8")
+    bg._init_artifact_worker_scheduling(
+        process_name="hc-artifact-worker",
+        online_path=str(online_12),
+    )
+    assert pinned == [frozenset({11})]
+    assert bg._artifact_cpus == frozenset({8, 9, 10, 11})
+    assert bg._artifact_online_cpus == frozenset(range(12))
+    assert bg.bundle_encode_cpus(X1L) == {8, 9, 10, 11}
+
+    # On a genuinely small 4-core host (< min_cores=12), worker scheduling degrades cleanly
+    # and resets both _artifact_cpus and _artifact_online_cpus.
+    pinned.clear()
+    online_4 = tmp_path / "online_4"
+    online_4.write_text("0-3\n", encoding="utf-8")
+    bg._init_artifact_worker_scheduling(
+        process_name="hc-artifact-worker",
+        online_path=str(online_4),
+    )
+    assert pinned == []
+    assert bg._artifact_cpus == frozenset()
+    assert bg._artifact_online_cpus == frozenset()
+    assert bg.bundle_encode_cpus(X1L) == frozenset()

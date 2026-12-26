@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import multiprocessing as mp
 import os
 import queue
@@ -33,6 +34,8 @@ from ..control.topic_health import evaluate_clock_offset
 
 
 from ..control.control_worker import _offer_latest as _put_latest
+
+_LOG = logging.getLogger(__name__)
 
 
 _CDR_HEADER_TYPES = {
@@ -181,6 +184,145 @@ def _should_release_subscriptions(
     )
 
 
+def _reset_recording_executor_iterator(executor: Any) -> None:
+    """Close any suspended CachedWaitSetExecutor generator before destroying subscriptions."""
+    if executor is None:
+        return
+    cb_iter = getattr(executor, "_cb_iter", None)
+    if cb_iter is not None:
+        try:
+            cb_iter.close()
+        except Exception:
+            pass
+        try:
+            executor._cb_iter = None
+        except Exception:
+            pass
+    for attr in ("_cached_wait_set", "_cached_counts"):
+        if hasattr(executor, attr):
+            try:
+                setattr(executor, attr, None)
+            except Exception:
+                pass
+
+
+def _salvage_subscription_waitables(
+    node: Any, target_endpoint: Any, obs: Any = None
+) -> None:
+    """Restore or detach orphaned QoSEventHandlers so endpoint/node destruction never raises ValueError."""
+    from contextlib import nullcontext
+
+    try:
+        from ..control.qos_event_observer import _add_group_entity, _discard_group_entity
+    except ImportError:
+        def _discard_group_entity(group: Any, entity: Any) -> None:
+            entities = getattr(group, "entities", None)
+            if entities is None:
+                return
+            for candidate in list(entities):
+                resolved = candidate() if callable(candidate) else candidate
+                if resolved is entity or resolved is None:
+                    entities.discard(candidate)
+
+        def _add_group_entity(group: Any, entity: Any) -> None:
+            if group is not None and hasattr(group, "add_entity"):
+                _discard_group_entity(group, entity)
+                group.add_entity(entity)
+
+    handlers = tuple(getattr(target_endpoint, "event_handlers", ()) or ())
+    if not handlers:
+        return
+    obs_group = getattr(obs, "_group", None) if obs is not None else None
+    if obs is not None:
+        if bool((getattr(obs, "status", lambda: {})() or {}).get("thread_alive")):
+            return
+        obs_lock = getattr(obs, "_lock", None)
+        obs_exec_lock = getattr(obs, "_exec_lock", None)
+        with (
+            obs_lock if obs_lock is not None else nullcontext()
+        ), (
+            obs_exec_lock if obs_exec_lock is not None else nullcontext()
+        ):
+            obs_node = getattr(obs, "_observer", None)
+            if obs_node is not None:
+                try:
+                    obs_waitables = tuple(getattr(obs_node, "waitables", ()) or ())
+                    for h in handlers:
+                        if h in obs_waitables:
+                            obs_node.remove_waitable(h)
+                except Exception:
+                    pass
+            if obs_group is not None:
+                try:
+                    for h in handlers:
+                        _discard_group_entity(obs_group, h)
+                except Exception:
+                    pass
+            obs_entries = getattr(obs, "_entries", None)
+            if isinstance(obs_entries, list):
+                handler_set = set(handlers)
+                obs_entries[:] = [
+                    e for e in obs_entries if not (len(e) >= 2 and e[1] in handler_set)
+                ]
+            obs_meta = getattr(obs, "_handler_meta", None)
+            if isinstance(obs_meta, dict):
+                for h in handlers:
+                    obs_meta.pop(h, None)
+    try:
+        cur_waitables = set(tuple(getattr(node, "waitables", ()) or ()))
+    except Exception:
+        cur_waitables = set()
+    default_group = getattr(node, "default_callback_group", None)
+    for h in handlers:
+        if h in cur_waitables:
+            cur_group = getattr(h, "callback_group", None)
+            if default_group is not None and (
+                cur_group is None or (obs_group is not None and cur_group is obs_group)
+            ):
+                cur_group = default_group
+                h.callback_group = default_group
+            if cur_group is not None:
+                try:
+                    _add_group_entity(cur_group, h)
+                except Exception:
+                    pass
+            continue
+        try:
+            h._executor_event = False
+        except Exception:
+            pass
+        try:
+            target_group = getattr(h, "callback_group", None)
+            if default_group is not None and (
+                target_group is None
+                or (obs_group is not None and target_group is obs_group)
+            ):
+                target_group = default_group
+                h.callback_group = default_group
+            if target_group is not None:
+                _add_group_entity(target_group, h)
+            node.add_waitable(h)
+            cur_waitables.add(h)
+        except Exception:
+            ev_list = getattr(target_endpoint, "event_handlers", None)
+            if isinstance(ev_list, list) and h in ev_list:
+                ev_list.remove(h)
+
+
+def _salvage_node_waitables(node: Any, obs: Any = None) -> None:
+    """Restore orphaned QoSEventHandlers across all subscriptions and publishers (e.g. /parameter_events)."""
+    if node is None:
+        return
+    for ep in (
+        *list(getattr(node, "subscriptions", ()) or ()),
+        *list(getattr(node, "publishers", ()) or ()),
+    ):
+        try:
+            _salvage_subscription_waitables(node, ep, obs)
+        except Exception:
+            pass
+
+
 def _raw_recording_process(
     config: dict[str, Any],
     subscriptions: list[dict[str, Any]],
@@ -200,18 +342,19 @@ def _raw_recording_process(
     if not normal_priority:
         _lower_recording_priority()
     else:
-        shared_reader = reader_group in {"small", "poses", "camera_meta"}
-        if not shared_reader or not apply_dataset_affinity(include_media=True):
-            _apply_recording_cpu_affinity()
-        if hasattr(os, "setpriority") and hasattr(os, "PRIO_PROCESS"):
-            try:
-                raw_nice = os.environ.get(
-                    "HC_RECORDING_READER_NICE",
-                    os.environ.get("HC_WEBRTC_NICE", "-2"),
-                ).strip()
-                os.setpriority(os.PRIO_PROCESS, 0, max(-3, min(0, int(raw_nice))))
-            except (OSError, ValueError):
-                pass
+        from tools.runtime.process_policy import apply_process_role
+
+        if reader_group in {"small", "poses", "camera_meta"}:
+            pinned = apply_dataset_affinity(include_media=True)
+            policy = apply_process_role(
+                "recording_reader_shared", apply_affinity=False, apply_nice=True
+            )
+            if not pinned and not policy.disabled:
+                _apply_recording_cpu_affinity()
+        else:
+            policy = apply_process_role("recording_reader_media")
+            if not policy.applied_affinity and not policy.disabled:
+                _apply_recording_cpu_affinity()
     # A custom capture may explicitly select a raw program input. Only inferred
     # ordinary Servo items use accepted-command mirrors.
     config = {**config, 'public_servo_recording_topics': {
@@ -380,11 +523,17 @@ def _raw_recording_process(
                     'scope': 'ordinary warm sensors excluding reliable Servo events and logical grip samples',
                 } if sensor_window else None,
                 "preroll_buffered_messages": len(preroll.samples),
+                "qos_mismatches": (
+                    qos_observer.status().get("mismatches", [])
+                    if qos_observer is not None and callable(getattr(qos_observer, "status", None))
+                    else []
+                ),
                 "error": error,
                 **counters,
             },
         )
 
+    fatal_error: str | None = None
     try:
         import rclpy
         from rclpy.context import Context
@@ -415,6 +564,57 @@ def _raw_recording_process(
         qos_observer = QosEventObserver([node])
         qos_observer.start()
 
+        deferred_destroy_subscriptions: list[Any] = []
+
+        def _destroy_subscription_handle(target_sub: Any, obs: Any = None) -> None:
+            _salvage_subscription_waitables(node, target_sub, obs)
+            try:
+                node.destroy_subscription(target_sub)
+            except ValueError as val_exc:
+                _LOG.warning(
+                    "Fallback subscription destroy after waitable list mismatch: %s",
+                    val_exc,
+                )
+                destroy_fn = getattr(target_sub, "destroy", None)
+                if callable(destroy_fn):
+                    try:
+                        destroy_fn()
+                    except Exception:
+                        pass
+
+        def destroy_subscription_safe(subscription: Any) -> None:
+            nonlocal qos_observer
+            # Close any suspended CachedWaitSetExecutor callback generator first so open
+            # subscription handle contexts exit cleanly and stale ready pointers are dropped.
+            _reset_recording_executor_iterator(executor)
+            prev_observer = qos_observer
+            if qos_observer is not None:
+                try:
+                    qos_observer.detach_endpoint(node, subscription)
+                except Exception as exc:
+                    _LOG.warning(
+                        "Failed to detach QoS observer endpoint before destroy_subscription: %s",
+                        exc,
+                    )
+                if callable(getattr(qos_observer, "has_endpoint_handlers", None)) and qos_observer.has_endpoint_handlers(node, subscription):
+                    _LOG.warning("Closing QoS observer because endpoint handlers remained attached")
+                    try:
+                        qos_observer.close()
+                    except Exception as close_exc:
+                        _LOG.warning("Failed to close QoS observer cleanly: %s", close_exc)
+                    still_alive = False
+                    try:
+                        still_alive = bool((qos_observer.status() or {}).get("thread_alive"))
+                    except Exception:
+                        still_alive = False
+                    if still_alive:
+                        _LOG.warning("Deferring destroy_subscription because QoS observer is still active")
+                        deferred_destroy_subscriptions.append(subscription)
+                        return
+                    qos_observer = None
+                    _salvage_node_waitables(node, prev_observer)
+            _destroy_subscription_handle(subscription, prev_observer)
+
         def create_subscription(item: dict[str, Any], source: str, *, recording: bool,
                                 warm: bool = False) -> None:
             topic = str(item["topic"])
@@ -422,7 +622,7 @@ def _raw_recording_process(
             if source in ros_subscriptions:
                 if subscription_modes[source] == mode:
                     return
-                node.destroy_subscription(ros_subscriptions.pop(source))
+                destroy_subscription_safe(ros_subscriptions.pop(source))
                 subscription_modes.pop(source, None)
             msg_type = str(item["type"])
             max_hz = float(item.get("max_hz", 0.0))
@@ -476,12 +676,17 @@ def _raw_recording_process(
                     else:
                         preroll.remember(now, event)
 
+            sub_holder: list[Any] = [None]
+
             def callback(
                 raw_data: bytes,
                 *,
                 source: str = source,
                 message_type: Any = message_type,
+                _holder: list[Any] = sub_holder,
             ) -> None:
+                if _holder[0] is not None and ros_subscriptions.get(source) is not _holder[0]:
+                    return
                 _handle_raw_sample(raw_data)
                 sub_obj = ros_subscriptions.get(source)
                 sub_handle = getattr(sub_obj, "handle", None)
@@ -509,18 +714,20 @@ def _raw_recording_process(
                     else qos_profile_sensor_data
                 )
             )
-            ros_subscriptions[source] = node.create_subscription(
+            created_sub = node.create_subscription(
                 message_type,
                 source,
                 callback,
                 sub_qos,
                 raw=True,
             )
+            sub_holder[0] = created_sub
+            ros_subscriptions[source] = created_sub
             subscription_modes[source] = mode
 
         def destroy_subscriptions() -> None:
             for subscription in ros_subscriptions.values():
-                node.destroy_subscription(subscription)
+                destroy_subscription_safe(subscription)
             ros_subscriptions.clear()
             subscription_modes.clear()
 
@@ -562,6 +769,13 @@ def _raw_recording_process(
             # frozen capture that subscribed to the same topics with different QoS.
             has_capture_subscriptions = any(source not in idle_topics or mode == 'recording'
                                             for source, mode in subscription_modes.items())
+            # Move newly created incompatible-QoS handlers before discovery/preroll spin_once
+            # so initial mismatch events are captured by qos_observer instead of swallowed.
+            if qos_observer is not None:
+                try:
+                    qos_observer.refresh()
+                except Exception:
+                    pass
             # Wait briefly (up to 0.45s) for newly-added capture subscriptions that
             # already have active publishers to complete DDS discovery and receive a
             # first sample before opening the recording gate, then pre-fill SensorPreroll.
@@ -602,6 +816,11 @@ def _raw_recording_process(
                     for k in counters:
                         counters[k] = 0
             if not reset_event.is_set():
+                if qos_observer is not None:
+                    try:
+                        qos_observer.refresh()
+                    except Exception:
+                        pass
                 subscriptions_ready_event.set()
                 publish_status("ready")
 
@@ -610,11 +829,16 @@ def _raw_recording_process(
             flush_pending_events()
             for source in list(ros_subscriptions):
                 if source not in idle_topics:
-                    node.destroy_subscription(ros_subscriptions.pop(source))
+                    destroy_subscription_safe(ros_subscriptions.pop(source))
                     subscription_modes.pop(source, None)
             for item, source in idle_readers:
                 create_subscription(item, source, recording=False,
                                     warm=item['topic'] in warm_topics)
+            if qos_observer is not None:
+                try:
+                    qos_observer.refresh()
+                except Exception:
+                    pass
             capture_seen = False
             has_capture_subscriptions = False
             subscriptions_ready_event.clear()
@@ -623,6 +847,11 @@ def _raw_recording_process(
         for item, source in idle_readers:
             create_subscription(item, source, recording=False,
                                 warm=item['topic'] in warm_topics)
+        if qos_observer is not None:
+            try:
+                qos_observer.refresh()
+            except Exception:
+                pass
         import gc
 
         gc.collect()
@@ -687,18 +916,19 @@ def _raw_recording_process(
                 )
                 last_status = now
     except Exception as exc:
-        publish_status(
-            "error",
-            f"{type(exc).__name__}: {exc}\n{traceback.format_exc(limit=8)}",
-        )
+        fatal_error = f"{type(exc).__name__}: {exc}\n{traceback.format_exc(limit=8)}"
+        publish_status("error", fatal_error)
     finally:
         flush_pending_events()
         frame_log.close()
+        obs_still_alive = False
         if qos_observer is not None:
             try:
                 qos_observer.close()
             except Exception:
-                pass
+                obs_still_alive = bool(
+                    (qos_observer.status() or {}).get("thread_alive")
+                )
         if executor is not None:
             try:
                 if node is not None:
@@ -706,7 +936,18 @@ def _raw_recording_process(
                 executor.shutdown(timeout_sec=2.0)
             except Exception:
                 pass
-        if node is not None:
+        if node is not None and not obs_still_alive:
+            _reset_recording_executor_iterator(executor)
+            for deferred_sub in deferred_destroy_subscriptions:
+                try:
+                    if "_destroy_subscription_handle" in locals():
+                        _destroy_subscription_handle(deferred_sub, qos_observer)
+                    else:
+                        node.destroy_subscription(deferred_sub)
+                except Exception:
+                    pass
+            deferred_destroy_subscriptions.clear()
+            _salvage_node_waitables(node, qos_observer)
             try:
                 node.destroy_node()
             except Exception:
@@ -716,7 +957,10 @@ def _raw_recording_process(
                 context.try_shutdown()
             except Exception:
                 pass
-        publish_status("stopped")
+        if fatal_error is None:
+            publish_status("stopped")
+        else:
+            publish_status("error", fatal_error)
 
 
 class RosRecordingExecutor:
@@ -867,6 +1111,22 @@ class RosRecordingExecutor:
                 topics=[topic for state in states for topic in (state.get('warm_qos_override') or {}).get('topics', [])],
                 scope='ordinary warm sensors excluding reliable Servo events and logical grip samples')
                 if any(state.get('warm_qos_override') is not None for state in states) else None)
+            dedup_qos: dict[tuple[str, str, str], dict[str, Any]] = {}
+            for state in states:
+                for item in (state.get('qos_mismatches') or ()):
+                    if not isinstance(item, dict):
+                        continue
+                    qkey = (
+                        str(item.get('topic') or ''),
+                        str(item.get('endpoint_kind') or ''),
+                        str(item.get('event_type') or ''),
+                    )
+                    prev = dedup_qos.get(qkey)
+                    if prev is None or int(item.get('count') or item.get('total_count') or 0) >= int(
+                        prev.get('count') or prev.get('total_count') or 0
+                    ):
+                        dedup_qos[qkey] = dict(item)
+            combined['qos_mismatches'] = list(dedup_qos.values())
         combined['readers'] = [{**worker['status'], 'group': worker['name']} for worker in self._workers]
         with self._lock:
             self._status.update(combined)

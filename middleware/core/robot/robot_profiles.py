@@ -396,7 +396,7 @@ class RobotProfileManager:
     def list(self) -> list[dict[str, Any]]:
         profiles = []
         for path in sorted(self.root.iterdir(), key=lambda item: item.name.lower()):
-            if not path.is_dir() or path.name.startswith("."):
+            if not path.is_dir() or path.name.startswith((".", "_")):
                 continue
             try:
                 profiles.append(self.get(path.name))
@@ -682,13 +682,24 @@ class RobotProfileManager:
             return self.get(profile_id)
 
     def get_profile_topics(self, profile_id: str) -> dict[str, str]:
-        profile_dir = (self.root / profile_id).resolve()
+        profile_dir = (self.root / validate_profile_id(profile_id)).resolve()
+        if profile_dir.parent != self.root or not profile_dir.is_dir():
+            raise RobotProfileError(f"robot profile not found: {profile_id}")
         arm_teleop = profile_dir / "arm_teleop.yaml"
         if arm_teleop.is_file():
-            with arm_teleop.open("r", encoding="utf-8") as stream:
-                cfg = yaml.safe_load(stream) or {}
-            control = cfg.get("control", {})
-            body = cfg.get("body", {})
+            try:
+                with arm_teleop.open("r", encoding="utf-8") as stream:
+                    cfg = yaml.safe_load(stream)
+            except (OSError, yaml.YAMLError) as exc:
+                raise RobotProfileError(
+                    f"invalid arm_teleop.yaml in profile {profile_id}: {exc}"
+                ) from exc
+            if not isinstance(cfg, dict):
+                cfg = {}
+            raw_control = cfg.get("control")
+            control = raw_control if isinstance(raw_control, dict) else {}
+            raw_body = cfg.get("body")
+            body = raw_body if isinstance(raw_body, dict) else {}
             return {
                 "vr_frame": STANDARD_TOPICS["vr_frame"],
                 "joint_state": control.get(

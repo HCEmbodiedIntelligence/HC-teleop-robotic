@@ -5,6 +5,43 @@
   // Storage status and providers live in memory. Keep credentials on the server.
   const el = id => document.getElementById(id);
 
+  function openStorageDialog(dialog) {
+    if (!dialog) return;
+    if (typeof window !== 'undefined' && typeof window.hcOpenDialog === 'function') {
+      window.hcOpenDialog(dialog);
+      return;
+    }
+    dialog.classList?.add?.('hc-modal-dialog');
+    dialog.setAttribute?.('aria-modal', 'true');
+    if (typeof dialog.show === 'function') {
+      try { if (!dialog.open) dialog.show(); } catch (_) {}
+    }
+    if (!dialog.open) {
+      dialog.setAttribute?.('open', '');
+      try { dialog.open = true; } catch (_) {}
+    }
+  }
+
+  function closeStorageDialog(dialog) {
+    if (!dialog) return;
+    if (typeof window !== 'undefined' && typeof window.hcCloseDialog === 'function') {
+      window.hcCloseDialog(dialog);
+      return;
+    }
+    dialog.classList?.remove?.('hc-modal-dialog');
+    try {
+      if (typeof dialog.close === 'function') {
+        if (dialog.open) dialog.close();
+      } else {
+        dialog.open = false;
+        dialog.removeAttribute?.('open');
+      }
+    } catch (_) {
+      try { dialog.open = false; } catch (_) {}
+      try { dialog.removeAttribute?.('open'); } catch (_) {}
+    }
+  }
+
   const CATEGORY_LABELS = {
     all: '全部',
     object_storage: '对象存储',
@@ -405,7 +442,7 @@
     el('storageOAuthExchangeBtn').textContent = (isCookieTarget || isAliyunWebTarget)
       ? '保存登录（自动读取 Firefox / 保存粘贴）'
       : '保存登录（获取 Access Token）';
-    el('storageOAuthDialog').showModal();
+    openStorageDialog(el('storageOAuthDialog'));
   }
 
   async function beginOAuthFlow(mode) {
@@ -1256,7 +1293,7 @@
 
     renderProviderPicker();
     renderPresetsAndFields(target);
-    el('storageTargetDialog').showModal();
+    openStorageDialog(el('storageTargetDialog'));
   }
 
   function bindTargetEditor() {
@@ -1266,7 +1303,7 @@
     };
     const closeTargetDialog = () => {
       resetTargetDialogState();
-      el('storageTargetDialog').close();
+      closeStorageDialog(el('storageTargetDialog'));
     };
     el('storageTargetCancel').onclick = closeTargetDialog;
     if (el('storageTargetCloseX')) el('storageTargetCloseX').onclick = closeTargetDialog;
@@ -1446,7 +1483,7 @@
     browseTargetId = targetId;
     browseOnPick = onPick;
     el('storageBrowseNewFolder').value = '';
-    el('storageBrowseDialog').showModal();
+    openStorageDialog(el('storageBrowseDialog'));
     void loadBrowseDir(initialPath || '/');
   }
 
@@ -1511,15 +1548,15 @@
         picker.textContent = `加载本地数据集失败：${err.message}`;
       }
     }
-    el('storageUploadDialog').showModal();
+    openStorageDialog(el('storageUploadDialog'));
   }
 
   function bindUploadDialogs() {
     // Browse dialog events
-    el('storageBrowseClose').onclick = () => el('storageBrowseDialog').close();
+    el('storageBrowseClose').onclick = () => closeStorageDialog(el('storageBrowseDialog'));
     el('storageBrowsePickBtn').onclick = () => {
       const picked = browsePath || '/';
-      el('storageBrowseDialog').close();
+      closeStorageDialog(el('storageBrowseDialog'));
       if (typeof browseOnPick === 'function') browseOnPick(picked);
     };
     el('storageBrowseMkdirBtn').onclick = async () => {

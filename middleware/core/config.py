@@ -5,9 +5,11 @@ import ipaddress
 import math
 import os
 import re
+import subprocess
 import tempfile
+import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urlsplit
 
 import yaml
@@ -508,6 +510,23 @@ def validate_config(config: dict[str, Any]) -> dict[str, Any]:
     if type(value["ros"].get('isolated_control_process')) is not bool:
         raise ConfigError('ros.isolated_control_process must be boolean')
 
+    safety = value.get("safety")
+    if not isinstance(safety, dict):
+        raise ConfigError("safety must be an object")
+    raw_stop_topic = safety.get("stop_topic", "/control/emergency_stop")
+    if not isinstance(raw_stop_topic, str):
+        raise ConfigError("safety.stop_topic must be a string")
+    stop_topic = raw_stop_topic.strip() or "/control/emergency_stop"
+    if (
+        not stop_topic.startswith("/")
+        or stop_topic == "/"
+        or len(stop_topic) > 256
+        or "//" in stop_topic
+        or not re.fullmatch(r"/[A-Za-z0-9_~/{}-]+", stop_topic)
+    ):
+        raise ConfigError("safety.stop_topic must be a valid absolute ROS topic starting with /")
+    safety["stop_topic"] = stop_topic
+
     command_mux = value["ros"].get("command_mux")
     if not isinstance(command_mux, dict):
         raise ConfigError("ros.command_mux must be an object")
@@ -655,7 +674,6 @@ def validate_config(config: dict[str, Any]) -> dict[str, Any]:
         "event_topic",
     ):
         value["vr"].pop(obsolete, None)
-    value["safety"]["stop_topic"] = "/control/emergency_stop"
 
     subscriptions = value["ros"].get("subscriptions", [])
     if not isinstance(subscriptions, list):
@@ -969,6 +987,252 @@ def validate_config(config: dict[str, Any]) -> dict[str, Any]:
     return value
 
 
+_GIT_HEAD_BYTES_CACHE: dict[str, tuple[tuple[int, int] | None, str, bytes | None]] = {}
+_GIT_HEAD_BYTES_CACHE_LOCK = threading.Lock()
+
+
+def _git_head_signature(git_parent: Path) -> tuple[int, int] | None:
+    dot_git = git_parent / ".git"
+    try:
+        if dot_git.is_dir():
+            gitdir = dot_git
+        elif dot_git.is_file():
+            raw_ref = dot_git.read_text(encoding="utf-8", errors="ignore").strip()
+            if not raw_ref.startswith("gitdir:"):
+                return None
+            target = Path(raw_ref.split(":", 1)[1].strip())
+            gitdir = target if target.is_absolute() else (git_parent / target).resolve()
+        else:
+            return None
+        commondir = gitdir
+        commondir_file = gitdir / "commondir"
+        if commondir_file.is_file():
+            rel_common = commondir_file.read_text(encoding="utf-8", errors="ignore").strip()
+            if rel_common:
+                cand = Path(rel_common)
+                commondir = cand if cand.is_absolute() else (gitdir / cand).resolve()
+        head_file = gitdir / "HEAD"
+        head_stat = head_file.stat()
+        max_mtime = head_stat.st_mtime_ns
+        head_text = head_file.read_text(encoding="utf-8", errors="ignore").strip()
+        if head_text.startswith("ref:"):
+            ref_rel = head_text.split(":", 1)[1].strip()
+            if ref_rel:
+                for base in (gitdir, commondir):
+                    ref_path = base / ref_rel
+                    if ref_path.is_file():
+                        max_mtime = max(max_mtime, ref_path.stat().st_mtime_ns)
+                        break
+        packed = commondir / "packed-refs"
+        if packed.is_file():
+            max_mtime = max(max_mtime, packed.stat().st_mtime_ns)
+        return (max_mtime, head_stat.st_size)
+    except OSError:
+        return None
+
+
+def _bounded_float(
+    val: Any, *, low: float, high: float | None = None
+) -> float | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    f = float(val)
+    if not math.isfinite(f) or f < low:
+        return None
+    if high is not None and f > high:
+        return None
+    return f
+
+
+def _probe_git_head_bytes(path: Path) -> tuple[str, bytes | None]:
+    """Probe Git HEAD baseline bytes for path.
+
+    Returns (status, data) where status is one of:
+      - 'ok': tracked in HEAD and non-empty bytes returned (cached)
+      - 'untracked': Git responded normally that path is not in HEAD (cached)
+      - 'no_git': path is outside any Git working tree
+      - 'error': transient git timeout/failure (NEVER cached, must not snapshot dirty workspace)
+    """
+    resolved = path.resolve()
+    git_parent: Path | None = None
+    for parent in resolved.parents:
+        if (parent / ".git").exists():
+            git_parent = parent
+            break
+    if git_parent is None:
+        return ("no_git", None)
+    cache_key = str(resolved)
+    sig = _git_head_signature(git_parent)
+    if sig is not None:
+        with _GIT_HEAD_BYTES_CACHE_LOCK:
+            cached = _GIT_HEAD_BYTES_CACHE.get(cache_key)
+        if cached is not None and cached[0] == sig:
+            if len(cached) == 3:
+                return (cached[1], cached[2])
+            return ("ok" if cached[1] is not None else "untracked", cached[1])
+    git_env = {**os.environ, "LC_ALL": "C", "LANGUAGE": "C"}
+    try:
+        top_proc = subprocess.run(
+            ["git", "-C", str(git_parent), "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            check=False,
+            env=git_env,
+        )
+        if top_proc.returncode != 0 or not top_proc.stdout.strip():
+            return ("error", None)
+        toplevel = Path(top_proc.stdout.strip()).resolve()
+        rel_posix = resolved.relative_to(toplevel).as_posix()
+        show_proc = subprocess.run(
+            ["git", "-C", str(toplevel), "show", f"HEAD:{rel_posix}"],
+            capture_output=True,
+            timeout=1.5,
+            check=False,
+            env=git_env,
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return ("error", None)
+    if show_proc.returncode == 0:
+        status, result = "ok", show_proc.stdout
+    else:
+        stderr_lower = (show_proc.stderr or b"").decode("utf-8", errors="replace").lower()
+        if any(
+            hint in stderr_lower
+            for hint in ("does not exist", "exists on disk, but not in", "invalid object name", "ambiguous argument 'head'")
+        ):
+            status, result = "untracked", None
+        else:
+            # e.g. git fatal: detected dubious ownership / index lock / repo corruption
+            return ("error", None)
+    if sig is not None:
+        with _GIT_HEAD_BYTES_CACHE_LOCK:
+            if len(_GIT_HEAD_BYTES_CACHE) >= 64:
+                _GIT_HEAD_BYTES_CACHE.clear()
+            _GIT_HEAD_BYTES_CACHE[cache_key] = (sig, status, result)
+    return (status, result)
+
+
+def _read_git_head_bytes(path: Path) -> bytes | None:
+    return _probe_git_head_bytes(path)[1]
+
+
+def resolve_safety_tuning_defaults(
+    config: dict[str, Any],
+    config_dir: Path,
+    *,
+    profile_override: str | None = None,
+) -> dict[str, Any]:
+    """Resolve factory safety, mux, and DAgger tuning defaults for one independent robot profile."""
+    from .robot.robot_api import selected_profile_root
+    from .robot.robot_profiles import RobotProfileError, validate_profile_id
+
+    if profile_override is not None:
+        try:
+            active_id = validate_profile_id(profile_override)
+        except RobotProfileError as exc:
+            raise ConfigError(str(exc)) from exc
+    else:
+        raw_active = str(config.get("robot_profiles", {}).get("active") or "").strip()
+        if raw_active:
+            try:
+                active_id = validate_profile_id(raw_active)
+            except RobotProfileError:
+                active_id = ""
+        else:
+            active_id = ""
+
+    defaults: dict[str, Any] = {
+        "safety.enabled": bool(DEFAULT_CONFIG["safety"]["enabled"]),
+        "safety.stop_on_startup": bool(DEFAULT_CONFIG["safety"]["stop_on_startup"]),
+        "vr.web_pose_hz": float(ROBOT_MIDDLEWARE_DEFAULTS["vr"]["web_pose_hz"]),
+        "ros.command_mux.source": str(DEFAULT_CONFIG["ros"]["command_mux"]["source"]),
+        "ros.command_mux.hardware_ready_timeout_sec": float(
+            DEFAULT_CONFIG["ros"]["command_mux"]["hardware_ready_timeout_sec"]
+        ),
+        "ros.intervention.legacy_topics": bool(
+            DEFAULT_CONFIG["ros"]["intervention"]["legacy_topics"]
+        ),
+        "ros.intervention.automatic_recording": bool(
+            DEFAULT_CONFIG["ros"]["intervention"]["automatic_recording"]
+        ),
+        "ros.intervention.first_point_jump_rad": float(
+            DEFAULT_CONFIG["ros"]["intervention"]["first_point_jump_rad"]
+        ),
+        "ros.intervention.max_target_error_rad": float(
+            DEFAULT_CONFIG["ros"]["intervention"]["max_target_error_rad"]
+        ),
+        "ros.intervention.max_arm_velocity_rad_s": float(
+            DEFAULT_CONFIG["ros"]["intervention"]["max_arm_velocity_rad_s"]
+        ),
+        "ros.intervention.max_arm_acceleration_rad_s2": float(
+            DEFAULT_CONFIG["ros"]["intervention"]["max_arm_acceleration_rad_s2"]
+        ),
+        "ros.intervention.peer_heartbeat_timeout_sec": float(
+            DEFAULT_CONFIG["ros"]["intervention"]["peer_heartbeat_timeout_sec"]
+        ),
+    }
+
+    if active_id:
+        try:
+            proot = selected_profile_root(config, config_dir).resolve()
+            candidate_dir = (proot / active_id).resolve()
+            mw_path = candidate_dir / "middleware.yaml"
+            snapshot_path = candidate_dir / ".middleware.defaults.yaml"
+            if candidate_dir.parent == proot:
+                git_status, raw_bytes = _probe_git_head_bytes(mw_path)
+                if raw_bytes is None and snapshot_path.is_file():
+                    raw_bytes = snapshot_path.read_bytes()
+                elif (
+                    raw_bytes is None
+                    and git_status in {"untracked", "no_git"}
+                    and mw_path.is_file()
+                ):
+                    raw_bytes = mw_path.read_bytes()
+                mw = yaml.safe_load(raw_bytes.decode("utf-8")) if raw_bytes else None
+                if isinstance(mw, dict):
+                    raw_safety = mw.get("safety")
+                    safety = raw_safety if isinstance(raw_safety, dict) else {}
+                    for k in ("enabled", "stop_on_startup"):
+                        if isinstance(safety.get(k), bool):
+                            defaults[f"safety.{k}"] = safety[k]
+                    raw_vr = mw.get("vr")
+                    vr_cfg = raw_vr if isinstance(raw_vr, dict) else {}
+                    vr_hz = _bounded_float(vr_cfg.get("web_pose_hz"), low=1e-6, high=60.0)
+                    if vr_hz is not None:
+                        defaults["vr.web_pose_hz"] = vr_hz
+                    raw_ros = mw.get("ros")
+                    ros_cfg = raw_ros if isinstance(raw_ros, dict) else {}
+                    raw_mux = ros_cfg.get("command_mux")
+                    mux_cfg = raw_mux if isinstance(raw_mux, dict) else {}
+                    if isinstance(mux_cfg.get("source"), str) and mux_cfg["source"] in {"vr", "motion", "exoskeleton"}:
+                        defaults["ros.command_mux.source"] = mux_cfg["source"]
+                    ready_to = _bounded_float(mux_cfg.get("hardware_ready_timeout_sec"), low=0.05, high=60.0)
+                    if ready_to is not None:
+                        defaults["ros.command_mux.hardware_ready_timeout_sec"] = ready_to
+                    raw_inter = ros_cfg.get("intervention")
+                    inter = raw_inter if isinstance(raw_inter, dict) else {}
+                    if inter:
+                        for bkey in ("legacy_topics", "automatic_recording"):
+                            if type(inter.get(bkey)) is bool:
+                                defaults[f"ros.intervention.{bkey}"] = inter[bkey]
+                        float_bounds = (
+                            ("first_point_jump_rad", 1e-6, 6.2832),
+                            ("max_target_error_rad", 1e-6, 6.2832),
+                            ("max_arm_velocity_rad_s", 1e-6, 20.0),
+                            ("max_arm_acceleration_rad_s2", 1e-6, 100.0),
+                            ("peer_heartbeat_timeout_sec", 0.3, 5.0),
+                        )
+                        for fkey, low, high in float_bounds:
+                            fval = _bounded_float(inter.get(fkey), low=low, high=high)
+                            if fval is not None:
+                                defaults[f"ros.intervention.{fkey}"] = fval
+        except (OSError, UnicodeDecodeError, yaml.YAMLError):
+            pass
+
+    return {"profile_id": active_id, "defaults": defaults}
+
+
 def _robot_middleware_fields(value: dict[str, Any]) -> dict[str, Any]:
     return {
         section: {key: copy.deepcopy(value[section][key]) for key in defaults}
@@ -1045,6 +1309,7 @@ def _replace_files(payloads: dict[Path, bytes]) -> None:
 class ConfigStore:
     def __init__(self, path: str | Path):
         self.path = Path(path).expanduser().resolve()
+        self._lock = threading.RLock()
         self.value = copy.deepcopy(DEFAULT_CONFIG)
 
     @staticmethod
@@ -1074,9 +1339,11 @@ class ConfigStore:
         if path is None or not path.is_file():
             return validated
         try:
-            with path.open(encoding="utf-8") as stream:
-                robot = validate_robot_middleware(yaml.safe_load(stream))
-        except (OSError, yaml.YAMLError) as exc:
+            loaded_robot = yaml.safe_load(path.read_text(encoding="utf-8"))
+            if loaded_robot is None:
+                loaded_robot = {}
+            robot = validate_robot_middleware(loaded_robot)
+        except (OSError, yaml.YAMLError, ValueError) as exc:
             raise ConfigError(f"unable to read robot middleware {path}: {exc}") from exc
         # Replace each robot-owned field, including complete lists and camera
         # settings, so no settings from the previously selected robot survive.
@@ -1089,50 +1356,65 @@ class ConfigStore:
 
     def load(self) -> dict[str, Any]:
         from middleware.core.host_state import load_host_config_raw, resolve_local_state_path
-        local_state = resolve_local_state_path(self.path)
-        if self.path.exists() or (local_state is not None and local_state.is_file()):
-            loaded = load_host_config_raw(self.path)
-            self.value = self.apply_profile(loaded)
-        else:
-            self.value = self.apply_profile({})
-            self.save(self.value)
-        return copy.deepcopy(self.value)
+        with self._lock:
+            local_state = resolve_local_state_path(self.path)
+            if self.path.exists() or (local_state is not None and local_state.is_file()):
+                loaded = load_host_config_raw(self.path)
+                self.value = self.apply_profile(loaded)
+            else:
+                self.value = self.apply_profile({})
+                self.save(self.value)
+            return copy.deepcopy(self.value)
+
+    def update(self, mutator: Callable[[dict[str, Any]], dict[str, Any] | None]) -> dict[str, Any]:
+        """Atomically read-modify-save self.value under self._lock to prevent lost concurrent updates."""
+        with self._lock:
+            draft = copy.deepcopy(self.value)
+            result = mutator(draft)
+            proposed = draft if result is None else result
+            return self.save(proposed)
 
     def save(self, value: dict[str, Any]) -> dict[str, Any]:
         from middleware.core.host_state import compute_dict_override_diff, resolve_local_state_path
-        validated = self._runtime_selection(value)
-        path = self._profile_middleware_path(validated)
-        previous_path = self._profile_middleware_path(self.value)
-        package_exists = path is not None and path.is_file()
-        switching = path != previous_path
-        if switching:
-            validated = self.apply_profile(validated)
-        host = copy.deepcopy(validated)
-        payloads: dict[Path, bytes] = {}
-        if package_exists:
-            robot = validate_robot_middleware(_robot_middleware_fields(validated))
-            if not switching:
-                payloads[path] = yaml.safe_dump(robot, allow_unicode=True, sort_keys=False).encode("utf-8")
-            for section, defaults in ROBOT_MIDDLEWARE_DEFAULTS.items():
-                for key in defaults:
-                    host[section].pop(key, None)
-        local_state = resolve_local_state_path(self.path)
-        if local_state is not None and self.path.is_file():
-            base_raw = yaml.safe_load(self.path.read_text(encoding="utf-8")) or {}
-            base_host = copy.deepcopy(self._runtime_selection(base_raw))
+        with self._lock:
+            validated = self._runtime_selection(value)
+            path = self._profile_middleware_path(validated)
+            previous_path = self._profile_middleware_path(self.value)
+            package_exists = path is not None and path.is_file()
+            switching = path != previous_path
+            if switching:
+                validated = self.apply_profile(validated)
+            host = copy.deepcopy(validated)
+            payloads: dict[Path, bytes] = {}
             if package_exists:
+                robot = validate_robot_middleware(_robot_middleware_fields(validated))
+                if not switching:
+                    defaults_snapshot = path.parent / ".middleware.defaults.yaml"
+                    if not defaults_snapshot.is_file():
+                        git_status, _ = _probe_git_head_bytes(path)
+                        if git_status in {"untracked", "no_git"}:
+                            payloads[defaults_snapshot] = path.read_bytes()
+                    payloads[path] = yaml.safe_dump(robot, allow_unicode=True, sort_keys=False).encode("utf-8")
                 for section, defaults in ROBOT_MIDDLEWARE_DEFAULTS.items():
                     for key in defaults:
-                        base_host[section].pop(key, None)
-            delta = compute_dict_override_diff(base_host, host)
-            header = (
-                "# 本机运行期状态覆盖文件（由网页控制台自动维护，不纳入 Git 跟踪）。\n"
-                "# 仓库默认主机模板见 middleware/config.yaml；机型专属相机/话题配置见 adapters/robots/<active>/middleware.yaml。\n"
-            )
-            body = yaml.safe_dump(delta, allow_unicode=True, sort_keys=False) if delta else "{}\n"
-            payloads[local_state] = (header + body).encode("utf-8")
-        else:
-            payloads[self.path] = yaml.safe_dump(host, allow_unicode=True, sort_keys=False).encode("utf-8")
-        _replace_files(payloads)
-        self.value = validated
-        return copy.deepcopy(validated)
+                        host[section].pop(key, None)
+            local_state = resolve_local_state_path(self.path)
+            if local_state is not None and self.path.is_file():
+                base_raw = yaml.safe_load(self.path.read_text(encoding="utf-8")) or {}
+                base_host = copy.deepcopy(self._runtime_selection(base_raw))
+                if package_exists:
+                    for section, defaults in ROBOT_MIDDLEWARE_DEFAULTS.items():
+                        for key in defaults:
+                            base_host[section].pop(key, None)
+                delta = compute_dict_override_diff(base_host, host)
+                header = (
+                    "# 本机运行期状态覆盖文件（由网页控制台自动维护，不纳入 Git 跟踪）。\n"
+                    "# 仓库默认主机模板见 middleware/config.yaml；机型专属相机/话题配置见 adapters/robots/<active>/middleware.yaml。\n"
+                )
+                body = yaml.safe_dump(delta, allow_unicode=True, sort_keys=False) if delta else "{}\n"
+                payloads[local_state] = (header + body).encode("utf-8")
+            else:
+                payloads[self.path] = yaml.safe_dump(host, allow_unicode=True, sort_keys=False).encode("utf-8")
+            _replace_files(payloads)
+            self.value = validated
+            return copy.deepcopy(validated)

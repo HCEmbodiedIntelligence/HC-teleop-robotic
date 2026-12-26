@@ -100,13 +100,24 @@ hc_stop_pids() {
 
 hc_find_cpu_topology_file() {
   local root="${1:-}"
-  local cand
+  local self_dir="" self_repo="" cand
+  self_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || true)"
+  if [[ -n "${self_dir}" ]]; then
+    self_repo="$(cd -- "${self_dir}/../.." 2>/dev/null && pwd || true)"
+  fi
   for cand in \
     "${HC_CPU_TOPOLOGY_FILE:-}" \
     "/etc/hc-robot/cpu_topology.env" \
-    "${HOME}/.config/hc-robot/cpu_topology.env" \
+    "${HOME:+${HOME}/.config/hc-robot/cpu_topology.env}" \
+    "${root:+$root/runtime/cpu_topology.local.env}" \
     "${root:+$root/tools/runtime/cpu_topology.env}" \
+    "${root:+$root/../HC-teleop-robotic/runtime/cpu_topology.local.env}" \
     "${root:+$root/../HC-teleop-robotic/tools/runtime/cpu_topology.env}" \
+    "${self_repo:+$self_repo/runtime/cpu_topology.local.env}" \
+    "${self_repo:+$self_repo/tools/runtime/cpu_topology.env}" \
+    "${self_repo:+$self_repo/../HC-teleop-robotic/runtime/cpu_topology.local.env}" \
+    "${self_repo:+$self_repo/../HC-teleop-robotic/tools/runtime/cpu_topology.env}" \
+    "/home/niic/HC-teleop-robotic/runtime/cpu_topology.local.env" \
     "/home/niic/HC-teleop-robotic/tools/runtime/cpu_topology.env"; do
     if [[ -n "${cand}" && -f "${cand}" ]]; then
       printf '%s' "${cand}"
@@ -116,11 +127,111 @@ hc_find_cpu_topology_file() {
   return 1
 }
 
+hc_is_auto_exported_topology_var() {
+  local name="${1:-}"
+  local val="${2-${!name-}}"
+  [[ -n "${HC_TOPOLOGY_AUTO_EXPORTS:-}" && -n "${name}" ]] || return 1
+  local line target="${name}=${val}"
+  while IFS= read -r line; do
+    [[ "${line}" == "${target}" ]] && return 0
+  done <<< "${HC_TOPOLOGY_AUTO_EXPORTS}"
+  return 1
+}
+
+_hc_trim_ws() {
+  local s="${1-}"
+  s="${s#"${s%%[![:space:]]*}"}"
+  s="${s%"${s##*[![:space:]]}"}"
+  printf '%s' "${s}"
+}
+
+_hc_compact_cpu_spec() {
+  local raw
+  raw="$(_hc_trim_ws "${1-}")"
+  _hc_parse_cpu_spec "${raw}" >/dev/null 2>&1 || return 1
+  printf '%s' "${raw//[[:space:]]/}"
+}
+
+_hc_normalize_single_cpu_spec() {
+  local raw="${1-}"
+  local trimmed
+  trimmed="$(_hc_trim_ws "${raw}")"
+  local lower="${trimmed,,}"
+  if [[ -z "${lower}" ]]; then
+    printf '%s' ""
+  elif [[ "${lower}" == "off" || "${lower}" == "none" || "${lower}" == "false" ]]; then
+    printf '%s' "off"
+  elif [[ "${lower}" == "auto" ]]; then
+    printf '%s' "auto"
+  elif _hc_compact_cpu_spec "${trimmed}"; then
+    return 0
+  else
+    printf '%s' "${trimmed}"
+  fi
+}
+
+_hc_normalize_pool_spec() {
+  local raw="${1:-}"
+  local fallback="${2:-}"
+  local trimmed
+  trimmed="$(_hc_trim_ws "${raw}")"
+  local lower="${trimmed,,}"
+  if [[ -z "${lower}" || "${lower}" == "auto" ]]; then
+    printf '%s' "${fallback}"
+  elif [[ "${lower}" == "off" || "${lower}" == "none" || "${lower}" == "false" ]]; then
+    printf '%s' "off"
+  elif _hc_compact_cpu_spec "${trimmed}"; then
+    return 0
+  else
+    printf '%s' "${trimmed}"
+  fi
+}
+
 hc_load_cpu_topology() {
   local root="${1:-}"
+  local _managed_vars=(
+    HC_SUPPORT_CPUS HC_X1_SUPPORT_CPUS HC_TELEOP_CPU
+    HC_MEDIA_CPUS HC_X1_MEDIA_CPUS
+    HC_RECORDING_CPUS HC_DATASET_CPUS
+    HC_V23_CPU HC_CONTROL_CPU
+    HC_MARVIN_RT_CPU HC_RT_EXCLUSIVE_CPUS
+    HC_X1L_ECAT_CPU HC_X1L_MARVIN_RT_CPU HC_X1L_RT_EXCLUSIVE_CPUS HC_X1L_SUPPORT_CPUS
+    HC_STD_MARVIN_RT_CPU HC_STD_RT_EXCLUSIVE_CPUS HC_STD_SUPPORT_CPUS
+    HC_FENCE_DAEMON_CPU HC_SAFE_SYSTEM_CPUS
+    HC_TOPOLOGY_MIN_CORES
+    HC_V23_NICE HC_V23_RTPRIO
+    HC_CONTROL_NICE HC_CONTROL_RTPRIO
+    HC_MARVIN_NICE HC_MARVIN_RTPRIO
+    HC_CAMERA_NICE HC_X1_CAMERA_NICE
+    HC_WEBRTC_NICE HC_RECORDING_NICE
+    HC_VIDEO_ENCODE_THREADS HC_DEPTH_ENCODE_THREADS
+  )
+  # On nested re-entry (e.g. run.sh -> middleware/start.sh or adapters/start.sh), strip every
+  # variable whose current value still matches the parent's auto-derived export so updated
+  # topology files (e.g. runtime/cpu_topology.local.env) and EtherCAT transitions take effect,
+  # while genuine caller overrides remain intact.
+  if [[ -n "${HC_TOPOLOGY_AUTO_EXPORTS:-}" ]]; then
+    local _k="" _v=""
+    while IFS='=' read -r _k _v; do
+      [[ -z "${_k}" ]] && continue
+      if [[ "${!_k-__MISSING__}" == "${_v}" ]]; then
+        unset "${_k}"
+      fi
+    done <<< "${HC_TOPOLOGY_AUTO_EXPORTS}"
+  fi
+
+  local -A _is_user_override=()
+  local _vname=""
+  for _vname in "${_managed_vars[@]}"; do
+    if [[ -n "${!_vname+x}" ]]; then
+      _is_user_override["${_vname}"]=1
+    fi
+  done
+
   # Preserve any explicit caller overrides passed via environment before sourcing defaults
   local _ov_support="${HC_SUPPORT_CPUS-__UNSET__}"
   local _ov_x1_support="${HC_X1_SUPPORT_CPUS-__UNSET__}"
+  local _ov_teleop_cpu="${HC_TELEOP_CPU-__UNSET__}"
   local _ov_media="${HC_MEDIA_CPUS-__UNSET__}"
   local _ov_x1_media="${HC_X1_MEDIA_CPUS-__UNSET__}"
   local _ov_rec_cpus="${HC_RECORDING_CPUS-__UNSET__}"
@@ -129,6 +240,14 @@ hc_load_cpu_topology() {
   local _ov_ctrl_cpu="${HC_CONTROL_CPU-__UNSET__}"
   local _ov_marvin_cpu="${HC_MARVIN_RT_CPU-__UNSET__}"
   local _ov_rt_excl="${HC_RT_EXCLUSIVE_CPUS-__UNSET__}"
+  local _ov_x1l_marvin="${HC_X1L_MARVIN_RT_CPU-__UNSET__}"
+  local _ov_x1l_rt_excl="${HC_X1L_RT_EXCLUSIVE_CPUS-__UNSET__}"
+  local _ov_x1l_support="${HC_X1L_SUPPORT_CPUS-__UNSET__}"
+  local _ov_std_marvin="${HC_STD_MARVIN_RT_CPU-__UNSET__}"
+  local _ov_std_rt_excl="${HC_STD_RT_EXCLUSIVE_CPUS-__UNSET__}"
+  local _ov_std_support="${HC_STD_SUPPORT_CPUS-__UNSET__}"
+  local _ov_fence_cpu="${HC_FENCE_DAEMON_CPU-__UNSET__}"
+  local _ov_safe_sys="${HC_SAFE_SYSTEM_CPUS-__UNSET__}"
   local _ov_v23_nice="${HC_V23_NICE-__UNSET__}"
   local _ov_v23_rt="${HC_V23_RTPRIO-__UNSET__}"
   local _ov_ctrl_nice="${HC_CONTROL_NICE-__UNSET__}"
@@ -139,6 +258,10 @@ hc_load_cpu_topology() {
   local _ov_x1_cam_nice="${HC_X1_CAMERA_NICE-__UNSET__}"
   local _ov_webrtc_nice="${HC_WEBRTC_NICE-__UNSET__}"
   local _ov_rec_nice="${HC_RECORDING_NICE-__UNSET__}"
+  local _ov_min_cores="${HC_TOPOLOGY_MIN_CORES-__UNSET__}"
+  local _ov_x1l_ecat="${HC_X1L_ECAT_CPU-__UNSET__}"
+  local _ov_vid_threads="${HC_VIDEO_ENCODE_THREADS-__UNSET__}"
+  local _ov_dep_threads="${HC_DEPTH_ENCODE_THREADS-__UNSET__}"
 
   local topo_file=""
   if topo_file="$(hc_find_cpu_topology_file "${root}")"; then
@@ -146,14 +269,33 @@ hc_load_cpu_topology() {
     source "${topo_file}"
     export HC_CPU_TOPOLOGY_RESOLVED="${topo_file}"
   fi
+  [[ "${_ov_x1l_marvin}" != "__UNSET__" ]] && HC_X1L_MARVIN_RT_CPU="${_ov_x1l_marvin}"
+  [[ "${_ov_x1l_rt_excl}" != "__UNSET__" ]] && HC_X1L_RT_EXCLUSIVE_CPUS="${_ov_x1l_rt_excl}"
+  [[ "${_ov_x1l_support}" != "__UNSET__" ]] && HC_X1L_SUPPORT_CPUS="${_ov_x1l_support}"
+  [[ "${_ov_std_marvin}" != "__UNSET__" ]] && HC_STD_MARVIN_RT_CPU="${_ov_std_marvin}"
+  [[ "${_ov_std_rt_excl}" != "__UNSET__" ]] && HC_STD_RT_EXCLUSIVE_CPUS="${_ov_std_rt_excl}"
+  [[ "${_ov_std_support}" != "__UNSET__" ]] && HC_STD_SUPPORT_CPUS="${_ov_std_support}"
 
   local has_ecat=0
-  if [[ "${HC_HAS_ETHERCAT_MASTER:-auto}" == "1" || "${HC_HAS_ETHERCAT_MASTER:-auto}" == "true" ]]; then
+  local ecat_raw="${HC_HAS_ETHERCAT_MASTER:-auto}"
+  ecat_raw="${ecat_raw,,}"
+  if [[ "${ecat_raw}" == "1" || "${ecat_raw}" == "true" || "${ecat_raw}" == "yes" || "${ecat_raw}" == "on" ]]; then
     has_ecat=1
-  elif [[ "${HC_HAS_ETHERCAT_MASTER:-auto}" == "0" || "${HC_HAS_ETHERCAT_MASTER:-auto}" == "false" ]]; then
+  elif [[ "${ecat_raw}" == "0" || "${ecat_raw}" == "false" || "${ecat_raw}" == "no" || "${ecat_raw}" == "off" ]]; then
     has_ecat=0
   elif pgrep -f "[j]oint_driver_redis|(^|/)[t]est_redis([[:space:]]|$)" >/dev/null 2>&1; then
     has_ecat=1
+  fi
+
+  local explicit_generic=0
+  if [[ "${_ov_marvin_cpu}" != "__UNSET__" || "${_ov_rt_excl}" != "__UNSET__" || "${_ov_support}" != "__UNSET__" || "${_ov_x1_support}" != "__UNSET__" ]]; then
+    explicit_generic=1
+  fi
+  export HC_TOPOLOGY_EXPLICIT_GENERIC="${explicit_generic}"
+  if [[ "${has_ecat}" -eq 1 ]]; then
+    export HC_TOPOLOGY_DERIVED_MODE="x1l"
+  else
+    export HC_TOPOLOGY_DERIVED_MODE="std"
   fi
 
   local def_marvin def_support def_rt_excl
@@ -167,8 +309,20 @@ hc_load_cpu_topology() {
     def_rt_excl="${HC_STD_RT_EXCLUSIVE_CPUS:-1-3}"
   fi
 
-  [[ "${_ov_v23_cpu}" != "__UNSET__" ]] && HC_V23_CPU="${_ov_v23_cpu}" || HC_V23_CPU="${HC_V23_CPU:-2}"
-  [[ "${_ov_ctrl_cpu}" != "__UNSET__" ]] && HC_CONTROL_CPU="${_ov_ctrl_cpu}" || HC_CONTROL_CPU="${HC_CONTROL_CPU:-3}"
+  if [[ "${_ov_v23_cpu}" != "__UNSET__" ]]; then
+    HC_V23_CPU="${_ov_v23_cpu}"
+  elif [[ -z "${HC_V23_CPU+x}" ]]; then
+    HC_V23_CPU="2"
+  fi
+  HC_V23_CPU="$(_hc_normalize_single_cpu_spec "${HC_V23_CPU}")"
+
+  if [[ "${_ov_ctrl_cpu}" != "__UNSET__" ]]; then
+    HC_CONTROL_CPU="${_ov_ctrl_cpu}"
+  elif [[ -z "${HC_CONTROL_CPU+x}" ]]; then
+    HC_CONTROL_CPU="3"
+  fi
+  HC_CONTROL_CPU="$(_hc_normalize_single_cpu_spec "${HC_CONTROL_CPU}")"
+
   [[ "${_ov_marvin_cpu}" != "__UNSET__" ]] && HC_MARVIN_RT_CPU="${_ov_marvin_cpu}" || HC_MARVIN_RT_CPU="${def_marvin}"
   [[ "${_ov_rt_excl}" != "__UNSET__" ]] && HC_RT_EXCLUSIVE_CPUS="${_ov_rt_excl}" || HC_RT_EXCLUSIVE_CPUS="${def_rt_excl}"
 
@@ -179,8 +333,31 @@ hc_load_cpu_topology() {
   else
     HC_SUPPORT_CPUS="${def_support}"
   fi
+  HC_SUPPORT_CPUS="$(_hc_normalize_pool_spec "${HC_SUPPORT_CPUS}" "${def_support}")"
   HC_X1_SUPPORT_CPUS="${_ov_x1_support}"
-  [[ "${HC_X1_SUPPORT_CPUS}" == "__UNSET__" ]] && HC_X1_SUPPORT_CPUS="${HC_SUPPORT_CPUS}"
+  if [[ "${HC_X1_SUPPORT_CPUS}" == "__UNSET__" ]]; then
+    HC_X1_SUPPORT_CPUS="${HC_SUPPORT_CPUS}"
+  else
+    HC_X1_SUPPORT_CPUS="$(_hc_normalize_pool_spec "${HC_X1_SUPPORT_CPUS}" "${HC_SUPPORT_CPUS}")"
+  fi
+  # Keep adapters/start.sh unmodified: when HC_SUPPORT_CPUS is "off", its _resolve_teleop_cpu()
+  # falls back to printing HC_SUPPORT_CPUS ("off") for HC_TELEOP_CPU=auto or 1..4 unless
+  # HC_TELEOP_CPU itself is normalized to "off".
+  if [[ "${HC_SUPPORT_CPUS}" == "off" ]]; then
+    local _teleop_norm=""
+    [[ "${_ov_teleop_cpu}" != "__UNSET__" ]] && _teleop_norm="$(_hc_trim_ws "${_ov_teleop_cpu}")"
+    _teleop_norm="${_teleop_norm,,}"
+    if [[ "${_ov_teleop_cpu}" == "__UNSET__" || "${_teleop_norm}" == "auto" || "${_teleop_norm}" =~ ^[1-4]$ ]]; then
+      HC_TELEOP_CPU="off"
+      export HC_TELEOP_CPU
+    else
+      HC_TELEOP_CPU="${_ov_teleop_cpu}"
+      export HC_TELEOP_CPU
+    fi
+  elif [[ "${_ov_teleop_cpu}" != "__UNSET__" ]]; then
+    HC_TELEOP_CPU="${_ov_teleop_cpu}"
+    export HC_TELEOP_CPU
+  fi
 
   if [[ "${_ov_media}" != "__UNSET__" ]]; then
     HC_MEDIA_CPUS="${_ov_media}"
@@ -189,8 +366,13 @@ hc_load_cpu_topology() {
   else
     HC_MEDIA_CPUS="${HC_MEDIA_CPUS:-8-11}"
   fi
+  HC_MEDIA_CPUS="$(_hc_normalize_pool_spec "${HC_MEDIA_CPUS}" "8-11")"
   HC_X1_MEDIA_CPUS="${_ov_x1_media}"
-  [[ "${HC_X1_MEDIA_CPUS}" == "__UNSET__" ]] && HC_X1_MEDIA_CPUS="${HC_MEDIA_CPUS}"
+  if [[ "${HC_X1_MEDIA_CPUS}" == "__UNSET__" ]]; then
+    HC_X1_MEDIA_CPUS="${HC_MEDIA_CPUS}"
+  else
+    HC_X1_MEDIA_CPUS="$(_hc_normalize_pool_spec "${HC_X1_MEDIA_CPUS}" "${HC_MEDIA_CPUS}")"
+  fi
 
   [[ "${_ov_dataset}" != "__UNSET__" ]] && HC_DATASET_CPUS="${_ov_dataset}" || HC_DATASET_CPUS="${HC_DATASET_CPUS:-7}"
   [[ "${_ov_rec_cpus}" != "__UNSET__" ]] && HC_RECORDING_CPUS="${_ov_rec_cpus}" || HC_RECORDING_CPUS="${HC_RECORDING_CPUS:-${HC_MEDIA_CPUS}}"
@@ -212,9 +394,19 @@ hc_load_cpu_topology() {
   [[ "${HC_X1_CAMERA_NICE}" == "__UNSET__" ]] && HC_X1_CAMERA_NICE="${HC_CAMERA_NICE}"
   [[ "${_ov_webrtc_nice}" != "__UNSET__" ]] && HC_WEBRTC_NICE="${_ov_webrtc_nice}" || HC_WEBRTC_NICE="${HC_WEBRTC_NICE:--2}"
   [[ "${_ov_rec_nice}" != "__UNSET__" ]] && HC_RECORDING_NICE="${_ov_rec_nice}" || HC_RECORDING_NICE="${HC_RECORDING_NICE:-5}"
+  [[ "${_ov_min_cores}" != "__UNSET__" ]] && HC_TOPOLOGY_MIN_CORES="${_ov_min_cores}" || HC_TOPOLOGY_MIN_CORES="${HC_TOPOLOGY_MIN_CORES:-12}"
+  [[ "${_ov_x1l_ecat}" != "__UNSET__" ]] && HC_X1L_ECAT_CPU="${_ov_x1l_ecat}"
+  [[ "${_ov_vid_threads}" != "__UNSET__" ]] && HC_VIDEO_ENCODE_THREADS="${_ov_vid_threads}"
+  [[ "${_ov_dep_threads}" != "__UNSET__" ]] && HC_DEPTH_ENCODE_THREADS="${_ov_dep_threads}"
 
-  export HC_FENCE_DAEMON_CPU="${HC_FENCE_DAEMON_CPU:-0}"
-  export HC_SAFE_SYSTEM_CPUS="${HC_SAFE_SYSTEM_CPUS:-0,8-11}"
+  [[ "${_ov_fence_cpu}" != "__UNSET__" ]] && HC_FENCE_DAEMON_CPU="${_ov_fence_cpu}" || HC_FENCE_DAEMON_CPU="${HC_FENCE_DAEMON_CPU:-0}"
+  [[ "${_ov_safe_sys}" != "__UNSET__" ]] && HC_SAFE_SYSTEM_CPUS="${_ov_safe_sys}" || HC_SAFE_SYSTEM_CPUS="${HC_SAFE_SYSTEM_CPUS:-0,8-11}"
+
+  export HC_TOPOLOGY_MIN_CORES
+  [[ -n "${HC_X1L_ECAT_CPU:-}" ]] && export HC_X1L_ECAT_CPU
+  [[ -n "${HC_VIDEO_ENCODE_THREADS:-}" ]] && export HC_VIDEO_ENCODE_THREADS
+  [[ -n "${HC_DEPTH_ENCODE_THREADS:-}" ]] && export HC_DEPTH_ENCODE_THREADS
+  export HC_FENCE_DAEMON_CPU HC_SAFE_SYSTEM_CPUS
   export HC_V23_CPU HC_CONTROL_CPU HC_MARVIN_RT_CPU HC_RT_EXCLUSIVE_CPUS
   export HC_SUPPORT_CPUS HC_X1_SUPPORT_CPUS HC_MEDIA_CPUS HC_X1_MEDIA_CPUS
   export HC_DATASET_CPUS HC_RECORDING_CPUS
@@ -222,9 +414,180 @@ hc_load_cpu_topology() {
   export HC_MARVIN_NICE HC_MARVIN_RTPRIO HC_CAMERA_NICE HC_X1_CAMERA_NICE HC_WEBRTC_NICE HC_RECORDING_NICE
 
   local min_cores="${HC_TOPOLOGY_MIN_CORES:-12}"
-  if command -v taskset >/dev/null 2>&1 && [[ "$(nproc --all 2>/dev/null || echo 1)" -ge "${min_cores}" ]]; then
+  if [[ ! "${min_cores}" =~ ^[0-9]+$ ]] || (( 10#${min_cores} < 1 )); then
+    min_cores=12
+  else
+    min_cores="$(( 10#${min_cores} ))"
+  fi
+  export HC_TOPOLOGY_MIN_CORES="${min_cores}"
+
+  local _auto_lines=""
+  for _vname in "${_managed_vars[@]}"; do
+    if [[ -z "${_is_user_override[${_vname}]:-}" && -n "${!_vname+x}" ]]; then
+      _auto_lines+="${_vname}=${!_vname}"$'\n'
+    fi
+  done
+  if [[ -n "${_auto_lines}" ]]; then
+    export HC_TOPOLOGY_AUTO_EXPORTS="${_auto_lines%$'\n'}"
+  else
+    unset HC_TOPOLOGY_AUTO_EXPORTS
+  fi
+
+  if command -v taskset >/dev/null 2>&1 && _hc_topology_cpus_satisfy_min_cores "${min_cores}" "${HC_MEDIA_CPUS:-}" "${HC_SUPPORT_CPUS:-}"; then
     export HC_TOPOLOGY_ACTIVE=1
   else
     export HC_TOPOLOGY_ACTIVE=0
   fi
+}
+
+_hc_parse_cpu_spec() {
+  local spec
+  spec="$(_hc_trim_ws "${1-}")"
+  [[ -z "${spec}" || "${spec}" == *, || "${spec}" == ,* || "${spec}" == *,,* ]] && return 1
+  local -a parts=()
+  local IFS=',' part start end idx emitted=0
+  read -r -a parts <<< "${spec}"
+  for part in "${parts[@]}"; do
+    part="$(_hc_trim_ws "${part}")"
+    [[ -z "${part}" ]] && return 1
+    if [[ "${part}" =~ ^([0-9]+)-([0-9]+)$ ]]; then
+      start="$(( 10#${BASH_REMATCH[1]} ))"
+      end="$(( 10#${BASH_REMATCH[2]} ))"
+      (( end < start )) && return 1
+      for (( idx = start; idx <= end; idx++ )); do
+        printf '%s\n' "${idx}"
+        emitted=$(( emitted + 1 ))
+      done
+    elif [[ "${part}" =~ ^([0-9]+)$ ]]; then
+      printf '%s\n' "$(( 10#${BASH_REMATCH[1]} ))"
+      emitted=$(( emitted + 1 ))
+    else
+      return 1
+    fi
+  done
+  (( emitted > 0 ))
+}
+
+_hc_read_cgroup_cpuset_spec() {
+  local proc_cg="${_HC_PROC_CGROUP_FILE:-/proc/self/cgroup}"
+  local cg_root="${_HC_CGROUP_ROOT_DIR:-/sys/fs/cgroup}"
+  cg_root="${cg_root%/}"
+  local v2_rel="" v1_rel="" has_v2=0 has_v1_cpuset=0 _hid _ctls _rel
+  if [[ -r "${proc_cg}" ]]; then
+    while IFS=':' read -r _hid _ctls _rel || [[ -n "${_hid}${_ctls}${_rel}" ]]; do
+      if [[ -z "${_ctls}" && "${has_v2}" -eq 0 ]]; then
+        has_v2=1
+        v2_rel="${_rel#/}"
+      elif [[ ",${_ctls}," == *",cpuset,"* && "${has_v1_cpuset}" -eq 0 ]]; then
+        has_v1_cpuset=1
+        v1_rel="${_rel#/}"
+      fi
+    done < "${proc_cg}"
+  fi
+
+  local -a bases=()
+  if (( has_v2 )); then
+    if [[ -n "${v2_rel}" ]]; then
+      bases+=("${cg_root}/${v2_rel}")
+    else
+      bases+=("${cg_root}")
+    fi
+  fi
+  if (( has_v1_cpuset )); then
+    if [[ -n "${v1_rel}" ]]; then
+      bases+=("${cg_root}/cpuset/${v1_rel}" "${cg_root}/${v1_rel}")
+    else
+      bases+=("${cg_root}/cpuset")
+    fi
+  fi
+  bases+=("${cg_root}" "${cg_root}/cpuset")
+
+  local cur stop_dir fname raw
+  for cur in "${bases[@]}"; do
+    cur="${cur%/}"
+    stop_dir="${cg_root}"
+    [[ "${cur}" == "${cg_root}/cpuset/"* ]] && stop_dir="${cg_root}/cpuset"
+    while [[ -n "${cur}" ]]; do
+      for fname in cpuset.cpus.effective cpuset.effective_cpus cpuset.cpus; do
+        if [[ -r "${cur}/${fname}" ]]; then
+          raw="$(<"${cur}/${fname}")"
+          raw="${raw//[[:space:]]/}"
+          if [[ -n "${raw}" ]]; then
+            printf '%s\n' "${raw}"
+            return 0
+          fi
+        fi
+      done
+      [[ "${cur}" == "${stop_dir}" || "${cur}" == "${cg_root}" || "${cur}" == "/" ]] && break
+      cur="${cur%/*}"
+    done
+  done
+  return 0
+}
+
+_hc_topology_cpus_satisfy_min_cores() {
+  local min_cores="$1"
+  local media_spec="${2:-}"
+  local support_spec="${3:-}"
+  local online_file="${_HC_CPU_ONLINE_FILE:-/sys/devices/system/cpu/online}"
+  local -A online_set=() cgroup_set=() effective_set=()
+  local has_online=0 has_cgroup=0 cpu raw_online raw_cg parsed
+
+  if [[ -r "${online_file}" ]]; then
+    raw_online="$(<"${online_file}")"
+    if parsed="$(_hc_parse_cpu_spec "${raw_online}" 2>/dev/null)" && [[ -n "${parsed}" ]]; then
+      has_online=1
+      while IFS= read -r cpu; do
+        [[ -n "${cpu}" ]] && online_set["${cpu}"]=1
+      done <<< "${parsed}"
+    fi
+  fi
+
+  raw_cg="$(_hc_read_cgroup_cpuset_spec 2>/dev/null || true)"
+  if [[ -n "${raw_cg}" ]]; then
+    if parsed="$(_hc_parse_cpu_spec "${raw_cg}" 2>/dev/null)" && [[ -n "${parsed}" ]]; then
+      has_cgroup=1
+      while IFS= read -r cpu; do
+        [[ -n "${cpu}" ]] && cgroup_set["${cpu}"]=1
+      done <<< "${parsed}"
+    fi
+  fi
+
+  if (( has_online && has_cgroup )); then
+    for cpu in "${!online_set[@]}"; do
+      [[ -n "${cgroup_set[${cpu}]:-}" ]] && effective_set["${cpu}"]=1
+    done
+  elif (( has_online )); then
+    for cpu in "${!online_set[@]}"; do
+      effective_set["${cpu}"]=1
+    done
+  elif (( has_cgroup )); then
+    for cpu in "${!cgroup_set[@]}"; do
+      effective_set["${cpu}"]=1
+    done
+  else
+    local fallback_cnt
+    fallback_cnt="$(nproc 2>/dev/null || echo 1)"
+    [[ "${fallback_cnt}" =~ ^[0-9]+$ ]] || fallback_cnt=1
+    (( 10#${fallback_cnt} >= min_cores ))
+    return $?
+  fi
+
+  (( ${#effective_set[@]} >= min_cores )) || return 1
+
+  local pool_spec pool_hit
+  for pool_spec in "${media_spec}" "${support_spec}"; do
+    [[ -z "${pool_spec}" || "${pool_spec}" == "off" ]] && continue
+    parsed="$(_hc_parse_cpu_spec "${pool_spec}" 2>/dev/null)" || return 1
+    [[ -n "${parsed}" ]] || return 1
+    pool_hit=0
+    while IFS= read -r cpu; do
+      if [[ -n "${cpu}" && -n "${effective_set[${cpu}]:-}" ]]; then
+        pool_hit=1
+        break
+      fi
+    done <<< "${parsed}"
+    (( pool_hit == 1 )) || return 1
+  done
+  return 0
 }

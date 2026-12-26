@@ -1,6 +1,7 @@
 """RosBridge 后台 ROS 2 运行循环（节点/执行器创建、订阅接线、自旋与安全回收）。"""
 from __future__ import annotations
 
+import json
 import math
 import os
 import threading
@@ -10,6 +11,49 @@ from typing import Any
 
 from ..protocol import envelope
 from .topic_health import TopicHealthTracker
+
+
+def _ingest_observed_joints(
+    bridge: Any, message: Any, now: float | None = None
+) -> None:
+    names = getattr(message, "name", None)
+    if names is None:
+        return
+    filtered = [str(n) for n in names if n]
+    if filtered:
+        bridge._latest_observed_joints_mono = (
+            time.monotonic() if now is None else now
+        )
+        if filtered != getattr(bridge, "_latest_observed_joint_names", None):
+            bridge._latest_observed_joint_names = filtered
+
+
+def _ingest_drag_status(bridge: Any, message: Any) -> None:
+    try:
+        parsed = json.loads(getattr(message, "data", "") or "")
+        if isinstance(parsed, dict):
+            bridge._latest_drag_status = parsed
+            bridge._latest_drag_status_mono = time.monotonic()
+    except (ValueError, TypeError):
+        pass
+
+
+def _ingest_teleop_caps(bridge: Any, message: Any) -> None:
+    try:
+        parsed = json.loads(getattr(message, "data", "") or "")
+    except (ValueError, TypeError):
+        return
+    if not isinstance(parsed, dict):
+        return
+    gc = parsed.get("generic_controller")
+    caps = (
+        parsed.get("hardware_capabilities")
+        or (gc.get("hardware_capabilities") if isinstance(gc, dict) else None)
+        or (gc.get("hardware_group_enabled") if isinstance(gc, dict) else None)
+    )
+    if isinstance(caps, dict):
+        bridge._latest_teleop_capabilities = caps
+        bridge._latest_teleop_capabilities_mono = time.monotonic()
 
 
 def _telemetry_message_payload(
@@ -62,6 +106,7 @@ class RosBridgeRunner:
         self.publishers: dict[tuple[str, str], Any] = {}
         self.subscriptions: list[Any] = []
         self.subscription_names: list[str] = []
+        self._joint_obs_ingested: bool = False
         self.trackers: dict[str, TopicHealthTracker] = {}
         self.last_emit: dict[str, float] = {}
 
@@ -220,6 +265,7 @@ class RosBridgeRunner:
                 if (
                     bridge._ready_locked(time.monotonic())
                     and bridge._command_output_enabled
+                    and not getattr(bridge, "_estop_latched", False)
                     and not bridge._actor_output_blocked()
                     and not bridge._replay_active
                     and bridge._command_source in {"vr", "motion"}
@@ -322,8 +368,15 @@ class RosBridgeRunner:
             observation_topic = str(
                 mux_config.get("observation_topic", "/observation/joint_states")
             )
+            ingest_mux_joint_obs = observation_topic == "/observation/joint_states"
+            if ingest_mux_joint_obs:
+                self._joint_obs_ingested = True
 
-            def observation_callback(message: Any) -> None:
+            def observation_callback(
+                message: Any, *, _ingest_obs: bool = ingest_mux_joint_obs
+            ) -> None:
+                if _ingest_obs:
+                    _ingest_observed_joints(bridge, message)
                 CommandDispatcher.observe_joint_state(bridge, message)
 
             self.subscriptions.append(
@@ -391,6 +444,12 @@ class RosBridgeRunner:
             ) -> None:
                 now = time.monotonic()
                 tracker.record_message(now)
+                if topic == "/observation/joint_states":
+                    _ingest_observed_joints(bridge, message, now)
+                elif topic == "/status/arms/drag":
+                    _ingest_drag_status(bridge, message)
+                elif topic == "/status/teleop":
+                    _ingest_teleop_caps(bridge, message)
                 if bridge.on_frame is not None and is_webrtc_color:
                     try:
                         bridge.on_frame(topic, message)
@@ -438,6 +497,8 @@ class RosBridgeRunner:
                 )
             )
             self.subscription_names.append(topic)
+            if topic == "/observation/joint_states":
+                self._joint_obs_ingested = True
 
         if "/vrdata" not in self.trackers:
             from std_msgs.msg import String
@@ -454,6 +515,71 @@ class RosBridgeRunner:
                 )
             )
             self.subscription_names.append("/vrdata")
+
+        # Passive fallback subscriptions for profiles omitting /observation/joint_states,
+        # /status/arms/drag, or /status/teleop (or configuring them with outputs: [] / enabled: false).
+        # Do NOT register them in self.trackers (avoids false no_data/low_rate health alerts on
+        # robots that do not publish them), and use BEST_EFFORT + VOLATILE QoS so DDS never raises
+        # incompatible-QoS warnings against either RELIABLE or BEST_EFFORT publishers.
+        if (
+            not self._joint_obs_ingested
+            or "/status/arms/drag" not in self.subscription_names
+            or "/status/teleop" not in self.subscription_names
+        ):
+            fallback_qos = QoSProfile(
+                depth=10,
+                history=HistoryPolicy.KEEP_LAST,
+                reliability=ReliabilityPolicy.BEST_EFFORT,
+                durability=DurabilityPolicy.VOLATILE,
+            )
+            if not self._joint_obs_ingested:
+                from sensor_msgs.msg import JointState as _FallbackJointState
+
+                def _fallback_joint_obs_cb(msg: Any) -> None:
+                    _ingest_observed_joints(bridge, msg)
+
+                self.subscriptions.append(
+                    self.telemetry_node.create_subscription(
+                        _FallbackJointState,
+                        "/observation/joint_states",
+                        bridge._timed_callback("telemetry:/observation/joint_states", _fallback_joint_obs_cb),
+                        fallback_qos,
+                        callback_group=bridge._telemetry_callback_group,
+                    )
+                )
+                self.subscription_names.append("/observation/joint_states")
+                self._joint_obs_ingested = True
+
+            if (
+                "/status/arms/drag" not in self.subscription_names
+                or "/status/teleop" not in self.subscription_names
+            ):
+                from std_msgs.msg import String
+
+                for fallback_topic, ingest_fn in (
+                    ("/status/arms/drag", _ingest_drag_status),
+                    ("/status/teleop", _ingest_teleop_caps),
+                ):
+                    if fallback_topic in self.subscription_names:
+                        continue
+
+                    def _fallback_cb(
+                        msg: Any,
+                        *,
+                        _ingest: Any = ingest_fn,
+                    ) -> None:
+                        _ingest(bridge, msg)
+
+                    self.subscriptions.append(
+                        self.telemetry_node.create_subscription(
+                            String,
+                            fallback_topic,
+                            bridge._timed_callback("telemetry:" + fallback_topic, _fallback_cb),
+                            fallback_qos,
+                            callback_group=bridge._telemetry_callback_group,
+                        )
+                    )
+                    self.subscription_names.append(fallback_topic)
 
         if bridge.config.get("rosout_diagnostics", True):
             try:
@@ -493,11 +619,38 @@ class RosBridgeRunner:
             except Exception:
                 pass
 
+    def _make_qos_mismatch_callback(self) -> Any:
+        bridge = self.bridge
+
+        def _on_qos_mismatch(record: dict[str, Any]) -> None:
+            topic = str(record.get("topic") or "<unknown>")
+            kind = str(record.get("endpoint_kind") or "unknown")
+            node = str(record.get("node") or "")
+            ev_type = str(record.get("event_type") or "INCOMPATIBLE_QOS")
+            bridge.on_event(
+                envelope(
+                    "qos_mismatch",
+                    "dds/qos",
+                    {
+                        "level": "error",
+                        "message": f"QoS 协议不匹配 话题 {topic} ({kind} on {node}, event={ev_type})",
+                        **record,
+                    },
+                    subsystem="ros",
+                    stamp_ns=time.time_ns(),
+                ),
+                ["websocket"],
+            )
+
+        return _on_qos_mismatch
+
     def _spin_actor_loop(self, get_message: Any, set_message_fields: Any) -> None:
         from .qos_event_observer import QosEventObserver
 
         bridge = self.bridge
-        bridge._qos_event_observer = QosEventObserver([self.node])
+        bridge._qos_event_observer = QosEventObserver(
+            [self.node], on_mismatch=self._make_qos_mismatch_callback()
+        )
         bridge._qos_event_observer.start()
         bridge._actor_thread_ident = threading.get_ident()
         bridge._actor_flush_commands = lambda: bridge._drain_commands(
@@ -550,7 +703,9 @@ class RosBridgeRunner:
                 seen_node_ids.add(id(candidate))
                 unique_nodes.append(candidate)
         if unique_nodes:
-            bridge._qos_event_observer = QosEventObserver(unique_nodes)
+            bridge._qos_event_observer = QosEventObserver(
+                unique_nodes, on_mismatch=self._make_qos_mismatch_callback()
+            )
             bridge._qos_event_observer.start()
 
         self.telemetry_executor_thread = threading.Thread(
@@ -596,6 +751,7 @@ class RosBridgeRunner:
 
     def _teardown(self) -> None:
         bridge = self.bridge
+        obs_still_alive = False
         if bridge._control_actor_mode:
             with bridge._lock:
                 bridge._command_output_enabled = False
@@ -609,10 +765,19 @@ class RosBridgeRunner:
                         pass
             bridge._actor_wake = None
             bridge._actor_flush_commands = None
-            if bridge._qos_event_observer is not None:
-                bridge._qos_event_observer.close()
             if self.executor is not None:
-                self.executor.shutdown(timeout_sec=5.0)
+                try:
+                    self.executor.shutdown(timeout_sec=5.0)
+                except Exception:
+                    pass
+            if bridge._qos_event_observer is not None:
+                try:
+                    bridge._qos_event_observer.close()
+                except Exception:
+                    obs_still_alive = bool(
+                        (bridge._qos_event_observer.status() or {}).get("thread_alive")
+                    )
+            if self.executor is not None:
                 seen_nodes = set()
                 for actor_node in (
                     self.telemetry_node,
@@ -623,7 +788,10 @@ class RosBridgeRunner:
                     self.node,
                 ):
                     if actor_node is not None and id(actor_node) not in seen_nodes:
-                        self.executor.remove_node(actor_node)
+                        try:
+                            self.executor.remove_node(actor_node)
+                        except Exception:
+                            pass
                         seen_nodes.add(id(actor_node))
             if self.wake_guard is not None and hasattr(
                 self.node, "destroy_guard_condition"
@@ -640,51 +808,83 @@ class RosBridgeRunner:
             self.command_executor = self.hand_executor = self.camera_executor = None
 
         bridge._permit_sender = None
-        if not bridge._control_actor_mode and bridge._qos_event_observer is not None:
-            bridge._qos_event_observer.close()
-        if self.telemetry_executor is not None:
-            self.telemetry_executor.shutdown(timeout_sec=5.0)
-        if self.telemetry_executor_thread is not None:
-            self.telemetry_executor_thread.join(timeout=5.0)
-        if self.telemetry_executor is not None and self.telemetry_node is not None:
-            self.telemetry_executor.remove_node(self.telemetry_node)
-        if self.telemetry_node is not None:
-            self.telemetry_node.destroy_node()
+        # Shut down and join all spinning executor threads BEFORE restoring QoS waitables
+        # onto node callback_groups/waitables, and before removing or destroying nodes.
         for ex, thread in (
+            (self.telemetry_executor, self.telemetry_executor_thread),
             (self.control_executor, self.control_executor_thread),
             (self.command_executor, self.command_executor_thread),
             (self.hand_executor, self.hand_executor_thread),
             (self.camera_executor, self.camera_executor_thread),
+            (self.executor, self.executor_thread),
         ):
             if ex is not None:
-                ex.shutdown(timeout_sec=5.0)
+                try:
+                    ex.shutdown(timeout_sec=5.0)
+                except Exception:
+                    pass
             if thread is not None:
                 thread.join(timeout=5.0)
-        if self.camera_executor is not None and self.camera_node is not None:
-            self.camera_executor.remove_node(self.camera_node)
-        if self.camera_node is not None:
-            self.camera_node.destroy_node()
-        if self.executor is not None:
-            self.executor.shutdown(timeout_sec=5.0)
-        if self.executor_thread is not None:
-            self.executor_thread.join(timeout=5.0)
+        if not bridge._control_actor_mode and bridge._qos_event_observer is not None:
+            try:
+                bridge._qos_event_observer.close()
+            except Exception:
+                obs_still_alive = bool(
+                    (bridge._qos_event_observer.status() or {}).get("thread_alive")
+                )
         if self.dataset_process is not None:
-            self.dataset_process.close()
+            try:
+                self.dataset_process.close()
+            except Exception:
+                pass
             bridge._set_status(dataset_process=dict(state="stopped"))
         if self.robot_api_boundary is not None:
-            self.robot_api_boundary.close()
+            try:
+                self.robot_api_boundary.close()
+            except Exception:
+                pass
         if bridge._control_clock is not None:
-            bridge._control_clock.close()
+            try:
+                bridge._control_clock.close()
+            except Exception:
+                pass
+        from ..recording.ros_recording_executor import _salvage_node_waitables
+
+        destroyed_nodes: set[int] = set()
         for ex, n in (
+            (self.telemetry_executor, self.telemetry_node),
+            (self.camera_executor, self.camera_node),
             (self.command_executor, self.command_node),
             (self.hand_executor, self.hand_node),
             (self.control_executor, self.control_node),
             (self.executor, self.node),
         ):
             if ex is not None and n is not None:
-                ex.remove_node(n)
-            if n is not None:
-                n.destroy_node()
+                try:
+                    ex.remove_node(n)
+                except Exception:
+                    pass
+            if n is not None and id(n) not in destroyed_nodes and not obs_still_alive:
+                destroyed_nodes.add(id(n))
+                try:
+                    _salvage_node_waitables(n, bridge._qos_event_observer)
+                except Exception:
+                    pass
+                try:
+                    n.destroy_node()
+                except Exception:
+                    # Fallback: destroy remaining publishers/subscriptions individually so
+                    # one orphaned endpoint cannot leak the rest of the node's handles.
+                    for pub in list(getattr(n, "publishers", ()) or ()):
+                        try:
+                            n.destroy_publisher(pub)
+                        except Exception:
+                            pass
+                    for sub in list(getattr(n, "subscriptions", ()) or ()):
+                        try:
+                            n.destroy_subscription(sub)
+                        except Exception:
+                            pass
         if self.context is not None:
             try:
                 self.context.try_shutdown()

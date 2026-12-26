@@ -39,8 +39,8 @@ export const DEFAULT_TOPIC_DESCRIPTIONS={
   "/cameras/Bfront/color": "Bfront 相机原始彩色图像",
   "/cameras/stereo/color/compressed": "双目相机拼接彩色压缩图像，用于双目观察与录制"
 };
-export const $ = (selector, root=document) => root.querySelector(selector);
-export const $$ = (selector, root=document) => [...root.querySelectorAll(selector)];
+export const $ = (selector, root=document) => typeof root?.querySelector === 'function' ? root.querySelector(selector) : null;
+export const $$ = (selector, root=document) => typeof root?.querySelectorAll === 'function' ? [...root.querySelectorAll(selector)] : [];
 export let config = null;
 export let profilesData = {active:'', profiles:[], standard_topics:{}};
 export let ws = null;
@@ -131,13 +131,186 @@ export function getPath(object,path) {
 export function setPath(object,path,value) {
   const keys=path.split('.');
   const last=keys.pop();
-  const target=keys.reduce((value,key)=>value[key],object);
+  const target=keys.reduce((acc,key)=>{
+    if (!acc[key] || typeof acc[key] !== 'object') acc[key] = {};
+    return acc[key];
+  },object);
   target[last]=value;
 }
 
 export let simulationLastState = null;
 export let datasetFormat = 'mcap';
+export let controlMutationDepth = 0;
+export let controlMutationPending = false;
+export let configActionInFlight = false;
+export let latestRecordingActive = false;
+export let persistedConfig = null;
+export const pendingTopicRenames = new Map();
+export function recordTopicRename(oldTopic, newTopic) {
+  const from = String(oldTopic || '').trim();
+  const to = String(newTopic || '').trim();
+  if (!from || !to || from === to) return;
+  let chainedOrigin = null;
+  for (const [orig, cur] of pendingTopicRenames.entries()) {
+    if (cur === from) {
+      chainedOrigin = orig;
+      break;
+    }
+  }
+  if (chainedOrigin) {
+    if (chainedOrigin === to) pendingTopicRenames.delete(chainedOrigin);
+    else pendingTopicRenames.set(chainedOrigin, to);
+  } else {
+    pendingTopicRenames.set(from, to);
+  }
+}
+export function clearPendingTopicRenames() {
+  pendingTopicRenames.clear();
+}
+export function setConfigActionInFlight(value) {
+  configActionInFlight = Boolean(value);
+}
+export function setLatestRecordingActive(value) {
+  latestRecordingActive = Boolean(value);
+}
+export function cloneConfig(value) {
+  if (!value || typeof value !== 'object') return value;
+  return typeof structuredClone === 'function'
+    ? structuredClone(value)
+    : JSON.parse(JSON.stringify(value));
+}
 export function setConfig(value) { config = value; }
+export function setPersistedConfig(value, { preserveTopicRenames = false } = {}) {
+  persistedConfig = value && typeof value === 'object' ? cloneConfig(value) : null;
+  if (!preserveTopicRenames) pendingTopicRenames.clear();
+}
+
+const _openSafeDialogs = new Set();
+
+function _syncSafeDialogBackdrop() {
+  if (typeof document === 'undefined' || !document.body) return;
+  for (const dlg of [..._openSafeDialogs]) {
+    if (!dlg || (!dlg.open && !dlg.hasAttribute?.('open')) || dlg.isConnected === false) {
+      _openSafeDialogs.delete(dlg);
+    }
+  }
+  const hasOpen = _openSafeDialogs.size > 0;
+  document.body.classList?.toggle?.('hc-dialog-open', hasOpen);
+  let backdrop = document.getElementById?.('hcDialogBackdrop');
+  if (hasOpen) {
+    if (!backdrop && typeof document.createElement === 'function') {
+      backdrop = document.createElement('div');
+      backdrop.id = 'hcDialogBackdrop';
+      backdrop.className = 'hc-dialog-backdrop';
+      backdrop.setAttribute?.('aria-hidden', 'true');
+      document.body.appendChild?.(backdrop);
+    }
+    if (backdrop) backdrop.hidden = false;
+  } else if (backdrop) {
+    backdrop.hidden = true;
+  }
+}
+
+let _safeDialogEscBound = false;
+function _ensureSafeDialogEsc() {
+  if (_safeDialogEscBound || typeof document === 'undefined' || typeof document.addEventListener !== 'function') return;
+  _safeDialogEscBound = true;
+  document.addEventListener('keydown', event => {
+    if (event.key !== 'Escape' || _openSafeDialogs.size === 0) return;
+    const list = [..._openSafeDialogs];
+    const top = list[list.length - 1];
+    if (!top) return;
+    let cancelled = false;
+    try {
+      if (typeof Event === 'function' && typeof top.dispatchEvent === 'function') {
+        const ev = new Event('cancel', { cancelable: true });
+        cancelled = !top.dispatchEvent(ev);
+      }
+    } catch (_) {}
+    if (!cancelled) closeSafeDialog(top);
+  });
+}
+
+export function openSafeDialog(dialog) {
+  if (!dialog) return false;
+  _ensureSafeDialogEsc();
+  dialog.classList?.add?.('hc-modal-dialog');
+  dialog.setAttribute?.('aria-modal', 'true');
+  if (!dialog._hcSafeCloseBound && typeof dialog.addEventListener === 'function') {
+    dialog._hcSafeCloseBound = true;
+    dialog.addEventListener('close', () => {
+      _openSafeDialogs.delete(dialog);
+      dialog.classList?.remove?.('hc-modal-dialog');
+      _syncSafeDialogBackdrop();
+    });
+  }
+  // Never call dialog.showModal(): native top-layer showModal() marks the entire
+  // document outside <dialog> (including #stopButton) HTML5 inert and unclickable.
+  if (typeof dialog.show === 'function') {
+    try {
+      if (!dialog.open) dialog.show();
+    } catch (_) {}
+  }
+  if (!dialog.open) {
+    dialog.setAttribute?.('open', '');
+    try { dialog.open = true; } catch (_) {}
+  }
+  _openSafeDialogs.add(dialog);
+  _syncSafeDialogBackdrop();
+  return true;
+}
+
+export function closeSafeDialog(dialog) {
+  if (!dialog) return;
+  _openSafeDialogs.delete(dialog);
+  dialog.classList?.remove?.('hc-modal-dialog');
+  try {
+    if (typeof dialog.close === 'function') {
+      if (dialog.open) dialog.close();
+    } else {
+      dialog.open = false;
+      dialog.removeAttribute?.('open');
+    }
+  } catch (_) {
+    try { dialog.open = false; } catch (_) {}
+    try { dialog.removeAttribute?.('open'); } catch (_) {}
+  }
+  _syncSafeDialogBackdrop();
+}
+
+if (typeof globalThis !== 'undefined') {
+  globalThis.hcOpenDialog = openSafeDialog;
+  globalThis.hcCloseDialog = closeSafeDialog;
+}
+if (typeof window !== 'undefined') {
+  window.hcOpenDialog = openSafeDialog;
+  window.hcCloseDialog = closeSafeDialog;
+}
+export function syncControlSourceState(source, { forceInput = false } = {}) {
+  const normalized = String(source || '').trim().toLowerCase();
+  if (!['vr', 'motion', 'exoskeleton'].includes(normalized)) return;
+  if (config && typeof config === 'object') {
+    if (!config.ros || typeof config.ros !== 'object') config.ros = {};
+    if (!config.ros.command_mux || typeof config.ros.command_mux !== 'object') config.ros.command_mux = {};
+    config.ros.command_mux.source = normalized;
+  }
+  if (persistedConfig && typeof persistedConfig === 'object') {
+    if (!persistedConfig.ros || typeof persistedConfig.ros !== 'object') persistedConfig.ros = {};
+    if (!persistedConfig.ros.command_mux || typeof persistedConfig.ros.command_mux !== 'object') {
+      persistedConfig.ros.command_mux = {};
+    }
+    persistedConfig.ros.command_mux.source = normalized;
+  }
+  const input = $('[data-path="ros.command_mux.source"]');
+  if (input) {
+    if (forceInput || input.dataset?.dirty !== '1') {
+      input.value = normalized;
+      if (forceInput && input.dataset) {
+        delete input.dataset.dirty;
+      }
+    }
+  }
+}
 export function setProfilesData(value) { profilesData = value; }
 export function setWs(value) { ws = value; }
 export function setWsConnected(value) { wsConnected = value; }
@@ -145,3 +318,15 @@ export function setDiscoveredTopics(value) { discoveredTopics = value; }
 export function setLatestTopicHealth(value) { latestTopicHealth = value; }
 export function setSimulationLastState(value) { simulationLastState = value; }
 export function setDatasetFormat(value) { datasetFormat = value; }
+export function beginControlMutation() {
+  controlMutationDepth += 1;
+  controlMutationPending = true;
+}
+export function endControlMutation() {
+  controlMutationDepth = Math.max(0, controlMutationDepth - 1);
+  controlMutationPending = controlMutationDepth > 0;
+}
+export function setControlMutationPending(value) {
+  controlMutationDepth = value ? Math.max(1, controlMutationDepth) : 0;
+  controlMutationPending = controlMutationDepth > 0;
+}

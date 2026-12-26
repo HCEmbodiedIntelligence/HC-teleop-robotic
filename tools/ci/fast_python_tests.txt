@@ -1,5 +1,6 @@
 # Curated zero-ROS pure-Python fast test manifest for Phase 1 CI (`tools/ci/run_fast_tests.sh`).
 # Keep entries sorted. ROS 2 / PyBullet / Pinocchio / aiortc suites run in Phase 2 container CI.
+tests/test_actionable_recovery_api.py
 tests/test_arm_reference_frame.py
 tests/test_arm_teleop_config.py
 tests/test_arm_teleop_math.py
@@ -9,6 +10,7 @@ tests/test_batch2_storage_and_profiles.py
 tests/test_batch3_frontend_and_sim.py
 tests/test_batch3_native_and_repo_contracts.py
 tests/test_branch_integration.py
+tests/test_bundle_scheduling.py
 tests/test_camera_api.py
 tests/test_camera_child_guard.py
 tests/test_camera_depth_display.py
@@ -59,6 +61,7 @@ tests/test_network_discovery.py
 tests/test_network_preflight.py
 tests/test_openarmx_profile.py
 tests/test_original_gateway_observation.py
+tests/test_performance_monitoring_and_autotune.py
 tests/test_platform_api_errors.py
 tests/test_platform_device.py
 tests/test_platform_device_ssh_tunnel.py

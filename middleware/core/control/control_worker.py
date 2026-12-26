@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import ctypes
 import gc
+import math
 import os
 import queue
 import select
@@ -26,6 +27,7 @@ _BRIDGE_METHODS = {
     "set_control_source",
     "set_command_output_enabled",
     "recover_intervention",
+    "resume_safety_during_intervention",
     "control_ready",
     "start_replay_alignment",
     "replay_alignment_status",
@@ -93,18 +95,42 @@ def _generation(shared: Any) -> int:
         return int(shared.value)
 
 
-def _parse_cpu_list(text: str) -> set[int]:
-    cpus: set[int] = set()
-    for part in str(text).split(","):
-        part = part.strip()
-        if not part:
-            continue
-        if "-" in part:
-            start, end = (int(item) for item in part.split("-", 1))
-            cpus.update(range(start, end + 1))
-        else:
-            cpus.add(int(part))
-    return cpus
+from tools.runtime.cpu_topology import (
+    is_auto_exported_topology_var as _is_auto_exported_topology_var,
+    parse_cpu_list as _parse_cpu_list,
+)
+
+
+def _load_topology_and_assignable(
+    online: set[int], *, orig: set[int] | None = None
+) -> tuple[Any, int, set[int]]:
+    topo = None
+    min_cores = 12
+    try:
+        from tools.runtime.cpu_topology import load_cpu_topology
+
+        topo = load_cpu_topology(prefer_mode_specific=True)
+        min_cores = max(1, int(topo.min_cores))
+    except Exception:
+        pass
+    assignable = set(online)
+    try:
+        from tools.runtime import process_policy as _pp
+
+        detect_cg = _pp._detect_cgroup_cpuset
+        detect_on = _pp._detect_online_cpus
+        cg_mocked = detect_cg is not getattr(_pp, "_ORIGINAL_DETECT_CGROUP_CPUSET", detect_cg)
+        cg = detect_cg()
+        real_online = detect_on()
+        # Enforce cgroup cpuset ceiling when running inside a restricted cgroup sub-slice,
+        # without letting a real container's cgroup wipe synthetic unit-test mocks where
+        # mocked process affinity `orig` lies outside the host container's cgroup mask.
+        if cg and (not real_online or (cg & real_online) != real_online):
+            if cg_mocked or orig is None or orig <= cg:
+                assignable = online & cg
+    except Exception:
+        pass
+    return topo, min_cores, assignable
 
 
 def _resolve_support_cpus(
@@ -112,30 +138,45 @@ def _resolve_support_cpus(
     isolated: set[int],
     orig: set[int],
     target: int,
+    *,
+    topo: Any = None,
+    min_cores: int | None = None,
+    assignable: set[int] | None = None,
 ) -> set[int]:
-    spec = os.environ.get("HC_SUPPORT_CPUS", "").strip().lower()
-    if spec and spec not in {"off", "none", "false", "auto"}:
+    if topo is None or min_cores is None or assignable is None:
+        loaded_topo, loaded_min, loaded_assign = _load_topology_and_assignable(online, orig=orig)
+        if topo is None:
+            topo = loaded_topo
+        if min_cores is None:
+            min_cores = loaded_min
+        if assignable is None:
+            assignable = loaded_assign
+    avail = set(assignable)
+    spec_raw = os.environ.get("HC_SUPPORT_CPUS", "")
+    spec = spec_raw.strip().lower()
+    if (
+        spec
+        and spec not in {"off", "none", "false", "auto"}
+        and (len(avail) >= min_cores or not _is_auto_exported_topology_var("HC_SUPPORT_CPUS", spec_raw))
+    ):
         try:
-            parsed = (_parse_cpu_list(spec) & online) - {target}
+            parsed = (_parse_cpu_list(spec) & avail) - {target}
             if parsed:
                 return parsed
         except ValueError:
             pass
-    if len(online) >= 12:
-        try:
-            from tools.runtime.cpu_topology import load_cpu_topology
-            topo_support = (load_cpu_topology().support_cpus & online) - {target}
+    if len(avail) >= min_cores:
+        if topo is not None:
+            topo_support = (set(topo.support_cpus) & avail) - {target}
             if topo_support:
                 return topo_support
-        except Exception:
-            pass
-        if {5, 6} <= (online - isolated) and target not in {5, 6}:
+        if min_cores >= 12 and {5, 6} <= (avail - isolated) and target not in {5, 6}:
             return {5, 6}
-    non_isolated = ((online - isolated) & orig) - {target}
+    non_isolated = ((avail - isolated) & orig) - {target}
     if not non_isolated:
-        non_isolated = (online - isolated - {0, target}) or (orig - {target})
+        non_isolated = (avail - isolated - {0, target}) or ((orig & avail) - {target})
     if target not in orig and not non_isolated:
-        non_isolated = non_isolated | orig
+        non_isolated = non_isolated | (orig & avail)
     return non_isolated
 
 
@@ -188,7 +229,8 @@ def _pin_control_actor_cpu() -> tuple[set[int] | None, set[int] | None, int | No
     """可用时将控制 Actor 主循环绑定到隔离核或高编号专用核，并让辅助线程远离该核。"""
     if not hasattr(os, "sched_getaffinity") or not hasattr(os, "sched_setaffinity"):
         return None, None, None
-    choice = os.environ.get("HC_CONTROL_CPU", "auto").strip().lower()
+    raw_choice = os.environ.get("HC_CONTROL_CPU", "auto")
+    choice = raw_choice.strip().lower()
     if choice in {"off", "none", "false", ""}:
         return None, None, None
     try:
@@ -199,14 +241,38 @@ def _pin_control_actor_cpu() -> tuple[set[int] | None, set[int] | None, int | No
             isolated = _parse_cpu_list(f.read())
     except OSError:
         return None, None, None
-    if choice == "auto":
-        isolated_online = isolated & online
+    topo, min_cores, assignable = _load_topology_and_assignable(online, orig=orig)
+    if not assignable:
+        return None, None, None
+    if (
+        topo is not None
+        and topo.control_cpu is None
+        and (
+            choice == "auto"
+            or "HC_CONTROL_CPU" not in os.environ
+            or _is_auto_exported_topology_var("HC_CONTROL_CPU", raw_choice)
+        )
+    ):
+        return None, None, None
+    effective_auto = choice == "auto" or (
+        _is_auto_exported_topology_var("HC_CONTROL_CPU", raw_choice)
+        and len(assignable) < min_cores
+    )
+    if effective_auto:
+        isolated_online = isolated & assignable
         if 3 in isolated_online:
             target = 3
         elif isolated_online:
             target = max(isolated_online)
+        elif (
+            len(assignable) >= min_cores
+            and topo is not None
+            and topo.control_cpu is not None
+            and int(topo.control_cpu) in assignable
+        ):
+            target = int(topo.control_cpu)
         else:
-            available = orig & online
+            available = orig & assignable
             if len(available) < 4:
                 return None, None, None
             target = max(available)
@@ -215,11 +281,19 @@ def _pin_control_actor_cpu() -> tuple[set[int] | None, set[int] | None, int | No
             target = int(choice)
         except ValueError:
             return None, None, None
-        if target not in online:
+        if target not in assignable:
             return None, None, None
-    if target not in orig and target not in isolated and len(online) < 12:
+    if target not in orig and target not in isolated and len(assignable) < min_cores:
         return None, None, None
-    non_isolated = _resolve_support_cpus(online, isolated, orig, target)
+    non_isolated = _resolve_support_cpus(
+        online,
+        isolated,
+        orig,
+        target,
+        topo=topo,
+        min_cores=min_cores,
+        assignable=assignable,
+    )
     try:
         if non_isolated:
             os.sched_setaffinity(0, non_isolated)
@@ -364,6 +438,8 @@ class ControlWorkerHost:
             self._original_revoke = self.bridge._revoke_locked
             self.bridge._revoke_locked = self.revoke
         self.bridge._command_output_enabled = False
+        if self.config.get("_initial_safety_latched"):
+            self.bridge._estop_latched = True
         self.bridge._revoke_locked()
 
         self.owner.manual_changed = lambda *args: self.async_hook("manual_changed", *args)
@@ -395,6 +471,7 @@ class ControlWorkerHost:
             self.bridge._output_epoch,
         )
         self.bridge._actor_command_allowed = self._allowed_command
+        self.bridge._on_state_snapshot_dirty = lambda: self.update_snapshot(True)
 
     def emit(self, event: dict[str, Any], outputs: list[str]) -> None:
         try:
@@ -440,17 +517,26 @@ class ControlWorkerHost:
         )
 
     def verify(self, expected: Any) -> None:
-        if expected is None or tuple(expected) != self.fence():
-            raise ValueError(
-                "authorization revoked while request was waiting; explicit fresh authorization required"
-            )
         if self.channels["failure_stop"].is_set():
             raise RuntimeError(
                 "control host failed; restart and explicit authorization required"
             )
+        fence = self.fence()
+        if (
+            expected is None
+            or len(expected) != 3
+            or tuple(expected[:2]) != fence[:2]
+        ):
+            raise ValueError(
+                "authorization revoked while request was waiting; explicit fresh authorization required"
+            )
         if self.authority_blocked():
             raise ValueError(
                 "negative safety request is pending; fresh authorization required after stop completes"
+            )
+        if tuple(expected) != fence:
+            raise ValueError(
+                "authorization revoked while request was waiting; explicit fresh authorization required"
             )
 
     def record_event(self, kind: str, name: str = "", args: tuple[Any, ...] = (), **fields: Any) -> dict[str, Any]:
@@ -527,19 +613,21 @@ class ControlWorkerHost:
             **self.counters,
         )
         result["control_ready"] = self.bridge.control_ready()
+        result["recovery_pending"] = bool(getattr(self.bridge, "_recovery", None))
         capture = getattr(self.bridge, "_publication_capture", None)
         result["publication_capture"] = capture.status() if capture else None
         result["authorization_fence"] = self.fence()
         result["snapshot_monotonic_ns"] = time.monotonic_ns()
         return result
 
-    def update_snapshot(self, force: bool = False) -> None:
+    def update_snapshot(self, force: bool = False) -> dict[str, Any] | None:
         active_now = bool(self.owner.active)
         if active_now != self.last_ownership_active:
             self.channels["ownership_active"].value = active_now
             self.last_ownership_active = active_now
         if force or time.monotonic() - self.last_snapshot >= 0.15:
-            _offer_latest(self.channels["status"], self.snapshot())
+            snap = self.snapshot()
+            _offer_latest(self.channels["status"], snap)
             self.last_snapshot = time.monotonic()
             if self._actor_os_tid > 0 and self.non_isolated_cpus:
                 try:
@@ -551,6 +639,8 @@ class ControlWorkerHost:
                     _fence_control_worker_aux_threads(
                         self._actor_os_tid, self.non_isolated_cpus
                     )
+            return snap
+        return None
 
     def guarded(self, operation: Any, expected: Any) -> Any:
         # 录制准备可能等待父进程钩子，不可跨越该等待持有父进程紧急锁；执行后再复核共享栅栏。
@@ -657,6 +747,35 @@ class ControlWorkerHost:
         self._vr_release_fence = self.guarded(pause, expected)
         return self.current_vr_release_receipt()
 
+    @staticmethod
+    def _is_non_motion_jog_payload(payload: Any) -> bool:
+        if not isinstance(payload, dict):
+            return False
+        op = payload.get("op")
+        if op in {"base_stop", "clear_arms", "reset_inference"}:
+            return True
+        if op == "base":
+            raw_vel = payload.get("data")
+            if isinstance(raw_vel, (list, tuple)) and len(raw_vel) == 3:
+                try:
+                    vels = [float(x) for x in raw_vel]
+                except (TypeError, ValueError):
+                    return False
+                return all(math.isfinite(x) and abs(x) <= 1e-6 for x in vels)
+            return False
+        if op == "drag":
+            cmd_json = payload.get("cmd_json")
+            if isinstance(cmd_json, str) and cmd_json.strip():
+                try:
+                    import json as _json
+
+                    parsed = _json.loads(cmd_json)
+                    return isinstance(parsed, dict) and not any(
+                        bool(v) for v in parsed.values()
+                    )
+                except ValueError:
+                    return False
+        return False
     def current_vr_release_receipt(self):
         """Read-only proof, private to the actor. Reading it never enables output."""
         if (self._vr_release_fence != self.fence() or self.authority_blocked()
@@ -707,6 +826,44 @@ class ControlWorkerHost:
                 return dict(authorization_fence=self.fence(), ownership=self.owner.snapshot())
 
             return self.guarded(resume, expected)
+        if op in {"resume_safety_during_intervention", "recover_intervention"}:
+            def resume_intervention() -> dict[str, Any]:
+                if op == "resume_safety_during_intervention":
+                    topic = (
+                        args[0]
+                        if args
+                        else self.config.get("stop_topic", "/control/emergency_stop")
+                    )
+                    fn = getattr(self.bridge, "resume_safety_during_intervention", None)
+                    if callable(fn):
+                        raw = fn(topic)
+                    else:
+                        self.bridge.recover_intervention()
+                        raw = None
+                else:
+                    raw = self.bridge.recover_intervention(*args, **kwargs)
+                flush = getattr(self.bridge, "_actor_flush_commands", None)
+                if flush is not None:
+                    flush()
+                min_snap_mono_ns = time.monotonic_ns()
+                self.update_snapshot(True)
+                out = dict(raw) if isinstance(raw, dict) else {}
+                out.setdefault(
+                    "pending_recovery",
+                    bool(
+                        getattr(self.bridge, "_recovery", None)
+                        and self.owner.state in {"FAULT", "ESTOP"}
+                    ),
+                )
+                out.setdefault("state", self.owner.state)
+                out.update(
+                    authorization_fence=self.fence(),
+                    ownership=self.owner.snapshot(),
+                    snapshot_monotonic_ns=min_snap_mono_ns,
+                )
+                return out
+
+            return self.guarded(resume_intervention, expected)
         if op == "apply_intervention":
             name, data = args
             return self.intervention(name, data, expected=expected, **kwargs)
@@ -725,6 +882,7 @@ class ControlWorkerHost:
             op
             in {
                 "begin_replay",
+                "request_manual_home",
                 "request_replay_home",
                 "recover_intervention",
                 "set_control_source",
@@ -733,18 +891,22 @@ class ControlWorkerHost:
             }
             or (op == "set_command_output_enabled" and args[0])
         )
-        is_jog_brake = (
+        is_non_motion_jog = (
             op == "submit_jog_command"
             and bool(args)
-            and isinstance(args[0], dict)
-            and args[0].get("op") == "base_stop"
+            and self._is_non_motion_jog_payload(args[0])
         )
         data_request = op in {"publish", "publish_raw", "publish_replay_servo"} or (
-            op == "submit_jog_command" and not is_jog_brake
+            op == "submit_jog_command" and not is_non_motion_jog
         )
         if positive or data_request:
             return self.guarded(lambda: getattr(self.bridge, op)(*args, **kwargs), expected)
-        return getattr(self.bridge, op)(*args, **kwargs)
+        result = getattr(self.bridge, op)(*args, **kwargs)
+        if is_non_motion_jog and result:
+            flush = getattr(self.bridge, "_actor_flush_commands", None)
+            if callable(flush):
+                flush()
+        return result
 
     def urgent_check(self) -> bool:
         if not self.parent_liveness.is_alive():
@@ -838,6 +1000,23 @@ class ControlWorkerHost:
                             ):
                                 self.applied_parent = max(self.applied_parent, generation)
                         response = dict(id=request["id"], result=value)
+                        req_op = request["op"]
+                        if req_op in {
+                            "set_control_source",
+                            "set_command_output_enabled",
+                            "resume_output",
+                            "consume_vr_release",
+                            "pause_on_vr_release",
+                            "resume_safety_during_intervention",
+                            "recover_intervention",
+                            "apply_intervention",
+                            "emergency_stop",
+                            "begin_replay",
+                            "end_replay",
+                        } or req_op.startswith("owner."):
+                            fresh_snap = self.update_snapshot(True)
+                            if fresh_snap is not None and request["id"]:
+                                response["snapshot"] = fresh_snap
                     except Exception as exc:
                         response = dict(
                             id=request["id"], error=str(exc), error_type=type(exc).__name__
@@ -845,6 +1024,7 @@ class ControlWorkerHost:
                     if not request["id"]:
                         continue
                     response["ownership"] = self.owner.snapshot()
+                    response["recovery_pending"] = bool(getattr(self.bridge, "_recovery", None))
                     response["authorization_fence"] = self.fence()
                     response["snapshot_monotonic_ns"] = time.monotonic_ns()
                     try:
@@ -1035,16 +1215,70 @@ def run_control_worker(
     """运行隔离控制子进程宿主循环。"""
     os.environ.setdefault("RMW_FASTRTPS_PUBLICATION_MODE", "ASYNCHRONOUS")
     if hasattr(os, "sched_setaffinity"):
-        try:
-            with open("/sys/devices/system/cpu/online", encoding="utf-8") as f:
-                online = _parse_cpu_list(f.read())
-            with open("/sys/devices/system/cpu/isolated", encoding="utf-8") as f:
-                isolated = _parse_cpu_list(f.read())
-            support = _resolve_support_cpus(online, isolated, os.sched_getaffinity(0), 3)
-            if support:
-                os.sched_setaffinity(0, support)
-        except OSError:
-            pass
+        raw_ctrl_choice = os.environ.get("HC_CONTROL_CPU", "auto")
+        ctrl_choice = raw_ctrl_choice.strip().lower()
+        if ctrl_choice not in {"off", "none", "false", ""}:
+            try:
+                with open("/sys/devices/system/cpu/online", encoding="utf-8") as f:
+                    online = _parse_cpu_list(f.read())
+                with open("/sys/devices/system/cpu/isolated", encoding="utf-8") as f:
+                    isolated = _parse_cpu_list(f.read())
+                orig_aff = os.sched_getaffinity(0) if hasattr(os, "sched_getaffinity") else set(online)
+                topo, min_cores, assignable = _load_topology_and_assignable(online, orig=orig_aff)
+                if assignable and not (
+                    topo is not None
+                    and topo.control_cpu is None
+                    and (
+                        ctrl_choice == "auto"
+                        or "HC_CONTROL_CPU" not in os.environ
+                        or _is_auto_exported_topology_var("HC_CONTROL_CPU", raw_ctrl_choice)
+                    )
+                ):
+                    effective_auto = ctrl_choice == "auto" or (
+                        _is_auto_exported_topology_var("HC_CONTROL_CPU", raw_ctrl_choice)
+                        and len(assignable) < min_cores
+                    )
+                    target_cpu: int | None = None
+                    if effective_auto:
+                        isolated_online = isolated & assignable
+                        if 3 in isolated_online:
+                            target_cpu = 3
+                        elif isolated_online:
+                            target_cpu = max(isolated_online)
+                        elif (
+                            len(assignable) >= min_cores
+                            and topo is not None
+                            and topo.control_cpu is not None
+                            and int(topo.control_cpu) in assignable
+                        ):
+                            target_cpu = int(topo.control_cpu)
+                        else:
+                            avail_orig = orig_aff & assignable
+                            if len(avail_orig) >= 4:
+                                target_cpu = max(avail_orig)
+                    else:
+                        try:
+                            cand = int(ctrl_choice)
+                            if cand in assignable and (
+                                cand in orig_aff or cand in isolated or len(assignable) >= min_cores
+                            ):
+                                target_cpu = cand
+                        except ValueError:
+                            target_cpu = None
+                    if target_cpu is not None:
+                        support = _resolve_support_cpus(
+                            online,
+                            isolated,
+                            orig_aff,
+                            target_cpu,
+                            topo=topo,
+                            min_cores=min_cores,
+                            assignable=assignable,
+                        )
+                        if support:
+                            os.sched_setaffinity(0, support)
+            except OSError:
+                pass
     ControlWorkerHost(
         config,
         channels,

@@ -196,13 +196,17 @@ class VrDataTests(unittest.TestCase):
             )
             frame = dict(packet.as_dict(), hc_received_ns=456_000_000, input_mode="hand")
             runtime._on_pose(packet, frame)
-            runtime._on_safety_resume.assert_called_once_with("VR hand tracking session started")
+            runtime._on_safety_resume.assert_called_once_with(
+                "VR hand tracking session started", origin="vr"
+            )
 
             # Controller physical A button still resumes as expected
             runtime._on_safety_resume.reset_mock()
             ctrl_frame = dict(packet.as_dict(), hc_received_ns=457_000_000, input_mode="controller")
             runtime._on_pose(packet, ctrl_frame)
-            runtime._on_safety_resume.assert_called_once_with("VR controller A button pressed")
+            runtime._on_safety_resume.assert_called_once_with(
+                "VR controller A button pressed", origin="vr"
+            )
 
             hand_snapshot = {
                 "protocol": "PICH",
@@ -298,6 +302,34 @@ class VrDataTests(unittest.TestCase):
                 self.assertEqual(sent["kind"], "safety_stop")
                 self.assertEqual(sent["payload"]["reason"], expected_reason)
                 self.assertTrue(sent["payload"]["control_locked"])
+
+        # Passive VR pose/hand packets while locked also emit safety_stop with control_locked.
+        passive_packet = PosePacket(
+            protocol_version=2,
+            sequence=2,
+            vr_timestamp=10.1,
+            flags=7,
+            head=pose,
+            left=pose,
+            right=pose,
+            right_input=ControllerInput(held_mask=0, pressed_mask=0, grip=0.0),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = MiddlewareRuntime(validate_config({}), Path(directory))
+            runtime.ros = cases[-1][0]
+            runtime.vr = Mock()
+            runtime._on_safety_resume = Mock()
+
+            runtime._on_pose(
+                passive_packet,
+                dict(passive_packet.as_dict(), hc_received_ns=458_000_000, input_mode="controller"),
+            )
+            runtime._on_safety_resume.assert_not_called()
+            runtime.ros.publish.assert_not_called()
+            sent = runtime.vr.send_event.call_args.args[0]
+            self.assertEqual(sent["kind"], "safety_stop")
+            self.assertEqual(sent["payload"]["reason"], "无法控制在程序控制类型下")
+            self.assertTrue(sent["payload"]["control_locked"])
 
 
 if __name__ == "__main__":

@@ -371,7 +371,20 @@
     el('platformHistorySearch').value = '';
     el('platformHistoryUpload').disabled = true;
     el('platformHistoryUpload').textContent = '选择并上传';
-    el('platformHistoryDialog').showModal();
+    const historyDialog = el('platformHistoryDialog');
+    if (typeof window !== 'undefined' && typeof window.hcOpenDialog === 'function') {
+      window.hcOpenDialog(historyDialog);
+    } else if (historyDialog) {
+      historyDialog.classList?.add?.('hc-modal-dialog');
+      historyDialog.setAttribute?.('aria-modal', 'true');
+      if (typeof historyDialog.show === 'function') {
+        try { if (!historyDialog.open) historyDialog.show(); } catch (_) {}
+      }
+      if (!historyDialog.open) {
+        historyDialog.setAttribute?.('open', '');
+        try { historyDialog.open = true; } catch (_) {}
+      }
+    }
     await historyTasks();
   }
   window.platformUploadHistory = openHistory;

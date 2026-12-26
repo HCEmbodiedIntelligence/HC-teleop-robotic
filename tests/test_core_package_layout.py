@@ -15,14 +15,25 @@ ROOT = Path(__file__).resolve().parents[1]
 def test_core_root_stays_compact_and_all_subpackages_exist():
     core_dir = ROOT / "middleware/core"
     root_py = sorted(p.stem for p in core_dir.glob("*.py") if p.name != "__init__.py")
-    assert root_py == ["app", "config", "diagnostic_logs", "hand_protocol", "network", "protocol", "runtime_mode"]
+    assert root_py == [
+        "app",
+        "config",
+        "diagnostic_logs",
+        "hand_protocol",
+        "host_state",
+        "network",
+        "protocol",
+        "runtime_mode",
+    ]
     for subpkg in ("control", "media", "recording", "uploads", "robot"):
         assert (core_dir / subpkg / "__init__.py").is_file()
 
 
 @pytest.mark.parametrize("mod_name,subpkg", [
+    ("active_blockers", "control"),
     ("ros_bridge", "control"),
     ("control_ownership", "control"),
+    ("system_metrics", "control"),
     ("vr_gateway", "media"),
     ("topic_recorder", "recording"),
     ("lerobot_export", "recording"),

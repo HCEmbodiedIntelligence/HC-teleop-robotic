@@ -15,6 +15,7 @@ from middleware.core.recording.lerobot_export_streams import (
     LEGACY_CAPTURE_CAMERA_MAX_AGE_NS,
 )
 from middleware.core.recording.recording_time import JOINT_TIMESTAMP_POLICY, NSEC
+from tools.runtime.cpu_topology import available_cpu_count as _available_cpu_count
 
 
 def _normalize_json_value(value: Any) -> Any:
@@ -28,7 +29,7 @@ def _normalize_json_value(value: Any) -> Any:
 
 def resolve_export_video_threads(cpu_count: int | None = None) -> int:
     """Return bounded libx264 thread count for offline LeRobot MP4 export."""
-    cores = max(1, int(cpu_count if cpu_count is not None else (os.cpu_count() or 2)))
+    cores = _available_cpu_count(cpu_count)
     raw = os.environ.get("HC_LEROBOT_ENCODE_THREADS") or os.environ.get("HC_VIDEO_ENCODE_THREADS")
     if raw is not None and str(raw).strip() != "":
         try:

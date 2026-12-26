@@ -1,0 +1,517 @@
+#!/usr/bin/env python3
+"""Declarative single-source process CPU affinity and scheduling policy."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import os
+from pathlib import Path
+from typing import Any
+
+from tools.runtime.cpu_topology import (
+    CpuTopology,
+    is_auto_exported_topology_var,
+    load_cpu_topology,
+    parse_cpu_list,
+)
+
+
+PROCESS_ROLES: frozenset[str] = frozenset(
+    {
+        "control_rt",
+        "solver_rt",
+        "control_support",
+        "dataset_projection",
+        "recording_reader_shared",
+        "recording_reader_media",
+        "recording_writer",
+        "artifact_worker",
+        "qos_observer",
+    }
+)
+
+
+@dataclass(frozen=True)
+class RolePolicy:
+    role: str
+    cpus: frozenset[int]
+    nice: int | None = None
+    transcode_pool_cpus: frozenset[int] = frozenset()
+    applied_affinity: bool = False
+    applied_nice: bool = False
+    degraded: bool = False
+    disabled: bool = False
+    source_file: str = "<builtin>"
+
+
+def _read_cpu_file(path: str) -> set[int]:
+    try:
+        with open(path, encoding="utf-8") as f:
+            return parse_cpu_list(f.read())
+    except (OSError, ValueError):
+        return set()
+
+
+def _detect_online_cpus() -> set[int]:
+    online = _read_cpu_file("/sys/devices/system/cpu/online")
+    if online:
+        return online
+    count = os.cpu_count() or 1
+    return set(range(count))
+
+
+def _detect_cgroup_cpuset(
+    *,
+    proc_cgroup_path: Path = Path("/proc/self/cgroup"),
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
+) -> set[int]:
+    """Read process-level cgroup v2/v1 effective cpuset ceiling; empty means unrestricted beyond online CPUs."""
+    # Always resolve /proc/self/cgroup FIRST so systemd slice AllowedCPUs or container
+    # sub-cgroups are honored instead of reading the host-wide root cgroup mask.
+    try:
+        with open(str(proc_cgroup_path), encoding="utf-8", errors="replace") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        lines = []
+
+    for line in lines:
+        parts = line.split(":", 2)
+        if len(parts) != 3:
+            continue
+        _hid, controllers, rel_path = parts
+        rel = rel_path.strip().lstrip("/")
+        if controllers == "":
+            cur = (cgroup_root / rel) if rel else cgroup_root
+            while True:
+                for fname in ("cpuset.cpus.effective", "cpuset.cpus"):
+                    parsed = _read_cpu_file(str(cur / fname))
+                    if parsed:
+                        return parsed
+                if cur == cgroup_root or cgroup_root not in cur.parents:
+                    break
+                cur = cur.parent
+        elif "cpuset" in controllers.split(","):
+            v1_base = cgroup_root / "cpuset"
+            cur = (v1_base / rel) if rel else v1_base
+            while True:
+                for fname in ("cpuset.effective_cpus", "cpuset.cpus"):
+                    parsed = _read_cpu_file(str(cur / fname))
+                    if parsed:
+                        return parsed
+                if cur == v1_base or v1_base not in cur.parents:
+                    break
+                cur = cur.parent
+
+    v2_root = _read_cpu_file(str(cgroup_root / "cpuset.cpus.effective"))
+    if v2_root:
+        return v2_root
+    return _read_cpu_file(str(cgroup_root / "cpuset" / "cpuset.effective_cpus"))
+
+
+_ORIGINAL_DETECT_CGROUP_CPUSET = _detect_cgroup_cpuset
+
+
+def _clamp_nice(value: int, *, min_nice: int = -19, max_nice: int = 19) -> int:
+    return max(min_nice, min(max_nice, int(value)))
+
+
+def _parse_int_env(name: str, default: int, *, min_nice: int = -19, max_nice: int = 19) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return _clamp_nice(default, min_nice=min_nice, max_nice=max_nice)
+    try:
+        return _clamp_nice(int(raw), min_nice=min_nice, max_nice=max_nice)
+    except ValueError:
+        return _clamp_nice(default, min_nice=min_nice, max_nice=max_nice)
+
+
+def _is_disabled_spec(spec: str) -> bool:
+    return spec.strip().lower() in {"off", "none", "false"}
+
+
+def _parse_explicit_cpu_override(spec: str) -> set[int] | None:
+    text = spec.strip().lower()
+    if not text or text == "auto" or text in {"off", "none", "false"}:
+        return None
+    try:
+        parsed = parse_cpu_list(text)
+        return parsed if parsed else None
+    except ValueError:
+        return None
+
+
+def resolve_role_policy(
+    role: str,
+    *,
+    topology: CpuTopology | None = None,
+    online_cpus: set[int] | None = None,
+    allowed_cpus: set[int] | None = None,
+    cpuset_cpus: set[int] | None = None,
+    isolated_cpus: set[int] | None = None,
+    repo_root: Path | None = None,
+) -> RolePolicy:
+    """Resolve CPU affinity and nice priority for a named runtime role."""
+    if role not in PROCESS_ROLES:
+        raise ValueError(f"Unknown process role: {role!r}; expected one of {sorted(PROCESS_ROLES)}")
+
+    topo = topology if topology is not None else load_cpu_topology(repo_root, prefer_mode_specific=True)
+    online = set(online_cpus) if online_cpus is not None else _detect_online_cpus()
+    if allowed_cpus is not None:
+        allowed = set(allowed_cpus) & online if online else set(allowed_cpus)
+    elif hasattr(os, "sched_getaffinity"):
+        try:
+            allowed = set(os.sched_getaffinity(0)) & online
+        except OSError:
+            allowed = set(online)
+    else:
+        allowed = set(online)
+
+    # Roles launched inside middleware/start.sh's taskset (e.g. HC_MEDIA_CPUS=8-11)
+    # must be able to escape the inherited affinity mask onto their dedicated cores,
+    # bounded only by online CPUs and any hard cgroup cpuset ceiling.
+    cgroup_set: set[int] = set()
+    if cpuset_cpus is not None:
+        assignable = set(cpuset_cpus) & online if online else set(cpuset_cpus)
+        cgroup_effective_online = set(assignable)
+    elif allowed_cpus is not None:
+        assignable = set(allowed)
+        cgroup_effective_online = set(online) if online_cpus is not None else set(allowed)
+    elif online_cpus is not None:
+        assignable = set(online)
+        cgroup_effective_online = set(online)
+    else:
+        cgroup_set = _detect_cgroup_cpuset()
+        assignable = (online & cgroup_set) if cgroup_set else set(online)
+        cgroup_effective_online = set(assignable)
+
+    isolated = set(isolated_cpus) if isolated_cpus is not None else _read_cpu_file("/sys/devices/system/cpu/isolated")
+    enough_cores = len(cgroup_effective_online) >= topo.min_cores
+
+    # Explicit overrides for recording / dataset / transcode roles remain honored on smaller hosts,
+    # whereas auto-derived defaults exported by common_env.sh stay gated on enough_cores.
+    rec_raw = os.environ.get("HC_RECORDING_CPUS", "")
+    ds_raw = os.environ.get("HC_DATASET_CPUS", "")
+    tr_raw = os.environ.get("HC_TRANSCODE_CPUS", "")
+    rec_env = rec_raw.strip().lower()
+    ds_env = ds_raw.strip().lower()
+    tr_env = tr_raw.strip().lower()
+    rec_auto_exp = is_auto_exported_topology_var("HC_RECORDING_CPUS", rec_raw)
+    ds_auto_exp = is_auto_exported_topology_var("HC_DATASET_CPUS", ds_raw)
+    tr_auto_exp = is_auto_exported_topology_var("HC_TRANSCODE_CPUS", tr_raw)
+
+    def _safe_set(cpus: set[int] | frozenset[int]) -> frozenset[int]:
+        return frozenset(int(c) for c in cpus if int(c) in allowed and int(c) >= 0)
+
+    def _safe_assignable_set(cpus: set[int] | frozenset[int]) -> frozenset[int]:
+        return frozenset(int(c) for c in cpus if int(c) in assignable and int(c) >= 0)
+
+    if role == "control_rt":
+        raw_ctrl_env = os.environ.get("HC_CONTROL_CPU")
+        ctrl_disabled = raw_ctrl_env is not None and (
+            raw_ctrl_env.strip() == "" or _is_disabled_spec(raw_ctrl_env)
+        )
+        if topo.control_cpu is None or ctrl_disabled:
+            return RolePolicy(
+                role=role,
+                cpus=frozenset(),
+                nice=_clamp_nice(topo.control_nice),
+                degraded=False,
+                disabled=True,
+                source_file=topo.source_file,
+            )
+        target = {topo.control_cpu} if enough_cores else set()
+        effective = _safe_assignable_set(target)
+        return RolePolicy(
+            role=role,
+            cpus=effective,
+            nice=_clamp_nice(topo.control_nice),
+            degraded=(not enough_cores) or (not bool(effective)),
+            source_file=topo.source_file,
+        )
+
+    if role == "solver_rt":
+        raw_v23_env = os.environ.get("HC_V23_CPU")
+        v23_disabled = raw_v23_env is not None and (
+            raw_v23_env.strip() == "" or _is_disabled_spec(raw_v23_env)
+        )
+        if topo.v23_cpu is None or v23_disabled:
+            return RolePolicy(
+                role=role,
+                cpus=frozenset(),
+                nice=_clamp_nice(topo.v23_nice),
+                degraded=False,
+                disabled=True,
+                source_file=topo.source_file,
+            )
+        target = {topo.v23_cpu} if enough_cores else set()
+        effective = _safe_assignable_set(target)
+        return RolePolicy(
+            role=role,
+            cpus=effective,
+            nice=_clamp_nice(topo.v23_nice),
+            degraded=(not enough_cores) or (not bool(effective)),
+            source_file=topo.source_file,
+        )
+
+    if role == "control_support":
+        target = topo.support_cpus if enough_cores else set()
+        effective = _safe_assignable_set(target)
+        return RolePolicy(
+            role=role,
+            cpus=effective,
+            nice=0,
+            degraded=(not enough_cores) or (not bool(effective)),
+            source_file=topo.source_file,
+        )
+
+    if role == "dataset_projection":
+        if _is_disabled_spec(ds_env):
+            return RolePolicy(
+                role=role,
+                cpus=frozenset(),
+                nice=-3,
+                degraded=False,
+                disabled=True,
+                source_file=topo.source_file,
+            )
+        explicit_ds = None if ds_auto_exp else _parse_explicit_cpu_override(ds_env)
+        if explicit_ds is not None:
+            effective = _safe_assignable_set(explicit_ds)
+            degraded = not bool(effective)
+        elif enough_cores:
+            effective = _safe_assignable_set(set(topo.dataset_cpus))
+            degraded = not bool(effective)
+        else:
+            effective = frozenset()
+            degraded = True
+        return RolePolicy(
+            role=role,
+            cpus=effective,
+            nice=-3,
+            degraded=degraded,
+            source_file=topo.source_file,
+        )
+
+    if role == "recording_reader_shared":
+        reader_nice = _parse_int_env("HC_RECORDING_READER_NICE", topo.webrtc_nice, min_nice=-3, max_nice=0)
+        if _is_disabled_spec(ds_env):
+            return RolePolicy(
+                role=role,
+                cpus=frozenset(),
+                nice=reader_nice,
+                degraded=False,
+                disabled=True,
+                source_file=topo.source_file,
+            )
+        explicit_ds = None if ds_auto_exp else _parse_explicit_cpu_override(ds_env)
+        if explicit_ds is not None:
+            target = explicit_ds | (set(topo.media_cpus) if enough_cores else set())
+            effective = _safe_assignable_set(target)
+            degraded = not bool(effective)
+        elif enough_cores:
+            effective = _safe_assignable_set(set(topo.dataset_cpus) | set(topo.media_cpus))
+            degraded = not bool(effective)
+        else:
+            effective = frozenset()
+            degraded = True
+        return RolePolicy(
+            role=role,
+            cpus=effective,
+            nice=reader_nice,
+            degraded=degraded,
+            source_file=topo.source_file,
+        )
+
+    if role == "recording_reader_media":
+        reader_nice = _parse_int_env("HC_RECORDING_READER_NICE", topo.webrtc_nice, min_nice=-3, max_nice=0)
+        if _is_disabled_spec(rec_env):
+            return RolePolicy(
+                role=role,
+                cpus=frozenset(),
+                nice=reader_nice,
+                degraded=False,
+                disabled=True,
+                source_file=topo.source_file,
+            )
+        explicit_rec = None if rec_auto_exp else _parse_explicit_cpu_override(rec_env)
+        if explicit_rec is not None:
+            effective = _safe_assignable_set(explicit_rec)
+            degraded = not bool(effective)
+        elif enough_cores:
+            effective = _safe_assignable_set(set(topo.recording_cpus))
+            degraded = not bool(effective)
+        else:
+            effective = frozenset()
+            degraded = True
+        return RolePolicy(
+            role=role,
+            cpus=effective,
+            nice=reader_nice,
+            degraded=degraded,
+            source_file=topo.source_file,
+        )
+
+    if role == "recording_writer":
+        writer_nice = _parse_int_env("HC_RECORDING_NICE", topo.recording_nice, min_nice=0, max_nice=19)
+        if _is_disabled_spec(rec_env):
+            return RolePolicy(
+                role=role,
+                cpus=frozenset(),
+                nice=writer_nice,
+                degraded=False,
+                disabled=True,
+                source_file=topo.source_file,
+            )
+        explicit_rec = None if rec_auto_exp else _parse_explicit_cpu_override(rec_env)
+        if explicit_rec is not None:
+            effective = _safe_assignable_set(explicit_rec)
+            degraded = not bool(effective)
+        elif enough_cores:
+            effective = _safe_assignable_set(set(topo.recording_cpus))
+            degraded = not bool(effective)
+        else:
+            effective = frozenset()
+            degraded = True
+        return RolePolicy(
+            role=role,
+            cpus=effective,
+            nice=writer_nice,
+            degraded=degraded,
+            source_file=topo.source_file,
+        )
+
+    if role == "artifact_worker":
+        reserved: set[int] = (
+            set(topo.rt_exclusive_cpus)
+            | set(topo.support_cpus)
+            | set(topo.dataset_cpus)
+            | {topo.marvin_rt_cpu, topo.fence_daemon_cpu}
+        )
+        if topo.v23_cpu is not None:
+            reserved.add(topo.v23_cpu)
+        if topo.control_cpu is not None:
+            reserved.add(topo.control_cpu)
+        if topo.ecat_cpu is not None:
+            reserved.add(topo.ecat_cpu)
+        if topology is None and not topo.has_ethercat_master:
+            ecat_topo = load_cpu_topology(
+                repo_root,
+                has_ethercat_master=True,
+                prefer_mode_specific=True,
+            )
+            reserved.update(ecat_topo.rt_exclusive_cpus)
+            reserved.update(ecat_topo.support_cpus)
+            reserved.add(ecat_topo.marvin_rt_cpu)
+            if ecat_topo.ecat_cpu is not None:
+                reserved.add(ecat_topo.ecat_cpu)
+        if _is_disabled_spec(tr_env):
+            return RolePolicy(
+                role=role,
+                cpus=frozenset(),
+                nice=10,
+                transcode_pool_cpus=frozenset(),
+                degraded=False,
+                disabled=True,
+                source_file=topo.source_file,
+            )
+        explicit_tr = None if tr_auto_exp else _parse_explicit_cpu_override(tr_env)
+        if explicit_tr is not None:
+            effective = _safe_assignable_set(explicit_tr)
+            return RolePolicy(
+                role=role,
+                cpus=effective,
+                nice=10,
+                transcode_pool_cpus=effective,
+                degraded=not bool(effective),
+                source_file=topo.source_file,
+            )
+        if enough_cores:
+            pool = (assignable & topo.recording_cpus & topo.media_cpus & topo.safe_system_cpus) - reserved
+            if not pool:
+                pool = (assignable & topo.recording_cpus & topo.safe_system_cpus) - reserved
+            if not pool:
+                pool = (assignable & topo.recording_cpus) - reserved
+            target = {max(pool)} if pool else set()
+            effective = _safe_assignable_set(target)
+            return RolePolicy(
+                role=role,
+                cpus=effective,
+                nice=10,
+                transcode_pool_cpus=_safe_assignable_set(pool),
+                degraded=not bool(effective),
+                source_file=topo.source_file,
+            )
+        return RolePolicy(
+            role=role,
+            cpus=frozenset(),
+            nice=10,
+            transcode_pool_cpus=frozenset(),
+            degraded=True,
+            source_file=topo.source_file,
+        )
+
+    # role == "qos_observer": escape single-core isolated/RT affinity without landing on other RT cores.
+    rt_reserved: set[int] = set(topo.rt_exclusive_cpus) | {topo.marvin_rt_cpu}
+    if topo.v23_cpu is not None:
+        rt_reserved.add(topo.v23_cpu)
+    if topo.control_cpu is not None:
+        rt_reserved.add(topo.control_cpu)
+    if topo.ecat_cpu is not None:
+        rt_reserved.add(topo.ecat_cpu)
+    target = set()
+    if len(allowed) == 1 and ((isolated and allowed <= isolated) or (allowed <= rt_reserved)):
+        non_iso = assignable - isolated - rt_reserved
+        if not non_iso:
+            non_iso = assignable - isolated
+        if non_iso:
+            target = non_iso
+    return RolePolicy(
+        role=role,
+        cpus=_safe_assignable_set(target),
+        nice=None,
+        degraded=not enough_cores,
+        source_file=topo.source_file,
+    )
+
+
+def apply_process_role(
+    role: str,
+    *,
+    apply_affinity: bool = True,
+    apply_nice: bool = True,
+    online_cpus: set[int] | None = None,
+    allowed_cpus: set[int] | None = None,
+    repo_root: Path | None = None,
+) -> RolePolicy:
+    """Apply resolved CPU affinity and nice priority best-effort to the current process/thread."""
+    policy = resolve_role_policy(
+        role,
+        online_cpus=online_cpus,
+        allowed_cpus=allowed_cpus,
+        repo_root=repo_root,
+    )
+    did_affinity = False
+    did_nice = False
+    degraded = policy.degraded
+    if apply_affinity and policy.cpus and hasattr(os, "sched_setaffinity"):
+        try:
+            os.sched_setaffinity(0, set(policy.cpus))
+            did_affinity = True
+        except OSError:
+            degraded = True
+    if apply_nice and policy.nice is not None and hasattr(os, "setpriority") and hasattr(os, "PRIO_PROCESS"):
+        try:
+            os.setpriority(os.PRIO_PROCESS, 0, int(policy.nice))
+            did_nice = True
+        except OSError:
+            pass
+    return RolePolicy(
+        role=policy.role,
+        cpus=policy.cpus,
+        nice=policy.nice,
+        transcode_pool_cpus=policy.transcode_pool_cpus,
+        applied_affinity=did_affinity,
+        applied_nice=did_nice,
+        degraded=degraded,
+        disabled=policy.disabled,
+        source_file=policy.source_file,
+    )

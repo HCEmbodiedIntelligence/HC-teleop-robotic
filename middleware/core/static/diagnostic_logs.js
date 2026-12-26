@@ -18,6 +18,7 @@
     control_process: '隔离控制核心',
     middleware: '中间件服务',
     'middleware/middleware': '中间件服务',
+    'dds/qos': 'DDS QoS 检查',
     'middleware/teleop_operations': '遥操作记录',
     'control/teleop_controller': 'VR 遥操作节点',
     'control/v23_solver': '上肢逆解 (IK)',
@@ -39,6 +40,7 @@
     inference_timing_rejection: '推理时钟拒收',
     inference_gate_blocked: '推理输出受阻',
     inference_recovered: '推理恢复',
+    qos_mismatch: 'QoS 协议不匹配',
     control_diagnostic: '控制边界拦截',
     control_clip: '速度限幅截断',
     rosout: 'ROS 日志',
@@ -584,7 +586,7 @@
     const setTimer = options.setTimeout || global.setTimeout.bind(global);
     const clearTimer = options.clearTimeout || global.clearTimeout.bind(global);
     const model = new LogModel();
-    let timer = null, requestController = null, busy = false, refreshQueued = false, disposed = false, sessionsLoaded = false, lastSessionsAt = 0, filterTimer = null;
+    let timer = null, requestController = null, busy = false, refreshQueued = false, disposed = false, sessionsLoaded = false, lastSessionsAt = 0, filterTimer = null, lastKnownCurrentSession = '', followingCurrentSession = true;
     function element(tag, className, text) {
       const node = doc.createElement(tag);
       if (className) node.className = className;
@@ -719,7 +721,7 @@
         const eid = Number(g && g.latest_error && g.latest_error.id) || 0;
         const wid = Number(g && g.latest_warning && g.latest_warning.id) || 0;
         if (eid > maxId) maxId = eid;
-        if (!targetSubsystem && wid > maxId) maxId = wid;
+        if (wid > maxId) maxId = wid;
       });
       return maxId;
     }
@@ -926,12 +928,24 @@
           const result = await getJSON('/api/logs/sessions', controller.signal);
           if (generation !== model.generation || disposed) return;
           const saved = session.value;
+          const nextCurrent = String(result.current_session_id || '').trim();
+          const prevCurrent = lastKnownCurrentSession;
+          const currentRotated = Boolean(nextCurrent && prevCurrent && nextCurrent !== prevCurrent);
+          if (nextCurrent) lastKnownCurrentSession = nextCurrent;
           session.replaceChildren();
           (Array.isArray(result.sessions) ? result.sessions : []).forEach(item => {
             const option = element('option', '', (item.label || item.id) + (item.current ? ' · 当前' : '')); option.value = item.id; session.append(option);
           });
-          if (Array.from(session.options).some(item => item.value === saved)) session.value = saved;
-          else if (result.current_session_id) session.value = result.current_session_id;
+          const hasOption = val => Boolean(val && Array.from(session.options).some(item => item.value === val));
+          if ((followingCurrentSession || (currentRotated && saved === prevCurrent)) && hasOption(nextCurrent)) {
+            session.value = nextCurrent;
+            followingCurrentSession = true;
+          } else if (hasOption(saved)) {
+            session.value = saved;
+          } else if (hasOption(nextCurrent)) {
+            session.value = nextCurrent;
+            followingCurrentSession = true;
+          }
           if (model.session !== session.value) model.reset(session.value);
           generation = model.generation;
           sessionsLoaded = true; lastSessionsAt = Date.now(); updateDownload();
@@ -966,7 +980,10 @@
     }
     clearAllBtn.addEventListener('click', clearAllFocusErrors);
     restoreBtn.addEventListener('click', restoreClearedErrors);
-    session.addEventListener('change', resetView);
+    session.addEventListener('change', () => {
+      followingCurrentSession = !lastKnownCurrentSession || session.value === lastKnownCurrentSession;
+      resetView();
+    });
     level.addEventListener('change', resetView);
     subsystem.addEventListener('change', resetView);
     priority.addEventListener('change', () => { render(); });
@@ -980,24 +997,563 @@
     void refreshLogs();
     return {
       refresh: () => refreshLogs(true),
+      notifySessionId(nextId) {
+        const norm = String(nextId || '').trim();
+        if (!norm || norm === lastKnownCurrentSession) return;
+        sessionsLoaded = false;
+        if (followingCurrentSession && !disposed) {
+          if (visible()) {
+            if (busy) refreshQueued = true;
+            else void refreshLogs(true);
+          }
+        }
+      },
       clearFocus: clearAllFocusErrors,
       restoreFocus: restoreClearedErrors,
       model,
       dispose() { disposed = true; refreshQueued = false; cancelRequest(); if (timer) clearTimer(timer); if (filterTimer) clearTimer(filterTimer); doc.removeEventListener('visibilitychange', onVisibility); }
     };
   }
+  // Floating alert popup center: surfaces active blockers and new warning/error
+  // diagnostic entries directly on top of Status Monitor (and every page) so
+  // operators do not need to open the Logs tab to notice faults.
+  function createAlertCenter(container, options = {}) {
+    if (!container) return null;
+    const doc = container.ownerDocument;
+    const win = options.window || (doc && doc.defaultView) || global;
+    const setTimer = options.setTimeout || global.setTimeout.bind(global);
+    const clearTimer = options.clearTimeout || global.clearTimeout.bind(global);
+    const maxVisible = options.maxVisible || 3;
+    const warnAutoDismissMs = options.warnAutoDismissMs == null ? 9000 : options.warnAutoDismissMs;
+    const cards = new Map();
+    const dismissedKeys = new Set();
+    const dismissedSubsystems = new Map();
+    const maxDismissedKeys = 256;
+    let currentSessionId = String(options.sessionId || '').trim();
+    const levelLabels = {blocked: '阻塞', critical: '严重', error: '报错', warning: '告警'};
+    const severityRank = {warning: 1, error: 2, critical: 3, blocked: 3};
+
+    function rememberDismissed(key) {
+      if (!key) return;
+      if (dismissedKeys.has(key)) dismissedKeys.delete(key);
+      dismissedKeys.add(key);
+      while (dismissedKeys.size > maxDismissedKeys) {
+        const oldest = dismissedKeys.values().next().value;
+        if (oldest === undefined) break;
+        dismissedKeys.delete(oldest);
+      }
+    }
+
+    function el(tag, className, text) {
+      const node = doc.createElement(tag);
+      if (className) node.className = className;
+      if (text != null) node.textContent = String(text);
+      return node;
+    }
+
+    function openLogs() {
+      if (win && win.location) win.location.hash = '#logs';
+      api.panel?.refresh?.();
+    }
+
+    function cancelCardTimer(record) {
+      if (record && record.timer != null) {
+        clearTimer(record.timer);
+        record.timer = null;
+      }
+    }
+
+    function scheduleDismiss(record) {
+      cancelCardTimer(record);
+      if (!record || record.autoDismissMs <= 0 || record.paused) return;
+      record.timer = setTimer(() => removeCard(record.id, true, false), record.autoDismissMs);
+    }
+
+    function removeCard(id, markDismissed = false, userDismissed = markDismissed) {
+      const record = cards.get(id);
+      if (!record) return;
+      cancelCardTimer(record);
+      cards.delete(id);
+      if (record.node && record.node.parentNode) record.node.remove();
+      if (markDismissed && record.fingerprint) {
+        rememberDismissed(record.fingerprint);
+        const nextEntryId = Number(record.entryId) || 0;
+        const isLogError = record.source === 'log' && record.subsystem && (record.level === 'error' || record.level === 'critical');
+        const isRecentSubBlocker = (
+          record.source === 'blocker'
+          && record.subsystem
+          && record.id === `blocker:recent_subsystem_error:${record.subsystem}`
+          && (userDismissed || nextEntryId > 0)
+        );
+        if (isLogError || isRecentSubBlocker) {
+          const prevSup = dismissedSubsystems.get(record.subsystem);
+          const prevEntryId = (prevSup && typeof prevSup === 'object') ? (Number(prevSup.entryId) || 0) : 0;
+          if (!(prevEntryId > 0 && nextEntryId > 0 && nextEntryId < prevEntryId)) {
+            dismissedSubsystems.set(record.subsystem, {
+              entryId: Math.max(prevEntryId, nextEntryId),
+              rawLine: String(record.rawLine || ''),
+              cleanedLine: String(record.cleanedLine || ''),
+              detail: String(record.detail || record.title || ''),
+            });
+          }
+        }
+      }
+    }
+
+    function evictIfNeeded(incomingLevel) {
+      const inRank = severityRank[incomingLevel] || 0;
+      while (cards.size >= maxVisible) {
+        let victim = null;
+        for (const record of cards.values()) {
+          if (!victim) { victim = record; continue; }
+          const vSticky = victim.autoDismissMs <= 0 ? 1 : 0;
+          const rSticky = record.autoDismissMs <= 0 ? 1 : 0;
+          const vRank = severityRank[victim.level] || 0;
+          const rRank = severityRank[record.level] || 0;
+          if (rSticky < vSticky) {
+            victim = record;
+          } else if (rSticky === vSticky && (rRank < vRank || (rRank === vRank && record.createdAt < victim.createdAt))) {
+            victim = record;
+          }
+        }
+        if (!victim) break;
+        const vRank = severityRank[victim.level] || 0;
+        if (victim.autoDismissMs <= 0 && vRank >= inRank) break;
+        if (vRank > inRank) break;
+        removeCard(victim.id, false);
+      }
+    }
+
+    let onAction = typeof options.onAction === 'function' ? options.onAction : null;
+    function setActionHandler(handler) {
+      onAction = typeof handler === 'function' ? handler : null;
+    }
+
+    function showCard({id, fingerprint, level, title, detail, time, source, subsystem, sticky, actions: cardActions, entryId, rawLine, cleanedLine}) {
+      const normLevel = Object.hasOwn(levelLabels, level) ? level : 'warning';
+      const fp = fingerprint || `${id}:${normLevel}:${title}:${detail}`;
+      if (dismissedKeys.has(fp)) return false;
+      const existing = cards.get(id);
+      if (existing && existing.fingerprint === fp) {
+        const nextTitle = String(title || '');
+        if (nextTitle && existing.title !== nextTitle) {
+          existing.title = nextTitle;
+          const titleEl = existing.node && existing.node.querySelector('.alert-popup-title');
+          if (titleEl) {
+            titleEl.textContent = clip(nextTitle, 80);
+            titleEl.title = nextTitle;
+          }
+        }
+        return false;
+      }
+      if (existing) {
+        const exId = Number(existing.entryId) || 0;
+        const inId = Number(entryId) || 0;
+        if (exId > 0 && inId > 0 && inId < exId) return false;
+        removeCard(id, false);
+      }
+      if ((source || 'log') === 'log' && subsystem && (normLevel === 'error' || normLevel === 'critical')) {
+        const existingBlocker = cards.get(`blocker:recent_subsystem_error:${subsystem}`);
+        if (existingBlocker) {
+          const bId = Number(existingBlocker.entryId) || 0;
+          const lId = Number(entryId) || 0;
+          if (bId > 0 && lId > 0 && lId < bId) {
+            return false;
+          }
+          if (existingBlocker.hasRecoveryActions) {
+            const existingActions = Array.isArray(existingBlocker.actions) ? existingBlocker.actions : [];
+            if (!Array.isArray(cardActions) || !cardActions.length) {
+              cardActions = existingActions;
+            } else {
+              const seenIds = new Set(cardActions.map(a => a && a.id).filter(Boolean));
+              const merged = [...cardActions];
+              for (const act of existingActions) {
+                if (act && act.id && !seenIds.has(act.id)) {
+                  seenIds.add(act.id);
+                  merged.push(act);
+                }
+              }
+              cardActions = merged;
+            }
+          }
+        }
+        dismissedSubsystems.delete(subsystem);
+        removeCard(`blocker:recent_subsystem_error:${subsystem}`, false);
+      }
+      evictIfNeeded(normLevel);
+      if (cards.size >= maxVisible) return false;
+
+      const node = el('div', `alert-popup ${normLevel}`);
+      node.setAttribute('role', normLevel === 'warning' ? 'status' : 'alert');
+      node.dataset.alertId = id;
+
+      const head = el('div', 'alert-popup-head');
+      const badge = el('span', 'alert-popup-level', levelLabels[normLevel]);
+      const heading = el('strong', 'alert-popup-title', clip(title || '系统异常', 80));
+      heading.title = String(title || '');
+      head.append(badge, heading);
+      if (time) head.append(el('span', 'alert-popup-time', formatShortTime(time)));
+      const closeBtn = el('button', 'alert-popup-close', '×');
+      closeBtn.type = 'button';
+      closeBtn.setAttribute('aria-label', '关闭提示');
+      closeBtn.addEventListener('click', () => removeCard(id, true));
+      head.append(closeBtn);
+      node.append(head);
+
+      const bodyText = clip(detail || '', 260);
+      if (bodyText) node.append(el('p', 'alert-popup-detail', bodyText));
+
+      const actions = el('div', 'alert-popup-actions');
+      const items = Array.isArray(cardActions) ? cardActions.filter(a => a && a.id && a.label).slice(0, 3) : [];
+      if (items.length && (onAction || typeof global.TeleopBlockerAction === 'function')) {
+        items.forEach(act => {
+          const actId = String(act.id);
+          const btn = el('button', act.primary ? 'primary' : '', String(act.label));
+          btn.type = 'button';
+          btn.dataset.actionId = actId;
+          if (!['open_logs', 'open_config', 'open_topics'].includes(actId) && typeof global.TeleopIsControlBusy === 'function') {
+            btn.disabled = Boolean(global.TeleopIsControlBusy());
+          }
+          btn.addEventListener('click', () => {
+            if (actId === 'open_logs') {
+              removeCard(id, true);
+              openLogs();
+              return;
+            }
+            if (actId === 'open_config' || actId === 'open_topics') {
+              removeCard(id, true);
+            }
+            const handler = onAction || global.TeleopBlockerAction;
+            if (typeof handler === 'function') {
+              void Promise.resolve(handler(actId, {id, source, subsystem: subsystem || ''}));
+            }
+          });
+          actions.append(btn);
+        });
+      } else {
+        const logsBtn = el('button', '', '查看运行日志');
+        logsBtn.type = 'button';
+        logsBtn.addEventListener('click', () => {
+          removeCard(id, true);
+          openLogs();
+        });
+        actions.append(logsBtn);
+      }
+      node.append(actions);
+
+      const record = {
+        id,
+        fingerprint: fp,
+        level: normLevel,
+        source: source || 'log',
+        createdAt: Date.now(),
+        subsystem: subsystem || '',
+        detail: String(detail || ''),
+        title: String(title || ''),
+        entryId: Number(entryId) || 0,
+        rawLine: String(rawLine || ''),
+        cleanedLine: String(cleanedLine || ''),
+        actions: items,
+        hasRecoveryActions: items.some(a => a && a.id && a.id !== 'open_logs'),
+        autoDismissMs: sticky ? 0 : (normLevel === 'warning' ? warnAutoDismissMs : 0),
+        paused: false,
+        timer: null,
+        node,
+      };
+      node.addEventListener('mouseenter', () => { record.paused = true; cancelCardTimer(record); });
+      node.addEventListener('mouseleave', () => { record.paused = false; scheduleDismiss(record); });
+      cards.set(id, record);
+      container.prepend(node);
+      scheduleDismiss(record);
+      return true;
+    }
+
+    function isLogSuppressedBySubsystem(sub, entryId, rawLine, cleanedLine, detail) {
+      if (!sub || !dismissedSubsystems.has(sub)) return false;
+      const sup = dismissedSubsystems.get(sub);
+      if (!sup || typeof sup !== 'object') return false;
+      const errId = Number(entryId) || 0;
+      const supId = Number(sup.entryId) || 0;
+      if (errId > 0 && supId > 0) {
+        return errId <= supId;
+      }
+      const supCands = [sup.rawLine, sup.cleanedLine, sup.detail].filter(Boolean);
+      const entryCands = [rawLine, cleanedLine, detail].filter(Boolean);
+      if (!supCands.length) return true;
+      return supCands.some(sc => entryCands.some(ec => ec.includes(sc) || sc.includes(ec)));
+    }
+
+    function pruneClearedCards() {
+      if (!currentSessionId || !doc) return;
+      const cleared = loadClearedState(doc, currentSessionId);
+      if (!hasAnyCleared(cleared)) return;
+      for (const [cardId, record] of Array.from(cards.entries())) {
+        const sub = record.subsystem || 'middleware';
+        const cutoff = clearedCutoffForSubsystem(sub, cleared);
+        if (cutoff <= 0) continue;
+        const isSubBlocker = record.source === 'blocker' && cardId === `blocker:recent_subsystem_error:${sub}`;
+        const isLogCard = record.source === 'log';
+        if ((isSubBlocker || isLogCard) && record.entryId > 0 && record.entryId <= cutoff) {
+          removeCard(cardId, false, false);
+        }
+      }
+    }
+
+    function clearAll() {
+      for (const id of Array.from(cards.keys())) removeCard(id, false);
+      dismissedKeys.clear();
+      dismissedSubsystems.clear();
+    }
+
+    const retiredSessions = new Set();
+
+    function rememberRetiredSession(id) {
+      const norm = String(id || '').trim();
+      if (!norm) return;
+      retiredSessions.add(norm);
+      while (retiredSessions.size > 32) {
+        const oldest = retiredSessions.values().next().value;
+        if (oldest === undefined) break;
+        retiredSessions.delete(oldest);
+      }
+    }
+
+    function isRetiredSession(nextId) {
+      const normalized = String(nextId || '').trim();
+      return Boolean(normalized && retiredSessions.has(normalized));
+    }
+
+    function setSessionId(nextId) {
+      const normalized = String(nextId || '').trim();
+      if (!normalized || normalized === currentSessionId) return false;
+      if (retiredSessions.has(normalized)) return false;
+      const hadPreviousSession = Boolean(currentSessionId);
+      if (hadPreviousSession) {
+        rememberRetiredSession(currentSessionId);
+      }
+      currentSessionId = normalized;
+      if (hadPreviousSession) {
+        clearAll();
+      }
+      api.panel?.notifySessionId?.(normalized);
+      pruneClearedCards();
+      return true;
+    }
+
+    const unsubscribeCleared = subscribeClearedChange(doc, (changedSession) => {
+      const normChanged = String(changedSession || '').trim();
+      if (!currentSessionId && normChanged) currentSessionId = normChanged;
+      if (normChanged && normChanged === currentSessionId) {
+        pruneClearedCards();
+      }
+    });
+
+    function syncBlockers(blockers) {
+      if (blockers && typeof blockers.session_id === 'string' && blockers.session_id.trim()) {
+        if (isRetiredSession(blockers.session_id)) return;
+        setSessionId(blockers.session_id);
+      }
+      const cleared = (currentSessionId && doc) ? loadClearedState(doc, currentSessionId) : null;
+      const items = blockers && Array.isArray(blockers.items) ? blockers.items : [];
+      const activeIds = new Set();
+      const activeFingerprints = new Set();
+      items.forEach(item => {
+        if (!item) return;
+        const sev = item.severity === 'blocked' ? 'blocked' : item.severity === 'warning' ? 'warning' : '';
+        if (!sev) return;
+        const code = String(item.code || item.title || 'blocker');
+        const sub = String(item.subsystem || '');
+        const id = `blocker:${code}:${sub}`;
+        const title = String(item.title || '系统阻塞');
+        const detail = String(item.detail || '');
+        const itemErrId = Number(item.latest_error_id) || 0;
+        if (code === 'recent_subsystem_error' && sub) {
+          const cutoff = cleared ? clearedCutoffForSubsystem(sub, cleared) : 0;
+          if (itemErrId > 0 && cutoff > 0 && itemErrId <= cutoff) {
+            return;
+          }
+          for (const existing of cards.values()) {
+            if (existing.source === 'log' && existing.subsystem === sub && (existing.level === 'error' || existing.level === 'critical')) {
+              return;
+            }
+          }
+          if (dismissedSubsystems.has(sub)) {
+            const sup = dismissedSubsystems.get(sub);
+            if (!sup || typeof sup !== 'object') {
+              return;
+            }
+            const supId = Number(sup.entryId) || 0;
+            if (itemErrId > 0 && supId > 0) {
+              if (itemErrId <= supId) {
+                return;
+              }
+              dismissedSubsystems.delete(sub);
+            } else {
+              const candidates = [sup.rawLine, sup.cleanedLine, sup.detail].filter(Boolean);
+              if (!candidates.length || candidates.some(c => detail.includes(c) || c.includes(detail))) {
+                return;
+              }
+              dismissedSubsystems.delete(sub);
+            }
+          }
+        }
+        const itemActions = Array.isArray(item.actions) ? item.actions : [];
+        // Use latest_error_id (or detail) rather than sliding-window count title so 5-minute
+        // decay (e.g. "2 条错误" -> "1 条错误" with the same latest_error_id) does not re-pop.
+        const fpIdentity = code === 'recent_subsystem_error'
+          ? String(itemErrId || detail)
+          : `${title}:${detail}`;
+        const fp = `${id}:${sev}:${fpIdentity}:${itemActions.map(a => a && a.id || '').join(',')}`;
+        activeIds.add(id);
+        activeFingerprints.add(fp);
+        showCard({
+          id,
+          fingerprint: fp,
+          level: sev,
+          title,
+          detail,
+          time: blockers.updated_at,
+          source: 'blocker',
+          subsystem: sub,
+          sticky: sev === 'blocked',
+          actions: itemActions,
+          entryId: code === 'recent_subsystem_error' ? (Number(item.latest_error_id) || 0) : 0,
+          rawLine: code === 'recent_subsystem_error' ? detail.slice(0, 200) : '',
+        });
+      });
+      for (const [id, record] of Array.from(cards.entries())) {
+        if (record.source === 'blocker' && !activeIds.has(id)) removeCard(id, false);
+      }
+      for (const fp of Array.from(dismissedKeys)) {
+        if (
+          fp.startsWith('blocker:')
+          && !fp.startsWith('blocker:recent_subsystem_error:')
+          && !activeFingerprints.has(fp)
+        ) {
+          dismissedKeys.delete(fp);
+        }
+      }
+    }
+
+    function pushLogEntry(entry) {
+      if (!entry) return false;
+      const lvl = levelOf(entry);
+      const sev = (lvl === 'critical' || lvl === 'fatal') ? 'critical' : lvl === 'error' ? 'error' : lvl === 'warning' ? 'warning' : '';
+      if (!sev) return false;
+      const explained = explainEntry(entry);
+      const cleaned = cleanDisplayMessage(entry.message).text.trim();
+      const srcText = sourceLabel(entry.source);
+      const title = explained ? explained.title : (srcText ? srcText + ' 异常' : '运行异常');
+      const detail = explained
+        ? (explained.hint || cleaned)
+        : (cleaned || '请切换至运行日志页查看详情');
+      const sub = String(entry.subsystem || 'middleware');
+      const entryId = Number(entry.id) || 0;
+      if (entryId > 0 && currentSessionId && doc) {
+        const cutoff = clearedCutoffForSubsystem(sub, loadClearedState(doc, currentSessionId));
+        if (cutoff > 0 && entryId <= cutoff) return false;
+      }
+      const id = `log:${sub}:${explained ? explained.groupKey : (entry.kind || sev)}`;
+      const fp = `${id}:${entry.id || ''}`;
+      if (dismissedKeys.has(fp)) return false;
+      const existing = cards.get(id);
+      if (existing && existing.fingerprint === fp) return false;
+      const rawLine = (String(entry.message || '').trim().split('\n')[0] || '').trim().slice(0, 200);
+      const cleanedLine = (cleaned.split('\n')[0] || '').trim().slice(0, 200);
+      if ((sev === 'error' || sev === 'critical') && isLogSuppressedBySubsystem(sub, entry.id, rawLine, cleanedLine, detail)) {
+        return false;
+      }
+      const logActions = ((sev === 'error' || sev === 'critical') && sub === 'hardware')
+        ? [{id: 'open_logs', label: '查看运行日志', primary: true}, {id: 'clear_arms', label: '机械臂清错'}]
+        : undefined;
+      return showCard({
+        id,
+        fingerprint: fp,
+        level: sev,
+        title,
+        detail,
+        time: entry.time,
+        source: 'log',
+        subsystem: sub,
+        sticky: sev === 'error' || sev === 'critical',
+        actions: logActions,
+        entryId: Number(entry.id) || 0,
+        rawLine,
+        cleanedLine,
+      });
+    }
+
+    function isLogEntryBlockedByCapacity(entry) {
+      if (!entry) return false;
+      const lvl = levelOf(entry);
+      const sev = (lvl === 'critical' || lvl === 'fatal') ? 'critical' : lvl === 'error' ? 'error' : '';
+      if (!sev) return false;
+      const explained = explainEntry(entry);
+      const cleaned = cleanDisplayMessage(entry.message).text.trim();
+      const detail = explained
+        ? (explained.hint || cleaned)
+        : (cleaned || '请切换至运行日志页查看详情');
+      const sub = String(entry.subsystem || 'middleware');
+      const entryId = Number(entry.id) || 0;
+      if (entryId > 0 && currentSessionId && doc) {
+        const cutoff = clearedCutoffForSubsystem(sub, loadClearedState(doc, currentSessionId));
+        if (cutoff > 0 && entryId <= cutoff) return false;
+      }
+      const id = `log:${sub}:${explained ? explained.groupKey : (entry.kind || sev)}`;
+      const fp = `${id}:${entry.id || ''}`;
+      if (dismissedKeys.has(fp)) return false;
+      const existing = cards.get(id);
+      if (existing && existing.fingerprint === fp) return false;
+      const rawLine = (String(entry.message || '').trim().split('\n')[0] || '').trim().slice(0, 200);
+      const cleanedLine = (cleaned.split('\n')[0] || '').trim().slice(0, 200);
+      if (isLogSuppressedBySubsystem(sub, entry.id, rawLine, cleanedLine, detail)) return false;
+      return cards.size >= maxVisible;
+    }
+
+    return {
+      syncBlockers,
+      pushLogEntry,
+      isLogEntryBlockedByCapacity,
+      setActionHandler,
+      setSessionId,
+      isRetiredSession,
+      clear: clearAll,
+      size: () => cards.size,
+      dispose() {
+        unsubscribeCleared();
+        for (const id of Array.from(cards.keys())) removeCard(id, false);
+      },
+    };
+  }
+
   // Sidebar badge: polls only the error summary so errors are visible from
   // every page, including when the log page itself is not open.
   function watchBadge(link, options = {}) {
     if (!link) return null;
     const fetcher = options.fetch || global.fetch.bind(global);
+    const alertCenter = options.alertCenter || null;
     const doc = link.ownerDocument;
     const badge = doc.createElement('span');
     badge.className = 'diagnostic-log-badge'; badge.hidden = true;
     link.append(badge);
     let timer = null;
+    let disposed = false;
     let lastSessionId = '';
     let lastSummary = [];
+    let baselineReady = false;
+    const retiredBadgeSessions = new Set();
+    const seenErrorIds = new Map();
+    const seenWarningIds = new Map();
+    function rememberRetiredBadgeSession(id) {
+      const norm = String(id || '').trim();
+      if (!norm) return;
+      retiredBadgeSessions.add(norm);
+      while (retiredBadgeSessions.size > 32) {
+        const oldest = retiredBadgeSessions.values().next().value;
+        if (oldest === undefined) break;
+        retiredBadgeSessions.delete(oldest);
+      }
+    }
     function applyBadge() {
       const cleared = lastSessionId ? loadClearedState(doc, lastSessionId) : null;
       const count = recentErrors(lastSummary, cleared);
@@ -1005,28 +1561,127 @@
       badge.hidden = count === 0;
       link.title = count ? '最近 5 分钟有 ' + count + ' 条错误' : '';
     }
+    function notifyNewEntries() {
+      const cleared = lastSessionId ? loadClearedState(doc, lastSessionId) : null;
+      lastSummary.forEach(group => {
+        if (!group) return;
+        const sub = String(group.subsystem || 'middleware');
+        const err = group.latest_error;
+        const warn = group.latest_warning;
+        const errId = err ? (Number(err.id) || 0) : 0;
+        const warnId = warn ? (Number(warn.id) || 0) : 0;
+        if (!baselineReady) {
+          seenErrorIds.set(sub, errId);
+          seenWarningIds.set(sub, warnId);
+          return;
+        }
+        const cutoff = clearedCutoffForSubsystem(sub, cleared);
+        const prevErr = seenErrorIds.get(sub) || 0;
+        if (err && errId > prevErr) {
+          const errEntry = {level: 'error', subsystem: sub, ...err};
+          if (alertCenter && !isEntryFocusCleared(errEntry, cleared)) {
+            const shown = alertCenter.pushLogEntry(errEntry);
+            const capacityBlocked = !shown && Boolean(alertCenter.isLogEntryBlockedByCapacity?.(errEntry));
+            if (!capacityBlocked) seenErrorIds.set(sub, errId);
+          } else {
+            seenErrorIds.set(sub, errId);
+          }
+        }
+        const prevWarn = seenWarningIds.get(sub) || 0;
+        if (warn && warnId > prevWarn) {
+          seenWarningIds.set(sub, warnId);
+          const warnEntry = {level: 'warning', subsystem: sub, ...warn};
+          if (alertCenter && !(cutoff > 0 && warnId <= cutoff)) alertCenter.pushLogEntry(warnEntry);
+        }
+      });
+      baselineReady = true;
+    }
     const unsubscribe = subscribeClearedChange(doc, changedSession => {
       if (!lastSessionId || changedSession === lastSessionId) applyBadge();
     });
+    let polling = false;
+    let activeController = null;
     async function poll() {
+      if (disposed || polling) return;
+      polling = true;
+      let fetchTimer = null;
+      let controller = null;
       try {
         if (!doc.hidden) {
-          const response = await fetcher('/api/logs?limit=1&level=error&priority=0', {headers: {'Accept': 'application/json'}});
+          const fetchOpts = {headers: {'Accept': 'application/json'}};
+          const timeoutMs = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : 4000;
+          if (typeof global.AbortController === 'function') {
+            controller = new global.AbortController();
+            activeController = controller;
+            fetchOpts.signal = controller.signal;
+            fetchTimer = global.setTimeout(() => {
+              try { controller.abort(); } catch (_) {}
+            }, timeoutMs);
+          }
+          const response = await fetcher('/api/logs?limit=1&level=error&priority=0', fetchOpts);
+          if (disposed) return;
           if (response.ok) {
             const data = await response.json();
-            lastSessionId = data.session_id || '';
+            if (disposed) return;
+            const nextSession = String(data.session_id || '').trim();
+            if (
+              nextSession
+              && (retiredBadgeSessions.has(nextSession) || Boolean(alertCenter?.isRetiredSession?.(nextSession)))
+            ) {
+              return;
+            }
+            if (lastSessionId && nextSession && nextSession !== lastSessionId) {
+              rememberRetiredBadgeSession(lastSessionId);
+              // Keep baselineReady = true on live runtime session rotation so startup errors
+              // emitted in the first 5s of the new session are immediately notified rather
+              // than swallowed as historical baseline.
+              baselineReady = true;
+              seenErrorIds.clear();
+              seenWarningIds.clear();
+              if (typeof alertCenter?.setSessionId === 'function') {
+                alertCenter.setSessionId(nextSession);
+              } else {
+                alertCenter?.clear?.();
+              }
+            }
+            if (nextSession) {
+              lastSessionId = nextSession;
+              alertCenter?.setSessionId?.(nextSession);
+            }
             lastSummary = Array.isArray(data.summary) ? data.summary : [];
             applyBadge();
+            notifyNewEntries();
           }
         }
       } catch (_) { /* the connection indicator already reports middleware loss */ }
-      timer = global.setTimeout(poll, options.interval || 5000);
+      finally {
+        if (fetchTimer !== null) global.clearTimeout(fetchTimer);
+        if (activeController === controller) activeController = null;
+        polling = false;
+        if (!disposed) {
+          timer = global.setTimeout(poll, options.interval || 5000);
+        }
+      }
     }
     void poll();
-    return {badge, dispose() { unsubscribe(); if (timer) global.clearTimeout(timer); }};
+    return {
+      badge,
+      dispose() {
+        disposed = true;
+        unsubscribe();
+        if (activeController) {
+          try { activeController.abort(); } catch (_) {}
+          activeController = null;
+        }
+        if (timer) {
+          global.clearTimeout(timer);
+          timer = null;
+        }
+      },
+    };
   }
   const api = {
-    mount, watchBadge, recentErrors, subsystemLabel, sourceLabel, kindLabel,
+    mount, watchBadge, createAlertCenter, recentErrors, subsystemLabel, sourceLabel, kindLabel,
     cleanDisplayMessage, explainEntry, collapseEntries,
     isEntryFocusCleared, isGroupErrorCleared,
     LogModel, sortEntries, mergeEntries, visibleEntries, incidentExplanation, formatTime, clip,
@@ -1037,7 +1692,10 @@
     const boot = () => {
       // The page starts hidden; the router calls panel.refresh() when it opens.
       api.panel = mount(global.document.getElementById('diagnosticLogsPanel'));
-      watchBadge(global.document.querySelector('nav a[data-page="logs"]'));
+      const alertCenter = createAlertCenter(global.document.getElementById('alertPopupStack'));
+      global.TeleopAlerts = alertCenter;
+      api.alerts = alertCenter;
+      watchBadge(global.document.querySelector('nav a[data-page="logs"]'), {alertCenter});
     };
     if (global.document.readyState === 'loading') global.document.addEventListener('DOMContentLoaded', boot, {once: true}); else boot();
   }

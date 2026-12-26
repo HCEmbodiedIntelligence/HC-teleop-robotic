@@ -27,25 +27,13 @@ from .mcap_schema_inspect import (
     _get_msg_def,
     _ordinary_capture,
 )
+from tools.runtime.cpu_topology import (
+    is_auto_exported_topology_var as _is_auto_exported_topology_var,
+    load_cpu_topology as _load_cpu_topology,
+    parse_cpu_list as _parse_cpu_list,
+)
 from .recording_cdr import write_string
 from .x1_recording import ordinary_x1_capture
-
-
-def _parse_cpu_list(text: str) -> set[int]:
-    cpus: set[int] = set()
-    for part in str(text).split(","):
-        part = part.strip()
-        if not part:
-            continue
-        if "-" in part:
-            start_s, end_s = part.split("-", 1)
-            start, end = int(start_s), int(end_s)
-            if end < start:
-                raise ValueError(f"invalid cpu range: {part}")
-            cpus.update(range(start, end + 1))
-        else:
-            cpus.add(int(part))
-    return cpus
 
 
 def _resolve_recording_cpu_affinity(
@@ -57,6 +45,7 @@ def _resolve_recording_cpu_affinity(
     recording_cpus_env: str | None = None,
 ) -> set[int] | None:
     """Pick non-control CPUs for recording workers when >= 4 cores are available."""
+    explicit_allowed = allowed is not None
     if allowed is None:
         if not hasattr(os, "sched_getaffinity"):
             return None
@@ -69,11 +58,47 @@ def _resolve_recording_cpu_affinity(
     if not allowed:
         return None
 
-    rec_choice = (
+    assignable = set(allowed)
+    if not explicit_allowed:
+        try:
+            from tools.runtime.process_policy import _detect_cgroup_cpuset, _detect_online_cpus
+
+            on = _detect_online_cpus()
+            cg = _detect_cgroup_cpuset()
+            eff = (on & cg) if (on and cg) else (on or cg)
+            if eff:
+                assignable = eff
+        except Exception:
+            assignable = set(allowed)
+
+    total_cpus = cpu_count if cpu_count is not None else (os.cpu_count() or len(assignable))
+    topo = None
+    try:
+        topo = _load_cpu_topology(prefer_mode_specific=True)
+    except Exception:
+        topo = None
+    topology_active_env = os.environ.get("HC_TOPOLOGY_ACTIVE", "").strip()
+    if topology_active_env == "1":
+        topology_active = True
+    elif topology_active_env == "0":
+        topology_active = False
+    else:
+        min_cores = max(1, int(topo.min_cores)) if topo is not None else 12
+        host_avail = len(allowed) if explicit_allowed else len(assignable)
+        topology_active = total_cpus >= min_cores and host_avail >= min_cores
+
+    raw_rec_choice = (
         os.environ.get("HC_RECORDING_CPUS", "auto")
         if recording_cpus_env is None
         else recording_cpus_env
-    ).strip().lower()
+    )
+    rec_choice = raw_rec_choice.strip().lower()
+    if (
+        recording_cpus_env is None
+        and not topology_active
+        and _is_auto_exported_topology_var("HC_RECORDING_CPUS", raw_rec_choice)
+    ):
+        rec_choice = "auto"
     if rec_choice in {"off", "none", "false", ""}:
         return None
     if rec_choice != "auto":
@@ -81,16 +106,17 @@ def _resolve_recording_cpu_affinity(
             requested = _parse_cpu_list(rec_choice)
         except ValueError:
             return None
-        candidate = allowed & requested
+        pool = allowed if explicit_allowed else assignable
+        candidate = pool & requested
         return candidate if candidate and candidate != allowed else None
 
-    total_cpus = cpu_count if cpu_count is not None else (os.cpu_count() or len(allowed))
     if total_cpus < 4 or len(allowed) < 4:
         return None
 
     if isolated_text is None:
         try:
-            isolated_text = Path("/sys/devices/system/cpu/isolated").read_text(encoding="utf-8")
+            with open("/sys/devices/system/cpu/isolated", encoding="utf-8") as f:
+                isolated_text = f.read()
         except OSError:
             isolated_text = ""
     try:
@@ -98,16 +124,45 @@ def _resolve_recording_cpu_affinity(
     except ValueError:
         isolated_cpus = set()
 
+    if topology_active and topo is not None:
+        pool = allowed if explicit_allowed else assignable
+        if topo.recording_cpus:
+            topo_cand = (pool & set(topo.recording_cpus)) - isolated_cpus
+            if control_cpu_env is not None:
+                ctrl_override = control_cpu_env.strip().lower()
+                if ctrl_override not in {"auto", "off", "none", "false", ""}:
+                    try:
+                        topo_cand.discard(int(ctrl_override))
+                    except ValueError:
+                        pass
+            if topo_cand:
+                return topo_cand if topo_cand != allowed else None
+        elif recording_cpus_env is None:
+            # cpu_topology.local.env explicitly disabled HC_RECORDING_CPUS (e.g. "off").
+            return None
+
     control_cpus = set(isolated_cpus)
-    ctrl_choice = (
+    if topology_active and topo is not None:
+        control_cpus.update(topo.rt_exclusive_cpus)
+        for rt_cpu in (topo.marvin_rt_cpu, topo.v23_cpu, topo.control_cpu):
+            if rt_cpu is not None:
+                control_cpus.add(rt_cpu)
+    raw_ctrl_choice = (
         os.environ.get("HC_CONTROL_CPU", "auto")
         if control_cpu_env is None
         else control_cpu_env
-    ).strip().lower()
+    )
+    ctrl_choice = raw_ctrl_choice.strip().lower()
+    if (
+        control_cpu_env is None
+        and not topology_active
+        and _is_auto_exported_topology_var("HC_CONTROL_CPU", raw_ctrl_choice)
+    ):
+        ctrl_choice = "auto"
     if ctrl_choice == "auto":
         if isolated_cpus:
             control_cpus.add(3 if 3 in isolated_cpus else max(isolated_cpus))
-        else:
+        elif not (topology_active and topo is not None and control_cpus):
             control_cpus.add(max(allowed))
     elif ctrl_choice not in {"off", "none", "false", ""}:
         try:
@@ -146,6 +201,14 @@ def _resolve_recording_nice(nice_delta: int | None = None) -> int:
             pass
     if nice_delta is not None:
         return max(0, min(19, int(nice_delta)))
+    try:
+        from tools.runtime.process_policy import resolve_role_policy
+
+        policy = resolve_role_policy("recording_writer")
+        if policy.nice is not None:
+            return max(0, min(19, int(policy.nice)))
+    except Exception:
+        pass
     return 5
 
 
@@ -153,7 +216,13 @@ def _lower_recording_priority(nice_delta: int | None = None) -> None:
     """Best-effort process priority reduction and CPU isolation for recording workers."""
     try:
         if os.name == "posix":
-            os.nice(_resolve_recording_nice(nice_delta))
+            target_nice = _resolve_recording_nice(nice_delta)
+            cur_nice = os.nice(0)
+            if isinstance(cur_nice, int) and not isinstance(cur_nice, bool):
+                if cur_nice < target_nice:
+                    os.nice(target_nice - cur_nice)
+            else:
+                os.nice(target_nice)
         elif os.name == "nt":
             import ctypes
 

@@ -2,16 +2,32 @@ import {
   $,
   $$,
   DEFAULT_TOPIC_DESCRIPTIONS,
+  beginControlMutation,
+  clearPendingTopicRenames,
+  cloneConfig,
+  closeSafeDialog,
   config,
+  configActionInFlight,
+  controlMutationPending,
   datasetFormat,
   discoveredTopics,
+  endControlMutation,
+  getPath,
+  openSafeDialog,
+  pendingTopicRenames,
+  persistedConfig,
   profilesData,
   setConfig,
+  setConfigActionInFlight,
+  setControlMutationPending,
   setDatasetFormat,
+  setPersistedConfig,
   setProfilesData,
   setText,
+  syncControlSourceState,
   titles,
   updateUploadPanel,
+  ws,
 } from './state.js';
 import {
   api,
@@ -23,12 +39,16 @@ import {
 import {
   bindInterventionControls,
   connectWebSocket,
+  isControlBusy,
   isPageVisible,
+  refreshStatus,
+  renderSafetyButton,
   renderStatus,
+  syncControlBusyUi,
   toggleSafety,
   updateStatusPolling,
 } from './telemetry.js';
-import { renderCameraCompatibilityHint } from './camera.js';
+import { renderCameraCompatibilityHint, renderCameraStreams, renderCameraTopicOptions } from './camera.js';
 import {
   loadTopics,
   openRecordingEditor,
@@ -42,6 +62,7 @@ import {
   configureProfileDialog,
   loadProfiles,
   renderConfig,
+  renderConfigInterface,
   renderProfileDetail,
   renderProfiles,
   renderStandardTopics,
@@ -81,12 +102,14 @@ export function route() {
 
 
 export async function init() {
+  if ($('#stopButton')) {
+    $('#stopButton').onclick = toggleSafety;
+    renderSafetyButton({});
+  }
   restoreDatasetDownloadJobs();
   bindInterventionControls();
   route();
   bindSimulationControls();
-  loadSimulation();
-  setInterval(()=>{if(isPageVisible())loadSimulation();},2000);
   window.addEventListener('hashchange',route);
   try {
     if (typeof fetch === 'function') {
@@ -99,18 +122,24 @@ export async function init() {
       }
     }
   } catch (_) {}
+  loadSimulation({ background: true });
+  setInterval(()=>{if(isPageVisible())loadSimulation({ background: true });},2000);
   try {
-    setConfig(await api('/api/config'));
-    for(const item of config.ros?.subscriptions||[]) {
+    const loadedCfg = await api('/api/config');
+    for(const item of loadedCfg?.ros?.subscriptions||[]) {
       if(!item.description&&DEFAULT_TOPIC_DESCRIPTIONS[item.topic])item.description=DEFAULT_TOPIC_DESCRIPTIONS[item.topic];
     }
+    setPersistedConfig(loadedCfg);
+    setConfig(cloneConfig(loadedCfg));
     renderConfig();
     renderRecordTypeOptions();
     setText('#cameraConfigError','');
   } catch(error){setText('#cameraConfigError',`相机配置加载失败：${error.message}。请刷新页面重试。`);toast(error.message,true);}
   try {setProfilesData(await api('/api/robot-profiles'));renderProfiles();renderStandardTopics();renderRecordingRules();}
   catch(error){toast(error.message,true);}
-  connectWebSocket();
+  if (!ws || ws.readyState >= 2) {
+    connectWebSocket();
+  }
   updateStatusPolling({ immediate: true });
   $('#refreshTopics').onclick=loadTopics;
   $('#recordTopic').onchange=()=>{
@@ -118,11 +147,12 @@ export async function init() {
     if(match?.types?.length)renderRecordTypeOptions(match.types[0]);
   };
   $('#addRecording').onclick=()=>openRecordingEditor();
-  $('#closeRecordingEdit').onclick=$('#cancelRecordingEdit').onclick=()=>$('#recordingEditDialog').close();
+  $('#closeRecordingEdit').onclick=$('#cancelRecordingEdit').onclick=()=>closeSafeDialog($('#recordingEditDialog'));
   $('#recordingEditForm').onsubmit=saveRecordingEditor;
   $('#refreshProfiles').onclick=()=>loadProfiles($('#robotProfileSelect').value);
   $('#robotProfileSelect').onchange=renderProfileDetail;
   $('#deleteProfile').onclick=async()=>{
+    if (configActionInFlight || isControlBusy()) return;
     const profileId=$('#robotProfileSelect').value;
     if(!profileId)return;
     const profile=profilesData.profiles.find(p=>p.id===profileId);
@@ -132,15 +162,25 @@ export async function init() {
       ?`确认删除当前活动机器人配置 “${name}” (${profileId}) 及其全部模型和配置文件？\n注意：删除后当前活动配置将被清空。`
       :`确认删除机器人配置 “${name}” (${profileId}) 及其全部模型和配置文件？`;
     if(!confirm(msg))return;
+    if (configActionInFlight || isControlBusy()) return;
+    setConfigActionInFlight(true);
+    beginControlMutation();
+    syncControlBusyUi();
     try {
       const result=await api(`/api/robot-profiles/${encodeURIComponent(profileId)}`,{method:'DELETE'});
       if(result.cleared_active){
         profilesData.active='';
         if(config?.robot_profiles)config.robot_profiles.active='';
+        if(persistedConfig?.robot_profiles)persistedConfig.robot_profiles.active='';
       }
       toast(`已删除机器人配置：${name}`);
       await loadProfiles();
     } catch(error){toast(`删除失败：${error.message}`,true);}
+    finally {
+      setConfigActionInFlight(false);
+      endControlMutation();
+      syncControlBusyUi();
+    }
   };
   $('#activateProfile').onclick=()=>configAction(async()=>{
     const profileId=$('#robotProfileSelect').value;
@@ -148,34 +188,275 @@ export async function init() {
     try {
       const result=await api(`/api/robot-profiles/${encodeURIComponent(profileId)}/activate`,{method:'POST'});
       profilesData.active=result.active;
-      setConfig(result.config);
+      setPersistedConfig(result.config);
+      setConfig(cloneConfig(result.config));
       renderConfig();
       await loadProfiles(result.active);
       notifyConfigApplied(result,'机器人配置已保存');
-    } catch(error){toast(`应用失败：${error.message}`,true);}
+    } catch(error){
+      if (error?.payload?.config && typeof error.payload.config === 'object') {
+        if (error.payload.active) profilesData.active = error.payload.active;
+        setPersistedConfig(error.payload.config);
+        setConfig(cloneConfig(error.payload.config));
+        renderConfig();
+        await loadProfiles(profilesData.active).catch(()=>{});
+      }
+      toast(`应用失败：${error.message}`,true);
+    }
   });
+  const snapshotConfigState=()=>config?cloneConfig(config):null;
+  const captureDirtyCameraDom=(baseCfg)=>{
+    const selects=new Map();
+    const codecs=new Map();
+    const baseStreams=Array.isArray(baseCfg?.camera?.streams)?baseCfg.camera.streams:[];
+    $$('[data-camera-select]').forEach((sel, idx)=>{
+      const key=String(sel?.dataset?.cameraSelect||'');
+      const curVal=String(sel?.value??'');
+      const baseStream=baseStreams.find(s=>String(s?.id||'')===key)||baseStreams[idx];
+      const baseVal=baseStream?.enabled===false?'':String(baseStream?.topic||'');
+      if(key && curVal!==baseVal) selects.set(key, curVal);
+    });
+    $$('[data-camera-codec]').forEach((sel, idx)=>{
+      const key=String(sel?.dataset?.cameraCodec||'');
+      const curVal=String(sel?.value??'');
+      const baseStream=baseStreams.find(s=>String(s?.id||'')===key)||baseStreams[idx];
+      const baseVal=String(baseStream?.codec||baseCfg?.camera?.codec||'H264');
+      if(key && curVal && curVal!==baseVal) codecs.set(key, curVal);
+    });
+    const inputs=new Map();
+    $$('[data-path]').forEach(inp=>{
+      const p=String(inp?.dataset?.path||'');
+      if(!p.startsWith('camera.'))return;
+      const cur=inp.type==='checkbox'?Boolean(inp.checked):String(inp.value??'');
+      const baseRaw=getPath(baseCfg, p);
+      const base=inp.type==='checkbox'?Boolean(baseRaw):String(baseRaw??'');
+      if(cur!==base) inputs.set(p, cur);
+    });
+    return {selects, codecs, inputs};
+  };
+  const restoreDirtyCameraDom=(snap)=>{
+    if(!snap)return;
+    let changed=false;
+    $$('[data-camera-select]').forEach(sel=>{
+      const key=String(sel?.dataset?.cameraSelect||'');
+      if(!snap.selects.has(key))return;
+      const wanted=snap.selects.get(key);
+      const hasOpt=Array.from(sel.options||[]).some(o=>o.value===wanted);
+      if(hasOpt && sel.value!==wanted){
+        sel.value=wanted;
+        changed=true;
+      }
+    });
+    $$('[data-camera-codec]').forEach(sel=>{
+      const key=String(sel?.dataset?.cameraCodec||'');
+      if(!snap.codecs?.has(key))return;
+      const wanted=snap.codecs.get(key);
+      const hasOpt=Array.from(sel.options||[]).some(o=>o.value===wanted);
+      if(hasOpt && sel.value!==wanted){
+        sel.value=wanted;
+        changed=true;
+      }
+    });
+    $$('[data-path]').forEach(inp=>{
+      const p=String(inp?.dataset?.path||'');
+      if(!snap.inputs.has(p))return;
+      const wanted=snap.inputs.get(p);
+      if(inp.type==='checkbox') inp.checked=Boolean(wanted);
+      else inp.value=String(wanted);
+      changed=true;
+    });
+    if(changed) renderCameraCompatibilityHint();
+  };
+  const applySavedConfig=(nextCfg, scope='all', dirtyCameraDom=null)=>{
+    if (scope === 'config' && config && typeof config === 'object') {
+      setPersistedConfig(nextCfg, { preserveTopicRenames: true });
+      const merged = cloneConfig(nextCfg);
+      if (config.camera !== undefined) merged.camera = cloneConfig(config.camera);
+      if (config.ros && typeof config.ros === 'object') {
+        if (!merged.ros || typeof merged.ros !== 'object') merged.ros = {};
+        if (config.ros.recording !== undefined) merged.ros.recording = cloneConfig(config.ros.recording);
+        if (Array.isArray(config.ros.subscriptions)) merged.ros.subscriptions = cloneConfig(config.ros.subscriptions);
+      }
+      setConfig(merged);
+      const configRoot = $('#config');
+      const cfgInputs = configRoot
+        ? $$('[data-path]', configRoot)
+        : $$('[data-path]').filter(el => !String(el?.dataset?.path || '').startsWith('camera.'));
+      for (const input of cfgInputs) {
+        const val = getPath(merged, input.dataset.path);
+        if (input.type === 'checkbox') input.checked = Boolean(val);
+        else input.value = val ?? '';
+        if (input.dataset) delete input.dataset.dirty;
+      }
+      renderConfigInterface();
+      return;
+    }
+    if (scope === 'cameras' && config && typeof config === 'object') {
+      setPersistedConfig(nextCfg, { preserveTopicRenames: true });
+      const merged = cloneConfig(config);
+      merged.camera = cloneConfig(nextCfg?.camera || {});
+      const enabledCamTopics = new Set(
+        (Array.isArray(nextCfg?.camera?.streams) ? nextCfg.camera.streams : [])
+          .filter(stream => stream?.enabled && stream?.topic)
+          .map(stream => String(stream.topic))
+      );
+      for (const [oldTopic, newTopic] of [...pendingTopicRenames.entries()]) {
+        if (enabledCamTopics.has(newTopic)) pendingTopicRenames.delete(oldTopic);
+      }
+      if (Array.isArray(nextCfg?.ros?.subscriptions) && enabledCamTopics.size) {
+        if (!merged.ros || typeof merged.ros !== 'object') merged.ros = {};
+        const curSubs = Array.isArray(merged.ros.subscriptions) ? merged.ros.subscriptions : [];
+        for (const sub of nextCfg.ros.subscriptions) {
+          if (sub?.topic && enabledCamTopics.has(sub.topic) && !curSubs.some(item => item?.topic === sub.topic)) {
+            curSubs.push(cloneConfig(sub));
+          }
+        }
+        merged.ros.subscriptions = curSubs;
+      }
+      setConfig(merged);
+      $$('[data-path]').forEach(input => {
+        if (!String(input?.dataset?.path || '').startsWith('camera.')) return;
+        const val = getPath(merged, input.dataset.path);
+        if (input.type === 'checkbox') input.checked = Boolean(val);
+        else input.value = val ?? '';
+      });
+      renderCameraStreams();
+      renderCameraCompatibilityHint();
+      renderRecordingRules();
+      renderStandardTopics();
+      return;
+    }
+    setPersistedConfig(nextCfg);
+    if (scope === 'recording' && config && typeof config === 'object') {
+      const merged = cloneConfig(config);
+      if (!merged.ros || typeof merged.ros !== 'object') merged.ros = {};
+      merged.ros.recording = cloneConfig(nextCfg?.ros?.recording || {});
+      merged.ros.subscriptions = cloneConfig(nextCfg?.ros?.subscriptions || []);
+      merged.camera = cloneConfig(nextCfg?.camera || merged.camera || {});
+      setConfig(merged);
+      clearPendingTopicRenames();
+      const recCfg = merged?.ros?.recording || {};
+      if ($('#topicRecordingDirectory')) $('#topicRecordingDirectory').value = recCfg.directory || 'runtime/topic_recordings';
+      if ($('#topicRecordingFormat')) $('#topicRecordingFormat').value = recCfg.format || 'mcap';
+      if ($('#topicRecordingLerobotFps')) $('#topicRecordingLerobotFps').value = recCfg.lerobot_fps ?? 15;
+      if ($('#topicRecordingLerobotTask')) $('#topicRecordingLerobotTask').value = recCfg.lerobot_task || '遥操作';
+      updateRecordingFormatFields();
+      renderRecordingRules();
+      renderStandardTopics();
+      renderCameraStreams();
+      renderCameraCompatibilityHint();
+      restoreDirtyCameraDom(dirtyCameraDom);
+      return;
+    }
+    setConfig(cloneConfig(nextCfg));
+    renderConfig();
+  };
+  const handleFailedConfigSave=(prevConfig,error,scope='all',dirtyCameraDom=null)=>{
+    // 503 means the server already persisted payload.config on disk before control_runtime failed.
+    if (error?.payload?.config && typeof error.payload.config === 'object') {
+      applySavedConfig(error.payload.config, scope, dirtyCameraDom);
+    } else {
+      const rollbackCfg = persistedConfig ? cloneConfig(persistedConfig) : prevConfig;
+      if (rollbackCfg) {
+        if (scope === 'config' && prevConfig) {
+          const merged = cloneConfig(rollbackCfg);
+          if (prevConfig.camera !== undefined) merged.camera = cloneConfig(prevConfig.camera);
+          if (prevConfig.ros && typeof prevConfig.ros === 'object') {
+            if (!merged.ros || typeof merged.ros !== 'object') merged.ros = {};
+            if (prevConfig.ros.recording !== undefined) merged.ros.recording = cloneConfig(prevConfig.ros.recording);
+            if (Array.isArray(prevConfig.ros.subscriptions)) merged.ros.subscriptions = cloneConfig(prevConfig.ros.subscriptions);
+          }
+          setConfig(merged);
+        } else if (scope === 'cameras' && prevConfig) {
+          const merged = cloneConfig(prevConfig);
+          merged.camera = cloneConfig(rollbackCfg.camera || {});
+          setConfig(merged);
+          renderCameraStreams();
+          renderCameraCompatibilityHint();
+        } else {
+          clearPendingTopicRenames();
+          setConfig(rollbackCfg);
+          renderRecordingRules();
+          renderStandardTopics();
+          renderCameraStreams();
+          renderCameraCompatibilityHint();
+          if (scope === 'recording') {
+            restoreDirtyCameraDom(dirtyCameraDom);
+          }
+        }
+      }
+    }
+    toast(error.message,true);
+  };
   $('#saveConfig').onclick=()=>configAction(async()=>{
+    const prevConfig=snapshotConfigState();
     try {
-      const result=await api('/api/config',{method:'PUT',body:JSON.stringify(collectConfig())});
-      setConfig(result.config);
-      renderConfig();
+      const result=await api('/api/config',{method:'PUT',body:JSON.stringify(collectConfig('config'))});
+      applySavedConfig(result.config, 'config');
       notifyConfigApplied(result,'配置已保存');
-    }catch(error){toast(error.message,true);}
+    }catch(error){
+      handleFailedConfigSave(prevConfig,error,'config');
+    }
+  });
+  const resetSafetyBtn=$('#resetSafetyTuningDefaults');
+  if(resetSafetyBtn)resetSafetyBtn.onclick=async()=>{
+    if (configActionInFlight || isControlBusy()) return;
+    try {
+      const activeProfile=String(profilesData?.active||config?.robot_profiles?.active||'').trim();
+      const selectedProfile=String($('#robotProfileSelect')?.value||'').trim();
+      const targetProfile=activeProfile||selectedProfile;
+      const defaultsUrl=targetProfile
+        ?`/api/config/defaults?profile=${encodeURIComponent(targetProfile)}`
+        :'/api/config/defaults';
+      const resp=await api(defaultsUrl);
+      const defaults=(resp?.defaults&&typeof resp.defaults==='object')?resp.defaults:{};
+      const resolvedProfile=String(resp?.profile_id||targetProfile||'').trim();
+      const safetyPanel=$('#safetyTuningPanel');
+      for(const [path,value] of Object.entries(defaults)){
+        if(path==='vr.web_pose_hz')continue;
+        const input=safetyPanel
+          ? safetyPanel.querySelector(`[data-path="${path}"]`)
+          : document.querySelector(`[data-path="${path}"]`);
+        if(!input)continue;
+        if(input.type==='checkbox')input.checked=Boolean(value);
+        else input.value=String(value);
+        if(input.dataset)input.dataset.dirty='1';
+      }
+      const label=resolvedProfile?`机型 ${resolvedProfile} `:'';
+      if(!activeProfile){
+        toast(`已填入${label}默认安全与速率参数（尚未激活机型），请点击“保存并应用”生效`);
+      }else{
+        const mismatchHint=(selectedProfile&&selectedProfile!==activeProfile)
+          ?`（下拉框所选 ${selectedProfile} 尚未应用，如需切换请先在上方应用机型）`
+          :'';
+        toast(`已填入当前生效${label}默认值，请点击“保存并应用”生效${mismatchHint}`);
+      }
+    } catch(error){
+      toast(`读取默认配置失败：${error.message}`,true);
+    }
+  };
   $('#cameraStreamCards')?.addEventListener('change',renderCameraCompatibilityHint);
   $('[data-path="camera.fec.enabled"]')?.addEventListener('change',renderCameraCompatibilityHint);
-  });
   $('#saveCameras').onclick=()=>configAction(async()=>{
+    const prevConfig=snapshotConfigState();
     try {
-      const result=await api('/api/config',{method:'PUT',body:JSON.stringify(collectConfig())});
-      setConfig(result.config);renderConfig();notifyConfigApplied(result,'四路相机话题绑定已保存');
-    }catch(error){toast(error.message,true);}
+      const result=await api('/api/config',{method:'PUT',body:JSON.stringify(collectConfig('cameras'))});
+      applySavedConfig(result.config, 'cameras');
+      notifyConfigApplied(result,'四路相机话题绑定已保存');
+    }catch(error){
+      handleFailedConfigSave(prevConfig,error,'cameras');
+    }
   });
   $('#saveRecording').onclick=()=>configAction(async()=>{
+    const prevConfig=snapshotConfigState();
+    const dirtyCameraDom=captureDirtyCameraDom(prevConfig||persistedConfig);
     try {
-      const result=await api('/api/config',{method:'PUT',body:JSON.stringify(collectConfig())});
-      setConfig(result.config); renderConfig();
+      const result=await api('/api/config',{method:'PUT',body:JSON.stringify(collectConfig('recording'))});
+      applySavedConfig(result.config, 'recording', dirtyCameraDom);
       notifyConfigApplied(result,'录制配置已保存');
-    }catch(error){toast(error.message,true);}
+    }catch(error){
+      handleFailedConfigSave(prevConfig,error,'recording',dirtyCameraDom);
+    }
   });
   if($('#topicRecordingFormat')) $('#topicRecordingFormat').onchange=updateRecordingFormatFields;
   async function triggerStartRecording(force = false) {
@@ -188,7 +469,7 @@ export async function init() {
         body: JSON.stringify({ force, selection }),
       });
       toast(`已开始话题录制：${result.path}`);
-      renderStatus(await api('/api/status'));
+      await refreshStatus({ background: true });
     } catch (error) {
       toast(`启动录制失败：${error.message}`, true);
     }
@@ -229,10 +510,10 @@ export async function init() {
               tbody.append(tr);
             }
             $('#confirmForceStartBtn').onclick = async () => {
-              dialog.close();
+              closeSafeDialog(dialog);
               await triggerStartRecording(true);
             };
-            dialog.showModal();
+            openSafeDialog(dialog);
             return;
           }
         }
@@ -248,7 +529,7 @@ export async function init() {
         const result=await api('/api/recording/stop',{method:'POST'});
         window.platformRecordingStopped?.();
         toast(`话题录制已停止，本次共录制 ${result.status?.messages||0} 条消息`);
-        renderStatus(await api('/api/status'));
+        await refreshStatus({ background: true });
       } catch(error){toast(`停止录制失败：${error.message}`,true);}
     };
   }
@@ -321,8 +602,8 @@ export async function init() {
   if($('#datasetFilterReset')) {
     $('#datasetFilterReset').onclick = resetDatasetFilters;
   }
-  if($('#closeDatasetEdit')) $('#closeDatasetEdit').onclick = () => $('#datasetEditDialog')?.close?.();
-  if($('#cancelDatasetEdit')) $('#cancelDatasetEdit').onclick = () => $('#datasetEditDialog')?.close?.();
+  if($('#closeDatasetEdit')) $('#closeDatasetEdit').onclick = () => closeSafeDialog($('#datasetEditDialog'));
+  if($('#cancelDatasetEdit')) $('#cancelDatasetEdit').onclick = () => closeSafeDialog($('#datasetEditDialog'));
   if($('#datasetEditAddTagBtn')) {
     $('#datasetEditAddTagBtn').onclick = () => addDatasetEditTags($('#datasetEditTagInput')?.value || '');
   }
@@ -347,8 +628,8 @@ export async function init() {
       if ($('#datasetBatchRobotValue')) $('#datasetBatchRobotValue').hidden = $('#datasetBatchRobotMode').value !== 'set';
     };
   }
-  if($('#closeDatasetBatchEdit')) $('#closeDatasetBatchEdit').onclick = () => $('#datasetBatchEditDialog')?.close?.();
-  if($('#cancelDatasetBatchEdit')) $('#cancelDatasetBatchEdit').onclick = () => $('#datasetBatchEditDialog')?.close?.();
+  if($('#closeDatasetBatchEdit')) $('#closeDatasetBatchEdit').onclick = () => closeSafeDialog($('#datasetBatchEditDialog'));
+  if($('#cancelDatasetBatchEdit')) $('#cancelDatasetBatchEdit').onclick = () => closeSafeDialog($('#datasetBatchEditDialog'));
   if($('#datasetBatchEditForm')) $('#datasetBatchEditForm').onsubmit = saveDatasetBatchEdit;
 
   $$('[data-dataset-format]').forEach(button => {
@@ -472,9 +753,9 @@ export async function init() {
             mode,
           }),
         });
-        $('#startReplayDialog').close();
+        closeSafeDialog($('#startReplayDialog'));
         toast(`已开始重放 ${filename} (${speed}x) · 遥操作已自动暂停以防冲突`);
-        renderStatus(await api('/api/status'));
+        await refreshStatus({ background: true });
       } catch (err) {
         toast(`启动重放失败：${err.message}`, true);
       }
@@ -486,7 +767,7 @@ export async function init() {
       const isPaused = $('#pauseResumeReplayBtn').textContent.includes('继续');
       try {
         await api(isPaused ? '/api/replay/resume' : '/api/replay/pause', { method: 'POST' });
-        renderStatus(await api('/api/status'));
+        await refreshStatus({ background: true });
       } catch (err) {
         toast(`操作失败：${err.message}`, true);
       }
@@ -498,7 +779,7 @@ export async function init() {
       try {
         await api('/api/replay/stop', { method: 'POST' });
         toast('重放已停止');
-        renderStatus(await api('/api/status'));
+        await refreshStatus({ background: true });
       } catch (err) {
         toast(`停止失败：${err.message}`, true);
       }
@@ -519,7 +800,7 @@ export async function init() {
       } finally {
         delete replayHomeBtn.dataset.pending;
         replayHomeBtn.disabled = false;
-        try { renderStatus(await api('/api/status')); } catch (_) {}
+        await refreshStatus({ background: true });
       }
     };
   }
@@ -538,7 +819,7 @@ export async function init() {
             loop: $('#replayLoopToggle').checked,
           }),
         });
-        renderStatus(await api('/api/status'));
+        await refreshStatus({ background: true });
       } catch (err) {
         toast(`更改倍速失败：${err.message}`, true);
       }
@@ -560,7 +841,7 @@ export async function init() {
             loop,
           }),
         });
-        renderStatus(await api('/api/status'));
+        await refreshStatus({ background: true });
       } catch (err) {
         toast(`更改循环模式失败：${err.message}`, true);
       }
@@ -568,13 +849,32 @@ export async function init() {
   }
 
   if($('#stopButton'))$('#stopButton').onclick=toggleSafety;
+  let sourceSwitchPending=false;
   const setControlSource=async source=>{
+    if(sourceSwitchPending||isControlBusy())return;
+    sourceSwitchPending=true;
+    beginControlMutation();
+    const buttons=$$('.source-switch button');
+    const prevActive=buttons.find(b=>b.classList.contains('active'))?.dataset?.source||config?.ros?.command_mux?.source||'vr';
+    syncControlBusyUi();
+    for(const b of buttons)b.classList.toggle('active',b.dataset.source===source);
+    let targetActive=source;
     try {
       const label=source==='motion'?'Move / Servo':source==='exoskeleton'?'外骨骼':'VR / IK';
       await api('/api/teleop/source',{method:'POST',body:JSON.stringify({source})});
-      renderStatus(await api('/api/status'));
+      syncControlSourceState(source,{forceInput:true});
       toast(`控制源已切换为 ${label}`);
-    }catch(error){toast(error.message,true);}
+    }catch(error){
+      targetActive=prevActive;
+      for(const b of buttons)b.classList.toggle('active',b.dataset.source===prevActive);
+      toast(error.message,true);
+    }finally{
+      sourceSwitchPending=false;
+      endControlMutation();
+      syncControlBusyUi();
+      for(const b of buttons)b.classList.toggle('active',b.dataset.source===targetActive);
+      await refreshStatus({ background: true });
+    }
   };
   if($('#sourceVr'))$('#sourceVr').onclick=()=>setControlSource('vr');
   if($('#sourceMotion'))$('#sourceMotion').onclick=()=>setControlSource('motion');

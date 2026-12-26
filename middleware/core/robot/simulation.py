@@ -418,9 +418,11 @@ def register_simulation_routes(app, service):
                 value = await request.json()
                 if not isinstance(value, dict) or set(value) != {'headless', 'with_control', 'debug_joints'}:
                     raise ConfigError('需要 headless、with_control、debug_joints 三个布尔选项')
-                proposed = copy.deepcopy(service.store.value)
-                proposed['simulation'].update(value)
-                saved = await asyncio.to_thread(service.store.save, proposed)
+                def _update_sim(draft):
+                    draft['simulation'].update(value)
+                    return draft
+
+                saved = await asyncio.to_thread(service.store.update, _update_sim)
                 return web.json_response(saved['simulation'])
             except (ConfigError, json.JSONDecodeError) as exc:
                 raise web.HTTPBadRequest(text=str(exc)) from exc

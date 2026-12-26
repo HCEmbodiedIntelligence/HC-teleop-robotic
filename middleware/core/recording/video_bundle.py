@@ -18,6 +18,7 @@ except ImportError:  # pragma: no cover - non-POSIX fallback
 
 from humanoid_upload.bundle import checksum
 from humanoid_upload.common import atomic_json, canonical, read_json, Limiter, UploadError
+from tools.runtime.cpu_topology import available_cpu_count
 
 from .background_process import bundle_encode_cpus, configure_bundle_encoder
 
@@ -37,13 +38,21 @@ def resolve_encode_thread_count(
     idle_pool: bool = False,
 ) -> int:
     """Return bounded encoder thread count for RGB H.264 or depth FFV1 streams."""
-    cores = max(1, int(cpu_count if cpu_count is not None else (os.cpu_count() or 2)))
+    from tools.runtime.cpu_topology import is_auto_exported_topology_var
+
+    cores = available_cpu_count(cpu_count)
     if kind == 'depth':
         default = min(2, max(1, cores // 4))
-        raw = (job or {}).get('depth_encode_threads') or os.environ.get('HC_DEPTH_ENCODE_THREADS')
+        job_val = (job or {}).get('depth_encode_threads')
+        env_var = 'HC_DEPTH_ENCODE_THREADS'
     else:
         default = min(4, max(1, cores // 2))
-        raw = (job or {}).get('video_encode_threads') or os.environ.get('HC_VIDEO_ENCODE_THREADS')
+        job_val = (job or {}).get('video_encode_threads')
+        env_var = 'HC_VIDEO_ENCODE_THREADS'
+    env_val = os.environ.get(env_var)
+    if idle_pool and job_val is None and is_auto_exported_topology_var(env_var, env_val):
+        env_val = None
+    raw = job_val if job_val is not None else env_val
     if raw is not None and str(raw).strip() != '':
         try:
             parsed = int(raw)
@@ -432,7 +441,10 @@ def prepare(source, target, job, *, read_bytes_per_second=256*1024**2):
                                     height=height,
                                     encode_cpus=encode_cpus,
                                     thread_count=resolve_encode_thread_count(
-                                        'rgb', job, idle_pool=bool(encode_cpus),
+                                        'rgb',
+                                        job,
+                                        idle_pool=bool(encode_cpus),
+                                        cpu_count=(len(encode_cpus) if encode_cpus else None),
                                     ),
                                     abort_event=abort_event,
                                 )
@@ -475,7 +487,10 @@ def prepare(source, target, job, *, read_bytes_per_second=256*1024**2):
                                     height=height,
                                     encode_cpus=encode_cpus,
                                     thread_count=resolve_encode_thread_count(
-                                        'depth', job, idle_pool=bool(encode_cpus),
+                                        'depth',
+                                        job,
+                                        idle_pool=bool(encode_cpus),
+                                        cpu_count=(len(encode_cpus) if encode_cpus else None),
                                     ),
                                     abort_event=abort_event,
                                 )

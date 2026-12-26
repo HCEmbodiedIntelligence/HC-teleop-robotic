@@ -246,3 +246,307 @@ def test_adapter_sends_base_zero_before_waiting_for_diagnostic_shutdown(monkeypa
         node.destroy_node()
     assert order == ['base zero', 'diagnostic close']
     destroy.assert_not_called()
+
+
+def test_detach_endpoint_restores_waitables_before_destroy(fake):
+    observer = module.QosEventObserver([fake.owner], enabled=True)
+    assert observer.start()
+    try:
+        assert fake.default not in fake.owner.waitables
+        assert observer.status()['moved'] == 1
+        assert observer.detach_endpoint(fake.owner, fake.endpoint) == 1
+        assert fake.default in fake.owner.waitables
+        assert fake.default.callback_group is fake.group
+        assert observer.status()['moved'] == 0
+        # Calling detach_endpoint a second time is safely idempotent.
+        assert observer.detach_endpoint(fake.owner, fake.endpoint) == 0
+    finally:
+        observer.close()
+
+
+def test_real_cached_waitset_executor_destroy_subscription_after_iterator_reset():
+    import os
+    import rclpy
+    from rclpy.context import Context
+    from std_msgs.msg import String
+    from middleware.core.control.ros_executor import CachedWaitSetExecutor, reset_executor_iterator
+    from middleware.core.recording.ros_recording_executor import _reset_recording_executor_iterator
+
+    domain_id = int(os.environ.get('ROS_DOMAIN_ID', '78'))
+    ctx = Context()
+    rclpy.init(args=[], context=ctx, domain_id=domain_id)
+    node = rclpy.create_node('test_waitset_reset_node', context=ctx, enable_rosout=False, start_parameter_services=False)
+    ex = CachedWaitSetExecutor(context=ctx)
+    ex.add_node(node)
+    received: list[str] = []
+    try:
+        pub1 = node.create_publisher(String, '/test/ws_reset_1', 10)
+        pub2 = node.create_publisher(String, '/test/ws_reset_2', 10)
+        sub1 = node.create_subscription(String, '/test/ws_reset_1', lambda m: received.append(m.data), 10)
+        sub2 = node.create_subscription(String, '/test/ws_reset_2', lambda m: received.append(m.data), 10)
+        ex.spin_once(timeout_sec=0.05)
+        deadline = time.monotonic() + 2.0
+        while ex._cb_iter is None and time.monotonic() < deadline:
+            pub1.publish(String(data='m1'))
+            pub2.publish(String(data='m2'))
+            time.sleep(0.02)
+            # Consuming 1 callback when 2 subscriptions are ready leaves _cb_iter suspended.
+            ex.spin_once(timeout_sec=0.05)
+        assert ex._cb_iter is not None, 'expected CachedWaitSetExecutor._cb_iter to be suspended with a pending ready entity'
+        _reset_recording_executor_iterator(ex)
+        reset_executor_iterator(ex)
+        assert ex._cb_iter is None
+        node.destroy_subscription(sub2)
+        # Subsequent non-blocking poll must not raise InvalidHandle on destroyed sub2!
+        ex.spin_once(timeout_sec=0.0)
+        node.destroy_subscription(sub1)
+        node.destroy_publisher(pub1)
+        node.destroy_publisher(pub2)
+    finally:
+        ex.shutdown()
+        node.destroy_node()
+        if ctx.ok():
+            ctx.shutdown()
+
+
+def test_real_rclpy_degraded_qos_close_salvages_waitables_before_destroy_subscription():
+    import os
+    import rclpy
+    from rclpy.context import Context
+    from std_msgs.msg import String
+    from middleware.core.recording.ros_recording_executor import (
+        _salvage_node_waitables,
+        _salvage_subscription_waitables,
+    )
+
+    domain_id = int(os.environ.get('ROS_DOMAIN_ID', '78'))
+    ctx = Context()
+    rclpy.init(args=[], context=ctx, domain_id=domain_id)
+    node = rclpy.create_node(
+        'test_rec_qos_salvage',
+        context=ctx,
+        enable_rosout=False,
+        start_parameter_services=False,
+    )
+    try:
+        sub = node.create_subscription(String, '/test/qos_salvage', lambda _m: None, 10)
+        obs = module.QosEventObserver([node], enabled=True)
+        assert obs.start() is True
+        moved_handlers = [h for o, h, _g in obs._entries if o is node]
+        assert len(moved_handlers) >= 1
+        assert all(h not in tuple(node.waitables) for h in moved_handlers)
+
+        # Simulate _restore failing while thread stops cleanly, so obs.close() raises RuntimeError
+        # with handlers (both sub and built-in /parameter_events publisher) STILL absent from node.waitables!
+        obs._restore = lambda: obs._update(error='simulated restore failure')
+        with pytest.raises(RuntimeError, match='simulated restore failure'):
+            obs.close()
+        assert obs.status()['thread_alive'] is False
+        assert obs._observer is None  # observer node disposed without destroying owner handlers
+        assert all(h not in tuple(node.waitables) for h in moved_handlers)
+
+        # Production salvage restores both subscription and node publisher waitables so
+        # real rclpy node.destroy_subscription(sub) & node.destroy_node() succeed with zero ValueError!
+        _salvage_subscription_waitables(node, sub, obs)
+        _salvage_node_waitables(node, obs)
+        assert all(h in tuple(node.waitables) for h in moved_handlers)
+        assert node.destroy_subscription(sub) is True
+    finally:
+        node.destroy_node()
+        if ctx.ok():
+            ctx.shutdown()
+
+
+def test_real_rclpy_salvaged_waitables_spin_cleanly_under_mutually_exclusive_group_and_concurrent_shutdown():
+    import os
+    import rclpy
+    from rclpy.context import Context
+    from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+    from std_msgs.msg import String
+    from middleware.core.control.ros_executor import CachedWaitSetExecutor
+    from middleware.core.recording.ros_recording_executor import (
+        _salvage_node_waitables,
+        _salvage_subscription_waitables,
+    )
+
+    domain_id = int(os.environ.get('ROS_DOMAIN_ID', '78'))
+    ctx = Context()
+    rclpy.init(args=[], context=ctx, domain_id=domain_id)
+    node = rclpy.create_node(
+        'test_rec_qos_spin_after_salvage',
+        context=ctx,
+        enable_rosout=False,
+        start_parameter_services=False,
+    )
+    pub_node = rclpy.create_node(
+        'test_rec_qos_incompat_pub',
+        context=ctx,
+        enable_rosout=False,
+        start_parameter_services=False,
+    )
+    ex = CachedWaitSetExecutor(context=ctx)
+    try:
+        sub_qos = QoSProfile(
+            depth=5,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+        )
+        pub_qos = QoSProfile(
+            depth=5,
+            reliability=ReliabilityPolicy.BEST_EFFORT,
+            durability=DurabilityPolicy.VOLATILE,
+        )
+        sub = node.create_subscription(String, '/test/qos_salvage_spin', lambda _m: None, sub_qos)
+        obs = module.QosEventObserver([node], enabled=True)
+        assert obs.start() is True
+
+        # Simulate degraded restore leaving handler callback_group pointing to dead obs._group with cleared entities!
+        def _broken_restore():
+            for _o, h, _orig_g in obs._entries:
+                module._discard_group_entity(obs._group, h)
+            obs._update(error='simulated half-restored group')
+
+        obs._restore = _broken_restore
+        with pytest.raises(RuntimeError, match='simulated half-restored group'):
+            obs.close()
+
+        _salvage_subscription_waitables(node, sub, obs)
+        _salvage_node_waitables(node, obs)
+
+        # Now attach node to real CachedWaitSetExecutor and trigger a REAL DDS QoS incompatibility event!
+        # Humble MutuallyExclusiveCallbackGroup.can_execute() asserts weakref.ref(entity) in default_group.entities!
+        ex.add_node(node)
+        incompat_pub = pub_node.create_publisher(String, '/test/qos_salvage_spin', pub_qos)
+        deadline = time.monotonic() + 0.35
+        while time.monotonic() < deadline:
+            ex.spin_once(timeout_sec=0.02)
+
+        # Also stress concurrent CachedWaitSetExecutor.shutdown() while another thread spins!
+        spin_errors: list[BaseException] = []
+        stop_spin = threading.Event()
+
+        def _spin_worker():
+            try:
+                while not stop_spin.is_set():
+                    try:
+                        ex.spin_once(timeout_sec=0.05)
+                    except Exception as exc:
+                        if 'shutdown' not in str(exc).lower():
+                            spin_errors.append(exc)
+                        break
+            except BaseException as exc:
+                spin_errors.append(exc)
+
+        t = threading.Thread(target=_spin_worker, daemon=True)
+        t.start()
+        time.sleep(0.03)
+        ex.shutdown(timeout_sec=1.0)
+        stop_spin.set()
+        t.join(timeout=1.0)
+        assert spin_errors == []
+        pub_node.destroy_publisher(incompat_pub)
+        node.destroy_subscription(sub)
+    finally:
+        ex.shutdown()
+        pub_node.destroy_node()
+        node.destroy_node()
+        if ctx.ok():
+            ctx.shutdown()
+
+
+def test_blind_review2_qos_observer_and_runner_teardown_fixes(fake, monkeypatch):
+    from middleware.core.control.ros_bridge_runner import RosBridgeRunner
+
+    # 1. [P1-13] QosEventObserver resets _cb_iter after draining exact batch size and on refresh()!
+    reset_events: list[str] = []
+
+    class TrackingExecutor(Executor):
+        def __init__(self, context):
+            super().__init__(context)
+            self._cb_iter = iter([1, 2, 3])
+            self.wait_calls = 0
+
+        def wait_for_ready_callbacks(self, **kwargs):
+            self.wait_calls += 1
+            if self.wait_calls == 1:
+                def _task():
+                    pass
+                _task.exception = lambda: None
+                return _task, None, None
+            raise module.TimeoutException()
+
+    monkeypatch.setattr(module, "SingleThreadedExecutor", TrackingExecutor)
+    observer = module.QosEventObserver([fake.owner], enabled=True)
+    try:
+        assert observer.start()
+        time.sleep(0.05)
+        # After draining exact len(self._entries)==1 ready task without raising TimeoutException,
+        # _run() MUST reset _cb_iter to None so C-level QoSEvent in_use is never held across 100ms sleep!
+        assert observer._executor._cb_iter is None
+        # Setting a fake _cb_iter and calling refresh() with a newly added endpoint handler MUST also reset _cb_iter!
+        observer._executor._cb_iter = iter([9])
+        new_handler = Handler(fake.group, fake.default.event_type, fake.default.callback)
+        fake.endpoint.event_handlers.append(new_handler)
+        fake.owner.waitables.append(new_handler)
+        observer.refresh()
+        assert observer._executor._cb_iter is None
+    finally:
+        observer.close()
+
+    # 2. [P1-13] Abnormal _run() exit skips mutating a spinning owner's CallbackGroup.entities (deferred to close())!
+    class CrashingExecutor(Executor):
+        def wait_for_ready_callbacks(self, **kwargs):
+            raise RuntimeError("boom in diagnostic thread")
+
+    monkeypatch.setattr(module, "SingleThreadedExecutor", CrashingExecutor)
+    fake.owner.executor = SimpleNamespace()  # simulate actively spinning owner executor
+    obs_crash = module.QosEventObserver([fake.owner], enabled=True)
+    assert obs_crash.start()
+    obs_crash._thread.join(timeout=1.0)
+    # Waitable stays detached from spinning owner until explicit close()!
+    assert fake.default not in fake.owner.waitables
+    assert "boom in diagnostic thread" in obs_crash.status()["error"]
+    obs_crash.close()
+    assert fake.default in fake.owner.waitables
+
+    # 3. [P1-13] RosBridgeRunner._teardown() skips destroy_node() when qos_observer.close() times out,
+    # and catches Actor remove_node ValueError without aborting teardown!
+    destroyed_nodes: list[str] = []
+
+    class _FakeNode:
+        def __init__(self, name: str):
+            self.name = name
+            self.publishers = ["pub1"]
+            self.subscriptions = []
+
+        def destroy_node(self):
+            destroyed_nodes.append(self.name)
+
+    node_main = _FakeNode("main")
+    state_box = {"state": "running"}
+    runner_bridge = SimpleNamespace(
+        _control_actor_mode=True,
+        _lock=threading.RLock(),
+        _command_output_enabled=True,
+        _revoke_locked=lambda: None,
+        _publish_hardware_enable_locked=lambda *_a: None,
+        _actor_wake=None,
+        _actor_flush_commands=None,
+        _permit_sender=None,
+        _control_clock=None,
+        _qos_event_observer=SimpleNamespace(
+            close=lambda: (_ for _ in ()).throw(RuntimeError("endpoint destruction deferred")),
+            status=lambda: {"thread_alive": True},
+        ),
+        status=lambda: dict(state_box),
+        _set_status=lambda **kw: state_box.update(kw),
+    )
+    runner = RosBridgeRunner(runner_bridge)
+    runner.node = node_main
+    runner.executor = SimpleNamespace(
+        remove_node=lambda _n: (_ for _ in ()).throw(ValueError("already removed")),
+        shutdown=lambda **_kw: None,
+    )
+    runner._teardown()
+    assert destroyed_nodes == [], "must skip destroy_node() while qos_observer thread is still alive"
+    assert state_box["state"] == "stopped"

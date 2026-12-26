@@ -157,7 +157,9 @@ class OwnershipRosWiring:
         ):
             bridge._enqueue("_actor_permit", (token, phase, cutoff_ns, active))
             return
-        if active and phase == "grant" and bridge._actor_output_blocked():
+        if active and phase == "grant" and (
+            getattr(bridge, "_estop_latched", False) or bridge._actor_output_blocked()
+        ):
             return
         peers = bridge.ownership.peers
         key = "#".join(
@@ -176,6 +178,7 @@ class OwnershipRosWiring:
 
     def tick(self) -> None:
         bridge = self.bridge
+        recovery_settled = False
         with bridge._lock:
             ownership = bridge.ownership
             ownership.watchdog()
@@ -184,13 +187,36 @@ class OwnershipRosWiring:
                 if (
                     ownership.token != recovery[0]
                     or time.monotonic() - recovery[1] > 2.0
+                    or bridge._actor_output_blocked()
                 ):
+                    was_from_estop = bool(getattr(bridge, "_recovery_from_estop", False))
                     bridge._recovery = None
+                    bridge._recovery_from_estop = False
                     bridge._hardware_enable_sent_epoch = None
                     bridge._publish_hardware_enable_locked(self.node, self.publishers, False)
+                    if was_from_estop or getattr(bridge, "_estop_latched", False):
+                        bridge._estop_latched = True
+                        from std_msgs.msg import Bool
+
+                        stop_topic = str(
+                            getattr(bridge, "_recovery_stop_topic", "")
+                            or getattr(bridge, "_stop_topic", "")
+                            or "/control/emergency_stop"
+                        )
+                        bridge._publisher(
+                            self.node,
+                            self.publishers,
+                            stop_topic,
+                            "std_msgs/msg/Bool",
+                            Bool,
+                        ).publish(Bool(data=True))
+                    recovery_settled = True
                 elif bridge._hardware_ready_last > recovery[1] and bridge.control_ready():
                     bridge._recovery = None
+                    bridge._recovery_from_estop = False
+                    bridge._estop_latched = False
                     ownership.recover(control_ready=True)
+                    recovery_settled = True
             if (
                 ownership.state in {"AUTO", "MANUAL"}
                 and bridge._boundary
@@ -209,6 +235,7 @@ class OwnershipRosWiring:
             if (
                 ownership.state in {"AUTO", "MANUAL"}
                 and not bridge._command_output_enabled
+                and not getattr(bridge, "_estop_latched", False)
                 and not bridge._actor_output_blocked()
             ):
                 if bridge._command_source != ownership.token.source:
@@ -219,6 +246,10 @@ class OwnershipRosWiring:
                 bridge._source_cutoff = ownership.cutoff_ns * 1e-9
                 bridge._command_output_enabled = True
                 bridge._publish_hardware_enable_locked(self.node, self.publishers, True)
+        if recovery_settled:
+            dirty_cb = getattr(bridge, "_on_state_snapshot_dirty", None)
+            if callable(dirty_cb):
+                dirty_cb()
         bridge._tick_handover_holds()
 
     def on_ack(self, msg: Any) -> None:

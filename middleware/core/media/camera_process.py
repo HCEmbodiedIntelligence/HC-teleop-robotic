@@ -115,6 +115,12 @@ class CameraProcessService:
         with self._lock:
             status = dict(self._status)
             stale = time.monotonic() - self._status_at > 2
+        inactive_state = str(status.get("state") or "") in {
+            "error",
+            "failed",
+            "stopped",
+            "disabled",
+        }
         if stale:
             status['receiver_stale'] = True
             status['receiver_age_ms'] = None
@@ -123,8 +129,39 @@ class CameraProcessService:
                         'receiver_stale', 'receiver_reported', 'receiver_session_id',
                         'receiver_metrics_source', 'receiver_loss_pattern'}:
                     status[key] = None
-            for key in ("capture_fps", "decoded_fps", "webrtc_send_fps", "webrtc_submit_fps", "webrtc_output_fps"):
-                status[key] = 0.0
+        if stale or inactive_state:
+            status["peers"] = 0
+            for key in (
+                "capture_fps",
+                "decoded_fps",
+                "webrtc_send_fps",
+                "webrtc_submit_fps",
+                "webrtc_output_fps",
+                "webrtc_encode_ms",
+                "webrtc_frame_age_ms",
+                "webrtc_submit_to_transport_ms",
+                "webrtc_submit_to_transport_p50_ms",
+                "webrtc_submit_to_transport_p95_ms",
+                "webrtc_submit_to_transport_p99_ms",
+                "webrtc_capture_to_submit_ms",
+                "webrtc_capture_to_submit_p95_ms",
+                "webrtc_capture_to_encode_ms",
+                "webrtc_bitrate_mbps",
+            ):
+                if key in status or key in (
+                    "capture_fps",
+                    "decoded_fps",
+                    "webrtc_send_fps",
+                    "webrtc_submit_fps",
+                    "webrtc_output_fps",
+                    "webrtc_encode_ms",
+                    "webrtc_submit_to_transport_p95_ms",
+                    "webrtc_submit_to_transport_p99_ms",
+                ):
+                    status[key] = 0.0
+            for null_key in ("webrtc_rtt_ms", "webrtc_source_age_ms"):
+                if null_key in status:
+                    status[null_key] = None
         return status
 
     def latest(self):
@@ -171,16 +208,25 @@ class CameraProcessService:
 def _resolve_camera_worker_nice() -> int:
     """Resolve nice value for WebRTC camera worker processes."""
     import os
+    from tools.runtime.cpu_topology import is_auto_exported_topology_var
 
-    raw = os.environ.get("HC_WEBRTC_NICE", "").strip()
-    if raw:
+    topology_active = os.environ.get("HC_TOPOLOGY_ACTIVE", "").strip() == "1"
+    raw_nice = os.environ.get("HC_WEBRTC_NICE", "")
+    nice_str = raw_nice.strip()
+    if nice_str and (
+        topology_active or not is_auto_exported_topology_var("HC_WEBRTC_NICE", raw_nice)
+    ):
         try:
-            return max(-10, min(19, int(raw)))
+            return max(-10, min(19, int(nice_str)))
         except ValueError:
             pass
-    topology_active = os.environ.get("HC_TOPOLOGY_ACTIVE", "").strip() == "1"
-    media_cpus = os.environ.get("HC_MEDIA_CPUS", "").strip().lower()
-    if topology_active or media_cpus not in ("", "off", "none", "false"):
+    raw_media = os.environ.get("HC_MEDIA_CPUS", "")
+    media_cpus = raw_media.strip().lower()
+    explicit_media = (
+        media_cpus not in ("", "auto", "off", "none", "false")
+        and not is_auto_exported_topology_var("HC_MEDIA_CPUS", raw_media)
+    )
+    if topology_active or explicit_media:
         return -2
     return 5
 

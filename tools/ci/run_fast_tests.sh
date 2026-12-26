@@ -60,6 +60,7 @@ bash -n \
   tools/run_robot_driver.sh \
   tools/setup_lerobot.sh \
   tools/diagnostics/check_shared_capture.sh \
+  tools/runtime/common_env.sh \
   tools/runtime/motion_paths.sh \
   upload_client/scripts/test-client.sh \
   tools/ci/run_fast_tests.sh \

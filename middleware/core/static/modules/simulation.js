@@ -1,7 +1,9 @@
 import {
   $,
   $$,
+  cloneConfig,
   config,
+  persistedConfig,
   setSimulationLastState,
   simulationLastState,
 } from './state.js';
@@ -32,10 +34,15 @@ export async function toggleSimulationView() {
 }
 export let simulationBusy=false;
 export let simulationActionError='';
+let simulationLoadInFlightCount = 0;
 
-export async function loadSimulation() {
+export async function loadSimulation({ background = false } = {}) {
+  if (background && simulationLoadInFlightCount > 0) return;
+  simulationLoadInFlightCount += 1;
   try {
-    const value=await api('/api/simulation');
+    const opts = { _timeoutMs: 4000 };
+    if (background) opts._background = true;
+    const value=await api('/api/simulation', opts);
     setSimulationLastState(value);simulationView?.updateState(value);renderRuntimeDomain(value);
     const states={stopped:'已停止',starting:'启动中',running:'运行中',stopping:'停止中',failed:'启动失败 / 已退出'};
     if(!simulationBusy)$('#simulationState').textContent=states[value.state]||value.state;
@@ -50,6 +57,8 @@ export async function loadSimulation() {
     renderRuntimeDomain(null);
     $('#simulationError').textContent=`无法读取仿真状态：${error.message}`;
     for(const id of ['startSimulation','restartSimulation','stopSimulation']) $('#'+id).disabled=true;
+  } finally {
+    simulationLoadInFlightCount = Math.max(0, simulationLoadInFlightCount - 1);
   }
 }
 export async function simulationAction(action) {
@@ -66,8 +75,11 @@ export async function simulationAction(action) {
       const options={};
       $$('[data-path^="simulation."]').forEach(input=>{options[input.dataset.path.split('.')[1]]=input.checked;});
       options.headless=true;
+      const headlessInput=$('[data-path="simulation.headless"]');
+      if(headlessInput)headlessInput.checked=true;
       await api('/api/simulation/options',{method:'PUT',body:JSON.stringify(options),signal:controller.signal});
-      if(config)config.simulation=options;
+      if(config)config.simulation=cloneConfig(options);
+      if(persistedConfig)persistedConfig.simulation=cloneConfig(options);
     }
     await api(`/api/simulation/${action}`,{method:'POST',signal:controller.signal});
     toast(action==='stop'?'仿真已停止，中间件继续运行':'正在启动当前机器人仿真，请查看运行状态');

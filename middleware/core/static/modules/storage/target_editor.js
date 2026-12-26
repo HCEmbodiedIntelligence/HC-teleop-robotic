@@ -1,8 +1,10 @@
 import {
   CATEGORY_LABELS,
+  closeStorageDialog,
   el,
   findProvider,
   findTarget,
+  openStorageDialog,
   post,
   providers,
   put,
@@ -656,7 +658,7 @@ export function openTargetDialog(target = null, presetProviderId = null, presetI
 
   renderProviderPicker();
   renderPresetsAndFields(target);
-  el('storageTargetDialog').showModal();
+  openStorageDialog(el('storageTargetDialog'));
 }
 
 export function bindTargetEditor() {
@@ -666,7 +668,7 @@ export function bindTargetEditor() {
   };
   const closeTargetDialog = () => {
     resetTargetDialogState();
-    el('storageTargetDialog').close();
+    closeStorageDialog(el('storageTargetDialog'));
   };
   el('storageTargetCancel').onclick = closeTargetDialog;
   if (el('storageTargetCloseX')) el('storageTargetCloseX').onclick = closeTargetDialog;

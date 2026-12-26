@@ -1,10 +1,15 @@
 import {
   $,
+  beginControlMutation,
+  closeSafeDialog,
+  endControlMutation,
+  openSafeDialog,
+  setConfigActionInFlight,
   setText,
   ws,
   wsConnected,
 } from './state.js';
-import { connectWebSocket, renderControlRuntime } from './telemetry.js';
+import { connectWebSocket, isControlBusy, renderControlRuntime, syncControlBusyUi } from './telemetry.js';
 
 export let authPromptPromise = null;
 
@@ -29,8 +34,7 @@ export async function submitAuthToken(token) {
   if (!loginResp.ok) return false;
   if (!wsConnected && typeof connectWebSocket === 'function' && typeof WebSocket === 'function') {
     try {
-      if (ws && ws.readyState < 2) ws.close();
-      else connectWebSocket();
+      connectWebSocket();
     } catch (_) {}
   }
   return true;
@@ -43,7 +47,7 @@ export function authenticateWithDialog() {
   const existing = document.getElementById?.('hcAuthDialog');
   if (existing) existing.remove?.();
   const dialog = document.createElement('dialog');
-  if (typeof dialog.showModal !== 'function') return null;
+  if (typeof dialog.show !== 'function' && typeof dialog.showModal !== 'function') return null;
   dialog.id = 'hcAuthDialog';
   dialog.setAttribute('aria-labelledby', 'hcAuthTitle');
   dialog.style.width = 'min(440px, calc(100vw - 32px))';
@@ -79,7 +83,7 @@ export function authenticateWithDialog() {
     const finish = ok => {
       if (settled) return;
       settled = true;
-      try { if (dialog.open) dialog.close(); } catch (_) {}
+      closeSafeDialog(dialog);
       dialog.remove?.();
       resolve(ok);
     };
@@ -112,7 +116,7 @@ export function authenticateWithDialog() {
         if (submitBtn) submitBtn.disabled = false;
       }
     });
-    dialog.showModal();
+    openSafeDialog(dialog);
   });
 }
 
@@ -146,24 +150,78 @@ export async function ensureAuthenticated() {
 
 export async function api(url, options={}) {
   const retried = Boolean(options._authRetried);
+  const background = Boolean(options._background);
+  const timeoutMs = Number(options._timeoutMs) > 0 ? Number(options._timeoutMs) : 0;
   const request = {credentials: 'same-origin', ...options};
   delete request._authRetried;
+  delete request._background;
+  delete request._timeoutMs;
   if (request.body && !(request.body instanceof FormData)) {
     request.headers = {'Content-Type':'application/json', ...(request.headers||{})};
   }
-  const response = await fetch(url, request);
+  let timeoutTimer = null;
+  let timedOut = false;
+  let onParentAbort = null;
+  const parentSignal = request.signal;
+  if (timeoutMs > 0 && typeof AbortController === 'function') {
+    const timedController = new AbortController();
+    if (parentSignal) {
+      if (parentSignal.aborted) {
+        timedController.abort();
+      } else if (typeof parentSignal.addEventListener === 'function') {
+        onParentAbort = () => {
+          try { timedController.abort(); } catch (_) {}
+        };
+        parentSignal.addEventListener('abort', onParentAbort, { once: true });
+      }
+    }
+    timeoutTimer = setTimeout(() => {
+      timedOut = true;
+      try { timedController.abort(); } catch (_) {}
+    }, timeoutMs);
+    request.signal = timedController.signal;
+  }
+  let response;
+  try {
+    response = await fetch(url, request);
+  } catch (err) {
+    if (timedOut && !parentSignal?.aborted) {
+      const timeoutErr = new Error(`请求超时（${Math.max(1, Math.round(timeoutMs / 1000))}s），请检查连接或稍后重试`);
+      timeoutErr.name = 'TimeoutError';
+      timeoutErr.isTimeout = true;
+      throw timeoutErr;
+    }
+    throw err;
+  } finally {
+    if (timeoutTimer !== null) clearTimeout(timeoutTimer);
+    if (onParentAbort && parentSignal && typeof parentSignal.removeEventListener === 'function') {
+      parentSignal.removeEventListener('abort', onParentAbort);
+    }
+  }
   if (!response.ok) {
     const body=await response.text();
     let payload;
     try {payload=JSON.parse(body);} catch(_) {}
-    if (response.status === 401 && url !== '/api/auth/login' && !retried && typeof ensureAuthenticated === 'function') {
+    if (
+      response.status === 401
+      && !background
+      && url !== '/api/auth/login'
+      && !retried
+      && typeof ensureAuthenticated === 'function'
+    ) {
       if (await ensureAuthenticated()) {
         return api(url, { ...options, _authRetried: true });
       }
     }
     if(payload?.control_runtime)renderControlRuntime(payload.control_runtime);
-    const error = new Error(payload?.control_runtime?.error||payload?.error||payload?.detail||body||`${response.status}`);
+    const topError = payload?.error || payload?.reason || payload?.detail || payload?.message;
+    const runtimeError = payload?.control_runtime?.error;
+    const errText = (topError && runtimeError && !String(topError).includes(String(runtimeError)))
+      ? `${topError}（${runtimeError}）`
+      : (topError || runtimeError || body || `${response.status}`);
+    const error = new Error(errText);
     error.status = response.status;
+    if (payload && typeof payload === 'object') error.payload = payload;
     throw error;
   }
   return response.json();
@@ -180,11 +238,16 @@ export function notifyConfigApplied(result,message) {
 }
 
 export async function configAction(action) {
-  const buttons=['activateProfile','saveConfig','saveCameras','saveRecording'].map(id=>$('#'+id)).filter(Boolean);
-  const disabled=buttons.map(button=>button.disabled);
-  buttons.forEach(button=>button.disabled=true);
+  if (isControlBusy()) return;
+  setConfigActionInFlight(true);
+  beginControlMutation();
+  syncControlBusyUi();
   setText('#controlRuntimeStatus','正在应用配置并等待控制进程重启…');
   try {await action();}
   catch(error){toast(`配置应用未完成：${error.message}`,true);}
-  finally {buttons.forEach((button,index)=>button.disabled=disabled[index]);}
+  finally {
+    setConfigActionInFlight(false);
+    endControlMutation();
+    syncControlBusyUi();
+  }
 }

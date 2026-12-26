@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
 import copy
 import logging
 import os
@@ -102,21 +103,37 @@ def register_profile_routes(
             raise web.HTTPBadRequest(text="invalid robot profile cannot be activated")
         if (profiles.root / profile_id / "robot_api.yaml").is_file() and not profile.get("unified_api", {}).get("available"):
             raise web.HTTPBadRequest(text=profile["unified_api"]["reason"])
-        try:
-            proposed = copy.deepcopy(store.value)
-            proposed["robot_profiles"]["active"] = profile_id
-            # Reapplying the same package must also reload updated runtime settings.
-            saved = await asyncio.to_thread(lambda: store.save(store.apply_profile(proposed)))
-        except ConfigError as exc:
-            raise web.HTTPBadRequest(text=str(exc)) from exc
-        runtime._on_safety_event(
-            f"robot profile applied: {profile_id}; restart teleop"
-        )
-        await runtime.restart(saved)
+        from ..app import redact_config_for_client, runtime_mutation_conflict
+
+        rt_lock = getattr(runtime, "_restart_lock", None)
+        async with (rt_lock if rt_lock is not None else nullcontext()):
+            conflict = runtime_mutation_conflict(runtime)
+            if conflict is not None:
+                raise web.HTTPConflict(text=conflict[1])
+            try:
+                def _activate_mutator(draft: dict[str, Any]) -> dict[str, Any]:
+                    draft["robot_profiles"]["active"] = profile_id
+                    # Reapplying the same package must also reload updated runtime settings.
+                    return store.apply_profile(draft)
+
+                saved = await asyncio.to_thread(store.update, _activate_mutator)
+            except ConfigError as exc:
+                raise web.HTTPBadRequest(text=str(exc)) from exc
+            try:
+                runtime._on_safety_event(
+                    f"robot profile applied: {profile_id}; restart teleop",
+                    force=True,
+                )
+            except TypeError:
+                runtime._on_safety_event(
+                    f"robot profile applied: {profile_id}; restart teleop"
+                )
+            await runtime.restart(saved)
+        redacted_saved = redact_config_for_client(saved)
         control = getattr(runtime, "control_runtime", None)
         control_status = control.status() if control else {"state": "unmanaged"}
         if control_status["state"] == "failed":
-            return web.json_response({"ok": False, "active": profile_id, "config": saved,
+            return web.json_response({"ok": False, "active": profile_id, "config": redacted_saved,
                 "error": "配置已保存，但控制进程启动失败；输出保持停止",
                 "control_runtime": control_status}, status=503)
         return web.json_response(
@@ -124,7 +141,7 @@ def register_profile_routes(
                 "ok": True,
                 "active": profile_id,
                 "profile": profile,
-                "config": saved,
+                "config": redacted_saved,
                 "restart_simulation_required": True,
                 "control_runtime": control_status,
             }
@@ -132,26 +149,39 @@ def register_profile_routes(
 
     async def delete_robot_profile(request: web.Request) -> web.Response:
         profile_id = request.match_info["profile_id"]
-        control = getattr(runtime, "control_runtime", None)
-        if (control is not None and control.enabled
-                and profile_id == store.value["robot_profiles"].get("active")):
-            raise web.HTTPConflict(text="请先切换到其他机器人配置，再删除当前控制配置")
-        try:
-            await asyncio.to_thread(profiles.delete_profile, profile_id)
-            active = str(store.value["robot_profiles"].get("active", ""))
-            cleared = profile_id == active
-            if cleared:
-                proposed = copy.deepcopy(store.value)
-                proposed["robot_profiles"]["active"] = ""
-                saved = await asyncio.to_thread(store.save, proposed)
-                runtime.config["robot_profiles"]["active"] = ""
-            return web.json_response(
-                {"ok": True, "deleted": profile_id, "cleared_active": cleared}
-            )
-        except RobotProfileError as exc:
-            if "does not exist" in str(exc):
-                raise web.HTTPNotFound(text=str(exc)) from exc
-            raise web.HTTPBadRequest(text=str(exc)) from exc
+        rt_lock = getattr(runtime, "_restart_lock", None)
+        async with (rt_lock if rt_lock is not None else nullcontext()):
+            control = getattr(runtime, "control_runtime", None)
+            if (control is not None and control.enabled
+                    and profile_id == store.value["robot_profiles"].get("active")):
+                raise web.HTTPConflict(text="请先切换到其他机器人配置，再删除当前控制配置")
+            try:
+                await asyncio.to_thread(profiles.delete_profile, profile_id)
+
+                def _maybe_clear_active() -> bool:
+                    with store._lock:
+                        if str(store.value["robot_profiles"].get("active", "")) != profile_id:
+                            return False
+
+                        def _clear_if_active(draft: dict[str, Any]) -> dict[str, Any]:
+                            draft["robot_profiles"]["active"] = ""
+                            return draft
+
+                        store.update(_clear_if_active)
+                        return True
+
+                cleared = await asyncio.to_thread(_maybe_clear_active)
+                if cleared:
+                    runtime.config["robot_profiles"]["active"] = ""
+                    if hasattr(runtime, "session_profile_metadata"):
+                        runtime.session_profile_metadata = {}
+                return web.json_response(
+                    {"ok": True, "deleted": profile_id, "cleared_active": cleared}
+                )
+            except RobotProfileError as exc:
+                if "does not exist" in str(exc):
+                    raise web.HTTPNotFound(text=str(exc)) from exc
+                raise web.HTTPBadRequest(text=str(exc)) from exc
 
     async def export_robot_profile(request: web.Request) -> web.Response:
         profile_id = request.match_info["profile_id"]

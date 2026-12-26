@@ -19,7 +19,6 @@ from unittest.mock import patch
 from middleware.core.config import ConfigStore
 from middleware.core.robot.robot_profiles import RobotProfileManager
 from middleware.core.robot.simulation import SimulationService
-from simulation.robot_utils.robot_module import AssembledRobot
 from tests.test_robot_profiles import URDF, io_yaml
 
 
@@ -42,9 +41,13 @@ def _find_node20() -> str:
 
 
 def _load_sim_node_isolated():
-    """Load general_sim_robot_control_node_ros2 under temporary ROS stubs when ROS isn't sourced."""
+    """Load general_sim_robot_control_node_ros2 under temporary ROS/PyBullet stubs when absent."""
     saved = dict(sys.modules)
     try:
+        try:
+            import pybullet  # noqa: F401
+        except ImportError:
+            sys.modules["pybullet"] = types.ModuleType("pybullet")
         if "rclpy" not in sys.modules:
             rclpy_mod = types.ModuleType("rclpy")
             rclpy_mod.ok = lambda: True
@@ -99,7 +102,7 @@ def _load_sim_node_isolated():
 class FrontendModuleArchitectureTests(unittest.TestCase):
     def test_index_loads_es_module_entrypoint_and_bundle_is_in_sync(self):
         html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
-        self.assertIn('<script type="module" src="/static/modules/main.js?v=1"></script>', html)
+        self.assertRegex(html, r'<script type="module" src="/static/modules/main\.js\?v=[^"]+"></script>')
         self.assertNotIn('/static/app.js', html)
 
         expected_modules = [
@@ -295,6 +298,7 @@ class SimulationIpcAndClientIdTests(unittest.IsolatedAsyncioTestCase):
     def test_physics_client_id_rename_and_legacy_alias(self):
         sim_mod = _load_sim_node_isolated()
         SimRobotController = sim_mod.SimRobotController
+        AssembledRobot = sim_mod.AssembledRobot
         self.assertIsInstance(AssembledRobot.physics_clent_id, property)
         self.assertIsInstance(SimRobotController.physics_clent_id, property)
 

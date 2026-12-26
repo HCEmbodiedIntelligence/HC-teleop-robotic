@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import queue
 import re
+import sys
 import threading
 import time
 import traceback
@@ -25,7 +26,7 @@ from aiohttp import web
 
 _SECRET = re.compile(r'(?:^|[_-])(token|password|passwd|secret|authorization|credential|api[_-]?key)(?:$|[_-])', re.I)
 _TEXT_SECRET = re.compile(r'''(?ix)
- (?P<prefix>["']?[\w-]*(?:token|password|passwd|secret|authorization|api[_-]?key)["']?\s*[:=]\s*)
+ (?<![\w-])(?P<prefix>["']?[\w-]*(?:token|password|passwd|secret|authorization|api[_-]?key)["']?\s*[:=]\s*)
  (?:"[^"\n]*"|'[^'\n]*'|(?:Bearer|Basic)\s+[^\s,;}]+|[^\s,;}]+)
  ''')
 _CLI_SECRET = re.compile(r'(?i)(--[\w-]*(?:token|password|secret|api-key)\s+)(\S+)')
@@ -33,7 +34,9 @@ _AUTH = re.compile(r'(?i)(\b(?:Bearer|Basic)\s+)\S+')
 _URL_AUTH = re.compile(r'(https?://)[^\s/@:]+:[^\s/@]+@', re.I)
 _ANSI = re.compile(r'\x1b\[[0-9;?]*[ -/]*[@-~]')
 _EPOCH_STAMP = re.compile(r'\[(\d{9,}\.\d+)\]')
-_LOCAL_STAMP = re.compile(r'\[(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?)\]')
+_LOCAL_STAMP = re.compile(
+    r'\[?(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2}(?:[.,]\d{1,9})?)(Z|[+-]\d{2}:?\d{2})?\]?'
+)
 _LEVELS = {'debug': 10, 'info': 20, 'warning': 30, 'error': 40, 'critical': 50}
 _SKIP = {'vr_pose', 'ros_message', 'camera_frame', 'camera_status', 'status'}
 _CONTROL_DIAGNOSTICS = {'manual_input_timeout', 'heartbeat_timeout', 'recording_failed'}
@@ -45,7 +48,45 @@ _ROUTINE_SAFETY_EXACT = frozenset({
 })
 _ROUTINE_SAFETY_PREFIXES = ('robot profile applied:',)
 _RECENT_ERROR_SECONDS = 300
-_EXTERNAL_HISTORY_GRACE_SECONDS = 5.0
+_EXTERNAL_HISTORY_GRACE_SECONDS = 300.0
+_NOISE_SUBSTRINGS = (
+    'NvMMLiteOpen',
+    'NvMMLiteBlockCreate',
+    'NVMEDIA: Need to set EMC bandwidth',
+    'NvVideo: bBlitMode is set to TRUE',
+    '===== NvVideo: NVENC =====',
+    'Opening in BLOCKING MODE',
+    'H264: extProfile =',
+)
+_HIGH_BRACKET_LEVEL_RE = re.compile(
+    r'\[(?P<lvl>WARN(?:ING)?|ERR(?:OR)?|FATAL|CRITICAL)'
+    r'(?:\]|:(?!\s*(?:0+(?:\.0+)?|none|null|false|ok|no)(?:\s*[,\]])))',
+    re.I,
+)
+_LOW_PREFIX_BRACKET_LEVEL_RE = re.compile(
+    r'(?:^|\n)\s*(?:\[\d[^\]]*\]\s*)*\[(?:DEBUG|INFO)(?:\]|:)', re.I
+)
+_HC_DIAG_ECHO_RE = re.compile(r'\[HC-DIAG\s+(?:DEBUG|INFO|WARNING|ERROR|CRITICAL)\]')
+_MODULE_BRACKET_LEVEL_RE = re.compile(
+    r'\[(?!(?i:0|no|zero|none|without)\s+(?i:err(?:or)?|warn(?:ing)?)\s*\])(?:'
+    r'[A-Za-z0-9_./-]+(?:\s+[A-Za-z0-9_./-]+){0,4}:\s*(?P<colon_lvl>(?i:DEBUG|INFO|WARN(?:ING)?|ERR(?:OR)?|FATAL|CRITICAL))'
+    r'|[A-Za-z0-9_./-]+\s+(?P<space_lvl>DEBUG|INFO|WARN(?:ING)?|ERR(?:OR)?|FATAL|CRITICAL)'
+    r'|(?:[A-Z0-9_./-]{2,}|[A-Za-z]*[_./0-9-][A-Za-z0-9_./-]*)\s+(?P<title_lvl>Debug|Info|Warn(?:ing)?|Err(?:or)?|Fatal|Critical)'
+    r')\s*\]'
+)
+_TRACEBACK_END_RE = re.compile(
+    r'^(?:[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Fault|Interrupt|Exit|Warning)|BaseException|StopIteration|KeyboardInterrupt|SystemExit)(?:\s*:.*|\s*$)'
+)
+_UNBRACKETED_EXC_RE = re.compile(
+    r'(?:^|\n)\s*(?:'
+    r'(?:(?:\[?\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?\]?|\[\d{9,}\.\d+\])\s+)+'
+    r'(?:-\s+[A-Za-z0-9_./-]+\s+-\s+)?'
+    r'(?:(?P<ts_lvl>WARN(?:ING)?|ERR(?:OR)?|FATAL|CRITICAL)(?:[:\s-]\s*)|(?:Traceback \(most recent call last\)|(?:[a-z_][a-z0-9_]*\.)*[A-Z][A-Za-z0-9_]*(?:Error|Exception|Fault):))'
+    r'|'
+    r'(?:(?P<bare_lvl>WARN(?:ING)?|ERR(?:OR)?|FATAL|CRITICAL):|(?:Traceback \(most recent call last\)|(?:[a-z_][a-z0-9_]*\.)*[A-Z][A-Za-z0-9_]*(?:Error|Exception|Fault):))'
+    r')'
+)
+_TERMINAL_DEDUP_SECONDS = 3.0
 _ROSOUT_LEVELS = {10: 'debug', 20: 'info', 30: 'warning', 40: 'error', 50: 'critical'}
 _LOCAL_ROSOUT_PREFIXES = (
     'hc_teleop_middleware',
@@ -322,7 +363,16 @@ def _extract_log_epoch(text):
     local = _LOCAL_STAMP.search(text)
     if local:
         try:
-            return datetime.fromisoformat(f'{local[1]}T{local[2]}').timestamp()
+            time_part = local[2].replace(',', '.')
+            if '.' in time_part:
+                hms, frac = time_part.split('.', 1)
+                time_part = f"{hms}.{frac[:6].ljust(6, '0')}"
+            tz_part = local[3] or ''
+            if tz_part == 'Z':
+                tz_part = '+00:00'
+            elif len(tz_part) == 5 and tz_part[0] in '+-' and ':' not in tz_part:
+                tz_part = f'{tz_part[:3]}:{tz_part[3:]}'
+            return datetime.fromisoformat(f'{local[1]}T{time_part}{tz_part}').timestamp()
         except ValueError:
             pass
     return None
@@ -391,12 +441,24 @@ class DiagnosticLogHandler(logging.Handler):
 class DiagnosticLogs:
     def __init__(self, project_root, log_dir=None, *, queue_size=1024,
                  max_entries=2000, max_bytes=5 * 1024 * 1024, backups=4,
-                 poll_interval=.25, external_roots=()):
+                 poll_interval=.25, external_roots=(), terminal_echo=None,
+                 terminal_stream=None):
         self.project = Path(project_root).resolve()
         self.max_entries = max(10, min(int(max_entries), 10000))
         self.max_bytes = max(512, min(int(max_bytes), 20 * 1024 * 1024))
         self.backups = max(1, min(int(backups), 8))
         self.poll_interval = max(.02, float(poll_interval))
+        if terminal_echo is None:
+            env_echo = os.environ.get('HC_DIAGNOSTIC_TERMINAL_ECHO', '').strip().lower()
+            if env_echo in {'0', 'false', 'off', 'no'}:
+                terminal_echo = False
+            elif env_echo in {'1', 'true', 'on', 'yes'}:
+                terminal_echo = True
+            else:
+                terminal_echo = not bool(os.environ.get('PYTEST_CURRENT_TEST'))
+        self.terminal_echo = bool(terminal_echo)
+        self._terminal_stream = terminal_stream
+        self._terminal_recent: dict[tuple[str, str, str], float] = {}
         if log_dir is None:
             label = datetime.now().strftime('session_%Y%m%d_%H%M%S') + '_' + os.urandom(3).hex()
             log_dir = self.project / 'runtime/middleware_logs' / label
@@ -410,10 +472,16 @@ class DiagnosticLogs:
         self.external_roots = [(re.sub(r'[^a-zA-Z0-9_-]', '_', str(label))[:32], Path(base).absolute())
                                for label, base in external_roots]
         self.current_root = path.parent if path.name == 'middleware' else path
-        self.current_session_id = self._session_id(self.current_root)
+        self._boot_nonce = os.urandom(8).hex()
+        self.current_session_id = hashlib.sha256(
+            f'{self.current_root}:{self._boot_nonce}'.encode()
+        ).hexdigest()[:20]
         self.journal = path / 'diagnostic_events.jsonl'
         self._queue = queue.Queue(maxsize=max(1, int(queue_size)))
         self._entries = deque(maxlen=self.max_entries)
+        protected_cap = max(50, self.max_entries // 4)
+        self._protected_errors = deque(maxlen=protected_cap)
+        self._protected_warnings = deque(maxlen=protected_cap)
         self._lock = threading.Lock()
         self._thread = None
         self._stop = threading.Event()
@@ -428,11 +496,25 @@ class DiagnosticLogs:
         self.processing_error = ''
         self.processing_failures = 0
         self._next_id = 1
+        self._recent_error_floor_id = 0
         self._seen = set()
         self._tails = {}
         self._tail_paths = []
         self._next_catalog = 0.
         self._started_at = time.time()
+        self._initial_external_scan_done = False
+        self._version = 0
+
+    @property
+    def _protected_alerts(self):
+        return [*self._protected_warnings, *self._protected_errors]
+
+    def _record_protected(self, entry):
+        rank = _LEVELS.get(entry.get('level'), 20)
+        if rank >= _LEVELS['error']:
+            self._protected_errors.append(entry)
+        elif rank >= _LEVELS['warning']:
+            self._protected_warnings.append(entry)
 
     @staticmethod
     def _session_id(path):
@@ -475,6 +557,9 @@ class DiagnosticLogs:
         recovered = self._read_journal(self.current_root)
         with self._lock:
             self._entries.extend(recovered[-self.max_entries:])
+            for item in recovered:
+                self._record_protected(item)
+            self._version += 1
         self._next_id = max((e['id'] for e in recovered), default=0) + 1
         self._seen = {e.get('event_key') for e in recovered if e.get('event_key')}
         self._thread = threading.Thread(target=self._run, name='diagnostic-log-worker', daemon=True)
@@ -502,6 +587,8 @@ class DiagnosticLogs:
                 pass
         candidates.sort(key=lambda p: p.name, reverse=True)
         for path in candidates[:32]:
+            if path == self.current_root:
+                continue
             paths[self._session_id(path)] = path
         return paths
 
@@ -630,11 +717,14 @@ class DiagnosticLogs:
             message = _format_control_clip(payload)
         is_routine_stop = kind == 'safety_stop' and _is_routine_safety_stop(message)
         is_fault_state = event.get('state') in {'FAULT', 'ESTOP'} and kind != 'ack'
-        if (kind in {'vr_input_fault', 'inference_fault'}
+        if (kind in {'vr_input_fault', 'inference_fault', 'qos_mismatch'}
                 or (kind == 'safety_stop' and not is_routine_stop)
                 or is_fault_state
                 or kind in _CONTROL_DIAGNOSTICS):
             level = 'error'
+        if kind == 'qos_mismatch' and not wrapper.get('subsystem') and not payload.get('subsystem'):
+            payload = dict(payload)
+            wrapper = {**wrapper, 'subsystem': 'ros'}
         if kind == 'manual_input_timeout' and 'input_gap_ms' in payload:
             message = (f"{payload.get('reason', 'teleop input timeout')}: "
                        f"{payload['input_gap_ms']} ms > {payload.get('limit_ms', '?')} ms")
@@ -662,6 +752,27 @@ class DiagnosticLogs:
                 'incident_id': event.get('incident_id') or payload.get('incident_id')}
 
     def _raw_entry(self, text, file, line, raw_key=None, label=None):
+        if not text or not text.strip():
+            return []
+        stripped_full = _ANSI.sub('', text)
+        if _HC_DIAG_ECHO_RE.search(stripped_full.splitlines()[0] if stripped_full.splitlines() else stripped_full):
+            if len(stripped_full.splitlines()) <= 1:
+                return []
+        # Strip ANSI escape codes before checking self-echoes or benign noise lines so
+        # colored or timestamp-prefixed TTY [HC-DIAG ...] output can never be re-ingested as a new error.
+        kept_lines = []
+        for ln in text.splitlines():
+            clean_ln = _ANSI.sub('', ln)
+            if _HC_DIAG_ECHO_RE.search(clean_ln):
+                continue
+            if any(noise in clean_ln for noise in _NOISE_SUBSTRINGS):
+                continue
+            kept_lines.append(clean_ln)
+        if not kept_lines:
+            return []
+        text = '\n'.join(kept_lines)
+        if not text.strip():
+            return []
         # Structured control errors are also printed into middleware.log. Reuse
         # their original identity rather than count them twice.
         if '[control-event] ' in text:
@@ -672,9 +783,32 @@ class DiagnosticLogs:
                             for e in events if isinstance(e, dict)]
             except ValueError:
                 pass
-        level_match = re.search(r'\[(DEBUG|INFO|WARN(?:ING)?|ERROR|FATAL|CRITICAL)\]', text, re.I)
-        level = level_match[1].lower() if level_match else 'info'
-        level = {'warn': 'warning', 'fatal': 'critical'}.get(level, level)
+        candidate_levels: list[str] = []
+        for high_match in _HIGH_BRACKET_LEVEL_RE.finditer(text):
+            candidate_levels.append(high_match.group('lvl').lower())
+        for low_match in _LOW_PREFIX_BRACKET_LEVEL_RE.finditer(text):
+            token = low_match[0].rsplit('[', 1)[-1][:-1].lower()
+            candidate_levels.append(token)
+        for mod_match in _MODULE_BRACKET_LEVEL_RE.finditer(text):
+            candidate_levels.append(
+                (
+                    mod_match.group('colon_lvl')
+                    or mod_match.group('space_lvl')
+                    or mod_match.group('title_lvl')
+                ).lower()
+            )
+        for exc_match in _UNBRACKETED_EXC_RE.finditer(text):
+            raw_lvl = exc_match.group('ts_lvl') or exc_match.group('bare_lvl')
+            candidate_levels.append(raw_lvl.lower() if raw_lvl else 'error')
+        norm_candidates = [
+            {'warn': 'warning', 'err': 'error', 'fatal': 'critical'}.get(lv, lv)
+            for lv in candidate_levels
+        ]
+        level = (
+            max(norm_candidates, key=lambda lv: _LEVELS.get(lv, 20))
+            if norm_candidates
+            else 'info'
+        )
         if 'Traceback (most recent call last)' in text:
             level = 'error'
         timestamp = _extract_log_epoch(text)
@@ -686,6 +820,56 @@ class DiagnosticLogs:
                  'cause_key': None, 'owner_key': None, 'incident_id': None}
         return [entry]
 
+    def _echo_to_terminal(self, entry):
+        if not self.terminal_echo or entry is None:
+            return
+        level = str(entry.get('level') or 'info').lower()
+        if _LEVELS.get(level, 20) < _LEVELS['warning']:
+            return
+        if entry.get('kind') == 'safety_stop' and _is_routine_safety_stop(entry.get('message')):
+            return
+        source_str = str(entry.get('source') or '')
+        file_str = str(entry.get('file') or '')
+        if entry.get('kind') == 'saved_log' and (
+            source_str == 'middleware/middleware'
+            or source_str.endswith('/middleware')
+            or file_str == 'middleware.log'
+            or file_str.endswith('/middleware.log')
+        ):
+            return
+        source = str(entry.get('source') or 'middleware')
+        message = str(entry.get('message') or '').strip()
+        if not message:
+            return
+        first_line = message.splitlines()[0][:320]
+        dedup_key = (source, level, first_line[:200])
+        now = time.monotonic()
+        last = self._terminal_recent.get(dedup_key)
+        if last is not None and (now - last) < _TERMINAL_DEDUP_SECONDS:
+            return
+        if len(self._terminal_recent) >= 256:
+            cutoff = now - _TERMINAL_DEDUP_SECONDS
+            self._terminal_recent = {k: ts for k, ts in self._terminal_recent.items() if ts >= cutoff}
+            if len(self._terminal_recent) >= 256:
+                self._terminal_recent.clear()
+        self._terminal_recent[dedup_key] = now
+        stream = self._terminal_stream if self._terminal_stream is not None else (sys.__stderr__ or sys.stderr)
+        if stream is None:
+            return
+        tag = f'[HC-DIAG {level.upper()}] [{source}] {first_line}\n'
+        try:
+            isatty = bool(getattr(stream, 'isatty', lambda: False)())
+        except Exception:
+            isatty = False
+        if isatty:
+            color = '\033[1;31m' if _LEVELS.get(level, 20) >= _LEVELS['error'] else '\033[1;33m'
+            tag = f'{color}{tag.rstrip()}\033[0m\n'
+        try:
+            stream.write(tag)
+            stream.flush()
+        except Exception:
+            pass
+
     def _append(self, entry, *, persist=True):
         if entry is None or entry.get('event_key') in self._seen:
             return
@@ -694,10 +878,17 @@ class DiagnosticLogs:
         self._next_id += 1
         with self._lock:
             self._entries.append(entry)
+            self._record_protected(entry)
             if entry.get('event_key'):
                 self._seen.add(entry['event_key'])
             if len(self._seen) > self.max_entries * 2:
-                self._seen = {e['event_key'] for e in self._entries if e.get('event_key')}
+                self._seen = {
+                    e['event_key']
+                    for e in (*self._protected_warnings, *self._protected_errors, *self._entries)
+                    if e.get('event_key')
+                }
+            self._version += 1
+        self._echo_to_terminal(entry)
         if persist:
             self._write(entry)
 
@@ -733,6 +924,9 @@ class DiagnosticLogs:
         if now >= self._next_catalog:
             self._tail_paths = ([(path, self.current_root, None) for path in self._raw_files(self.current_root)]
                                 + list(self._external_files()))
+            active_paths = {p for p, _r, _l in self._tail_paths}
+            for stale_path in [p for p in self._tails if p not in active_paths]:
+                self._tails.pop(stale_path, None)
             self._next_catalog = now + 1.
         for path, root, label in self._tail_paths:
             try:
@@ -741,51 +935,134 @@ class DiagnosticLogs:
                     stat = os.fstat(stream.fileno())
                     state = self._tails.get(path)
                     if state is None or state['inode'] != stat.st_ino or stat.st_size < state['offset']:
-                        if (state is None and label
-                                and stat.st_mtime < self._started_at - _EXTERNAL_HISTORY_GRACE_SECONDS):
-                            # Long-lived external stacks (e.g. HC_X1) stay up across
-                            # middleware restarts; don't backfill dormant historical logs.
-                            start_offset = stat.st_size
+                        preexisting = False
+                        preexisting_end = 0
+                        if label and state is None:
+                            if stat.st_mtime < self._started_at - _EXTERNAL_HISTORY_GRACE_SECONDS:
+                                # Dormant external logs older than the grace window are skipped.
+                                start_offset = stat.st_size
+                                preexisting_end = stat.st_size
+                            else:
+                                # Active external stacks (e.g. HC_X1) may have started minutes before
+                                # middleware and keep writing past _started_at; mark all bytes already
+                                # present on disk during the initial external scan (or predating startup)
+                                # as preexisting backfill so un-timestamped historical lines are ignored
+                                # while timestamped recent alerts and post-scan bytes are still ingested.
+                                start_offset = max(0, stat.st_size - 65536)
+                                if (not self._initial_external_scan_done) or (stat.st_mtime < self._started_at):
+                                    preexisting = start_offset < stat.st_size
+                                    preexisting_end = stat.st_size
                         else:
                             start_offset = max(0, stat.st_size - self.max_bytes)
+                        need_align = 0 < start_offset < stat.st_size
+                        skip_orphan_cont = False
+                        if need_align:
+                            stream.seek(start_offset - 1)
+                            if stream.read(1) == b'\n':
+                                need_align = False
+                                skip_orphan_cont = True
                         state = {'inode': stat.st_ino, 'offset': start_offset,
-                                 'line': 0, 'partial': b'', 'pending': [], 'pending_line': 1}
+                                 'line': 0, 'partial': b'', 'pending': [], 'pending_line': 1,
+                                 'in_traceback': False,
+                                 'preexisting': preexisting, 'preexisting_end': preexisting_end,
+                                 'align_line': need_align, 'skip_orphan_cont': skip_orphan_cont}
                         self._tails[path] = state
-                        if state['offset'] and state['offset'] < stat.st_size:
-                            stream.seek(state['offset'])
+                    if state.get('align_line'):
+                        if state['offset'] >= stat.st_size:
+                            continue
+                        stream.seek(state['offset'])
+                        while True:
                             skipped = stream.readline(65536)
-                            state['offset'] += len(skipped)
-                    stream.seek(state['offset'])
+                            if not skipped:
+                                break
+                            if skipped.endswith(b'\n'):
+                                state['align_line'] = False
+                                state['skip_orphan_cont'] = True
+                                break
+                        state['offset'] = stream.tell()
+                        if state.get('preexisting') and state['offset'] >= state.get('preexisting_end', 0):
+                            state['preexisting'] = False
+                        if state.get('align_line'):
+                            continue
+                    read_start_offset = state['offset']
+                    prev_partial_len = len(state['partial'])
+                    stream.seek(read_start_offset)
                     chunk = stream.read(65536)
                     state['offset'] += len(chunk)
                     lines = (state['partial'] + chunk).split(b'\n')
                     state['partial'] = lines.pop()[:65536]
+                    line_cursor = read_start_offset - prev_partial_len
                     for raw in lines:
+                        line_start_offset = line_cursor
+                        line_cursor += len(raw) + 1
                         state['line'] += 1
                         text = raw.decode('utf-8', 'replace')[:16384]
-                        continuation = bool(text[:1].isspace() or text.startswith(('Traceback ', 'During handling', 'The above exception')))
+                        is_indented = bool(text[:1].isspace())
+                        is_chained_sep = text.startswith(('During handling', 'The above exception'))
+                        is_tb_start = text.startswith('Traceback ')
+                        is_orphan_cont = bool(is_indented or is_chained_sep)
+                        if state.get('skip_orphan_cont'):
+                            if is_orphan_cont and not state['pending']:
+                                continue
+                            state['skip_orphan_cont'] = False
+                        if is_indented or is_chained_sep:
+                            continuation = True
+                        elif is_tb_start:
+                            last_non_empty = next((ln for ln in reversed(state['pending']) if ln.strip()), '')
+                            continuation = bool(
+                                state['pending']
+                                and last_non_empty.startswith(('During handling', 'The above exception'))
+                            )
+                        elif state.get('in_traceback') and _TRACEBACK_END_RE.match(text):
+                            continuation = True
+                        else:
+                            continuation = False
+                        if (
+                            state.get('preexisting')
+                            and line_start_offset >= state.get('preexisting_end', 0)
+                            and not continuation
+                        ):
+                            if state['pending']:
+                                self._flush_raw(path, state, root, label)
+                            state['preexisting'] = False
                         if state['pending'] and not continuation:
                             self._flush_raw(path, state, root, label)
                         if not state['pending']:
                             state['pending_line'] = state['line']
                         state['pending'].append(text)
+                        if is_tb_start:
+                            state['in_traceback'] = True
+                        elif state.get('in_traceback') and not is_indented and not is_chained_sep:
+                            state['in_traceback'] = False
                         if sum(map(len, state['pending'])) > 32768:
                             self._flush_raw(path, state, root, label)
                     if not chunk and state['pending']:
                         self._flush_raw(path, state, root, label)
+                    if (
+                        state.get('preexisting')
+                        and state['offset'] >= state.get('preexisting_end', stat.st_size)
+                        and not state['partial']
+                    ):
+                        if state['pending']:
+                            self._flush_raw(path, state, root, label)
+                        state['preexisting'] = False
             except OSError:
                 continue
             except Exception as exc:
                 # One malformed or unformattable source must not terminate
                 # collection for all the other sources and future events.
                 self._processing_failed(exc, 'saved log processing failed')
+        self._initial_external_scan_done = True
 
     def _flush_raw(self, path, state, root=None, label=None):
         text = '\n'.join(state['pending'])
         state['pending'] = []
+        state['in_traceback'] = False
         if label:
             line_epoch = _extract_log_epoch(text)
             if line_epoch is not None and line_epoch < self._started_at - _EXTERNAL_HISTORY_GRACE_SECONDS:
+                return
+            if state.get('preexisting') and line_epoch is None:
                 return
         relative = str(path.relative_to(root or self.current_root))
         shown = f'{label}/{relative}' if label else relative
@@ -879,7 +1156,7 @@ class DiagnosticLogs:
                 if entry.get('message') == 'control_diagnostic' and isinstance(entry.get('details'), dict):
                     entry['message'] = _text(_format_control_diagnostic(entry['details']))
             is_fault = ((entry['kind'] == 'safety_stop' and not is_routine_stop)
-                        or entry['kind'] == 'inference_fault'
+                        or entry['kind'] in {'inference_fault', 'qos_mismatch'}
                         or (entry['kind'] == 'revoked' and entry.get('details', {}).get('state') in {'FAULT', 'ESTOP'}))
             # Explicit event identity wins, even when its parent has fallen
             # outside retention. Only legacy records without a cause pointer
@@ -909,10 +1186,22 @@ class DiagnosticLogs:
             output.append(entry)
         return output, list(incidents.values())[-40:]
 
+    def mark_runtime_restart(self) -> None:
+        """Advance the active recent-error floor across MiddlewareRuntime.restart() while preserving log history."""
+        with self._lock:
+            max_id = self._next_id - 1
+            if self._entries:
+                max_id = max(max_id, int(self._entries[-1].get('id') or 0))
+            if self._protected_errors:
+                max_id = max(max_id, int(self._protected_errors[-1].get('id') or 0))
+            self._recent_error_floor_id = max(self._recent_error_floor_id, max_id)
+            self._version += 1
+
     @staticmethod
-    def _summary(entries, now=None):
+    def _summary(entries, now=None, *, min_recent_id=0):
         """Per-subsystem health for the overview cards; independent of filters."""
         now = time.time() if now is None else now
+        floor_id = int(min_recent_id or 0)
         groups = {}
         for entry in entries:
             name = entry.get('subsystem') or 'middleware'
@@ -920,22 +1209,35 @@ class DiagnosticLogs:
                                              'total': 0, 'sources': {}, 'latest_error': None, 'latest_warning': None})
             group['total'] += 1
             rank = _LEVELS.get(entry['level'], 20)
+            entry_id = int(entry.get('id') or 0)
+            is_recent_err = (
+                rank >= _LEVELS['error']
+                and entry_id > floor_id
+                and now - _entry_epoch(entry) <= _RECENT_ERROR_SECONDS
+            )
             group['errors'] += rank >= _LEVELS['error']
             group['warnings'] += _LEVELS['warning'] <= rank < _LEVELS['error']
-            group['recent_errors'] += rank >= _LEVELS['error'] and now - _entry_epoch(entry) <= _RECENT_ERROR_SECONDS
+            group['recent_errors'] += is_recent_err
             source = group['sources'].setdefault(entry['source'], {'errors': 0, 'warnings': 0})
             source['errors'] += rank >= _LEVELS['error']
             source['warnings'] += _LEVELS['warning'] <= rank < _LEVELS['error']
             if rank >= _LEVELS['error'] and (group['latest_error'] is None or entry['id'] > group['latest_error']['id']):
-                group['latest_error'] = {key: entry.get(key) for key in ('id', 'time', 'source', 'message', 'kind')}
-                group['latest_error']['message'] = _text(entry['message'], 600)
+                if floor_id <= 0 or entry_id > floor_id:
+                    group['latest_error'] = {
+                        **{key: entry.get(key) for key in ('id', 'time', 'source', 'message', 'kind', 'level')},
+                        'subsystem': name,
+                    }
+                    group['latest_error']['message'] = _text(entry['message'], 600)
             elif (_LEVELS['warning'] <= rank < _LEVELS['error']
                   and (group['latest_warning'] is None or entry['id'] > group['latest_warning']['id'])):
-                group['latest_warning'] = {key: entry.get(key) for key in ('id', 'time', 'source', 'message', 'kind')}
+                group['latest_warning'] = {
+                    **{key: entry.get(key) for key in ('id', 'time', 'source', 'message', 'kind', 'level')},
+                    'subsystem': name,
+                }
                 group['latest_warning']['message'] = _text(entry['message'], 600)
         for group in groups.values():
             latest = group['latest_error']
-            group['state'] = ('error' if latest and now - _entry_epoch(latest) <= _RECENT_ERROR_SECONDS
+            group['state'] = ('error' if latest and group['recent_errors'] > 0 and now - _entry_epoch(latest) <= _RECENT_ERROR_SECONDS
                               else 'warning' if group['errors'] or group['warnings'] else 'ok')
         order = {'error': 0, 'warning': 1, 'ok': 2}
         return sorted(groups.values(), key=lambda g: (order[g['state']], g['subsystem']))
@@ -947,7 +1249,10 @@ class DiagnosticLogs:
             raise ValueError('invalid log level')
         if session == self.current_session_id:
             with self._lock:
-                entries = list(self._entries)
+                merged = {e['id']: e for e in self._protected_alerts}
+                for e in self._entries:
+                    merged[e['id']] = e
+                entries = [merged[k] for k in sorted(merged)]
         else:
             entries = self._read_journal(root)
             if not entries:
@@ -974,7 +1279,8 @@ class DiagnosticLogs:
                     except OSError:
                         continue
         entries, incidents = self._causes(entries, session)
-        summary = self._summary(entries)
+        floor_id = self._recent_error_floor_id if session == self.current_session_id else 0
+        summary = self._summary(entries, min_recent_id=floor_id)
         subsystem = str(subsystem or '')[:64]
         q = str(q).lower()[:256]
         def matches(entry):
@@ -1012,9 +1318,10 @@ class DiagnosticLogs:
                 'processing_failures': self.processing_failures if session == self.current_session_id else 0}
 
     def export(self, session=None):
+        max_export = self.max_entries + self._protected_errors.maxlen + self._protected_warnings.maxlen
         result = self.snapshot(session, limit=500, priority=False)
         rows, cursor = list(result['entries']), result['cursor']
-        while result['has_more'] and len(rows) < self.max_entries:
+        while result['has_more'] and len(rows) < max_export:
             result = self.snapshot(session, after=cursor, limit=500, priority=False)
             rows.extend(result['entries'])
             cursor = result['cursor']

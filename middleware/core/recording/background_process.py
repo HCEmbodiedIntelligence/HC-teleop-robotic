@@ -22,24 +22,56 @@ class BackgroundProcessStopped(BackgroundProcessError):
 
 _stop_requested = None
 _artifact_cpus: frozenset[int] = frozenset()
+_artifact_online_cpus: frozenset[int] = frozenset()
 
 
 def bundle_encode_cpus(job: dict) -> frozenset[int]:
-    """Only X1L auto-mode encoders may share unused capacity on the recording pool."""
-    if not _artifact_cpus or (job.get('local_robot') or {}).get('profile_id') != 'x1l':
+    """Auto-mode encoders for humanoid profiles may share unused capacity on the recording pool."""
+    profile_id = str(
+        (job.get('local_robot') or {}).get('profile_id') or job.get('profile_id') or ''
+    ).strip().lower()
+    if not _artifact_cpus or profile_id not in {'x1', 'x1l'}:
         return frozenset()
     if os.environ.get('HC_TRANSCODE_CPUS', '').strip().lower() not in ('', 'auto'):
         return frozenset()
-    from tools.runtime.cpu_topology import load_cpu_topology
+    from tools.runtime.cpu_topology import load_cpu_topology, parse_cpu_list
+    from tools.runtime.process_policy import resolve_role_policy
+
+    rec_override = os.environ.get('HC_RECORDING_CPUS', '').strip().lower()
+    if rec_override and rec_override != 'auto':
+        try:
+            if not parse_cpu_list(rec_override):
+                return frozenset()
+        except ValueError:
+            return frozenset()
     try:
-        topo = load_cpu_topology(has_ethercat_master=True)
+        # _artifact_cpus is only populated once _init_artifact_worker_scheduling() has
+        # verified len(online) >= topo.min_cores (or when injected by test fixtures).
+        # Pass a spanning online_cpus set so small CI hosts do not truncate allowed_cpus,
+        # while allowed_cpus=set(_artifact_cpus) strictly bounds assignable cores.
+        topo = load_cpu_topology(prefer_mode_specific=True)
+        allowed_set = set(_artifact_cpus)
+        effective_online = set(_artifact_online_cpus) | allowed_set
+        if len(effective_online) < topo.min_cores:
+            effective_online.update(range(topo.min_cores))
+        if (
+            topo.recording_cpus
+            and os.environ.get('HC_TOPOLOGY_ACTIVE', '').strip() != '0'
+            and not (allowed_set & set(topo.recording_cpus))
+            and allowed_set in {
+                set(topo.media_cpus) & effective_online,
+                set(topo.support_cpus) & effective_online,
+            }
+        ):
+            allowed_set |= set(topo.recording_cpus) & effective_online
+        policy = resolve_role_policy(
+            'artifact_worker',
+            online_cpus=effective_online,
+            allowed_cpus=allowed_set,
+        )
     except (OSError, ValueError):
         return frozenset()
-    pool = _artifact_cpus & topo.recording_cpus & topo.media_cpus & topo.safe_system_cpus
-    reserved = topo.rt_exclusive_cpus | topo.support_cpus | topo.dataset_cpus | {
-        topo.ecat_cpu, topo.v23_cpu, topo.control_cpu, topo.marvin_rt_cpu, topo.fence_daemon_cpu,
-    }
-    return pool - reserved
+    return policy.transcode_pool_cpus
 
 
 def configure_bundle_encoder(cpus: frozenset[int]) -> None:
@@ -89,34 +121,77 @@ def _exit_with_parent():
         os._exit(1)
 
 
+def _ensure_min_nice(target_nice: int = 10) -> None:
+    if os.name != 'posix':
+        return
+    try:
+        cur = os.nice(0)
+        if cur < target_nice:
+            os.nice(target_nice - cur)
+    except OSError:
+        pass
+
+
+def _init_artifact_worker_scheduling(
+    *,
+    process_name: str | None = None,
+    online_path: str = '/sys/devices/system/cpu/online',
+) -> None:
+    global _artifact_cpus, _artifact_online_cpus
+    if os.name != 'posix':
+        return
+    try:
+        from tools.runtime.cpu_topology import load_cpu_topology, parse_cpu_list
+        from tools.runtime.process_policy import (
+            _detect_cgroup_cpuset,
+            _detect_online_cpus,
+            apply_process_role,
+        )
+
+        with open(online_path, encoding='utf-8') as f:
+            online = parse_cpu_list(f.read())
+        if online_path == '/sys/devices/system/cpu/online':
+            cg = _detect_cgroup_cpuset()
+            real_online = _detect_online_cpus()
+            if cg and (not real_online or (cg & real_online) != real_online):
+                online = online & cg
+        topo = load_cpu_topology(prefer_mode_specific=True)
+        proc_name = mp.current_process().name if process_name is None else process_name
+        # Save the inherited mask before pinning the reader. Never grant
+        # encoders CPUs excluded by taskset or the launcher's cpuset.
+        # When the launcher starts middleware inside HC_MEDIA_CPUS / HC_SUPPORT_CPUS
+        # while HC_RECORDING_CPUS is configured as a separate pool, include the
+        # bounded recording pool so SCHED_IDLE transcode encoders can use it.
+        if proc_name == 'hc-artifact-worker' and len(online) >= topo.min_cores and hasattr(os, 'sched_getaffinity'):
+            inherited = frozenset(os.sched_getaffinity(0)) & online
+            launcher_media = frozenset(topo.media_cpus) & online
+            launcher_support = frozenset(topo.support_cpus) & online
+            if (
+                inherited
+                and os.environ.get('HC_TOPOLOGY_ACTIVE', '').strip() != '0'
+                and (inherited == launcher_media or inherited == launcher_support)
+                and topo.recording_cpus
+            ):
+                _artifact_cpus = frozenset(inherited | (frozenset(topo.recording_cpus) & online))
+            else:
+                _artifact_cpus = inherited
+            _artifact_online_cpus = frozenset(online)
+        else:
+            _artifact_cpus = frozenset()
+            _artifact_online_cpus = frozenset()
+        policy = apply_process_role('artifact_worker', online_cpus=set(online))
+        if not policy.applied_nice:
+            _ensure_min_nice(10)
+    except (OSError, ValueError):
+        _ensure_min_nice(10)
+
+
 def _serve(connection, stop):
-    global _stop_requested, _artifact_cpus
+    global _stop_requested
     _stop_requested = stop
     if os.name == 'posix':
         os.setsid()
-        os.nice(10)
-        if hasattr(os, 'sched_setaffinity'):
-            try:
-                from pathlib import Path
-                from .mcap_writer_worker import _parse_cpu_list
-                online = _parse_cpu_list(
-                    Path('/sys/devices/system/cpu/online').read_text(encoding='utf-8')
-                )
-                # Save the inherited mask before pinning the reader. Never grant
-                # encoders CPUs excluded by taskset or the launcher's cpuset.
-                if mp.current_process().name == 'hc-artifact-worker' and len(online) >= 12:
-                    _artifact_cpus = frozenset(os.sched_getaffinity(0)) & online
-                spec = os.environ.get('HC_TRANSCODE_CPUS', '').strip().lower()
-                if spec and spec not in {'auto', 'off', 'none', 'false'}:
-                    target = _parse_cpu_list(spec) & online
-                elif len(online) >= 12 and 11 in online:
-                    target = {11}
-                else:
-                    target = set()
-                if target:
-                    os.sched_setaffinity(0, target)
-            except (OSError, ValueError):
-                pass
+        _init_artifact_worker_scheduling()
     os.environ.update(background_environment())
     threading.Thread(target=_exit_with_parent, name='parent-watch', daemon=True).start()
     try:

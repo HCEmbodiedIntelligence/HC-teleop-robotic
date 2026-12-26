@@ -1,10 +1,13 @@
 import {
   $,
   STANDARD_ROS_TYPES,
+  closeSafeDialog,
   config,
   discoveredTopics,
   latestTopicHealth,
+  openSafeDialog,
   profilesData,
+  recordTopicRename,
   setDiscoveredTopics,
 } from './state.js';
 import { api, toast } from './api.js';
@@ -106,6 +109,14 @@ export function setTopicRecording(topic,type,enabled,maxHz=0,description=undefin
   } else if(item) {
     item.outputs=(item.outputs||[]).filter(output=>output!=='record');
     if(!item.outputs.length)subscriptions.splice(subscriptions.indexOf(item),1);
+    if(Array.isArray(config?.camera?.streams)) {
+      for(const stream of config.camera.streams) {
+        if(!stream)continue;
+        if(stream.topic===topic||stream.custom_topic===topic) {
+          stream.enabled=false;
+        }
+      }
+    }
   }
   renderRecordingRules();
   renderStandardTopics();
@@ -209,7 +220,7 @@ export function openRecordingEditor(item=null) {
   renderRecordTypeOptions(item?.type||'');
   if(!item)$('#recordType').value='';
   $('#recordingEditError').textContent='';
-  $('#recordingEditDialog').showModal();
+  openSafeDialog($('#recordingEditDialog'));
 }
 
 export function saveRecordingEditor(event) {
@@ -229,6 +240,7 @@ export function saveRecordingEditor(event) {
        !['sensor_msgs/msg/Image','sensor_msgs/msg/CompressedImage'].includes(type))
       return fail('该话题用于相机投射，消息类型必须是图像');
     Object.assign(editingRecordingItem,{topic,type,max_hz:maxHz,description});
+    if(oldTopic && oldTopic!==topic)recordTopicRename(oldTopic,topic);
     for(const stream of streams) {
       if(stream.topic===oldTopic)stream.topic=topic;
       if(stream.custom_topic===oldTopic)stream.custom_topic=topic;
@@ -239,7 +251,7 @@ export function saveRecordingEditor(event) {
     });
     renderRecordingRules(); renderStandardTopics(); renderCameraTopicOptions();
   } else setTopicRecording(topic,type,true,maxHz,description);
-  $('#recordingEditDialog').close();
+  closeSafeDialog($('#recordingEditDialog'));
   toast('已更新；点击“保存录制配置”写入文件');
 }
 

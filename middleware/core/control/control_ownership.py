@@ -44,7 +44,7 @@ class ControlOwnership:
                  peer_heartbeat_timeout_sec=None,
                  required_peers=('motion', 'teleop'), recording_enabled=True,
                  right_gripper_override=False, begin_return_hold=lambda: None,
-                 begin_takeover_hold=lambda: None):
+                 begin_takeover_hold=lambda: None, output_blocked=lambda: False):
         self.lock = lock or threading.RLock()
         self.required_peers = frozenset(required_peers)
         self.recording_enabled = bool(recording_enabled)
@@ -52,6 +52,7 @@ class ControlOwnership:
         self.revoke, self.permit = revoke, permit
         self.begin_return_hold = begin_return_hold
         self.begin_takeover_hold = begin_takeover_hold
+        self.output_blocked = output_blocked
         self.open_segment, self.close_segment, self.emit = open_segment, close_segment, emit
         self.manual_changed = lambda token, stamp, reason: None
         self.dagger_changed = lambda enabled: None
@@ -219,6 +220,8 @@ class ControlOwnership:
     def start_model(self, *, control_ready, recording_ready=False):
         """Start/resume model authority; a new session never enables takeover."""
         with self.lock:
+            if self.output_blocked():
+                raise OwnershipConflict('safety stop is active; clear emergency stop before starting model control')
             if not control_ready or not self.required_peers <= self.peers.keys():
                 raise OwnershipConflict('feedback or control participants are not ready')
             if not self.active:
@@ -245,6 +248,8 @@ class ControlOwnership:
     def start_auto(self, *, recording_ready, control_ready):
         """Explicitly authorize program actions; headset presence is optional."""
         with self.lock:
+            if self.output_blocked():
+                raise OwnershipConflict('safety stop is active; clear emergency stop before starting')
             if self.preparing_capture or self.state != 'HOLD':
                 raise OwnershipConflict('start requires HOLD and completed preparation')
             if self.dagger_enabled and self._input_fresh() and self.gripped:
@@ -256,7 +261,7 @@ class ControlOwnership:
 
     def takeover(self):
         with self.lock:
-            if (not self.dagger_enabled or self.preparing_capture or self.state not in {'AUTO', 'HOLD', 'RETURNING'}
+            if (self.output_blocked() or not self.dagger_enabled or self.preparing_capture or self.state not in {'AUTO', 'HOLD', 'RETURNING'}
                     or not self._input_fresh() or not self.input_armed or not self.gripped):
                 return False
             self.resume_auto = self.state == 'AUTO' or (self.state == 'RETURNING' and self.resume_auto)

@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>HC Teleop Middleware</title>
-  <link rel="stylesheet" href="/static/styles.css?v=32-dataset-sticky-toolbar">
+  <link rel="stylesheet" href="/static/styles.css?v=38-top-toast">
   <link rel="stylesheet" href="/static/diagnostic_logs.css?v=4-compact">
   <link rel="stylesheet" href="/static/storage_panel.css?v=3">
 </head>
@@ -27,9 +27,24 @@
     <header>
       <div><p class="eyebrow">HC / 遥操作控制台</p><h1 id="pageTitle">状态监控</h1></div>
       <div style="display: flex; gap: 10px; align-items: center;">
-        <button class="danger" id="stopButton" disabled>获取急停状态…</button>
+        <button class="danger" id="stopButton">急停状态未知</button>
       </div>
     </header>
+    <div id="globalBlockerBanner" class="global-blocker-banner" role="status" hidden>
+      <div class="global-blocker-main">
+        <i id="globalBlockerDot"></i>
+        <div class="global-blocker-body">
+          <div class="global-blocker-head">
+            <span id="globalBlockerBadge" class="global-blocker-badge" hidden></span>
+            <strong id="globalBlockerHeadline">系统就绪</strong>
+          </div>
+          <div id="globalBlockerDetails" class="global-blocker-details"></div>
+        </div>
+      </div>
+      <div id="globalBlockerActions" class="global-blocker-actions">
+        <button type="button" id="globalBlockerLogsBtn" class="global-blocker-action" hidden>查看运行日志</button>
+      </div>
+    </div>
 
     <section class="page" id="overview">
       <div class="metrics">
@@ -52,28 +67,36 @@
       </article>
       <div class="grid two">
         <article class="panel intervention-panel">
-          <div class="panel-title"><div><h2>模型控制与 DAgger</h2><p>先开始模型控制，允许推理端下发动作。需要手柄接管时再开启 DAgger；关闭 DAgger 后模型继续控制。</p></div><span id="interventionState" class="tag">模型控制未开启</span></div>
-          <label>录制范围<select id="interventionCaptureMode" aria-describedby="interventionCaptureHint">
-            <option value="corrections_only">仅人工接管片段（默认）</option>
-            <option value="full_session">整个会话（模型动作执行 + 人工接管）</option>
-          </select></label>
-          <p id="interventionCaptureHint" class="form-help">自动录制开启时，每次人工接管（含接管回零）单独保存；使用“话题录制”中勾选的数据项。</p>
-          <p id="interventionReadiness" role="status">开始模型控制后，可按需开启 DAgger。</p>
-          <p id="interventionError" class="error" role="alert"></p>
-          <button data-intervention="start_model" disabled>开始模型控制</button>
-          <button data-intervention="enable_dagger" disabled>开启 DAgger</button>
-          <button data-intervention="disable_dagger" disabled>关闭 DAgger</button>
-          <button data-intervention="hold" disabled>暂停机器人</button>
-          <button id="interventionHome" disabled>回零</button>
-          <button data-intervention="recover" disabled>故障复位</button>
-          <button data-intervention="disable" disabled>结束模型控制，切回 VR</button>
+          <div class="panel-title"><div><h2>模型控制与 DAgger</h2><p>开始模型控制后可按需开启 DAgger；右 Grip 接管，松开交还模型。</p></div><span id="interventionState" class="tag">模型控制未开启</span></div>
+          <div class="intervention-meta-row">
+            <label class="intervention-capture-label">录制范围<select id="interventionCaptureMode" aria-describedby="interventionCaptureHint">
+              <option value="corrections_only">仅人工接管片段（默认）</option>
+              <option value="full_session">整个会话（模型动作执行 + 人工接管）</option>
+            </select></label>
+            <div class="intervention-status-copy">
+              <p id="interventionReadiness" role="status">开始模型控制后，可按需开启 DAgger。</p>
+              <p id="interventionCaptureHint" class="form-help">自动录制开启时，每次人工接管（含接管回零）单独保存；使用“话题录制”中勾选的数据项。</p>
+              <p id="interventionError" class="error" role="alert"></p>
+            </div>
+          </div>
+          <div class="intervention-actions">
+            <button data-intervention="start_model" disabled>开始模型控制</button>
+            <button data-intervention="enable_dagger" disabled>开启 DAgger</button>
+            <button data-intervention="disable_dagger" disabled>关闭 DAgger</button>
+            <button data-intervention="hold" disabled>暂停机器人</button>
+            <button id="interventionHome" disabled>回零</button>
+            <button data-intervention="recover" disabled>故障复位</button>
+            <!-- TODO(inference-reset): 待推理机客户端订阅 /control/motion/reset 并回传确认后去掉待支持提示 -->
+            <button type="button" id="interventionResetInference" disabled title="TODO 待推理端接入 /control/motion/reset 订阅后自动重置会话；当前仍需在推理机重启推理客户端">重置推理 · 待推理端支持</button>
+            <button data-intervention="disable" disabled>结束模型控制，切回 VR</button>
+          </div>
         </article>
         <article class="panel source-panel">
           <div class="panel-title"><div><h2>控制源切换</h2><p id="controlSourceHint">用于普通控制时选择 VR、程序或外骨骼；DAgger 接管内由 Grip 自动接管和交还，无需手动切源。</p></div><span id="muxSafetyBadge" class="tag">等待状态</span></div>
           <div class="source-switch">
-            <button id="sourceVr" data-source="vr"><strong>VR / IK</strong><small id="vrSourceStatus">未检测</small></button>
-            <button id="sourceMotion" data-source="motion"><strong>Move / Servo</strong><small>模型/程序控制</small></button>
-            <button id="sourceExoskeleton" data-source="exoskeleton"><strong>外骨骼</strong><small id="exoSourceStatus">未检测</small></button>
+            <button id="sourceVr" data-source="vr" disabled><strong>VR / IK</strong><small id="vrSourceStatus">未检测</small></button>
+            <button id="sourceMotion" data-source="motion" disabled><strong>Move / Servo</strong><small>模型/程序控制</small></button>
+            <button id="sourceExoskeleton" data-source="exoskeleton" disabled><strong>外骨骼</strong><small id="exoSourceStatus">未检测</small></button>
           </div>
           <dl class="monitor-stats"><div><dt>VR 输入</dt><dd><code id="vrCommandTopic">/control/vr/joint_states</code></dd></div><div><dt>外骨骼输入</dt><dd><code id="exoCommandTopic">/control/exoskeleton/joint_states</code></dd></div><div><dt>机器人输出</dt><dd><code id="outputCommandTopic">/action/joint_states</code></dd></div><div><dt>硬件状态</dt><dd id="hardwareReadyState">未知</dd></div><div><dt>状态时效</dt><dd id="hardwareReadyAge">未知</dd></div><div><dt>累计拒绝</dt><dd id="muxRejected">0</dd></div><div><dt>累计转发（各通道合计）</dt><dd id="muxForwarded">0</dd></div></dl>
         </article>
@@ -82,11 +105,23 @@
           <div class="health-grid">
             <div><label>VR UDP</label><strong id="vrState">--</strong><small id="vrMeta">等待数据</small></div>
             <div><label>控制后端</label><strong id="teleopBackend">--</strong><small id="teleopMode">未连接</small></div>
-            <div><label>相机</label><strong id="cameraState">--</strong><small id="cameraMeta">等待数据</small></div>
+            <div><div class="health-cell-head"><label>相机</label><button type="button" id="cameraMetaToggle" class="camera-detail-toggle" aria-expanded="false" aria-controls="cameraMetaDetail" hidden>详情</button></div><strong id="cameraState">--</strong><small id="cameraMeta">等待数据</small></div>
             <div><label>网页连接</label><strong id="wsClients">0</strong><small>WebSocket 客户端</small></div>
           </div>
+          <div id="cameraMetaDetail" class="camera-meta-detail-box" hidden></div>
           <div class="tracking compact"><div><i id="trackHead"></i><span>头显</span></div><div><i id="trackLeft"></i><span>左手柄</span></div><div><i id="trackRight"></i><span>右手柄</span></div></div>
           <div class="teleop-state-line"><span>左离合 <b id="teleopLeft">保持</b></span><span>右离合 <b id="teleopRight">保持</b></span><span>控制反馈 <b id="teleopFeedback">--</b></span></div>
+        </article>
+        <article class="panel perf-monitor-panel" id="perfMonitorPanel">
+          <div class="panel-title"><div><h2>实时性能与卡顿归因</h2><p>汇总 Linux PSI 资源竞争、单核峰值与控制、回调、编码、写盘耗时，快速定位偶发卡顿来源。</p></div><span id="perfBottleneckBadge" class="tag">正在检测</span></div>
+          <div class="pipeline-diagnosis idle" id="perfBottleneckDiagnosis" role="status"><i></i><span id="perfBottleneckText">正在采集系统压力与链路耗时…</span></div>
+          <div class="perf-monitor-grid" aria-label="实时性能与卡顿归因指标">
+            <div class="perf-cell" id="perfCellCpu"><label>单核峰值 / CPU 压力</label><strong id="perfCpuPeak">--</strong><small id="perfCpuMeta">等待采样</small></div>
+            <div class="perf-cell" id="perfCellControl"><label>控制转发耗时</label><strong id="perfControlMs">--</strong><small id="perfControlMeta">command_stage_timings</small></div>
+            <div class="perf-cell" id="perfCellCallback"><label>ROS 回调阻塞</label><strong id="perfCallbackMs">--</strong><small id="perfCallbackMeta">slow_callbacks 阈值 20 ms</small></div>
+            <div class="perf-cell" id="perfCellEncode"><label>视频编码 / 推流 P99</label><strong id="perfEncodeMs">--</strong><small id="perfEncodeMeta">等待相机流</small></div>
+            <div class="perf-cell" id="perfCellIo"><label>磁盘 IO / 录制队列</label><strong id="perfIoPressure">--</strong><small id="perfIoMeta">PSI io / 队列预算</small></div>
+          </div>
         </article>
         <article class="panel joint-monitor-panel">
           <div class="panel-title"><div><h2>关节角监控</h2><p>最终下发命令与机器人反馈，角度单位同时显示 rad / °</p></div><span id="jointMonitorCount" class="tag">0 个关节</span></div>
@@ -345,7 +380,31 @@
           <label>ROS 2 节点名称<input data-path="ros.node_name" placeholder="hc_teleop_middleware"></label>
         </div>
         <label class="toggle"><input type="checkbox" data-path="vr.enabled"><span></span>启用 VR UDP 网关</label>
-        <div class="form-grid"><label>VR 数据接收端口<input type="number" data-path="vr.pose_port"><small>接收头显发送的位姿、按键和摇杆数据</small></label><label>VR 手势接收端口<input type="number" data-path="vr.hand_port"><small>接收头显 26 关节手势追踪 PICH 数据（0 为关闭）</small></label><label>VR 自动发现端口<input type="number" data-path="vr.discovery_port"><small>响应头显在局域网内查找中间件的广播</small></label><label>VR 转发地址<input data-path="vr.outbound_host" placeholder="留空则使用已发现 VR"><small>留空时自动使用最近发送数据的头显 IP</small></label><label>VR 数据发送端口<input type="number" data-path="vr.outbound_port"><small>将机器人状态和控制反馈发送回头显</small></label><label>失联超时 (ms)<input type="number" data-path="vr.pose_timeout_ms"></label></div>
+        <div class="form-grid"><label>VR 数据接收端口<input type="number" data-path="vr.pose_port"><small>接收头显发送的位姿、按键和摇杆数据</small></label><label>VR 手势接收端口<input type="number" data-path="vr.hand_port"><small>接收头显 26 关节手势追踪 PICH 数据（0 为关闭）</small></label><label>VR 自动发现端口<input type="number" data-path="vr.discovery_port"><small>响应头显在局域网内查找中间件的广播</small></label><label>VR 转发地址<input data-path="vr.outbound_host" placeholder="留空则使用已发现 VR"><small>留空时自动使用最近发送数据的头显 IP</small></label><label>VR 数据发送端口<input type="number" data-path="vr.outbound_port"><small>将机器人状态和控制反馈发送回头显</small></label><label>失联超时 (ms)<input type="number" min="50" data-path="vr.pose_timeout_ms"></label><label>网页姿态刷新频率 (Hz)<input type="number" min="1" max="60" step="1" data-path="vr.web_pose_hz"><small>仅影响网页可视化，不改变控制频率</small></label></div>
+      </article>
+      <article class="panel" id="safetyTuningPanel">
+        <div class="panel-title">
+          <div>
+            <h2>安全联锁、控制源与 DAgger 阈值</h2>
+            <p>以下参数保存后会自动重载网关并重启托管控制进程；完成后需人工解除急停。</p>
+          </div>
+          <button type="button" id="resetSafetyTuningDefaults">恢复默认值</button>
+        </div>
+        <div class="form-grid">
+          <label class="toggle"><input type="checkbox" data-path="safety.enabled"><span></span>启用软件安全联锁</label>
+          <label class="toggle"><input type="checkbox" data-path="safety.stop_on_startup"><span></span>启动时默认进入安全急停锁定</label>
+          <label class="toggle"><input type="checkbox" data-path="ros.intervention.legacy_topics"><span></span>兼容旧版模型控制话题</label>
+          <label class="toggle"><input type="checkbox" data-path="ros.intervention.automatic_recording"><span></span>DAgger 接管自动创建录制</label>
+        </div>
+        <div class="form-grid" style="margin-top:12px;">
+          <label>默认控制源<select data-path="ros.command_mux.source"><option value="vr">VR / IK</option><option value="motion">Move / Servo（模型/程序）</option><option value="exoskeleton">外骨骼</option></select></label>
+          <label>硬件就绪超时 (s)<input type="number" min="0.05" step="0.05" data-path="ros.command_mux.hardware_ready_timeout_sec"><small>超过此时长未收到就绪心跳则停止转发</small></label>
+          <label>推理首点跳变上限 (rad)<input type="number" min="0.05" step="0.05" data-path="ros.intervention.first_point_jump_rad"></label>
+          <label>目标跟踪误差上限 (rad)<input type="number" min="0.05" step="0.05" data-path="ros.intervention.max_target_error_rad"></label>
+          <label>机械臂最大角速度 (rad/s)<input type="number" min="0.05" step="0.05" data-path="ros.intervention.max_arm_velocity_rad_s"></label>
+          <label>机械臂最大角加速度 (rad/s²)<input type="number" min="0.1" step="0.1" data-path="ros.intervention.max_arm_acceleration_rad_s2"></label>
+          <label>节点心跳超时 (s)<input type="number" min="0.3" max="5" step="0.1" data-path="ros.intervention.peer_heartbeat_timeout_sec"><small>允许范围 0.3 到 5.0 秒，过小容易误触发暂停</small></label>
+        </div>
       </article>
     </section>
 
@@ -844,8 +903,9 @@
     </form>
   </dialog>
 
+  <div id="alertPopupStack" class="alert-popup-stack" aria-live="polite" aria-label="实时异常提醒"></div>
   <script src="/static/storage_panel.js?v=10"></script>
-  <script src="/static/diagnostic_logs.js?v=7-compact"></script>
-  <script type="module" src="/static/modules/main.js?v=1"></script>
+  <script src="/static/diagnostic_logs.js?v=16-evict-dedup"></script>
+  <script type="module" src="/static/modules/main.js?v=8-estop-order"></script>
 </body>
 </html>

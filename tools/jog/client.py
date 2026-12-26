@@ -108,6 +108,7 @@ class MiddlewareHttpClient:
         self.ssl_context = ssl.create_default_context()
         self.ssl_context.check_hostname = False
         self.ssl_context.verify_mode = ssl.CERT_NONE
+        self._observed_safety_generation: int | None = None
         self._opener = urllib.request.build_opener(
             urllib.request.ProxyHandler({}),
             urllib.request.HTTPSHandler(context=self.ssl_context),
@@ -186,6 +187,14 @@ class MiddlewareHttpClient:
     def get_ownership(self) -> dict[str, Any]:
         return self._request("GET", "/api/control/ownership", timeout=1.5)
 
+    @property
+    def observed_safety_generation(self) -> int | None:
+        return self._observed_safety_generation
+
+    def observe_safety_generation(self, generation: Any) -> None:
+        if isinstance(generation, int) and not isinstance(generation, bool):
+            self._observed_safety_generation = generation
+
     def get_safety_snapshot(self, timeout: float = 1.2) -> dict[str, Any] | None:
         """Read safety lock, hardware readiness, and missing control peers from /api/status."""
         try:
@@ -202,15 +211,31 @@ class MiddlewareHttpClient:
         present = {str(p) for p in peers_raw.keys()} if isinstance(peers_raw, dict) else set()
         raw_safety = data.get("safety_stop_active")
         raw_hw = mux.get("hardware_ready")
+        raw_gen = data.get("safety_generation")
+        self.observe_safety_generation(raw_gen)
         return {
             "safety_stop_active": raw_safety if isinstance(raw_safety, bool) else None,
+            "safety_generation": (
+                raw_gen
+                if isinstance(raw_gen, int) and not isinstance(raw_gen, bool)
+                else None
+            ),
             "hardware_ready": raw_hw if isinstance(raw_hw, bool) else None,
             "missing_peers": sorted(required - present),
             "ownership_state": str(own.get("state") or "").upper(),
         }
 
-    def safety_resume(self) -> dict[str, Any]:
-        return self._request("POST", "/api/safety/resume", {"reason": "waist_jog_panel_resume"})
+    def safety_resume(self, *, safety_generation: int | None = None) -> dict[str, Any]:
+        """Submit explicit safety resume bound to the operator-observed safety_generation (never re-fetching live)."""
+        body: dict[str, Any] = {"reason": "waist_jog_panel_resume"}
+        gen = (
+            safety_generation
+            if (isinstance(safety_generation, int) and not isinstance(safety_generation, bool))
+            else self._observed_safety_generation
+        )
+        if isinstance(gen, int) and not isinstance(gen, bool):
+            body["safety_generation"] = gen
+        return self._request("POST", "/api/safety/resume", body)
 
     def intervention_action(self, action: str, cancelled: threading.Event | None = None) -> dict[str, Any]:
         snap = self.get_ownership()
