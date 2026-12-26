@@ -985,3 +985,88 @@ printf '%s\n%s\n%s\n' "$L1" "$L2" "$L3_JSON"
         check=True,
     )
     assert mode_ov_res.stdout.strip() == "0:6"
+
+
+def test_round4_common_env_preserves_safe_sys_fence_overrides_and_refreshes_nongeneric_topo_updates(tmp_path: Path):
+    repo_root = Path(__file__).resolve().parents[1]
+    clean_base_env = {k: v for k, v in os.environ.items() if not k.startswith("HC_")}
+
+    # 1. Explicit HC_SAFE_SYSTEM_CPUS and HC_FENCE_DAEMON_CPU overrides survive sourcing cpu_topology.env
+    # AND survive nested child hc_load_cpu_topology re-entry.
+    ov_res = subprocess.run(
+        [
+            "bash",
+            "-c",
+            'set -euo pipefail; source "$1/tools/runtime/common_env.sh"; hc_load_cpu_topology "$1"; '
+            'L1="${HC_FENCE_DAEMON_CPU}:${HC_SAFE_SYSTEM_CPUS}"; '
+            'L2="$(bash -c \'set -euo pipefail; source "$1/tools/runtime/common_env.sh"; hc_load_cpu_topology "$1"; '
+            'printf "%s:%s" "$HC_FENCE_DAEMON_CPU" "$HC_SAFE_SYSTEM_CPUS"\' -- "$1")"; '
+            'printf "%s\\n%s\\n" "$L1" "$L2"',
+            "--",
+            str(repo_root),
+        ],
+        env={
+            **clean_base_env,
+            "HC_FENCE_DAEMON_CPU": "1",
+            "HC_SAFE_SYSTEM_CPUS": "0,10-11",
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert ov_res.stdout.strip().splitlines() == ["1:0,10-11", "1:0,10-11"]
+
+    # 2. Non-generic auto-exported topology vars (HC_MEDIA_CPUS, HC_DATASET_CPUS, HC_V23_CPU,
+    # HC_SAFE_SYSTEM_CPUS, HC_FENCE_DAEMON_CPU, HC_WEBRTC_NICE, etc.) dynamically refresh in child shells
+    # when the topology file on disk is updated at runtime, rather than freezing at parent exports.
+    dyn_topo = tmp_path / "dynamic_cpu_topology.env"
+    dyn_topo.write_text(
+        'HC_FENCE_DAEMON_CPU="0"\n'
+        'HC_SAFE_SYSTEM_CPUS="0,8-11"\n'
+        'HC_V23_CPU="2"\n'
+        'HC_DATASET_CPUS="7"\n'
+        'HC_MEDIA_CPUS="8-11"\n'
+        'HC_RECORDING_CPUS="8-11"\n'
+        'HC_WEBRTC_NICE="-2"\n',
+        encoding="utf-8",
+    )
+    refresh_script = r'''
+set -euo pipefail
+ROOT="$1"
+TOPO="$2"
+export HC_CPU_TOPOLOGY_FILE="$TOPO"
+export HC_HAS_ETHERCAT_MASTER=0
+source "$ROOT/tools/runtime/common_env.sh"
+hc_load_cpu_topology "$ROOT"
+BEFORE="${HC_FENCE_DAEMON_CPU}|${HC_SAFE_SYSTEM_CPUS}|${HC_V23_CPU}|${HC_DATASET_CPUS}|${HC_MEDIA_CPUS}|${HC_RECORDING_CPUS}|${HC_WEBRTC_NICE}"
+
+cat > "$TOPO" <<'EOF'
+HC_FENCE_DAEMON_CPU="1"
+HC_SAFE_SYSTEM_CPUS="0,6-7"
+HC_V23_CPU="3"
+HC_DATASET_CPUS="5"
+HC_MEDIA_CPUS="6-7"
+HC_RECORDING_CPUS="6-7"
+HC_WEBRTC_NICE="-4"
+EOF
+
+AFTER="$(bash -c '
+  set -euo pipefail
+  source "$1/tools/runtime/common_env.sh"
+  hc_load_cpu_topology "$1"
+  printf "%s|%s|%s|%s|%s|%s|%s" "$HC_FENCE_DAEMON_CPU" "$HC_SAFE_SYSTEM_CPUS" "$HC_V23_CPU" "$HC_DATASET_CPUS" "$HC_MEDIA_CPUS" "$HC_RECORDING_CPUS" "$HC_WEBRTC_NICE"
+' -- "$ROOT")"
+
+printf '%s\n%s\n' "$BEFORE" "$AFTER"
+'''
+    dyn_res = subprocess.run(
+        ["bash", "-c", refresh_script, "--", str(repo_root), str(dyn_topo)],
+        env=clean_base_env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert dyn_res.stdout.strip().splitlines() == [
+        "0|0,8-11|2|7|8-11|8-11|-2",
+        "1|0,6-7|3|5|6-7|6-7|-4",
+    ]

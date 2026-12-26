@@ -140,6 +140,7 @@ def register_profile_routes(
             raise web.HTTPConflict(text="请先切换到其他机器人配置，再删除当前控制配置")
         try:
             await asyncio.to_thread(profiles.delete_profile, profile_id)
+
             def _maybe_clear_active() -> bool:
                 with store._lock:
                     if str(store.value["robot_profiles"].get("active", "")) != profile_id:

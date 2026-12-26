@@ -1368,7 +1368,10 @@ def test_round2_audit_config_lock_manifest_precedence_logs_and_api_errors(tmp_pa
                 fake_ros.set_control_source.side_effect = _switch_and_change_profile
                 r_race = await client.post("/api/teleop/source", json={"source": "motion"})
                 assert r_race.status == 409
-                assert calls_src == ["motion", "vr"]
+                # Rollback targets newly activated profile p_b's authoritative source ('exoskeleton'), not stale p_a ('vr').
+                assert calls_src == ["motion", "exoskeleton"]
+                assert runtime.config["ros"]["command_mux"]["source"] == "exoskeleton"
+                assert (await r_race.json())["source"] == "exoskeleton"
                 assert "source: exoskeleton" in (p_b / "middleware.yaml").read_text(encoding="utf-8")
 
                 # P2-4: 409 responses include non-empty "error" field for api.js.
@@ -1511,3 +1514,104 @@ def test_round3_locale_safe_git_probe_defaults_isolation_and_multitag_log_levels
         assert _lvl("WARN: slow cycle\nRuntimeError: control loop aborted") == "error"
     finally:
         diag.close()
+
+
+def test_round4_set_control_source_serializes_with_put_config_and_restart(tmp_path: Path):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock, patch
+    from middleware.core.app import MiddlewareRuntime, create_app
+    from middleware.core.config import ConfigStore, validate_config
+
+    async def exercise():
+        store = ConfigStore(tmp_path / "serial_cfg.yaml")
+        base = validate_config({"ros": {"enabled": False, "command_mux": {"source": "vr"}}, "vr": {"enabled": False}})
+        store.save(base)
+
+        fake_ros = Mock()
+        fake_ros.ownership = SimpleNamespace(state="OFF", active=False)
+        fake_ros._latest_observed_joint_names = []
+        fake_ros._latest_observed_joints_mono = None
+        fake_ros._latest_drag_status = None
+        fake_ros._latest_drag_status_mono = None
+        fake_ros._latest_teleop_capabilities = None
+        fake_ros._latest_teleop_capabilities_mono = None
+        live_source = {"val": "vr"}
+        fake_ros.status.side_effect = lambda: {
+            "state": "running",
+            "command_mux": {"source": live_source["val"], "output_enabled": False},
+        }
+
+        def _set_src(src: str) -> bool:
+            live_source["val"] = src
+            return True
+
+        fake_ros.set_control_source.side_effect = _set_src
+
+        captured: dict[str, MiddlewareRuntime] = {}
+        real_init = MiddlewareRuntime.__init__
+
+        def _capture_init(self, *args, **kwargs):
+            real_init(self, *args, **kwargs)
+            captured["runtime"] = self
+
+        restart_entered = asyncio.Event()
+        release_restart = asyncio.Event()
+        events_order: list[str] = []
+
+        async def _gated_restart(self, cfg: dict) -> None:
+            async with self._restart_lock:
+                events_order.append("restart_begin")
+                restart_entered.set()
+                await release_restart.wait()
+                self.config = validate_config(cfg)
+                live_source["val"] = self.config["ros"]["command_mux"]["source"]
+                events_order.append("restart_end")
+
+        with patch.object(MiddlewareRuntime, "__init__", _capture_init), patch.object(
+            MiddlewareRuntime, "start", AsyncMock()
+        ), patch.object(MiddlewareRuntime, "stop", AsyncMock()), patch.object(
+            MiddlewareRuntime, "restart", _gated_restart
+        ):
+            app = create_app(store)
+            runtime = captured["runtime"]
+            runtime.ros = fake_ros
+            runtime.control_runtime = SimpleNamespace(
+                enabled=True,
+                status=lambda: {"state": "running", "profile_id": ""},
+            )
+
+            async with TestClient(TestServer(app)) as client:
+                put_body = validate_config(store.value)
+                put_body["ros"]["command_mux"]["source"] = "vr"
+                put_task = asyncio.create_task(client.put("/api/config", json=put_body))
+                src_task = None
+                try:
+                    await asyncio.wait_for(restart_entered.wait(), timeout=3.0)
+
+                    def _tracking_set_src(src: str) -> bool:
+                        events_order.append(f"set_source:{src}")
+                        live_source["val"] = src
+                        return True
+
+                    fake_ros.set_control_source.side_effect = _tracking_set_src
+                    src_task = asyncio.create_task(
+                        client.post("/api/teleop/source", json={"source": "exoskeleton"})
+                    )
+                    await asyncio.sleep(0.05)
+                    # set_control_source MUST wait until put_config + runtime.restart finishes!
+                    assert events_order == ["restart_begin"]
+                finally:
+                    release_restart.set()
+                    if src_task is not None:
+                        put_resp, src_resp = await asyncio.gather(put_task, src_task)
+                    else:
+                        put_resp = await put_task
+                        src_resp = None
+                assert put_resp.status == 200
+                assert src_resp is not None and src_resp.status == 202
+                assert events_order == ["restart_begin", "restart_end", "set_source:exoskeleton"]
+                assert store.value["ros"]["command_mux"]["source"] == "exoskeleton"
+                assert runtime.config["ros"]["command_mux"]["source"] == "exoskeleton"
+                assert live_source["val"] == "exoskeleton"
+
+    asyncio.run(exercise())

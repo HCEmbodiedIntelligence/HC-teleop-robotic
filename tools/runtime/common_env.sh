@@ -119,17 +119,44 @@ hc_find_cpu_topology_file() {
 
 hc_load_cpu_topology() {
   local root="${1:-}"
-  # On nested re-entry (e.g. run.sh -> middleware/start.sh or adapters/start.sh), strip parent
-  # auto-derived generic exports when HC_TOPOLOGY_EXPLICIT_GENERIC=0 so they are not mistaken
-  # for explicit user overrides and can re-derive if EtherCAT starts/stops or topology changes.
-  if [[ -n "${HC_TOPOLOGY_DERIVED_MODE:-}" && "${HC_TOPOLOGY_EXPLICIT_GENERIC:-0}" == "0" && -n "${HC_TOPOLOGY_DERIVED_GENERIC:-}" ]]; then
-    local _prev_d_marvin="" _prev_d_rt="" _prev_d_sup="" _prev_d_x1sup=""
-    IFS='|' read -r _prev_d_marvin _prev_d_rt _prev_d_sup _prev_d_x1sup <<< "${HC_TOPOLOGY_DERIVED_GENERIC}"
-    [[ "${HC_MARVIN_RT_CPU-}" == "${_prev_d_marvin}" ]] && unset HC_MARVIN_RT_CPU
-    [[ "${HC_RT_EXCLUSIVE_CPUS-}" == "${_prev_d_rt}" ]] && unset HC_RT_EXCLUSIVE_CPUS
-    [[ "${HC_SUPPORT_CPUS-}" == "${_prev_d_sup}" ]] && unset HC_SUPPORT_CPUS
-    [[ "${HC_X1_SUPPORT_CPUS-}" == "${_prev_d_x1sup}" ]] && unset HC_X1_SUPPORT_CPUS
+  local _managed_vars=(
+    HC_SUPPORT_CPUS HC_X1_SUPPORT_CPUS
+    HC_MEDIA_CPUS HC_X1_MEDIA_CPUS
+    HC_RECORDING_CPUS HC_DATASET_CPUS
+    HC_V23_CPU HC_CONTROL_CPU
+    HC_MARVIN_RT_CPU HC_RT_EXCLUSIVE_CPUS
+    HC_X1L_ECAT_CPU HC_X1L_MARVIN_RT_CPU HC_X1L_RT_EXCLUSIVE_CPUS HC_X1L_SUPPORT_CPUS
+    HC_STD_MARVIN_RT_CPU HC_STD_RT_EXCLUSIVE_CPUS HC_STD_SUPPORT_CPUS
+    HC_FENCE_DAEMON_CPU HC_SAFE_SYSTEM_CPUS
+    HC_TOPOLOGY_MIN_CORES
+    HC_V23_NICE HC_V23_RTPRIO
+    HC_CONTROL_NICE HC_CONTROL_RTPRIO
+    HC_MARVIN_NICE HC_MARVIN_RTPRIO
+    HC_CAMERA_NICE HC_X1_CAMERA_NICE
+    HC_WEBRTC_NICE HC_RECORDING_NICE
+    HC_VIDEO_ENCODE_THREADS HC_DEPTH_ENCODE_THREADS
+  )
+  # On nested re-entry (e.g. run.sh -> middleware/start.sh or adapters/start.sh), strip every
+  # variable whose current value still matches the parent's auto-derived export so updated
+  # topology files (e.g. runtime/cpu_topology.local.env) and EtherCAT transitions take effect,
+  # while genuine caller overrides remain intact.
+  if [[ -n "${HC_TOPOLOGY_AUTO_EXPORTS:-}" ]]; then
+    local _k="" _v=""
+    while IFS='=' read -r _k _v; do
+      [[ -z "${_k}" ]] && continue
+      if [[ "${!_k-__MISSING__}" == "${_v}" ]]; then
+        unset "${_k}"
+      fi
+    done <<< "${HC_TOPOLOGY_AUTO_EXPORTS}"
   fi
+
+  local -A _is_user_override=()
+  local _vname=""
+  for _vname in "${_managed_vars[@]}"; do
+    if [[ -n "${!_vname+x}" ]]; then
+      _is_user_override["${_vname}"]=1
+    fi
+  done
 
   # Preserve any explicit caller overrides passed via environment before sourcing defaults
   local _ov_support="${HC_SUPPORT_CPUS-__UNSET__}"
@@ -148,6 +175,8 @@ hc_load_cpu_topology() {
   local _ov_std_marvin="${HC_STD_MARVIN_RT_CPU-__UNSET__}"
   local _ov_std_rt_excl="${HC_STD_RT_EXCLUSIVE_CPUS-__UNSET__}"
   local _ov_std_support="${HC_STD_SUPPORT_CPUS-__UNSET__}"
+  local _ov_fence_cpu="${HC_FENCE_DAEMON_CPU-__UNSET__}"
+  local _ov_safe_sys="${HC_SAFE_SYSTEM_CPUS-__UNSET__}"
   local _ov_v23_nice="${HC_V23_NICE-__UNSET__}"
   local _ov_v23_rt="${HC_V23_RTPRIO-__UNSET__}"
   local _ov_ctrl_nice="${HC_CONTROL_NICE-__UNSET__}"
@@ -259,19 +288,16 @@ hc_load_cpu_topology() {
   [[ "${_ov_vid_threads}" != "__UNSET__" ]] && HC_VIDEO_ENCODE_THREADS="${_ov_vid_threads}"
   [[ "${_ov_dep_threads}" != "__UNSET__" ]] && HC_DEPTH_ENCODE_THREADS="${_ov_dep_threads}"
 
+  [[ "${_ov_fence_cpu}" != "__UNSET__" ]] && HC_FENCE_DAEMON_CPU="${_ov_fence_cpu}" || HC_FENCE_DAEMON_CPU="${HC_FENCE_DAEMON_CPU:-0}"
+  [[ "${_ov_safe_sys}" != "__UNSET__" ]] && HC_SAFE_SYSTEM_CPUS="${_ov_safe_sys}" || HC_SAFE_SYSTEM_CPUS="${HC_SAFE_SYSTEM_CPUS:-0,8-11}"
+
   export HC_TOPOLOGY_MIN_CORES
   [[ -n "${HC_X1L_ECAT_CPU:-}" ]] && export HC_X1L_ECAT_CPU
   [[ -n "${HC_VIDEO_ENCODE_THREADS:-}" ]] && export HC_VIDEO_ENCODE_THREADS
   [[ -n "${HC_DEPTH_ENCODE_THREADS:-}" ]] && export HC_DEPTH_ENCODE_THREADS
-  export HC_FENCE_DAEMON_CPU="${HC_FENCE_DAEMON_CPU:-0}"
-  export HC_SAFE_SYSTEM_CPUS="${HC_SAFE_SYSTEM_CPUS:-0,8-11}"
+  export HC_FENCE_DAEMON_CPU HC_SAFE_SYSTEM_CPUS
   export HC_V23_CPU HC_CONTROL_CPU HC_MARVIN_RT_CPU HC_RT_EXCLUSIVE_CPUS
   export HC_SUPPORT_CPUS HC_X1_SUPPORT_CPUS HC_MEDIA_CPUS HC_X1_MEDIA_CPUS
-  if [[ "${explicit_generic}" -eq 0 ]]; then
-    export HC_TOPOLOGY_DERIVED_GENERIC="${HC_MARVIN_RT_CPU}|${HC_RT_EXCLUSIVE_CPUS}|${HC_SUPPORT_CPUS}|${HC_X1_SUPPORT_CPUS}"
-  else
-    unset HC_TOPOLOGY_DERIVED_GENERIC
-  fi
   export HC_DATASET_CPUS HC_RECORDING_CPUS
   export HC_V23_NICE HC_V23_RTPRIO HC_CONTROL_NICE HC_CONTROL_RTPRIO
   export HC_MARVIN_NICE HC_MARVIN_RTPRIO HC_CAMERA_NICE HC_X1_CAMERA_NICE HC_WEBRTC_NICE HC_RECORDING_NICE
@@ -283,6 +309,19 @@ hc_load_cpu_topology() {
     min_cores="$(( 10#${min_cores} ))"
   fi
   export HC_TOPOLOGY_MIN_CORES="${min_cores}"
+
+  local _auto_lines=""
+  for _vname in "${_managed_vars[@]}"; do
+    if [[ -z "${_is_user_override[${_vname}]:-}" && -n "${!_vname+x}" ]]; then
+      _auto_lines+="${_vname}=${!_vname}"$'\n'
+    fi
+  done
+  if [[ -n "${_auto_lines}" ]]; then
+    export HC_TOPOLOGY_AUTO_EXPORTS="${_auto_lines%$'\n'}"
+  else
+    unset HC_TOPOLOGY_AUTO_EXPORTS
+  fi
+
   if command -v taskset >/dev/null 2>&1 && [[ "$(nproc --all 2>/dev/null || echo 1)" -ge "${min_cores}" ]]; then
     export HC_TOPOLOGY_ACTIVE=1
   else

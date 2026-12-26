@@ -1039,10 +1039,10 @@
     function scheduleDismiss(record) {
       cancelCardTimer(record);
       if (!record || record.autoDismissMs <= 0 || record.paused) return;
-      record.timer = setTimer(() => removeCard(record.id, true), record.autoDismissMs);
+      record.timer = setTimer(() => removeCard(record.id, true, false), record.autoDismissMs);
     }
 
-    function removeCard(id, markDismissed = false) {
+    function removeCard(id, markDismissed = false, userDismissed = markDismissed) {
       const record = cards.get(id);
       if (!record) return;
       cancelCardTimer(record);
@@ -1050,7 +1050,9 @@
       if (record.node && record.node.parentNode) record.node.remove();
       if (markDismissed && record.fingerprint) {
         rememberDismissed(record.fingerprint);
-        if (record.source === 'log' && record.subsystem && (record.level === 'error' || record.level === 'critical')) {
+        const isLogError = record.source === 'log' && record.subsystem && (record.level === 'error' || record.level === 'critical');
+        const isRecentSubBlocker = userDismissed && record.source === 'blocker' && record.subsystem && record.id === `blocker:recent_subsystem_error:${record.subsystem}`;
+        if (isLogError || isRecentSubBlocker) {
           dismissedSubsystems.set(record.subsystem, {
             entryId: Number(record.entryId) || 0,
             rawLine: String(record.rawLine || ''),
@@ -1184,6 +1186,21 @@
       return true;
     }
 
+    function isLogSuppressedBySubsystem(sub, entryId, rawLine, cleanedLine, detail) {
+      if (!sub || !dismissedSubsystems.has(sub)) return false;
+      const sup = dismissedSubsystems.get(sub);
+      if (!sup || typeof sup !== 'object') return false;
+      const errId = Number(entryId) || 0;
+      const supId = Number(sup.entryId) || 0;
+      if (errId > 0 && supId > 0) {
+        return errId <= supId;
+      }
+      const supCands = [sup.rawLine, sup.cleanedLine, sup.detail].filter(Boolean);
+      const entryCands = [rawLine, cleanedLine, detail].filter(Boolean);
+      if (!supCands.length) return true;
+      return supCands.some(sc => entryCands.some(ec => ec.includes(sc) || sc.includes(ec)));
+    }
+
     function syncBlockers(blockers) {
       const items = blockers && Array.isArray(blockers.items) ? blockers.items : [];
       const activeIds = new Set();
@@ -1239,6 +1256,8 @@
           subsystem: sub,
           sticky: sev === 'blocked',
           actions: itemActions,
+          entryId: code === 'recent_subsystem_error' ? (Number(item.latest_error_id) || 0) : 0,
+          rawLine: code === 'recent_subsystem_error' ? detail.slice(0, 200) : '',
         });
       });
       for (const [id, record] of Array.from(cards.entries())) {
@@ -1269,6 +1288,9 @@
       if (existing && existing.fingerprint === fp) return false;
       const rawLine = (String(entry.message || '').trim().split('\n')[0] || '').trim().slice(0, 200);
       const cleanedLine = (cleaned.split('\n')[0] || '').trim().slice(0, 200);
+      if ((sev === 'error' || sev === 'critical') && isLogSuppressedBySubsystem(sub, entry.id, rawLine, cleanedLine, detail)) {
+        return false;
+      }
       return showCard({
         id,
         fingerprint: fp,
@@ -1291,12 +1313,19 @@
       const sev = (lvl === 'critical' || lvl === 'fatal') ? 'critical' : lvl === 'error' ? 'error' : '';
       if (!sev) return false;
       const explained = explainEntry(entry);
+      const cleaned = cleanDisplayMessage(entry.message).text.trim();
+      const detail = explained
+        ? (explained.hint || cleaned)
+        : (cleaned || '请切换至运行日志页查看详情');
       const sub = String(entry.subsystem || 'middleware');
       const id = `log:${sub}:${explained ? explained.groupKey : (entry.kind || sev)}`;
       const fp = `${id}:${entry.id || ''}`;
       if (dismissedKeys.has(fp)) return false;
       const existing = cards.get(id);
       if (existing && existing.fingerprint === fp) return false;
+      const rawLine = (String(entry.message || '').trim().split('\n')[0] || '').trim().slice(0, 200);
+      const cleanedLine = (cleaned.split('\n')[0] || '').trim().slice(0, 200);
+      if (isLogSuppressedBySubsystem(sub, entry.id, rawLine, cleanedLine, detail)) return false;
       return cards.size >= maxVisible;
     }
 

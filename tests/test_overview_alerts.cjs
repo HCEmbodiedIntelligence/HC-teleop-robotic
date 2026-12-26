@@ -1175,3 +1175,127 @@ test('round3: failed PUT /api/config on #saveConfig, #saveCameras, and #saveReco
     dom.window.close();
   }
 });
+
+test('round4: dismissing 1Hz recent_subsystem_error card suppresses subsequent 5s watchBadge log popup for same error and surfaces newer error', async () => {
+  const dom = new JSDOM('<a data-page="logs"></a><div id="alertPopupStack"></div>', {url: 'http://localhost/#overview'});
+  const doc = dom.window.document;
+  Object.defineProperty(doc, 'hidden', {get: () => false});
+  const navLink = doc.querySelector('a');
+  const stack = doc.getElementById('alertPopupStack');
+  const timers = createMockTimers();
+  const center = createAlertCenter(stack, {
+    window: dom.window,
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout,
+    maxVisible: 3,
+  });
+
+  let pollIdx = 0;
+  const logPolls = [
+    // Initial baseline at t=0s before fault occurs.
+    {session_id: 's-bidir', summary: [{subsystem: 'vr', recent_errors: 0, latest_error: null}]},
+    // 5s poll arrives AFTER operator already dismissed the 1Hz recent_subsystem_error card for id 21.
+    {
+      session_id: 's-bidir',
+      summary: [{
+        subsystem: 'vr',
+        recent_errors: 1,
+        latest_error: {
+          id: 21,
+          level: 'error',
+          source: 'vr_gateway',
+          kind: 'vr_input_fault',
+          message: '[vr] [ERROR] no VR pose data for 645 ms',
+        },
+      }],
+    },
+    // Next 5s poll brings a genuinely NEW error id 22 -> must pop up!
+    {
+      session_id: 's-bidir',
+      summary: [{
+        subsystem: 'vr',
+        recent_errors: 2,
+        latest_error: {
+          id: 22,
+          level: 'error',
+          source: 'vr_gateway',
+          kind: 'vr_input_fault',
+          message: '[vr] [ERROR] no VR pose data for 920 ms',
+        },
+      }],
+    },
+  ];
+
+  const origSetTimeout = global.setTimeout;
+  const origClearTimeout = global.clearTimeout;
+  global.setTimeout = timers.setTimeout;
+  global.clearTimeout = timers.clearTimeout;
+  let watcher;
+  try {
+    watcher = watchBadge(navLink, {
+      fetch: () => Promise.resolve(response(logPolls[Math.min(pollIdx++, logPolls.length - 1)])),
+      alertCenter: center,
+      interval: 5000,
+    });
+    await settle();
+    assert.equal(center.size(), 0);
+
+    // At t=1s: 1Hz WS status push surfaces recent_subsystem_error for error id 21 first.
+    center.syncBlockers({
+      state: 'warning',
+      items: [{
+        code: 'recent_subsystem_error',
+        severity: 'warning',
+        subsystem: 'vr',
+        title: 'vr 子系统近期有 1 条错误',
+        detail: '[vr] [ERROR] no VR pose data for 645 ms',
+        latest_error_id: 21,
+      }],
+    });
+    assert.equal(center.size(), 1);
+
+    // At t=2s: Operator dismisses the 1Hz blocker popup card.
+    stack.querySelector('.alert-popup-close').click();
+    assert.equal(center.size(), 0);
+
+    // At t=5s: watchBadge polls /api/logs and sees error id 21 (translated to Chinese hint) -> MUST stay suppressed!
+    timers.fireAll();
+    await settle();
+    assert.equal(center.size(), 0);
+
+    // Also verify detail-matching fallback when latest_error_id is absent on blocker card.
+    center.syncBlockers({
+      state: 'warning',
+      items: [{
+        code: 'recent_subsystem_error',
+        severity: 'warning',
+        subsystem: 'hardware',
+        title: 'hardware 子系统近期有 1 条错误',
+        detail: '[marvin] [ERROR] servo overload code 9',
+      }],
+    });
+    assert.equal(center.size(), 1);
+    stack.querySelector('.alert-popup-close').click();
+    assert.equal(
+      center.pushLogEntry({
+        level: 'error',
+        source: 'hardware/marvin',
+        subsystem: 'hardware',
+        message: '[marvin] [ERROR] servo overload code 9',
+      }),
+      false,
+    );
+
+    // At t=10s: watchBadge polls /api/logs and sees newer error id 22 -> MUST pop up!
+    timers.fireAll();
+    await settle();
+    assert.equal(center.size(), 1);
+    assert.match(stack.textContent, /920 ms/);
+  } finally {
+    if (watcher) watcher.dispose();
+    center.dispose();
+    global.setTimeout = origSetTimeout;
+    global.clearTimeout = origClearTimeout;
+    dom.window.close();
+  }
+});

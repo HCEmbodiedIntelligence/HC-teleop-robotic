@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
 import copy
 import json
 import time
@@ -140,123 +141,138 @@ def register_teleop_routes(
         source = str(data.get("source", "")).strip().lower()
         if source not in {"vr", "exoskeleton", "motion"}:
             raise web.HTTPBadRequest(text="source must be vr, exoskeleton or motion")
+        sim_lock = getattr(simulation, "lock", None) if simulation is not None else None
+        restart_lock = sim_lock if sim_lock is not None else fallback_restart_lock
+        rt_restart_lock = getattr(runtime, "_restart_lock", None)
         async with source_switch_lock:
-            if runtime.ros is None or runtime.ros.status().get("state") != "running":
-                raise web.HTTPServiceUnavailable(text="ROS bridge is not running")
-            if runtime.ros.ownership.active:
-                raise web.HTTPConflict(text="人工干预会话正在管理控制来源")
+            async with restart_lock:
+                async with (rt_restart_lock if rt_restart_lock is not None else nullcontext()):
+                    if runtime.ros is None or runtime.ros.status().get("state") != "running":
+                        raise web.HTTPServiceUnavailable(text="ROS bridge is not running")
+                    if runtime.ros.ownership.active:
+                        raise web.HTTPConflict(text="人工干预会话正在管理控制来源")
 
-            ros_mux = (runtime.ros.status() or {}).get("command_mux") or {}
-            previous_source = str(
-                ros_mux.get("source")
-                or runtime.config.get("ros", {}).get("command_mux", {}).get("source")
-                or store.value.get("ros", {}).get("command_mux", {}).get("source")
-                or "vr"
-            ).strip().lower()
-            if previous_source not in {"vr", "exoskeleton", "motion"}:
-                previous_source = "vr"
-            expected_active_profile = str(
-                store.value.get("robot_profiles", {}).get("active") or ""
-            )
-
-            try:
-                accepted = bool(await asyncio.to_thread(runtime.ros.set_control_source, source))
-            except ValueError as exc:
-                return web.json_response(
-                    {"accepted": False, "source": previous_source, "error": str(exc)},
-                    status=409,
-                )
-            except (RuntimeError, TimeoutError, OSError) as exc:
-                return web.json_response(
-                    {
-                        "accepted": False,
-                        "source": previous_source,
-                        "error": f"控制进程通信失败，无法切换控制源: {exc}",
-                    },
-                    status=503,
-                )
-            if not accepted:
-                return web.json_response(
-                    {
-                        "accepted": False,
-                        "source": previous_source,
-                        "error": "控制源切换被拒绝或限流",
-                    },
-                    status=429,
-                )
-
-            # 立即切换实时控制仲裁与头显状态，再在 store._lock 下原子校验当前 profile 并落盘。
-            runtime.config["ros"]["command_mux"]["source"] = source
-            runtime.ros.publish(
-                "/control/teleop/enabled",
-                "std_msgs/msg/Bool",
-                {"data": source == "vr"},
-            )
-            runtime.emit(
-                envelope("control_source", "middleware", {"source": source}),
-                ["websocket"],
-            )
-            SafetyController.send_snapshot(runtime, source_override=source)
-
-            profile_conflict = False
-
-            def _apply_source_locked(draft: dict[str, Any]) -> dict[str, Any]:
-                nonlocal profile_conflict
-                current_active = str(draft.get("robot_profiles", {}).get("active") or "")
-                if current_active != expected_active_profile:
-                    profile_conflict = True
-                    raise RuntimeError(
-                        f"机器人配置已并发切换至 {current_active or '未激活'}，已取消旧控制源落盘"
+                    ros_mux = (runtime.ros.status() or {}).get("command_mux") or {}
+                    previous_source = str(
+                        ros_mux.get("source")
+                        or runtime.config.get("ros", {}).get("command_mux", {}).get("source")
+                        or store.value.get("ros", {}).get("command_mux", {}).get("source")
+                        or "vr"
+                    ).strip().lower()
+                    if previous_source not in {"vr", "exoskeleton", "motion"}:
+                        previous_source = "vr"
+                    expected_active_profile = str(
+                        store.value.get("robot_profiles", {}).get("active") or ""
                     )
-                draft["ros"]["command_mux"]["source"] = source
-                return draft
 
-            try:
-                await asyncio.to_thread(store.update, _apply_source_locked)
-            except Exception as exc:
-                rolled_back = previous_source == source
-                if previous_source != source:
                     try:
-                        rolled_back = bool(
-                            await asyncio.to_thread(runtime.ros.set_control_source, previous_source)
+                        accepted = bool(await asyncio.to_thread(runtime.ros.set_control_source, source))
+                    except ValueError as exc:
+                        return web.json_response(
+                            {"accepted": False, "source": previous_source, "error": str(exc)},
+                            status=409,
                         )
-                    except Exception:
-                        rolled_back = False
-                    if rolled_back:
-                        runtime.config["ros"]["command_mux"]["source"] = previous_source
-                        try:
-                            runtime.ros.publish(
-                                "/control/teleop/enabled",
-                                "std_msgs/msg/Bool",
-                                {"data": previous_source == "vr"},
-                            )
-                            runtime.emit(
-                                envelope("control_source", "middleware", {"source": previous_source}),
-                                ["websocket"],
-                            )
-                            SafetyController.send_snapshot(runtime, source_override=previous_source)
-                        except Exception:
-                            pass
-                if rolled_back:
-                    return web.json_response(
-                        {
-                            "accepted": False,
-                            "rolled_back": True,
-                            "source": previous_source,
-                            "error": f"控制源配置保存失败: {exc}",
-                        },
-                        status=409 if profile_conflict else 500,
+                    except (RuntimeError, TimeoutError, OSError) as exc:
+                        return web.json_response(
+                            {
+                                "accepted": False,
+                                "source": previous_source,
+                                "error": f"控制进程通信失败，无法切换控制源: {exc}",
+                            },
+                            status=503,
+                        )
+                    if not accepted:
+                        return web.json_response(
+                            {
+                                "accepted": False,
+                                "source": previous_source,
+                                "error": "控制源切换被拒绝或限流",
+                            },
+                            status=429,
+                        )
+
+                    # 立即切换实时控制仲裁与头显状态，再在 store._lock 下原子校验当前 profile 并落盘。
+                    runtime.config["ros"]["command_mux"]["source"] = source
+                    runtime.ros.publish(
+                        "/control/teleop/enabled",
+                        "std_msgs/msg/Bool",
+                        {"data": source == "vr"},
                     )
-                return web.json_response(
-                    {
-                        "accepted": False,
-                        "rolled_back": False,
-                        "source": source,
-                        "error": f"控制源配置保存失败且回滚被拒绝，当前实时控制源仍为 {source}: {exc}",
-                    },
-                    status=500,
-                )
-            return web.json_response({"accepted": True, "source": source}, status=202)
+                    runtime.emit(
+                        envelope("control_source", "middleware", {"source": source}),
+                        ["websocket"],
+                    )
+                    SafetyController.send_snapshot(runtime, source_override=source)
+
+                    profile_conflict = False
+                    conflict_target_source = ""
+
+                    def _apply_source_locked(draft: dict[str, Any]) -> dict[str, Any]:
+                        nonlocal profile_conflict, conflict_target_source
+                        current_active = str(draft.get("robot_profiles", {}).get("active") or "")
+                        if current_active != expected_active_profile:
+                            profile_conflict = True
+                            cand_src = str(
+                                draft.get("ros", {}).get("command_mux", {}).get("source") or ""
+                            ).strip().lower()
+                            if cand_src in {"vr", "exoskeleton", "motion"}:
+                                conflict_target_source = cand_src
+                            raise RuntimeError(
+                                f"机器人配置已并发切换至 {current_active or '未激活'}，已取消旧控制源落盘"
+                            )
+                        draft["ros"]["command_mux"]["source"] = source
+                        return draft
+
+                    try:
+                        await asyncio.to_thread(store.update, _apply_source_locked)
+                    except Exception as exc:
+                        rollback_source = (
+                            conflict_target_source
+                            if (profile_conflict and conflict_target_source)
+                            else previous_source
+                        )
+                        rolled_back = rollback_source == source
+                        if rollback_source != source:
+                            try:
+                                rolled_back = bool(
+                                    await asyncio.to_thread(runtime.ros.set_control_source, rollback_source)
+                                )
+                            except Exception:
+                                rolled_back = False
+                        if rolled_back:
+                            runtime.config["ros"]["command_mux"]["source"] = rollback_source
+                            try:
+                                runtime.ros.publish(
+                                    "/control/teleop/enabled",
+                                    "std_msgs/msg/Bool",
+                                    {"data": rollback_source == "vr"},
+                                )
+                                runtime.emit(
+                                    envelope("control_source", "middleware", {"source": rollback_source}),
+                                    ["websocket"],
+                                )
+                                SafetyController.send_snapshot(runtime, source_override=rollback_source)
+                            except Exception:
+                                pass
+                            return web.json_response(
+                                {
+                                    "accepted": False,
+                                    "rolled_back": True,
+                                    "source": rollback_source,
+                                    "error": f"控制源配置保存失败: {exc}",
+                                },
+                                status=409 if profile_conflict else 500,
+                            )
+                        return web.json_response(
+                            {
+                                "accepted": False,
+                                "rolled_back": False,
+                                "source": source,
+                                "error": f"控制源配置保存失败且回滚被拒绝，当前实时控制源仍为 {source}: {exc}",
+                            },
+                            status=500,
+                        )
+                    return web.json_response({"accepted": True, "source": source}, status=202)
 
     async def clear_arm_errors(request: web.Request) -> web.Response:
         if runtime.ros is None or runtime.ros.status().get("state") != "running":
