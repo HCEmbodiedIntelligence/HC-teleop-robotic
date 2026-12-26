@@ -103,8 +103,13 @@ def register_profile_routes(
             raise web.HTTPBadRequest(text="invalid robot profile cannot be activated")
         if (profiles.root / profile_id / "robot_api.yaml").is_file() and not profile.get("unified_api", {}).get("available"):
             raise web.HTTPBadRequest(text=profile["unified_api"]["reason"])
+        from ..app import redact_config_for_client, runtime_mutation_conflict
+
         rt_lock = getattr(runtime, "_restart_lock", None)
         async with (rt_lock if rt_lock is not None else nullcontext()):
+            conflict = runtime_mutation_conflict(runtime)
+            if conflict is not None:
+                raise web.HTTPConflict(text=conflict[1])
             try:
                 def _activate_mutator(draft: dict[str, Any]) -> dict[str, Any]:
                     draft["robot_profiles"]["active"] = profile_id
@@ -124,10 +129,11 @@ def register_profile_routes(
                     f"robot profile applied: {profile_id}; restart teleop"
                 )
             await runtime.restart(saved)
+        redacted_saved = redact_config_for_client(saved)
         control = getattr(runtime, "control_runtime", None)
         control_status = control.status() if control else {"state": "unmanaged"}
         if control_status["state"] == "failed":
-            return web.json_response({"ok": False, "active": profile_id, "config": saved,
+            return web.json_response({"ok": False, "active": profile_id, "config": redacted_saved,
                 "error": "配置已保存，但控制进程启动失败；输出保持停止",
                 "control_runtime": control_status}, status=503)
         return web.json_response(
@@ -135,7 +141,7 @@ def register_profile_routes(
                 "ok": True,
                 "active": profile_id,
                 "profile": profile,
-                "config": saved,
+                "config": redacted_saved,
                 "restart_simulation_required": True,
                 "control_runtime": control_status,
             }
@@ -167,6 +173,8 @@ def register_profile_routes(
                 cleared = await asyncio.to_thread(_maybe_clear_active)
                 if cleared:
                     runtime.config["robot_profiles"]["active"] = ""
+                    if hasattr(runtime, "session_profile_metadata"):
+                        runtime.session_profile_metadata = {}
                 return web.json_response(
                     {"ok": True, "deleted": profile_id, "cleared_active": cleared}
                 )

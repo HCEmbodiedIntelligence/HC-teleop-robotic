@@ -35,9 +35,9 @@ export async function toggleSimulationView() {
 export let simulationBusy=false;
 export let simulationActionError='';
 
-export async function loadSimulation() {
+export async function loadSimulation({ background = false } = {}) {
   try {
-    const value=await api('/api/simulation');
+    const value=await api('/api/simulation', background ? { _background: true } : {});
     setSimulationLastState(value);simulationView?.updateState(value);renderRuntimeDomain(value);
     const states={stopped:'已停止',starting:'启动中',running:'运行中',stopping:'停止中',failed:'启动失败 / 已退出'};
     if(!simulationBusy)$('#simulationState').textContent=states[value.state]||value.state;
@@ -68,6 +68,8 @@ export async function simulationAction(action) {
       const options={};
       $$('[data-path^="simulation."]').forEach(input=>{options[input.dataset.path.split('.')[1]]=input.checked;});
       options.headless=true;
+      const headlessInput=$('[data-path="simulation.headless"]');
+      if(headlessInput)headlessInput.checked=true;
       await api('/api/simulation/options',{method:'PUT',body:JSON.stringify(options),signal:controller.signal});
       if(config)config.simulation=cloneConfig(options);
       if(persistedConfig)persistedConfig.simulation=cloneConfig(options);

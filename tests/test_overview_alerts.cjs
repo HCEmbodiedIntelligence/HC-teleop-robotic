@@ -2556,3 +2556,274 @@ test('round8: first-paint E-Stop, abort in-flight resume on E-Stop, single WS ac
     domLogs.window.close();
   }
 });
+
+test('blind-review1: resume_safety post-202 status window keeps #stopButton in E-Stop, drops stale safety_generation, background 401 never modals, 3-card dedup before eviction, and #topics co-page saves', async () => {
+  const vm = require('node:vm');
+  const ROOT = path.resolve(__dirname, '..');
+
+  // 1. [P2-3a] Full 3-card stack: duplicate log entryId <= existing recent_subsystem_error card MUST deduplicate
+  // BEFORE evictIfNeeded so existing warning cards are NEVER evicted!
+  const domCards = new JSDOM('<a data-page="logs"></a><div id="alertPopupStack"></div>', {url: 'http://localhost/#overview'});
+  const timers = createMockTimers();
+  const center = createAlertCenter(domCards.window.document.getElementById('alertPopupStack'), {
+    window: domCards.window,
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout,
+    maxVisible: 3,
+  });
+  try {
+    center.syncBlockers({
+      session_id: 'sess-evict-1',
+      items: [
+        {
+          code: 'recent_subsystem_error',
+          severity: 'warning',
+          subsystem: 'hardware',
+          latest_error_id: 50,
+          title: 'hardware 子系统近期有 1 条错误',
+          detail: 'servo fault 50',
+          actions: [{id: 'clear_arms', label: '机械臂清错', primary: true}],
+        },
+        {
+          code: 'topic_warn_1',
+          severity: 'warning',
+          subsystem: 'camera',
+          title: '相机帧率偏低',
+          detail: '15 Hz',
+        },
+        {
+          code: 'topic_warn_2',
+          severity: 'warning',
+          subsystem: 'vr',
+          title: '头显延迟偏高',
+          detail: '45 ms',
+        },
+      ],
+    });
+    assert.equal(center.size(), 3);
+    // Same entryId=50 arrives via 5s watchBadge pushLogEntry -> must NOT evict topic_warn_1 or topic_warn_2!
+    const pushed = center.pushLogEntry({
+      id: 50,
+      level: 'error',
+      subsystem: 'hardware',
+      source: 'marvin',
+      message: 'servo fault 50',
+      time: '2026-12-26T22:00:00Z',
+    });
+    assert.equal(pushed, false);
+    assert.equal(center.size(), 3);
+    const titles = Array.from(
+      domCards.window.document.querySelectorAll('#alertPopupStack .alert-popup-title')
+    ).map(el => el.textContent);
+    assert.ok(titles.some(t => t.includes('相机帧率偏低')));
+    assert.ok(titles.some(t => t.includes('头显延迟偏高')));
+  } finally {
+    center.dispose();
+    domCards.window.close();
+  }
+
+  // 2. [P1-4.1, P1-4.2, P1-4.3 & P2-3b] Full app bundle verification:
+  // - After POST /api/safety/resume returns 202 while follow-up GET /api/status is still pending,
+  //   #stopButton stays enabled in RED "急停" mode and clicking it fires POST /api/safety/stop!
+  // - Stale safety_generation status snapshot is ignored!
+  // - Background 401 on /api/simulation or /api/status does NOT open modal #hcAuthDialog!
+  // - Saving #saveCameras preserves unsaved recording fields/checkboxes, and saving #saveRecording preserves unsaved camera select!
+  const html = fs.readFileSync(path.join(ROOT, 'middleware/core/static/index.html'), 'utf8');
+  const appSrc = fs.readFileSync(path.join(ROOT, 'middleware/core/static/app.js'), 'utf8');
+  const dom = new JSDOM(html, {url: 'http://192.168.8.10:7876/#overview', pretendToBeVisual: true});
+  const doc = dom.window.document;
+  let outputEnabled = false;
+  let safetyGen = 5;
+  let holdStatusAfterResume = null;
+  let sim401 = false;
+  let modalShownCount = 0;
+  const apiCalls = [];
+
+  dom.window.HTMLDialogElement.prototype.showModal = function () {
+    this.open = true;
+    modalShownCount += 1;
+  };
+  dom.window.HTMLDialogElement.prototype.close = function () {
+    this.open = false;
+  };
+
+  let savedCfg = {
+    server: {host: '0.0.0.0', port: 7876, auth: {token: '***'}},
+    safety: {enabled: true, stop_on_startup: true, stop_topic: '/control/emergency_stop'},
+    vr: {web_pose_hz: 30},
+    robot_profiles: {root: 'adapters/robots', active: 'x1'},
+    simulation: {headless: false},
+    camera: {
+      enabled: true,
+      codec: 'H264',
+      fec: {enabled: false},
+      streams: [
+        {id: 'head', enabled: true, topic: '/cam/head/compressed', codec: 'H264'},
+        {id: 'overhead', enabled: false, topic: '', codec: 'H264'},
+        {id: 'd405_left', enabled: false, topic: '', codec: 'H264'},
+        {id: 'd405_right', enabled: false, topic: '', codec: 'H264'},
+      ],
+    },
+    ros: {
+      domain_id: 14,
+      command_mux: {source: 'vr', hardware_ready_timeout_sec: 0.5},
+      intervention: {peer_heartbeat_timeout_sec: 0.5},
+      recording: {directory: 'runtime/topic_recordings', format: 'mcap', lerobot_fps: 15, lerobot_task: '遥操作'},
+      subscriptions: [
+        {topic: '/cam/head/compressed', type: 'sensor_msgs/msg/CompressedImage', outputs: ['record']},
+        {topic: '/cam/wrist/compressed', type: 'sensor_msgs/msg/CompressedImage', outputs: []},
+      ],
+    },
+  };
+
+  class FakeWS {
+    constructor() {
+      this.readyState = 1;
+      setTimeout(() => this.onopen?.(), 0);
+    }
+    send() {}
+    close() { this.readyState = 3; }
+  }
+
+  const ctx = vm.createContext({
+    window: dom.window,
+    document: doc,
+    location: dom.window.location,
+    localStorage: dom.window.localStorage,
+    WebSocket: FakeWS,
+    AbortController: dom.window.AbortController,
+    FormData: dom.window.FormData,
+    Event: dom.window.Event,
+    CustomEvent: dom.window.CustomEvent,
+    Option: dom.window.Option,
+    crypto: globalThis.crypto,
+    requestAnimationFrame: fn => setTimeout(fn, 0),
+    setTimeout,
+    clearTimeout,
+    setInterval: () => 1,
+    clearInterval: () => {},
+    console,
+    fetch: async (url, options = {}) => {
+      const method = (options.method || 'GET').toUpperCase();
+      apiCalls.push({method, url, body: options.body ? JSON.parse(options.body) : null});
+      if (url === '/api/auth/status') {
+        return {ok: true, status: 200, json: async () => ({auth_required: true, authenticated: true})};
+      }
+      if (url === '/api/simulation') {
+        if (sim401) {
+          return {ok: false, status: 401, text: async () => JSON.stringify({code: 'AUTH_REQUIRED'})};
+        }
+        return {ok: true, status: 200, json: async () => ({state: 'stopped', available: true, logs: [], runtime_mode: 'simulation'})};
+      }
+      if (url === '/api/config' && method === 'GET') {
+        return {ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(savedCfg))};
+      }
+      if (url === '/api/config' && method === 'PUT') {
+        savedCfg = JSON.parse(options.body);
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            config: JSON.parse(JSON.stringify(savedCfg)),
+            control_runtime: {state: 'running', profile_id: 'x1'},
+          }),
+        };
+      }
+      if (url === '/api/robot-profiles') {
+        return {ok: true, status: 200, json: async () => ({active: 'x1', profiles: [{id: 'x1', display_name: 'X1', schema: 'v1'}], standard_topics: {}})};
+      }
+      if (url === '/api/safety/resume') {
+        outputEnabled = true;
+        safetyGen += 1;
+        return {ok: true, status: 202, json: async () => ({accepted: true})};
+      }
+      if (url === '/api/safety/stop') {
+        outputEnabled = false;
+        safetyGen += 1;
+        return {ok: true, status: 202, json: async () => ({accepted: true})};
+      }
+      if (url === '/api/status') {
+        if (holdStatusAfterResume) {
+          await new Promise(resolve => { holdStatusAfterResume.release = resolve; });
+        }
+        const snapGen = safetyGen;
+        const snapOut = outputEnabled;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            safety_generation: snapGen,
+            safety_stop_active: !snapOut,
+            active_blockers: {session_id: 'sess-main-1', state: snapOut ? 'ready' : 'blocked', items: []},
+            ros: {state: 'running', domain_id: 14, command_mux: {source: 'vr', output_enabled: snapOut}, ownership: {state: 'OFF'}},
+            vr: {state: 'running'},
+            camera: {state: 'disabled'},
+          }),
+        };
+      }
+      return {ok: true, status: 200, json: async () => ({})};
+    },
+  });
+  ctx.globalThis = ctx;
+  dom.window.fetch = ctx.fetch;
+
+  const settle = async () => {
+    for (let i = 0; i < 6; i++) await new Promise(r => setTimeout(r, 5));
+  };
+
+  try {
+    vm.runInContext(appSrc.replace(/\binit\(\);?\s*$/, ''), ctx);
+    await vm.runInContext('init()', ctx);
+    await settle();
+
+    const stopBtn = doc.querySelector('#stopButton');
+    assert.equal(stopBtn.textContent, '解除急停');
+
+    // [P1-4.3] Background simulation poll hitting 401 after cookie expiry MUST NOT pop modal dialog!
+    sim401 = true;
+    await vm.runInContext('loadSimulation({ background: true })', ctx);
+    assert.equal(modalShownCount, 0);
+    sim401 = false;
+
+    // [P1-4.1] Trigger executeBlockerAction('resume_safety'): POST /api/safety/resume returns 202 immediately
+    // (robot actuators are now LIVE!), while follow-up GET /api/status is still in flight.
+    holdStatusAfterResume = {};
+    const blockerResumeTask = vm.runInContext("executeBlockerAction('resume_safety')", ctx);
+    await settle();
+    assert.equal(apiCalls.filter(c => c.url === '/api/safety/resume').length, 1);
+    // In this post-202 pre-/api/status window, #stopButton MUST STILL be RED "急停" and clickable!
+    assert.equal(stopBtn.disabled, false);
+    assert.equal(stopBtn.textContent, '急停');
+    holdStatusAfterResume.release();
+    holdStatusAfterResume = null;
+    await stopBtn.onclick();
+    await blockerResumeTask;
+    assert.equal(apiCalls.filter(c => c.url === '/api/safety/stop').length, 1);
+    assert.equal(apiCalls.filter(c => c.url === '/api/safety/resume').length, 1);
+    assert.equal(stopBtn.textContent, '解除急停');
+
+    // [P1-4.2] Advance to live output (safety_generation: 8), then feed stale safety_generation: 7 snapshot -> ignored!
+    await vm.runInContext("renderStatus({safety_generation: 8, safety_stop_active: false, active_blockers: {session_id: 'sess-main-1', state: 'ready', items: []}, ros: {state: 'running', command_mux: {source: 'vr', output_enabled: true}, ownership: {state: 'OFF'}}})", ctx);
+    assert.equal(stopBtn.textContent, '急停');
+    await vm.runInContext("renderStatus({safety_generation: 7, safety_stop_active: true, active_blockers: {session_id: 'sess-main-1', state: 'blocked', items: []}, ros: {state: 'running', command_mux: {source: 'vr', output_enabled: false}, ownership: {state: 'OFF'}}})", ctx);
+    assert.equal(stopBtn.textContent, '急停', 'stale safety_generation snapshot must not flip #stopButton back to 解除急停');
+
+    // [P2-3b] #topics co-page saves:
+    // Edit recording task input WITHOUT saving recording, then save cameras -> unsaved recording task stays intact!
+    doc.querySelector('#topicRecordingLerobotTask').value = '未保存的新任务名';
+    vm.runInContext("config.ros.subscriptions[1].outputs = ['record'];", ctx);
+    await doc.querySelector('#saveCameras').onclick();
+    assert.equal(doc.querySelector('#topicRecordingLerobotTask').value, '未保存的新任务名');
+    assert.deepEqual(Array.from(vm.runInContext('config.ros.subscriptions[1].outputs', ctx)), ['record']);
+
+    // Edit 3号相机 select WITHOUT saving cameras, then save recording -> unsaved 3号相机 select choice stays intact!
+    const wristSelect = doc.querySelector('[data-camera-select="d405_left"]');
+    wristSelect.value = '/cam/wrist/compressed';
+    assert.equal(wristSelect.value, '/cam/wrist/compressed');
+    await doc.querySelector('#saveRecording').onclick();
+    assert.equal(doc.querySelector('[data-camera-select="d405_left"]').value, '/cam/wrist/compressed');
+  } finally {
+    dom.window.close();
+  }
+});

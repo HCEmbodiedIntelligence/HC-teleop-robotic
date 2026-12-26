@@ -2317,3 +2317,420 @@ def test_round9_safety_disabled_manual_estop_intervention_gate_and_stale_generat
     for t in threads:
         t.join(timeout=10.0)
     assert probe_errors == []
+
+
+def test_blind_review1_safety_interlocks_token_redaction_conflicts_and_ws_resilience(tmp_path: Path):
+    import copy
+    import math
+    import time
+    from aiohttp.test_utils import TestClient, TestServer
+    from middleware.core import app as app_module
+    from middleware.core.control.ros_bridge import RosBridge
+    from middleware.core.control.safety_controller import SafetyController
+    from middleware.core.media.vr_pose_handler import VrPoseHandler
+    from middleware.core.media.ws_broadcaster import WebSocketBroadcaster
+    from middleware.core.protocol import ControllerInput, HEAD_TRACKED_FLAG, LEFT_TRACKED_FLAG, Pose, PosePacket, RIGHT_TRACKED_FLAG
+
+    # 1. [P1-1] POST /api/teleop/source & ownership.disable() must NEVER publish /control/teleop/enabled=True
+    # while software E-Stop (_safety_reason / _estop_latched) is active or output_enabled is False!
+    published_teleop_en: list[bool] = []
+    bridge = RosBridge(
+        {"enabled": False, "stop_topic": "/custom/estop", "command_mux": {"source": "motion"}},
+        lambda *_a: None,
+    )
+    bridge._set_status(state="running")
+    orig_enqueue = bridge._enqueue
+
+    def _spy_enqueue(cmd: str, data):
+        if cmd == "publish" and isinstance(data, tuple) and data[0] == "/control/teleop/enabled":
+            published_teleop_en.append(bool(data[2].get("data")))
+        return orig_enqueue(cmd, data)
+
+    bridge._enqueue = _spy_enqueue  # type: ignore[method-assign]
+    bridge.emergency_stop("/custom/estop", "dashboard estop")
+    assert bridge._estop_latched is True
+
+    cfg_path = tmp_path / "config.yaml"
+    profiles_dir = tmp_path / "profiles"
+    profiles_dir.mkdir()
+    (profiles_dir / "p1").mkdir()
+    (profiles_dir / "p1" / "profile.yaml").write_text("display_name: P1\n", encoding="utf-8")
+    (profiles_dir / "p2").mkdir()
+    (profiles_dir / "p2" / "profile.yaml").write_text("display_name: P2\n", encoding="utf-8")
+
+    init_cfg = validate_config(
+        {
+            "server": {"auth": {"token": "super-secret-lan-token-12345"}},
+            "safety": {"enabled": False, "stop_on_startup": True, "stop_topic": "/custom/estop"},
+            "robot_profiles": {"root": str(profiles_dir), "active": "p1"},
+            "ros": {"enabled": False, "command_mux": {"source": "motion"}},
+        }
+    )
+    store = ConfigStore(cfg_path)
+    store.save(init_cfg)
+
+    rt = app_module.MiddlewareRuntime(init_cfg, tmp_path)
+    rt.ros = bridge
+    rt._safety_reason = "dashboard estop"
+
+    # Also verify P1-2: ownership.disable() while _estop_latched is True keeps /control/teleop/enabled=False!
+    bridge.ownership.peers.update({"motion": "m1", "teleop": "t1"})
+    bridge.ownership.enable(preparing_capture=False, dagger_enabled=True)
+    bridge.emergency_stop("/custom/estop", "estop in dagger")
+    published_teleop_en.clear()
+    bridge.ownership.disable()
+    assert published_teleop_en == [False]
+
+    # 2. [P1-2] VR A-button during active intervention + latched _safety_reason must route through
+    # _dispatch_safety_resume(origin='vr') and strip A from /vrdata so it stops at HOLD;
+    # direct receive_intervention_input(resume_requested=True) or takeover while _estop_latched=True is blocked!
+    bridge.ownership.enable(preparing_capture=False, dagger_enabled=True)
+    bridge._boundary = SimpleNamespace(handover_ready=lambda: True, feedback_fresh=lambda: True)
+    bridge.receive_hardware_ready(True)
+    bridge.emergency_stop("/custom/estop", "estop in dagger")
+    rt._safety_reason = "estop in dagger"
+    assert bridge.ownership.state == "ESTOP"
+
+    now_ns = bridge.ownership.ros_clock()
+    bridge.receive_intervention_input(
+        {
+            "device_instance": "vr-1",
+            "sequence": 1,
+            "valid": True,
+            "gripped": False,
+            "stamp_ns": now_ns,
+            "pause_requested": False,
+            "resume_requested": True,
+        }
+    )
+    # Direct /events/teleop/clutch resume_requested CANNOT bypass _estop_latched!
+    assert bridge.ownership.state == "ESTOP"
+    assert getattr(bridge, "_recovery", None) is None
+
+    # Even if forced to HOLD while _estop_latched=True, Grip edge CANNOT trigger takeover!
+    bridge.ownership.state = "HOLD"
+    bridge.receive_intervention_input(
+        {
+            "device_instance": "vr-1",
+            "sequence": 2,
+            "valid": True,
+            "gripped": False,
+            "stamp_ns": bridge.ownership.ros_clock(),
+        }
+    )
+    bridge.receive_intervention_input(
+        {
+            "device_instance": "vr-1",
+            "sequence": 3,
+            "valid": True,
+            "gripped": True,
+            "stamp_ns": bridge.ownership.ros_clock(),
+        }
+    )
+    assert bridge.ownership.state == "HOLD"
+    bridge.ownership.fault("re-enter estop", estop=True)
+    assert bridge.ownership.state == "ESTOP"
+
+    vr_resumes: list[tuple[str, str]] = []
+    vrdata_frames: list[dict] = []
+    orig_pub = bridge.publish
+
+    def _capture_vr_pub(topic, msg_type, payload):
+        if topic == rt.config["vr"]["data_topic"]:
+            vrdata_frames.append(json.loads(payload["data"]))
+            return True
+        return orig_pub(topic, msg_type, payload)
+
+    bridge.publish = _capture_vr_pub  # type: ignore[method-assign]
+    rt._dispatch_safety_resume = lambda reason, *, origin="dashboard": vr_resumes.append((reason, origin))  # type: ignore[method-assign]
+    pose_zero = Pose((0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0))
+    pkt_a_down = PosePacket(
+        protocol_version=2,
+        sequence=10,
+        vr_timestamp=1.0,
+        flags=HEAD_TRACKED_FLAG | LEFT_TRACKED_FLAG | RIGHT_TRACKED_FLAG,
+        head=pose_zero,
+        left=pose_zero,
+        right=pose_zero,
+        left_input=ControllerInput(),
+        right_input=ControllerInput(held_mask=1, pressed_mask=1),
+    )
+    handler = VrPoseHandler(rt)
+    handler.handle(pkt_a_down)
+    assert vr_resumes == [("VR controller A button pressed", "vr")]
+    assert len(vrdata_frames) == 1
+    assert (vrdata_frames[-1]["inputs"]["right"]["held_mask"] & 1) == 0
+    assert (vrdata_frames[-1]["inputs"]["right"]["pressed_mask"] & 1) == 0
+    assert "a" not in vrdata_frames[-1]["inputs"]["right"]["held"]
+    assert "a" not in vrdata_frames[-1]["inputs"]["right"]["pressed"]
+
+    # While Grip is still held (from sequence 3), resume_safety_during_intervention rejects AND preserves _estop_latched!
+    with pytest.raises(ValueError, match="Grip"):
+        bridge.resume_safety_during_intervention("/custom/estop")
+    assert bridge._estop_latched is True
+
+    # Release Grip, then custom stop_topic is preserved by resume_safety_during_intervention -> ownership_recover!
+    bridge.receive_intervention_input(
+        {
+            "device_instance": "vr-1",
+            "sequence": 4,
+            "valid": True,
+            "gripped": False,
+            "stamp_ns": bridge.ownership.ros_clock(),
+        }
+    )
+    res_iv = bridge.resume_safety_during_intervention("/custom/estop")
+    assert res_iv["pending_recovery"] is True
+    assert bridge._estop_latched is False
+    assert bridge._recovery_stop_topic == "/custom/estop"
+    bridge._recovery = None
+    bridge.ownership.disable()
+
+    # Concurrent disable() race during SafetyController.resume falls through to normal OFF resume path
+    bridge._estop_latched = True
+    bridge._command_output_enabled = False
+    rt._safety_reason = "estop before concurrent disable"
+    orig_resume_iv = bridge.resume_safety_during_intervention
+    bridge.ownership.enable(preparing_capture=False, dagger_enabled=False)
+
+    def _race_disable_during_resume(stop_topic="/custom/estop"):
+        bridge.ownership.disable()
+        return orig_resume_iv(stop_topic)
+
+    bridge.resume_safety_during_intervention = _race_disable_during_resume  # type: ignore[method-assign]
+    assert SafetyController.resume(rt, "resume racing disable") is True
+    assert rt._safety_reason == ""
+    assert bridge._command_output_enabled is True
+    assert bridge._estop_latched is False
+    bridge.resume_safety_during_intervention = orig_resume_iv  # type: ignore[method-assign]
+
+    # 3. [P1-1, P1-2.2, P1-5, P2-2, P3-2] HTTP routes test:
+    # - /api/teleop/source under E-Stop keeps /control/teleop/enabled=False
+    # - /api/control/intervention/{enable,enable_dagger,takeover} & /api/teleop/home blocked (409) under E-Stop
+    # - PUT /api/config & POST /api/robot-profiles/{id}/activate redact server.auth.token & check replay/export conflicts
+    async def exercise_routes():
+        bridge.emergency_stop("/custom/estop", "latched estop")
+        rt._safety_reason = "latched estop"
+        rt.control_runtime = SimpleNamespace(enabled=False, status=lambda: {"state": "unmanaged"})
+        restarted_cfgs: list[dict] = []
+
+        async def _fake_restart(new_cfg):
+            restarted_cfgs.append(copy.deepcopy(new_cfg))
+            rt.config = copy.deepcopy(new_cfg)
+            rt.started_at = time.time()
+            diag = getattr(rt, "diagnostics", None)
+            if diag is not None and callable(getattr(diag, "mark_runtime_restart", None)):
+                diag.mark_runtime_restart()
+
+        rt.restart = _fake_restart  # type: ignore[method-assign]
+
+        # Build a real create_app instance wired to rt to test actual put_config & activate_robot_profile
+        orig_cls = app_module.MiddlewareRuntime
+        orig_start = rt.start
+        orig_stop = rt.stop
+        rt.start = lambda: asyncio.sleep(0)  # type: ignore[method-assign]
+        rt.stop = lambda: asyncio.sleep(0)  # type: ignore[method-assign]
+        app_module.MiddlewareRuntime = lambda *_a, **_kw: rt  # type: ignore[assignment]
+        try:
+            full_app = app_module.create_app(store)
+            async with TestClient(TestServer(full_app)) as client:
+                # Authenticate with LAN token
+                login_r = await client.post("/api/auth/login", json={"token": "super-secret-lan-token-12345"})
+                assert login_r.status == 200
+
+                # P1-1: Switching from motion -> vr while _safety_reason is latched publishes /control/teleop/enabled=False!
+                published_teleop_en.clear()
+                r_src = await client.post("/api/teleop/source", json={"source": "vr"})
+                assert r_src.status == 202
+                assert published_teleop_en and published_teleop_en[-1] is False
+
+                # P1-2.2: Even after entering HOLD via enable, HTTP takeover, start_model, recover, return,
+                # and teleop_home are ALL blocked with 409 while _safety_reason is latched!
+                rt.recorder = SimpleNamespace(
+                    is_recording=lambda: False,
+                    status=lambda: {"recording": False, "writer_pid": None, "export_state": "idle"},
+                    corrections=SimpleNamespace(
+                        capture_mode="corrections_only",
+                        status=lambda: {"ready": True, "active": False},
+                    ),
+                    prepare_corrections=lambda *_a, **_kw: None,
+                    stop_corrections=lambda *_a, **_kw: None,
+                )
+                own_snap0 = bridge.ownership.snapshot()
+                r_en_hold = await client.post(
+                    "/api/control/intervention/enable",
+                    json={
+                        "request_id": "en-hold-1",
+                        "session_id": own_snap0["session_id"],
+                        "expected_epoch": own_snap0["epoch"],
+                    },
+                )
+                assert r_en_hold.status == 202
+                assert bridge.ownership.state == "HOLD"
+                assert bridge._command_output_enabled is False
+                own_snap = bridge.ownership.snapshot()
+                for blocked_op in ("takeover", "start_model", "recover", "return"):
+                    r_iv = await client.post(
+                        f"/api/control/intervention/{blocked_op}",
+                        json={
+                            "request_id": f"blk-{blocked_op}",
+                            "session_id": own_snap["session_id"],
+                            "expected_epoch": own_snap["epoch"],
+                        },
+                    )
+                    assert r_iv.status == 409
+                r_dis_hold = await client.post(
+                    "/api/control/intervention/disable",
+                    json={
+                        "request_id": "dis-hold-1",
+                        "session_id": bridge.ownership.snapshot()["session_id"],
+                        "expected_epoch": bridge.ownership.snapshot()["epoch"],
+                    },
+                )
+                assert r_dis_hold.status == 202
+
+                # Even if ownership is active in MANUAL, /api/teleop/home checks _safety_reason FIRST and returns 409!
+                bridge.ownership.state = "MANUAL"
+                r_home = await client.post("/api/teleop/home", json={})
+                assert r_home.status == 409
+                assert "安全停机仍有效" in (await r_home.text())
+                bridge.ownership.state = "OFF"
+
+                # P2-2: PUT /api/config and profile activate return 409 when dataset replay or export draining is active!
+                rt.player = SimpleNamespace(status=lambda: {"is_active": True}, acknowledge_reset=lambda: None)
+                get_cfg = await (await client.get("/api/config")).json()
+                assert get_cfg["server"]["auth"]["token"] == "***"
+                r_put_replay = await client.put("/api/config", json=get_cfg)
+                assert r_put_replay.status == 409
+                r_act_replay = await client.post("/api/robot-profiles/p2/activate")
+                assert r_act_replay.status == 409
+                rt.player = SimpleNamespace(status=lambda: {"is_active": False}, acknowledge_reset=lambda: None)
+
+                rt.recorder = SimpleNamespace(
+                    is_recording=lambda: False,
+                    status=lambda: {"recording": False, "writer_pid": 99999, "export_state": "exporting"},
+                )
+                r_put_export = await client.put("/api/config", json=get_cfg)
+                assert r_put_export.status == 409
+                rt.recorder = SimpleNamespace(
+                    is_recording=lambda: False,
+                    status=lambda: {"recording": False, "writer_pid": None, "export_state": "idle"},
+                )
+
+                # P1-5: PUT /api/config and POST /api/robot-profiles/p2/activate MUST redact server.auth.token to "***"
+                # in both 200 and 503 responses while preserving the real token in store.value!
+                r_put_ok = await client.put("/api/config", json=get_cfg)
+                assert r_put_ok.status == 200
+                put_body = await r_put_ok.json()
+                assert put_body["config"]["server"]["auth"]["token"] == "***"
+                assert store.value["server"]["auth"]["token"] == "super-secret-lan-token-12345"
+
+                r_act_ok = await client.post("/api/robot-profiles/p2/activate")
+                assert r_act_ok.status == 200
+                act_body = await r_act_ok.json()
+                assert act_body["config"]["server"]["auth"]["token"] == "***"
+                assert store.value["server"]["auth"]["token"] == "super-secret-lan-token-12345"
+
+                # Also verify 503 failed control_runtime path redacts token!
+                rt.control_runtime = SimpleNamespace(
+                    enabled=True, status=lambda: {"state": "failed", "error": "sim fail"}
+                )
+                r_put_503 = await client.put("/api/config", json=act_body["config"])
+                assert r_put_503.status == 503
+                assert (await r_put_503.json())["config"]["server"]["auth"]["token"] == "***"
+                r_act_503 = await client.post("/api/robot-profiles/p1/activate")
+                assert r_act_503.status == 503
+                assert (await r_act_503.json())["config"]["server"]["auth"]["token"] == "***"
+                rt.control_runtime = SimpleNamespace(enabled=False, status=lambda: {"state": "unmanaged"})
+
+                # P3-2: Deleting active profile clears runtime.session_profile_metadata
+                rt.session_profile_metadata = {"profile_id": "p1", "display_name": "P1"}
+                r_del = await client.delete("/api/robot-profiles/p1")
+                assert r_del.status == 200
+                assert (await r_del.json())["cleared_active"] is True
+                assert rt.session_profile_metadata == {}
+        finally:
+            app_module.MiddlewareRuntime = orig_cls  # type: ignore[assignment]
+            rt.start = orig_start  # type: ignore[method-assign]
+            rt.stop = orig_stop  # type: ignore[method-assign]
+
+    asyncio.run(exercise_routes())
+
+    # 4. [P1-3] safety.enabled=False + safety.stop_on_startup=True MUST force startup E-Stop!
+    rt_startup = app_module.MiddlewareRuntime(
+        validate_config({"safety": {"enabled": False, "stop_on_startup": True}, "ros": {"enabled": False}}),
+        tmp_path,
+    )
+    rt_startup.ros = RosBridge({"enabled": False}, lambda *_a: None)
+    assert rt_startup.ros._command_output_enabled is True
+    rt_startup._on_safety_event("middleware startup", force=True)
+    assert rt_startup._safety_reason == "middleware startup"
+    assert rt_startup.ros._command_output_enabled is False
+    # Confirm app.py start() passes force=True on stop_on_startup:
+    import inspect
+
+    start_src = inspect.getsource(app_module.MiddlewareRuntime.start)
+    assert '_on_safety_event("middleware startup", force=True)' in start_src
+
+    # 5. [P2-4.3 & P3-3] WebSocketBroadcaster NaN/Inf sanitization, bounded handshake flush, CancelledError cleanup,
+    # and JogClient.safety_resume forwarding safety_generation!
+    from tools.jog.client import MiddlewareHttpClient
+
+    jog_reqs: list[tuple[str, str, dict | None]] = []
+    jc = MiddlewareHttpClient("127.0.0.1", 7876)
+
+    def _fake_jog_req(method: str, path: str, payload: dict | None = None, timeout: float = 2.5):
+        jog_reqs.append((method, path, payload))
+        if method == "GET" and path == "/api/status":
+            return {"safety_generation": 9}
+        return {"accepted": True}
+
+    jc._request = _fake_jog_req  # type: ignore[method-assign]
+    jc.safety_resume()
+    assert jog_reqs == [
+        ("GET", "/api/status", None),
+        ("POST", "/api/safety/resume", {"reason": "waist_jog_panel_resume", "safety_generation": 9}),
+    ]
+
+    async def exercise_ws_broadcaster():
+        sent_frames: list[str] = []
+
+        class _FakeWs:
+            async def send_str(self, s: str):
+                sent_frames.append(s)
+                # Continuously inject discrete events during handshake flush to test bounded termination!
+                if len(sent_frames) < 200 and wb._handshaking.get(self) is not None:  # type: ignore[arg-type]
+                    wb._handshaking[self].append('{"kind":"flood"}')  # type: ignore[index]
+
+            async def close(self, **_kw):
+                pass
+
+        wb = WebSocketBroadcaster(send_timeout=0.2)
+        fws = _FakeWs()
+        wb.begin_handshake(fws)  # type: ignore[arg-type]
+        ok = await wb.finish_handshake(
+            fws,  # type: ignore[arg-type]
+            {"kind": "connected", "payload": {"bad_nan": math.nan, "bad_inf": math.inf, "ok": 1.5}},
+        )
+        assert ok is True
+        assert fws not in wb._handshaking
+        parsed_first = json.loads(sent_frames[0])
+        assert parsed_first["payload"] == {"bad_nan": None, "bad_inf": None, "ok": 1.5}
+        assert len(sent_frames) <= 130  # 1 connected + at most 128 bounded flush frames
+
+        # CancelledError during finish_handshake cleans up clients & _handshaking
+        class _CancelWs:
+            async def send_str(self, _s: str):
+                raise asyncio.CancelledError()
+
+            async def close(self, **_kw):
+                pass
+
+        cws = _CancelWs()
+        wb.begin_handshake(cws)  # type: ignore[arg-type]
+        with pytest.raises(asyncio.CancelledError):
+            await wb.finish_handshake(cws, {"kind": "connected", "payload": {}})  # type: ignore[arg-type]
+        assert cws not in wb.clients
+        assert cws not in wb._handshaking
+
+    asyncio.run(exercise_ws_broadcaster())

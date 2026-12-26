@@ -411,6 +411,7 @@ class SafetyController:
             expected_fence = runtime.ros.authorization_fence()
         stop_topic = runtime.config["safety"].get("stop_topic", "/control/emergency_stop")
         completed_async_fault_recovery = False
+        handled_by_intervention = False
         if (
             runtime.ros is not None
             and getattr(runtime.ros, "ownership", None)
@@ -418,6 +419,7 @@ class SafetyController:
         ):
             pending_recovery = False
             min_snapshot_mono_ns = 0
+            result_state = ""
             resume_iv_fn = getattr(runtime.ros, "resume_safety_during_intervention", None)
             try:
                 if callable(resume_iv_fn):
@@ -434,49 +436,57 @@ class SafetyController:
                     resumed_fence = result.get("authorization_fence")
                     pending_recovery = bool(result.get("pending_recovery"))
                     min_snapshot_mono_ns = int(result.get("snapshot_monotonic_ns") or 0)
+                    result_state = str(result.get("state") or "").upper()
             except (ValueError, RuntimeError) as exc:
                 runtime._log("warning", str(exc))
                 return False
 
-            if pending_recovery:
-                deadline = time.monotonic() + 2.3
-                recovered_ok = False
-                while time.monotonic() < deadline:
-                    if (
-                        getattr(runtime, "_stopping", False)
-                        or safety_generation != getattr(runtime, "_safety_event_generation", 0)
-                    ):
-                        return False
-                    if isolated:
-                        st = runtime.ros.status() or {}
-                        snap_mono_ns = int(st.get("snapshot_monotonic_ns") or 0)
-                        if min_snapshot_mono_ns > 0 and snap_mono_ns < min_snapshot_mono_ns:
-                            time.sleep(0.01)
-                            continue
-                        own_dict = st.get("ownership") if isinstance(st.get("ownership"), dict) else {}
-                        cur_state = str(own_dict.get("state") or "").upper()
-                        still_pending = bool(st.get("recovery_pending", False))
-                    else:
-                        cur_state = str(getattr(runtime.ros.ownership, "state", "") or "").upper()
-                        still_pending = bool(getattr(runtime.ros, "_recovery", None))
-                    if cur_state and cur_state not in {"FAULT", "ESTOP"}:
-                        recovered_ok = True
-                        completed_async_fault_recovery = True
-                        break
-                    if not still_pending and cur_state in {"FAULT", "ESTOP"}:
+            if result_state == "OFF":
+                # ownership.disable() concurrently closed the session before resume_safety_during_intervention
+                # acquired the control lock; fall through to the standard OFF resume path.
+                handled_by_intervention = False
+                resumed_fence = None
+            else:
+                handled_by_intervention = True
+                if pending_recovery:
+                    deadline = time.monotonic() + 2.3
+                    recovered_ok = False
+                    while time.monotonic() < deadline:
+                        if (
+                            getattr(runtime, "_stopping", False)
+                            or safety_generation != getattr(runtime, "_safety_event_generation", 0)
+                        ):
+                            return False
+                        if isolated:
+                            st = runtime.ros.status() or {}
+                            snap_mono_ns = int(st.get("snapshot_monotonic_ns") or 0)
+                            if min_snapshot_mono_ns > 0 and snap_mono_ns < min_snapshot_mono_ns:
+                                time.sleep(0.01)
+                                continue
+                            own_dict = st.get("ownership") if isinstance(st.get("ownership"), dict) else {}
+                            cur_state = str(own_dict.get("state") or "").upper()
+                            still_pending = bool(st.get("recovery_pending", False))
+                        else:
+                            cur_state = str(getattr(runtime.ros.ownership, "state", "") or "").upper()
+                            still_pending = bool(getattr(runtime.ros, "_recovery", None))
+                        if cur_state and cur_state not in {"FAULT", "ESTOP"}:
+                            recovered_ok = True
+                            completed_async_fault_recovery = True
+                            break
+                        if not still_pending and cur_state in {"FAULT", "ESTOP"}:
+                            runtime._log(
+                                "warning",
+                                "intervention fault recovery did not complete; safety stop remains active",
+                            )
+                            return False
+                        time.sleep(0.02)
+                    if not recovered_ok:
                         runtime._log(
                             "warning",
-                            "intervention fault recovery did not complete; safety stop remains active",
+                            "intervention fault recovery timed out; safety stop remains active",
                         )
                         return False
-                    time.sleep(0.02)
-                if not recovered_ok:
-                    runtime._log(
-                        "warning",
-                        "intervention fault recovery timed out; safety stop remains active",
-                    )
-                    return False
-        elif runtime.ros is not None:
+        if not handled_by_intervention and runtime.ros is not None:
             if isolated:
                 try:
                     result = runtime.ros.resume_output(stop_topic, expected_fence=expected_fence)

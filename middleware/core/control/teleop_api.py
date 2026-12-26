@@ -150,15 +150,27 @@ def register_teleop_routes(
             )
         return web.json_response({"accepted": True}, status=202)
 
+    def _teleop_enabled_for_source(target_source: str) -> bool:
+        if target_source != "vr":
+            return False
+        if bool(getattr(runtime, "_safety_reason", "")):
+            return False
+        ros_status = runtime.ros.status() if runtime.ros is not None else {}
+        mux = ros_status.get("command_mux") if isinstance(ros_status, dict) else None
+        out_enabled = mux.get("output_enabled") if isinstance(mux, dict) else None
+        if out_enabled is False:
+            return False
+        return True
+
     async def teleop_home(_request: web.Request) -> web.Response:
+        if getattr(runtime, "_safety_reason", ""):
+            raise web.HTTPConflict(text="安全停机仍有效，请先解除急停后再回零")
         if runtime.ros and runtime.ros.ownership.active:
             if not runtime.ros.request_manual_home():
                 raise web.HTTPConflict(
                     text="请先握住右 Grip 完成人工接管，确认硬件就绪后再回零"
                 )
             return web.json_response({"accepted": True}, status=202)
-        if getattr(runtime, "_safety_reason", ""):
-            raise web.HTTPConflict(text="安全停机仍有效，请先解除急停后再回零")
         ros_status = runtime.ros.status() if runtime.ros else {}
         command_mux = ros_status.get("command_mux", {}) if isinstance(ros_status, dict) else {}
         source = (
@@ -275,7 +287,7 @@ def register_teleop_routes(
                                     runtime.ros.publish,
                                     "/control/teleop/enabled",
                                     "std_msgs/msg/Bool",
-                                    {"data": rollback_source == "vr"},
+                                    {"data": _teleop_enabled_for_source(rollback_source)},
                                 )
                             except Exception:
                                 pass
@@ -314,7 +326,7 @@ def register_teleop_routes(
                             runtime.ros.publish,
                             "/control/teleop/enabled",
                             "std_msgs/msg/Bool",
-                            {"data": source == "vr"},
+                            {"data": _teleop_enabled_for_source(source)},
                         )
                     except (ValueError, RuntimeError, TimeoutError, OSError) as exc:
                         runtime._log(

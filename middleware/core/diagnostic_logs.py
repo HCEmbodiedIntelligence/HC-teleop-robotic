@@ -64,10 +64,12 @@ _HIGH_BRACKET_LEVEL_RE = re.compile(
 _LOW_PREFIX_BRACKET_LEVEL_RE = re.compile(
     r'(?:^|\n)\s*(?:\[\d[^\]]*\]\s*)*\[(?:DEBUG|INFO)(?:\]|:)', re.I
 )
+_HC_DIAG_ECHO_RE = re.compile(r'\[HC-DIAG\s+(?:DEBUG|INFO|WARNING|ERROR|CRITICAL)\]')
 _MODULE_BRACKET_LEVEL_RE = re.compile(
-    r'\[(?!(?i:0|no|zero|none|without)\s+(?i:err(?:or)?|warn(?:ing)?)\s*\])[A-Za-z0-9_./ -]+(?:'
-    r':\s*(?P<colon_lvl>(?i:DEBUG|INFO|WARN(?:ING)?|ERR(?:OR)?|FATAL|CRITICAL))'
-    r'|\s+(?P<space_lvl>DEBUG|INFO|WARN(?:ING)?|ERR(?:OR)?|FATAL|CRITICAL|Debug|Info|Warn(?:ing)?|Err(?:or)?|Fatal|Critical)'
+    r'\[(?!(?i:0|no|zero|none|without)\s+(?i:err(?:or)?|warn(?:ing)?)\s*\])(?:'
+    r'[A-Za-z0-9_./ -]+:\s*(?P<colon_lvl>(?i:DEBUG|INFO|WARN(?:ING)?|ERR(?:OR)?|FATAL|CRITICAL))'
+    r'|[A-Za-z0-9_./-]+\s+(?P<space_lvl>DEBUG|INFO|WARN(?:ING)?|ERR(?:OR)?|FATAL|CRITICAL)'
+    r'|(?:[A-Z0-9_./-]{2,}|[A-Za-z0-9_./-]*[_./0-9-][A-Za-z0-9_./-]*)\s+(?P<title_lvl>Debug|Info|Warn(?:ing)?|Err(?:or)?|Fatal|Critical)'
     r')\s*\]'
 )
 _UNBRACKETED_EXC_RE = re.compile(
@@ -486,6 +488,7 @@ class DiagnosticLogs:
         self.processing_error = ''
         self.processing_failures = 0
         self._next_id = 1
+        self._recent_error_floor_id = 0
         self._seen = set()
         self._tails = {}
         self._tail_paths = []
@@ -742,14 +745,15 @@ class DiagnosticLogs:
         if not text or not text.strip():
             return []
         stripped_full = _ANSI.sub('', text)
-        if stripped_full.lstrip().startswith('[HC-DIAG '):
-            return []
+        if _HC_DIAG_ECHO_RE.search(stripped_full.splitlines()[0] if stripped_full.splitlines() else stripped_full):
+            if len(stripped_full.splitlines()) <= 1:
+                return []
         # Strip ANSI escape codes before checking self-echoes or benign noise lines so
-        # colored TTY [HC-DIAG ...] output can never be re-ingested as a new error.
+        # colored or timestamp-prefixed TTY [HC-DIAG ...] output can never be re-ingested as a new error.
         kept_lines = []
         for ln in text.splitlines():
             clean_ln = _ANSI.sub('', ln)
-            if clean_ln.lstrip().startswith('[HC-DIAG '):
+            if _HC_DIAG_ECHO_RE.search(clean_ln):
                 continue
             if any(noise in clean_ln for noise in _NOISE_SUBSTRINGS):
                 continue
@@ -776,7 +780,13 @@ class DiagnosticLogs:
             token = low_match[0].rsplit('[', 1)[-1][:-1].lower()
             candidate_levels.append(token)
         for mod_match in _MODULE_BRACKET_LEVEL_RE.finditer(text):
-            candidate_levels.append((mod_match.group('colon_lvl') or mod_match.group('space_lvl')).lower())
+            candidate_levels.append(
+                (
+                    mod_match.group('colon_lvl')
+                    or mod_match.group('space_lvl')
+                    or mod_match.group('title_lvl')
+                ).lower()
+            )
         for exc_match in _UNBRACKETED_EXC_RE.finditer(text):
             raw_lvl = exc_match.group('ts_lvl') or exc_match.group('bare_lvl')
             candidate_levels.append(raw_lvl.lower() if raw_lvl else 'error')
@@ -808,7 +818,14 @@ class DiagnosticLogs:
             return
         if entry.get('kind') == 'safety_stop' and _is_routine_safety_stop(entry.get('message')):
             return
-        if entry.get('source') == 'middleware/middleware' and entry.get('kind') == 'saved_log':
+        source_str = str(entry.get('source') or '')
+        file_str = str(entry.get('file') or '')
+        if entry.get('kind') == 'saved_log' and (
+            source_str == 'middleware/middleware'
+            or source_str.endswith('/middleware')
+            or file_str == 'middleware.log'
+            or file_str.endswith('/middleware.log')
+        ):
             return
         source = str(entry.get('source') or 'middleware')
         message = str(entry.get('message') or '').strip()
@@ -897,6 +914,9 @@ class DiagnosticLogs:
         if now >= self._next_catalog:
             self._tail_paths = ([(path, self.current_root, None) for path in self._raw_files(self.current_root)]
                                 + list(self._external_files()))
+            active_paths = {p for p, _r, _l in self._tail_paths}
+            for stale_path in [p for p in self._tails if p not in active_paths]:
+                self._tails.pop(stale_path, None)
             self._next_catalog = now + 1.
         for path, root, label in self._tail_paths:
             try:
@@ -1138,10 +1158,22 @@ class DiagnosticLogs:
             output.append(entry)
         return output, list(incidents.values())[-40:]
 
+    def mark_runtime_restart(self) -> None:
+        """Advance the active recent-error floor across MiddlewareRuntime.restart() while preserving log history."""
+        with self._lock:
+            max_id = self._next_id - 1
+            if self._entries:
+                max_id = max(max_id, int(self._entries[-1].get('id') or 0))
+            if self._protected_errors:
+                max_id = max(max_id, int(self._protected_errors[-1].get('id') or 0))
+            self._recent_error_floor_id = max(self._recent_error_floor_id, max_id)
+            self._version += 1
+
     @staticmethod
-    def _summary(entries, now=None):
+    def _summary(entries, now=None, *, min_recent_id=0):
         """Per-subsystem health for the overview cards; independent of filters."""
         now = time.time() if now is None else now
+        floor_id = int(min_recent_id or 0)
         groups = {}
         for entry in entries:
             name = entry.get('subsystem') or 'middleware'
@@ -1149,18 +1181,25 @@ class DiagnosticLogs:
                                              'total': 0, 'sources': {}, 'latest_error': None, 'latest_warning': None})
             group['total'] += 1
             rank = _LEVELS.get(entry['level'], 20)
+            entry_id = int(entry.get('id') or 0)
+            is_recent_err = (
+                rank >= _LEVELS['error']
+                and entry_id > floor_id
+                and now - _entry_epoch(entry) <= _RECENT_ERROR_SECONDS
+            )
             group['errors'] += rank >= _LEVELS['error']
             group['warnings'] += _LEVELS['warning'] <= rank < _LEVELS['error']
-            group['recent_errors'] += rank >= _LEVELS['error'] and now - _entry_epoch(entry) <= _RECENT_ERROR_SECONDS
+            group['recent_errors'] += is_recent_err
             source = group['sources'].setdefault(entry['source'], {'errors': 0, 'warnings': 0})
             source['errors'] += rank >= _LEVELS['error']
             source['warnings'] += _LEVELS['warning'] <= rank < _LEVELS['error']
             if rank >= _LEVELS['error'] and (group['latest_error'] is None or entry['id'] > group['latest_error']['id']):
-                group['latest_error'] = {
-                    **{key: entry.get(key) for key in ('id', 'time', 'source', 'message', 'kind', 'level')},
-                    'subsystem': name,
-                }
-                group['latest_error']['message'] = _text(entry['message'], 600)
+                if floor_id <= 0 or entry_id > floor_id:
+                    group['latest_error'] = {
+                        **{key: entry.get(key) for key in ('id', 'time', 'source', 'message', 'kind', 'level')},
+                        'subsystem': name,
+                    }
+                    group['latest_error']['message'] = _text(entry['message'], 600)
             elif (_LEVELS['warning'] <= rank < _LEVELS['error']
                   and (group['latest_warning'] is None or entry['id'] > group['latest_warning']['id'])):
                 group['latest_warning'] = {
@@ -1170,7 +1209,7 @@ class DiagnosticLogs:
                 group['latest_warning']['message'] = _text(entry['message'], 600)
         for group in groups.values():
             latest = group['latest_error']
-            group['state'] = ('error' if latest and now - _entry_epoch(latest) <= _RECENT_ERROR_SECONDS
+            group['state'] = ('error' if latest and group['recent_errors'] > 0 and now - _entry_epoch(latest) <= _RECENT_ERROR_SECONDS
                               else 'warning' if group['errors'] or group['warnings'] else 'ok')
         order = {'error': 0, 'warning': 1, 'ok': 2}
         return sorted(groups.values(), key=lambda g: (order[g['state']], g['subsystem']))

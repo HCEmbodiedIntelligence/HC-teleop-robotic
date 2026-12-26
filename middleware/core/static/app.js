@@ -372,17 +372,55 @@ async function ensureAuthenticated() {
 
 async function api(url, options={}) {
   const retried = Boolean(options._authRetried);
+  const background = Boolean(options._background);
+  const timeoutMs = Number(options._timeoutMs) > 0 ? Number(options._timeoutMs) : 0;
   const request = {credentials: 'same-origin', ...options};
   delete request._authRetried;
+  delete request._background;
+  delete request._timeoutMs;
   if (request.body && !(request.body instanceof FormData)) {
     request.headers = {'Content-Type':'application/json', ...(request.headers||{})};
   }
-  const response = await fetch(url, request);
+  let timeoutTimer = null;
+  let onParentAbort = null;
+  const parentSignal = request.signal;
+  if (timeoutMs > 0 && typeof AbortController === 'function') {
+    const timedController = new AbortController();
+    if (parentSignal) {
+      if (parentSignal.aborted) {
+        timedController.abort();
+      } else if (typeof parentSignal.addEventListener === 'function') {
+        onParentAbort = () => {
+          try { timedController.abort(); } catch (_) {}
+        };
+        parentSignal.addEventListener('abort', onParentAbort, { once: true });
+      }
+    }
+    timeoutTimer = setTimeout(() => {
+      try { timedController.abort(); } catch (_) {}
+    }, timeoutMs);
+    request.signal = timedController.signal;
+  }
+  let response;
+  try {
+    response = await fetch(url, request);
+  } finally {
+    if (timeoutTimer !== null) clearTimeout(timeoutTimer);
+    if (onParentAbort && parentSignal && typeof parentSignal.removeEventListener === 'function') {
+      parentSignal.removeEventListener('abort', onParentAbort);
+    }
+  }
   if (!response.ok) {
     const body=await response.text();
     let payload;
     try {payload=JSON.parse(body);} catch(_) {}
-    if (response.status === 401 && url !== '/api/auth/login' && !retried && typeof ensureAuthenticated === 'function') {
+    if (
+      response.status === 401
+      && !background
+      && url !== '/api/auth/login'
+      && !retried
+      && typeof ensureAuthenticated === 'function'
+    ) {
       if (await ensureAuthenticated()) {
         return api(url, { ...options, _authRetried: true });
       }
@@ -490,9 +528,35 @@ let safetyResumeInFlight = false;
 let blockerResumeInFlight = false;
 let latestReplayWaiting = false;
 let latestSafetyGeneration = null;
+let latestSafetySessionId = '';
 let activeSafetyResumeAbort = null;
 let clientSafetyStopSeq = 0;
+let statusMutationSeq = 0;
+let nextStatusFetchId = 0;
+let latestAppliedStatusFetchId = 0;
 let wsReconnectTimer = null;
+
+function bumpStatusMutationSeq() {
+  statusMutationSeq += 1;
+  return statusMutationSeq;
+}
+
+async function fetchStatusSnapshot({ background = false, timeoutMs = 4000, allowDuringMutation = false } = {}) {
+  const fetchId = ++nextStatusFetchId;
+  const startedMutationSeq = statusMutationSeq;
+  const opts = {};
+  if (background) opts._background = true;
+  if (timeoutMs > 0) opts._timeoutMs = timeoutMs;
+  const data = await api('/api/status', opts);
+  if (!allowDuringMutation && startedMutationSeq !== statusMutationSeq) {
+    return null;
+  }
+  if (fetchId < latestAppliedStatusFetchId) {
+    return null;
+  }
+  latestAppliedStatusFetchId = fetchId;
+  return data;
+}
 
 function updateSafetyPendingFlag() {
   safetyRequestPending = safetyStopInFlight || safetyResumeInFlight;
@@ -550,7 +614,7 @@ function syncConfigActionButtons() {
   if (deleteBtn) {
     deleteBtn.disabled = busy || (hasProfileSelect && !selectedProfile);
   }
-  for (const id of ['saveConfig', 'saveCameras']) {
+  for (const id of ['saveConfig', 'saveCameras', 'resetSafetyTuningDefaults']) {
     const btn = $('#' + id);
     if (btn) btn.disabled = busy;
   }
@@ -733,10 +797,22 @@ async function executeBlockerAction(actionId) {
     }
   }
   if (isControlBusy()) return;
+  if (actionId === 'resume_safety' && safetyStatusReceivedAt > 0 && Date.now() - safetyStatusReceivedAt > 3000) {
+    renderSafetyButton({});
+    try {
+      const fresh = await fetchStatusSnapshot({ timeoutMs: 4000 });
+      if (fresh) renderStatus(fresh);
+    } catch (error) {
+      toast(error.message, true);
+    }
+    return;
+  }
   blockerActionPending = true;
   beginControlMutation();
+  bumpStatusMutationSeq();
   syncControlBusyUi();
   let shouldRefresh = false;
+  let handledResumeSettlement = false;
   try {
     if (actionId === 'resume_safety') {
       const resumeStopSeq = clientSafetyStopSeq;
@@ -755,11 +831,12 @@ async function executeBlockerAction(actionId) {
         await api('/api/safety/resume', {
           method: 'POST',
           body: JSON.stringify(resumeBody),
+          _timeoutMs: 5000,
           ...(resumeController ? {signal: resumeController.signal} : {}),
         });
       } catch (err) {
         if (err?.name === 'AbortError' || resumeStopSeq !== clientSafetyStopSeq || safetyStopInFlight) {
-          shouldRefresh = false;
+          handledResumeSettlement = true;
           return;
         }
         throw err;
@@ -769,11 +846,32 @@ async function executeBlockerAction(actionId) {
         }
       }
       if (resumeController?.signal?.aborted || resumeStopSeq !== clientSafetyStopSeq || safetyStopInFlight) {
-        shouldRefresh = false;
+        handledResumeSettlement = true;
         return;
       }
-      shouldRefresh = true;
       toast('已请求解除急停，正在刷新状态');
+      handledResumeSettlement = true;
+      bumpStatusMutationSeq();
+      try {
+        const status = await fetchStatusSnapshot({ timeoutMs: 4000, allowDuringMutation: true });
+        blockerResumeInFlight = false;
+        blockerActionPending = false;
+        endControlMutation();
+        if (!safetyStopInFlight && resumeStopSeq === clientSafetyStopSeq) {
+          if (status) renderStatus(status);
+          else renderSafetyButton({});
+        }
+        syncControlBusyUi();
+      } catch (statusErr) {
+        blockerResumeInFlight = false;
+        blockerActionPending = false;
+        endControlMutation();
+        if (!safetyStopInFlight && resumeStopSeq === clientSafetyStopSeq) {
+          renderSafetyButton({});
+          toast(statusErr.message, true);
+        }
+        syncControlBusyUi();
+      }
       return;
     }
     if (actionId === 'clear_arms') {
@@ -824,13 +922,41 @@ async function executeBlockerAction(actionId) {
       return;
     }
   } catch (error) {
+    if (actionId === 'resume_safety') {
+      handledResumeSettlement = true;
+      bumpStatusMutationSeq();
+      toast(humanizeInterventionError(error.message), true);
+      try {
+        const status = await fetchStatusSnapshot({ timeoutMs: 4000, allowDuringMutation: true });
+        blockerResumeInFlight = false;
+        blockerActionPending = false;
+        endControlMutation();
+        if (!safetyStopInFlight) {
+          if (status) renderStatus(status);
+          else renderSafetyButton({});
+        }
+        syncControlBusyUi();
+      } catch (_) {
+        blockerResumeInFlight = false;
+        blockerActionPending = false;
+        endControlMutation();
+        if (!safetyStopInFlight) renderSafetyButton({});
+        syncControlBusyUi();
+      }
+      return;
+    }
     shouldRefresh = true;
     toast(humanizeInterventionError(error.message), true);
   } finally {
-    blockerResumeInFlight = false;
-    blockerActionPending = false;
-    endControlMutation();
-    syncControlBusyUi();
+    if (!handledResumeSettlement || blockerResumeInFlight || blockerActionPending) {
+      if (blockerActionPending) {
+        endControlMutation();
+      }
+      blockerResumeInFlight = false;
+      blockerActionPending = false;
+      bumpStatusMutationSeq();
+      syncControlBusyUi();
+    }
     if (shouldRefresh) {
       void refreshStatus().catch(() => {});
     }
@@ -1087,6 +1213,7 @@ async function toggleSafety() {
   if (emergencyStop) {
     if (safetyStopInFlight) return;
     clientSafetyStopSeq += 1;
+    bumpStatusMutationSeq();
     if (activeSafetyResumeAbort) {
       try { activeSafetyResumeAbort.abort(); } catch (_) {}
       activeSafetyResumeAbort = null;
@@ -1098,16 +1225,19 @@ async function toggleSafety() {
       await api('/api/safety/stop', {
         method: 'POST',
         body: JSON.stringify({reason: 'dashboard emergency stop'}),
+        _timeoutMs: 5000,
       });
     } catch (error) {
       toast(error.message, true);
     } finally {
+      bumpStatusMutationSeq();
       // Never infer the new state from the click or a successful POST.
       try {
-        const status = await api('/api/status');
+        const status = await fetchStatusSnapshot({ timeoutMs: 4000, allowDuringMutation: true });
         safetyStopInFlight = false;
         updateSafetyPendingFlag();
-        renderStatus(status);
+        if (status) renderStatus(status);
+        else renderSafetyButton({});
         syncControlBusyUi();
       } catch (error) {
         safetyStopInFlight = false;
@@ -1123,7 +1253,12 @@ async function toggleSafety() {
   if (safetyRequestPending || isControlBusy()) return;
   if (Date.now() - safetyStatusReceivedAt > 3000) {
     renderSafetyButton({});
-    try { renderStatus(await api('/api/status')); } catch (error) { toast(error.message, true); }
+    try {
+      const fresh = await fetchStatusSnapshot({ timeoutMs: 4000 });
+      if (fresh) renderStatus(fresh);
+    } catch (error) {
+      toast(error.message, true);
+    }
     return;
   }
   const resumeStopSeq = clientSafetyStopSeq;
@@ -1135,6 +1270,7 @@ async function toggleSafety() {
   safetyResumeInFlight = true;
   updateSafetyPendingFlag();
   beginControlMutation();
+  bumpStatusMutationSeq();
   syncControlBusyUi();
   try {
     const resumeBody = {reason: 'dashboard safety resume'};
@@ -1144,6 +1280,7 @@ async function toggleSafety() {
     await api('/api/safety/resume', {
       method: 'POST',
       body: JSON.stringify(resumeBody),
+      _timeoutMs: 5000,
       ...(resumeController ? {signal: resumeController.signal} : {}),
     });
   } catch (error) {
@@ -1159,15 +1296,18 @@ async function toggleSafety() {
       safetyResumeInFlight = false;
       updateSafetyPendingFlag();
       endControlMutation();
+      bumpStatusMutationSeq();
       syncControlBusyUi();
     } else {
+      bumpStatusMutationSeq();
       try {
-        const status = await api('/api/status');
+        const status = await fetchStatusSnapshot({ timeoutMs: 4000, allowDuringMutation: true });
         safetyResumeInFlight = false;
         updateSafetyPendingFlag();
         endControlMutation();
         if (!safetyStopInFlight && resumeStopSeq === clientSafetyStopSeq) {
-          renderStatus(status);
+          if (status) renderStatus(status);
+          else renderSafetyButton({});
         }
         syncControlBusyUi();
       } catch (error) {
@@ -1383,11 +1523,21 @@ function renderPerformanceMonitor(perf) {
 }
 
 function renderStatus(data) {
-  if (typeof data?.safety_generation === 'number') {
+  const incomingSessionId = typeof data?.active_blockers?.session_id === 'string'
+    ? data.active_blockers.session_id
+    : '';
+  if (incomingSessionId && incomingSessionId !== latestSafetySessionId) {
+    latestSafetySessionId = incomingSessionId;
+    latestSafetyGeneration = typeof data?.safety_generation === 'number' ? data.safety_generation : null;
+  } else if (typeof data?.safety_generation === 'number') {
+    if (typeof latestSafetyGeneration === 'number' && data.safety_generation < latestSafetyGeneration) {
+      // Drop out-of-order status snapshots from an older safety generation in the same session.
+      return;
+    }
     latestSafetyGeneration = data.safety_generation;
   }
-  if (typeof data?.active_blockers?.session_id === 'string' && data.active_blockers.session_id) {
-    globalThis.TeleopDiagnosticLogs?.panel?.notifySessionId?.(data.active_blockers.session_id);
+  if (incomingSessionId) {
+    globalThis.TeleopDiagnosticLogs?.panel?.notifySessionId?.(incomingSessionId);
   }
   renderGlobalBlockers(data.active_blockers);
   renderPerformanceMonitor(data.performance);
@@ -1601,8 +1751,13 @@ function isPageVisible() {
   return true;
 }
 
-async function refreshStatus() {
-  try { renderStatus(await api('/api/status')); } catch (_) { renderSafetyButton({}); }
+async function refreshStatus({ background = false } = {}) {
+  try {
+    const status = await fetchStatusSnapshot({ background, timeoutMs: 4000 });
+    if (status) renderStatus(status);
+  } catch (_) {
+    renderSafetyButton({});
+  }
 }
 
 function updateStatusPolling({ immediate = false } = {}) {
@@ -1611,10 +1766,10 @@ function updateStatusPolling({ immediate = false } = {}) {
     statusPollTimer = null;
   }
   if (!isPageVisible()) return;
-  if (immediate) refreshStatus();
+  if (immediate) refreshStatus({ background: true });
   if (wsConnected) return;
   statusPollTimer = setInterval(() => {
-    if (!wsConnected && isPageVisible()) refreshStatus();
+    if (!wsConnected && isPageVisible()) refreshStatus({ background: true });
   }, STATUS_FALLBACK_POLL_MS);
 }
 
@@ -1668,10 +1823,10 @@ function connectWebSocket() {
       else if(value.kind==='ros_message'&&value.topic==='/observation/joint_states')updateJointMonitor(value,'feedback');
       else if(value.kind==='control_source'){
         if(value.payload?.source)syncControlSourceState(value.payload.source,{forceInput:true});
-        api('/api/status').then(renderStatus).catch(()=>{});
+        void refreshStatus({ background: true });
       }
       else if(String(value.kind||'').startsWith('replay_') || value.kind==='safety_resume' || value.kind==='safety_stop') {
-        api('/api/status').then(renderStatus).catch(()=>{});
+        void refreshStatus({ background: true });
         if(value.payload?.message) toast(value.payload.message, value.kind==='replay_error');
       }
       else if(value.kind==='recording_marked' || value.kind==='recording_mark_error') {
@@ -4342,9 +4497,9 @@ async function toggleSimulationView() {
 let simulationBusy=false;
 let simulationActionError='';
 
-async function loadSimulation() {
+async function loadSimulation({ background = false } = {}) {
   try {
-    const value=await api('/api/simulation');
+    const value=await api('/api/simulation', background ? { _background: true } : {});
     setSimulationLastState(value);simulationView?.updateState(value);renderRuntimeDomain(value);
     const states={stopped:'已停止',starting:'启动中',running:'运行中',stopping:'停止中',failed:'启动失败 / 已退出'};
     if(!simulationBusy)$('#simulationState').textContent=states[value.state]||value.state;
@@ -4375,6 +4530,8 @@ async function simulationAction(action) {
       const options={};
       $$('[data-path^="simulation."]').forEach(input=>{options[input.dataset.path.split('.')[1]]=input.checked;});
       options.headless=true;
+      const headlessInput=$('[data-path="simulation.headless"]');
+      if(headlessInput)headlessInput.checked=true;
       await api('/api/simulation/options',{method:'PUT',body:JSON.stringify(options),signal:controller.signal});
       if(config)config.simulation=cloneConfig(options);
       if(persistedConfig)persistedConfig.simulation=cloneConfig(options);
@@ -4430,8 +4587,6 @@ async function init() {
   bindInterventionControls();
   route();
   bindSimulationControls();
-  loadSimulation();
-  setInterval(()=>{if(isPageVisible())loadSimulation();},2000);
   window.addEventListener('hashchange',route);
   try {
     if (typeof fetch === 'function') {
@@ -4444,6 +4599,8 @@ async function init() {
       }
     }
   } catch (_) {}
+  loadSimulation({ background: true });
+  setInterval(()=>{if(isPageVisible())loadSimulation({ background: true });},2000);
   try {
     const loadedCfg = await api('/api/config');
     for(const item of loadedCfg?.ros?.subscriptions||[]) {
@@ -4525,24 +4682,145 @@ async function init() {
     }
   });
   const snapshotConfigState=()=>config?cloneConfig(config):null;
-  const applySavedConfig=(nextCfg)=>{
+  const captureDirtyCameraDom=(baseCfg)=>{
+    const selects=new Map();
+    const codecs=new Map();
+    const baseStreams=Array.isArray(baseCfg?.camera?.streams)?baseCfg.camera.streams:[];
+    $$('[data-camera-select]').forEach((sel, idx)=>{
+      const key=String(sel?.dataset?.cameraSelect||'');
+      const curVal=String(sel?.value??'');
+      const baseStream=baseStreams.find(s=>String(s?.id||'')===key)||baseStreams[idx];
+      const baseVal=baseStream?.enabled===false?'':String(baseStream?.topic||'');
+      if(key && curVal!==baseVal) selects.set(key, curVal);
+    });
+    $$('[data-camera-codec]').forEach((sel, idx)=>{
+      const key=String(sel?.dataset?.cameraCodec||'');
+      const curVal=String(sel?.value??'');
+      const baseStream=baseStreams.find(s=>String(s?.id||'')===key)||baseStreams[idx];
+      const baseVal=String(baseStream?.codec||baseCfg?.camera?.codec||'H264');
+      if(key && curVal && curVal!==baseVal) codecs.set(key, curVal);
+    });
+    const inputs=new Map();
+    $$('[data-path]').forEach(inp=>{
+      const p=String(inp?.dataset?.path||'');
+      if(!p.startsWith('camera.'))return;
+      const cur=inp.type==='checkbox'?Boolean(inp.checked):String(inp.value??'');
+      const baseRaw=getPath(baseCfg, p);
+      const base=inp.type==='checkbox'?Boolean(baseRaw):String(baseRaw??'');
+      if(cur!==base) inputs.set(p, cur);
+    });
+    return {selects, codecs, inputs};
+  };
+  const restoreDirtyCameraDom=(snap)=>{
+    if(!snap)return;
+    let changed=false;
+    $$('[data-camera-select]').forEach(sel=>{
+      const key=String(sel?.dataset?.cameraSelect||'');
+      if(!snap.selects.has(key))return;
+      const wanted=snap.selects.get(key);
+      const hasOpt=Array.from(sel.options||[]).some(o=>o.value===wanted);
+      if(hasOpt && sel.value!==wanted){
+        sel.value=wanted;
+        changed=true;
+      }
+    });
+    $$('[data-camera-codec]').forEach(sel=>{
+      const key=String(sel?.dataset?.cameraCodec||'');
+      if(!snap.codecs?.has(key))return;
+      const wanted=snap.codecs.get(key);
+      const hasOpt=Array.from(sel.options||[]).some(o=>o.value===wanted);
+      if(hasOpt && sel.value!==wanted){
+        sel.value=wanted;
+        changed=true;
+      }
+    });
+    $$('[data-path]').forEach(inp=>{
+      const p=String(inp?.dataset?.path||'');
+      if(!snap.inputs.has(p))return;
+      const wanted=snap.inputs.get(p);
+      if(inp.type==='checkbox') inp.checked=Boolean(wanted);
+      else inp.value=String(wanted);
+      changed=true;
+    });
+    if(changed) renderCameraCompatibilityHint();
+  };
+  const applySavedConfig=(nextCfg, scope='all', dirtyCameraDom=null)=>{
     setPersistedConfig(nextCfg);
+    if (scope === 'cameras' && config && typeof config === 'object') {
+      const merged = cloneConfig(config);
+      merged.camera = cloneConfig(nextCfg?.camera || {});
+      if (Array.isArray(nextCfg?.ros?.subscriptions)) {
+        if (!merged.ros || typeof merged.ros !== 'object') merged.ros = {};
+        const curSubs = Array.isArray(merged.ros.subscriptions) ? merged.ros.subscriptions : [];
+        for (const sub of nextCfg.ros.subscriptions) {
+          if (sub?.topic && !curSubs.some(item => item?.topic === sub.topic)) {
+            curSubs.push(cloneConfig(sub));
+          }
+        }
+        merged.ros.subscriptions = curSubs;
+      }
+      setConfig(merged);
+      clearPendingTopicRenames();
+      $$('[data-path]').forEach(input => {
+        if (!String(input?.dataset?.path || '').startsWith('camera.')) return;
+        const val = getPath(merged, input.dataset.path);
+        if (input.type === 'checkbox') input.checked = Boolean(val);
+        else input.value = val ?? '';
+      });
+      renderCameraStreams();
+      renderCameraCompatibilityHint();
+      renderRecordingRules();
+      renderStandardTopics();
+      return;
+    }
+    if (scope === 'recording' && config && typeof config === 'object') {
+      const merged = cloneConfig(config);
+      if (!merged.ros || typeof merged.ros !== 'object') merged.ros = {};
+      merged.ros.recording = cloneConfig(nextCfg?.ros?.recording || {});
+      merged.ros.subscriptions = cloneConfig(nextCfg?.ros?.subscriptions || []);
+      merged.camera = cloneConfig(nextCfg?.camera || merged.camera || {});
+      setConfig(merged);
+      clearPendingTopicRenames();
+      const recCfg = merged?.ros?.recording || {};
+      if ($('#topicRecordingDirectory')) $('#topicRecordingDirectory').value = recCfg.directory || 'runtime/topic_recordings';
+      if ($('#topicRecordingFormat')) $('#topicRecordingFormat').value = recCfg.format || 'mcap';
+      if ($('#topicRecordingLerobotFps')) $('#topicRecordingLerobotFps').value = recCfg.lerobot_fps ?? 15;
+      if ($('#topicRecordingLerobotTask')) $('#topicRecordingLerobotTask').value = recCfg.lerobot_task || '遥操作';
+      updateRecordingFormatFields();
+      renderRecordingRules();
+      renderStandardTopics();
+      renderCameraStreams();
+      renderCameraCompatibilityHint();
+      restoreDirtyCameraDom(dirtyCameraDom);
+      return;
+    }
     setConfig(cloneConfig(nextCfg));
     renderConfig();
   };
-  const handleFailedConfigSave=(prevConfig,error)=>{
+  const handleFailedConfigSave=(prevConfig,error,scope='all',dirtyCameraDom=null)=>{
     // 503 means the server already persisted payload.config on disk before control_runtime failed.
     if (error?.payload?.config && typeof error.payload.config === 'object') {
-      applySavedConfig(error.payload.config);
+      applySavedConfig(error.payload.config, scope, dirtyCameraDom);
     } else {
       clearPendingTopicRenames();
       const rollbackCfg = persistedConfig ? cloneConfig(persistedConfig) : prevConfig;
       if (rollbackCfg) {
-        setConfig(rollbackCfg);
-        renderRecordingRules();
-        renderStandardTopics();
-        renderCameraStreams();
-        renderCameraCompatibilityHint();
+        if (scope === 'cameras' && prevConfig) {
+          const merged = cloneConfig(prevConfig);
+          merged.camera = cloneConfig(rollbackCfg.camera || {});
+          setConfig(merged);
+          renderCameraStreams();
+          renderCameraCompatibilityHint();
+        } else {
+          setConfig(rollbackCfg);
+          renderRecordingRules();
+          renderStandardTopics();
+          renderCameraStreams();
+          renderCameraCompatibilityHint();
+          if (scope === 'recording') {
+            restoreDirtyCameraDom(dirtyCameraDom);
+          }
+        }
       }
     }
     toast(error.message,true);
@@ -4551,14 +4829,15 @@ async function init() {
     const prevConfig=snapshotConfigState();
     try {
       const result=await api('/api/config',{method:'PUT',body:JSON.stringify(collectConfig('config'))});
-      applySavedConfig(result.config);
+      applySavedConfig(result.config, 'config');
       notifyConfigApplied(result,'配置已保存');
     }catch(error){
-      handleFailedConfigSave(prevConfig,error);
+      handleFailedConfigSave(prevConfig,error,'config');
     }
   });
   const resetSafetyBtn=$('#resetSafetyTuningDefaults');
   if(resetSafetyBtn)resetSafetyBtn.onclick=async()=>{
+    if (configActionInFlight || isControlBusy()) return;
     try {
       const activeProfile=String(profilesData?.active||config?.robot_profiles?.active||'').trim();
       const selectedProfile=String($('#robotProfileSelect')?.value||'').trim();
@@ -4599,20 +4878,21 @@ async function init() {
     const prevConfig=snapshotConfigState();
     try {
       const result=await api('/api/config',{method:'PUT',body:JSON.stringify(collectConfig('cameras'))});
-      applySavedConfig(result.config);
+      applySavedConfig(result.config, 'cameras');
       notifyConfigApplied(result,'四路相机话题绑定已保存');
     }catch(error){
-      handleFailedConfigSave(prevConfig,error);
+      handleFailedConfigSave(prevConfig,error,'cameras');
     }
   });
   $('#saveRecording').onclick=()=>configAction(async()=>{
     const prevConfig=snapshotConfigState();
+    const dirtyCameraDom=captureDirtyCameraDom(prevConfig||persistedConfig);
     try {
       const result=await api('/api/config',{method:'PUT',body:JSON.stringify(collectConfig('recording'))});
-      applySavedConfig(result.config);
+      applySavedConfig(result.config, 'recording', dirtyCameraDom);
       notifyConfigApplied(result,'录制配置已保存');
     }catch(error){
-      handleFailedConfigSave(prevConfig,error);
+      handleFailedConfigSave(prevConfig,error,'recording',dirtyCameraDom);
     }
   });
   if($('#topicRecordingFormat')) $('#topicRecordingFormat').onchange=updateRecordingFormatFields;

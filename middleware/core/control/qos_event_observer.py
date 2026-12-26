@@ -384,22 +384,24 @@ class QosEventObserver:
             self._update(moved=len(self._entries), restored=self._state['restored']+restored)
 
     def _dispose_observer(self):
-        if self._executor is not None:
-            self._executor.shutdown(timeout_sec=2.)
-        if self._observer is not None:
-            self._observer.destroy_node()
-            self._observer = None
+        with self._exec_lock:
+            if self._executor is not None:
+                self._executor.shutdown(timeout_sec=2.)
+            if self._observer is not None:
+                self._observer.destroy_node()
+                self._observer = None
 
     def close(self):
         self._closing = True
         self._stop.set()
-        if self._executor is not None:
-            self._executor.shutdown(timeout_sec=2.)
         if self._thread is not None:
             self._thread.join(timeout=2.)
             if self._thread.is_alive():
                 self._update(error='QoS observer is still executing; endpoint destruction deferred')
                 raise RuntimeError(self._state['error'])
+        with self._exec_lock:
+            if self._executor is not None:
+                self._executor.shutdown(timeout_sec=2.)
         self._restore()
         if self._entries and self._observer is not None:
             # Detach any un-restored owner handlers from _observer before destroying _observer

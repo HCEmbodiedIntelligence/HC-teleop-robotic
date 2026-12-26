@@ -15,17 +15,22 @@ def parse_cpu_list(spec: str) -> set[int]:
     if not text or text in {"off", "none", "false", "auto"}:
         return set()
     cpus: set[int] = set()
-    for part in text.split(","):
-        part = part.strip()
+    for raw_part in text.split(","):
+        part = raw_part.strip()
         if not part:
-            continue
+            raise ValueError(f"invalid cpu list segment in {spec!r}")
         if "-" in part:
             a_str, b_str = part.split("-", 1)
-            a, b = int(a_str), int(b_str)
+            a_clean, b_clean = a_str.strip(), b_str.strip()
+            if not a_clean.isdigit() or not b_clean.isdigit():
+                raise ValueError(f"invalid cpu range: {part}")
+            a, b = int(a_clean), int(b_clean)
             if b < a:
                 raise ValueError(f"invalid cpu range: {part}")
             cpus.update(range(a, b + 1))
         else:
+            if not part.isdigit():
+                raise ValueError(f"invalid cpu index: {part}")
             cpus.add(int(part))
     return cpus
 
@@ -128,7 +133,11 @@ def parse_env_file(path: Path | None) -> dict[str, str]:
         return values
     for raw_line in path.read_text(encoding="utf-8", errors="replace").splitlines():
         line = raw_line.strip()
-        if not line or line.startswith("#") or "=" not in line:
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export ") or line.startswith("export\t"):
+            line = line[6:].lstrip()
+        if "=" not in line or line.startswith("#"):
             continue
         key, val = line.split("=", 1)
         key = key.strip()
@@ -301,10 +310,14 @@ def load_cpu_topology(
     explicit_generic = os.environ.get("HC_TOPOLOGY_EXPLICIT_GENERIC", "").strip() == "1"
     derived_mode = os.environ.get("HC_TOPOLOGY_DERIVED_MODE", "").strip().lower()
     expected_mode = "x1l" if ecat else "std"
+    has_auto_exports = bool(os.environ.get("HC_TOPOLOGY_AUTO_EXPORTS", "").strip())
     use_mode_first = (
-        prefer_mode_specific and not explicit_generic
-    ) or (
-        not explicit_generic and bool(derived_mode) and derived_mode != expected_mode
+        (prefer_mode_specific and (not explicit_generic or has_auto_exports))
+        or (
+            (not explicit_generic or has_auto_exports)
+            and bool(derived_mode)
+            and derived_mode != expected_mode
+        )
     )
     cross_mode_probe = (
         has_ethercat_master is not None

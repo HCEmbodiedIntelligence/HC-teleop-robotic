@@ -239,7 +239,8 @@ def _pin_control_actor_cpu() -> tuple[set[int] | None, set[int] | None, int | No
         topo is not None
         and topo.control_cpu is None
         and (
-            "HC_CONTROL_CPU" not in os.environ
+            choice == "auto"
+            or "HC_CONTROL_CPU" not in os.environ
             or _is_auto_exported_topology_var("HC_CONTROL_CPU", raw_choice)
         )
     ):
@@ -723,6 +724,26 @@ class ControlWorkerHost:
         self._vr_release_fence = self.guarded(pause, expected)
         return self.current_vr_release_receipt()
 
+    @staticmethod
+    def _is_non_motion_jog_payload(payload: Any) -> bool:
+        if not isinstance(payload, dict):
+            return False
+        op = payload.get("op")
+        if op in {"base_stop", "clear_arms", "reset_inference"}:
+            return True
+        if op == "drag":
+            cmd_json = payload.get("cmd_json")
+            if isinstance(cmd_json, str) and cmd_json.strip():
+                try:
+                    import json as _json
+
+                    parsed = _json.loads(cmd_json)
+                    return isinstance(parsed, dict) and not any(
+                        bool(v) for v in parsed.values()
+                    )
+                except ValueError:
+                    return False
+        return False
     def current_vr_release_receipt(self):
         """Read-only proof, private to the actor. Reading it never enables output."""
         if (self._vr_release_fence != self.fence() or self.authority_blocked()
@@ -840,8 +861,7 @@ class ControlWorkerHost:
         is_non_motion_jog = (
             op == "submit_jog_command"
             and bool(args)
-            and isinstance(args[0], dict)
-            and args[0].get("op") in {"base_stop", "clear_arms", "reset_inference"}
+            and self._is_non_motion_jog_payload(args[0])
         )
         data_request = op in {"publish", "publish_raw", "publish_replay_servo"} or (
             op == "submit_jog_command" and not is_non_motion_jog
@@ -1158,7 +1178,8 @@ def run_control_worker(
                     topo is not None
                     and topo.control_cpu is None
                     and (
-                        "HC_CONTROL_CPU" not in os.environ
+                        ctrl_choice == "auto"
+                        or "HC_CONTROL_CPU" not in os.environ
                         or _is_auto_exported_topology_var("HC_CONTROL_CPU", raw_ctrl_choice)
                     )
                 ):

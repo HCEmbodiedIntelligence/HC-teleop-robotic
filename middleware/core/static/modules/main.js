@@ -11,6 +11,7 @@ import {
   datasetFormat,
   discoveredTopics,
   endControlMutation,
+  getPath,
   persistedConfig,
   profilesData,
   setConfig,
@@ -104,8 +105,6 @@ export async function init() {
   bindInterventionControls();
   route();
   bindSimulationControls();
-  loadSimulation();
-  setInterval(()=>{if(isPageVisible())loadSimulation();},2000);
   window.addEventListener('hashchange',route);
   try {
     if (typeof fetch === 'function') {
@@ -118,6 +117,8 @@ export async function init() {
       }
     }
   } catch (_) {}
+  loadSimulation({ background: true });
+  setInterval(()=>{if(isPageVisible())loadSimulation({ background: true });},2000);
   try {
     const loadedCfg = await api('/api/config');
     for(const item of loadedCfg?.ros?.subscriptions||[]) {
@@ -199,24 +200,145 @@ export async function init() {
     }
   });
   const snapshotConfigState=()=>config?cloneConfig(config):null;
-  const applySavedConfig=(nextCfg)=>{
+  const captureDirtyCameraDom=(baseCfg)=>{
+    const selects=new Map();
+    const codecs=new Map();
+    const baseStreams=Array.isArray(baseCfg?.camera?.streams)?baseCfg.camera.streams:[];
+    $$('[data-camera-select]').forEach((sel, idx)=>{
+      const key=String(sel?.dataset?.cameraSelect||'');
+      const curVal=String(sel?.value??'');
+      const baseStream=baseStreams.find(s=>String(s?.id||'')===key)||baseStreams[idx];
+      const baseVal=baseStream?.enabled===false?'':String(baseStream?.topic||'');
+      if(key && curVal!==baseVal) selects.set(key, curVal);
+    });
+    $$('[data-camera-codec]').forEach((sel, idx)=>{
+      const key=String(sel?.dataset?.cameraCodec||'');
+      const curVal=String(sel?.value??'');
+      const baseStream=baseStreams.find(s=>String(s?.id||'')===key)||baseStreams[idx];
+      const baseVal=String(baseStream?.codec||baseCfg?.camera?.codec||'H264');
+      if(key && curVal && curVal!==baseVal) codecs.set(key, curVal);
+    });
+    const inputs=new Map();
+    $$('[data-path]').forEach(inp=>{
+      const p=String(inp?.dataset?.path||'');
+      if(!p.startsWith('camera.'))return;
+      const cur=inp.type==='checkbox'?Boolean(inp.checked):String(inp.value??'');
+      const baseRaw=getPath(baseCfg, p);
+      const base=inp.type==='checkbox'?Boolean(baseRaw):String(baseRaw??'');
+      if(cur!==base) inputs.set(p, cur);
+    });
+    return {selects, codecs, inputs};
+  };
+  const restoreDirtyCameraDom=(snap)=>{
+    if(!snap)return;
+    let changed=false;
+    $$('[data-camera-select]').forEach(sel=>{
+      const key=String(sel?.dataset?.cameraSelect||'');
+      if(!snap.selects.has(key))return;
+      const wanted=snap.selects.get(key);
+      const hasOpt=Array.from(sel.options||[]).some(o=>o.value===wanted);
+      if(hasOpt && sel.value!==wanted){
+        sel.value=wanted;
+        changed=true;
+      }
+    });
+    $$('[data-camera-codec]').forEach(sel=>{
+      const key=String(sel?.dataset?.cameraCodec||'');
+      if(!snap.codecs?.has(key))return;
+      const wanted=snap.codecs.get(key);
+      const hasOpt=Array.from(sel.options||[]).some(o=>o.value===wanted);
+      if(hasOpt && sel.value!==wanted){
+        sel.value=wanted;
+        changed=true;
+      }
+    });
+    $$('[data-path]').forEach(inp=>{
+      const p=String(inp?.dataset?.path||'');
+      if(!snap.inputs.has(p))return;
+      const wanted=snap.inputs.get(p);
+      if(inp.type==='checkbox') inp.checked=Boolean(wanted);
+      else inp.value=String(wanted);
+      changed=true;
+    });
+    if(changed) renderCameraCompatibilityHint();
+  };
+  const applySavedConfig=(nextCfg, scope='all', dirtyCameraDom=null)=>{
     setPersistedConfig(nextCfg);
+    if (scope === 'cameras' && config && typeof config === 'object') {
+      const merged = cloneConfig(config);
+      merged.camera = cloneConfig(nextCfg?.camera || {});
+      if (Array.isArray(nextCfg?.ros?.subscriptions)) {
+        if (!merged.ros || typeof merged.ros !== 'object') merged.ros = {};
+        const curSubs = Array.isArray(merged.ros.subscriptions) ? merged.ros.subscriptions : [];
+        for (const sub of nextCfg.ros.subscriptions) {
+          if (sub?.topic && !curSubs.some(item => item?.topic === sub.topic)) {
+            curSubs.push(cloneConfig(sub));
+          }
+        }
+        merged.ros.subscriptions = curSubs;
+      }
+      setConfig(merged);
+      clearPendingTopicRenames();
+      $$('[data-path]').forEach(input => {
+        if (!String(input?.dataset?.path || '').startsWith('camera.')) return;
+        const val = getPath(merged, input.dataset.path);
+        if (input.type === 'checkbox') input.checked = Boolean(val);
+        else input.value = val ?? '';
+      });
+      renderCameraStreams();
+      renderCameraCompatibilityHint();
+      renderRecordingRules();
+      renderStandardTopics();
+      return;
+    }
+    if (scope === 'recording' && config && typeof config === 'object') {
+      const merged = cloneConfig(config);
+      if (!merged.ros || typeof merged.ros !== 'object') merged.ros = {};
+      merged.ros.recording = cloneConfig(nextCfg?.ros?.recording || {});
+      merged.ros.subscriptions = cloneConfig(nextCfg?.ros?.subscriptions || []);
+      merged.camera = cloneConfig(nextCfg?.camera || merged.camera || {});
+      setConfig(merged);
+      clearPendingTopicRenames();
+      const recCfg = merged?.ros?.recording || {};
+      if ($('#topicRecordingDirectory')) $('#topicRecordingDirectory').value = recCfg.directory || 'runtime/topic_recordings';
+      if ($('#topicRecordingFormat')) $('#topicRecordingFormat').value = recCfg.format || 'mcap';
+      if ($('#topicRecordingLerobotFps')) $('#topicRecordingLerobotFps').value = recCfg.lerobot_fps ?? 15;
+      if ($('#topicRecordingLerobotTask')) $('#topicRecordingLerobotTask').value = recCfg.lerobot_task || '遥操作';
+      updateRecordingFormatFields();
+      renderRecordingRules();
+      renderStandardTopics();
+      renderCameraStreams();
+      renderCameraCompatibilityHint();
+      restoreDirtyCameraDom(dirtyCameraDom);
+      return;
+    }
     setConfig(cloneConfig(nextCfg));
     renderConfig();
   };
-  const handleFailedConfigSave=(prevConfig,error)=>{
+  const handleFailedConfigSave=(prevConfig,error,scope='all',dirtyCameraDom=null)=>{
     // 503 means the server already persisted payload.config on disk before control_runtime failed.
     if (error?.payload?.config && typeof error.payload.config === 'object') {
-      applySavedConfig(error.payload.config);
+      applySavedConfig(error.payload.config, scope, dirtyCameraDom);
     } else {
       clearPendingTopicRenames();
       const rollbackCfg = persistedConfig ? cloneConfig(persistedConfig) : prevConfig;
       if (rollbackCfg) {
-        setConfig(rollbackCfg);
-        renderRecordingRules();
-        renderStandardTopics();
-        renderCameraStreams();
-        renderCameraCompatibilityHint();
+        if (scope === 'cameras' && prevConfig) {
+          const merged = cloneConfig(prevConfig);
+          merged.camera = cloneConfig(rollbackCfg.camera || {});
+          setConfig(merged);
+          renderCameraStreams();
+          renderCameraCompatibilityHint();
+        } else {
+          setConfig(rollbackCfg);
+          renderRecordingRules();
+          renderStandardTopics();
+          renderCameraStreams();
+          renderCameraCompatibilityHint();
+          if (scope === 'recording') {
+            restoreDirtyCameraDom(dirtyCameraDom);
+          }
+        }
       }
     }
     toast(error.message,true);
@@ -225,14 +347,15 @@ export async function init() {
     const prevConfig=snapshotConfigState();
     try {
       const result=await api('/api/config',{method:'PUT',body:JSON.stringify(collectConfig('config'))});
-      applySavedConfig(result.config);
+      applySavedConfig(result.config, 'config');
       notifyConfigApplied(result,'配置已保存');
     }catch(error){
-      handleFailedConfigSave(prevConfig,error);
+      handleFailedConfigSave(prevConfig,error,'config');
     }
   });
   const resetSafetyBtn=$('#resetSafetyTuningDefaults');
   if(resetSafetyBtn)resetSafetyBtn.onclick=async()=>{
+    if (configActionInFlight || isControlBusy()) return;
     try {
       const activeProfile=String(profilesData?.active||config?.robot_profiles?.active||'').trim();
       const selectedProfile=String($('#robotProfileSelect')?.value||'').trim();
@@ -273,20 +396,21 @@ export async function init() {
     const prevConfig=snapshotConfigState();
     try {
       const result=await api('/api/config',{method:'PUT',body:JSON.stringify(collectConfig('cameras'))});
-      applySavedConfig(result.config);
+      applySavedConfig(result.config, 'cameras');
       notifyConfigApplied(result,'四路相机话题绑定已保存');
     }catch(error){
-      handleFailedConfigSave(prevConfig,error);
+      handleFailedConfigSave(prevConfig,error,'cameras');
     }
   });
   $('#saveRecording').onclick=()=>configAction(async()=>{
     const prevConfig=snapshotConfigState();
+    const dirtyCameraDom=captureDirtyCameraDom(prevConfig||persistedConfig);
     try {
       const result=await api('/api/config',{method:'PUT',body:JSON.stringify(collectConfig('recording'))});
-      applySavedConfig(result.config);
+      applySavedConfig(result.config, 'recording', dirtyCameraDom);
       notifyConfigApplied(result,'录制配置已保存');
     }catch(error){
-      handleFailedConfigSave(prevConfig,error);
+      handleFailedConfigSave(prevConfig,error,'recording',dirtyCameraDom);
     }
   });
   if($('#topicRecordingFormat')) $('#topicRecordingFormat').onchange=updateRecordingFormatFields;

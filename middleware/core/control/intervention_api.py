@@ -86,7 +86,10 @@ def register_intervention_routes(app, runtime):
             if name not in operations:
                 raise web.HTTPNotFound(text='unknown intervention operation')
             try:
-                if name in {'recover', 'start_model', 'return'} and bool(getattr(runtime, '_safety_reason', '')):
+                if (
+                    name in {'takeover', 'recover', 'start_model', 'return'}
+                    and bool(getattr(runtime, '_safety_reason', ''))
+                ):
                     raise ValueError('safety stop is active; clear emergency stop before recovering or starting model control')
                 if name == 'start_model' and runtime.player and runtime.player.status().get('is_active'):
                     raise ValueError('stop replay before starting model control')

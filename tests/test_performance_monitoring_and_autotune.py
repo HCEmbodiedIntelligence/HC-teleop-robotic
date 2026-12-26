@@ -1893,3 +1893,310 @@ printf '%s|%s\n' "$CG_SPEC" "$HC_TOPOLOGY_ACTIVE"
     )
     assert moved_n == 0
     assert fence_set_calls == []
+
+
+def test_blind_review1_topology_support_off_disjoint_recording_nohz_and_fence(tmp_path: Path, monkeypatch):
+    import builtins
+    import subprocess
+    import threading
+    import time
+    from unittest.mock import mock_open
+    from middleware.core.control import control_worker
+    from middleware.core.control.system_metrics import SystemPerformanceSampler, _summarize_media
+    from middleware.core.diagnostic_logs import DiagnosticLogs
+    from middleware.core.media.camera_process import CameraProcessService
+    from middleware.core.recording.mcap_writer_worker import _resolve_recording_cpu_affinity
+    from tools.diagnostics import auto_tune_hardware as ath
+    from tools.diagnostics import hc_rt_cpu_fence
+    from tools.runtime.cpu_topology import load_cpu_topology, parse_cpu_list, parse_env_file
+    from tools.runtime.process_policy import resolve_role_policy
+
+    repo_root = Path(__file__).resolve().parents[1]
+
+    # 1. [P1-7.1 & P2-5.3] Real bash execution: HC_SUPPORT_CPUS=off normalizes HC_TELEOP_CPU=off
+    # so untouched adapters/start.sh _resolve_teleop_cpu NEVER prints "off"; intra-token whitespace "1 2"
+    # is rejected instead of concatenating into "12"; and run_generic_controller.sh _resolve_v23_cpu
+    # honors explicit HC_V23_CPU="" as disabled AND escapes HC_MEDIA_CPUS when HC_SUPPORT_CPUS=off!
+    clean_bash_env = {
+        k: v for k, v in os.environ.items() if not k.startswith("HC_")
+    }
+    clean_bash_env["PATH"] = f"/usr/bin:/bin:{os.environ.get('PATH', '')}"
+    empty_topo = tmp_path / "empty_topo.env"
+    empty_topo.write_text("# clean\n", encoding="utf-8")
+    clean_bash_env["HC_CPU_TOPOLOGY_FILE"] = str(empty_topo)
+
+    teleop_off_script = f"""
+set -euo pipefail
+warn() {{ :; }}
+source "{repo_root}/tools/runtime/common_env.sh"
+source <(sed -n '/^_resolve_teleop_cpu()/,/^}}/p' "{repo_root}/adapters/start.sh")
+export HC_SUPPORT_CPUS=off
+hc_load_cpu_topology "{repo_root}"
+printf 'auto=%s|' "$(_resolve_teleop_cpu)"
+export HC_SUPPORT_CPUS=off
+export HC_TELEOP_CPU=1
+hc_load_cpu_topology "{repo_root}"
+printf 'rt1=%s|' "$(_resolve_teleop_cpu)"
+if _hc_parse_cpu_spec "1 2" >/dev/null 2>&1; then
+  printf 'ws=BAD'
+else
+  printf 'ws=REJECTED'
+fi
+"""
+    res_sh = subprocess.run(
+        ["bash", "-c", teleop_off_script],
+        env=clean_bash_env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert res_sh.stdout == "auto=|rt1=|ws=REJECTED"
+
+    v23_empty_script = f"""
+set -euo pipefail
+export HC_V23_CPU=""
+PROJECT_ROOT="{repo_root}"
+_HC_CALLER_V23_SET="${{HC_V23_CPU+1}}"
+_HC_CALLER_V23_RAW="${{HC_V23_CPU-}}"
+source "{repo_root}/tools/runtime/common_env.sh"
+hc_load_cpu_topology "{repo_root}"
+if [[ "${{_HC_CALLER_V23_SET}}" == "1" && -z "${{_HC_CALLER_V23_RAW//[[:space:]]/}}" ]]; then
+  export HC_V23_CPU="off"
+fi
+source <(sed -n '/^_resolve_v23_cpu()/,/^}}/p' "{repo_root}/run_generic_controller.sh")
+printf 'v23=%s' "$(_resolve_v23_cpu)"
+"""
+    res_v23 = subprocess.run(
+        ["bash", "-c", v23_empty_script],
+        env=clean_bash_env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert res_v23.stdout == "v23="
+
+    # 2. [P1-7.2] Disjoint HC_MEDIA_CPUS=8-9 and HC_RECORDING_CPUS=10-11 / HC_TRANSCODE_CPUS=10-11
+    # must escape inherited media taskset {8, 9} onto {10, 11}!
+    for k in list(os.environ):
+        if k.startswith("HC_"):
+            monkeypatch.delenv(k, raising=False)
+    disjoint_env = tmp_path / "disjoint.env"
+    disjoint_env.write_text(
+        "export HC_TOPOLOGY_MIN_CORES=12\r\n"
+        "export HC_MEDIA_CPUS=8-9\r\n"
+        "export HC_RECORDING_CPUS=10-11\r\n"
+        "export HC_SAFE_SYSTEM_CPUS=0,8-11\r\n",
+        encoding="utf-8",
+    )
+    parsed_disjoint = parse_env_file(disjoint_env)
+    assert parsed_disjoint["HC_RECORDING_CPUS"] == "10-11"
+    with pytest.raises(ValueError):
+        parse_cpu_list(",")
+    with pytest.raises(ValueError):
+        parse_cpu_list("1,,2")
+
+    monkeypatch.setenv("HC_CPU_TOPOLOGY_FILE", str(disjoint_env))
+    monkeypatch.setattr("tools.runtime.process_policy._detect_online_cpus", lambda: set(range(12)))
+    monkeypatch.setattr("tools.runtime.process_policy._detect_cgroup_cpuset", lambda: set(range(12)))
+    monkeypatch.setattr("tools.runtime.process_policy.os.sched_getaffinity", lambda _pid: {8, 9}, raising=False)
+
+    pol_reader = resolve_role_policy("recording_reader_media")
+    pol_writer = resolve_role_policy("recording_writer")
+    pol_art = resolve_role_policy("artifact_worker")
+    assert pol_reader.cpus == frozenset({10, 11}) and not pol_reader.degraded
+    assert pol_writer.cpus == frozenset({10, 11}) and not pol_writer.degraded
+    assert pol_art.cpus == frozenset({11}) and pol_art.transcode_pool_cpus == frozenset({10, 11})
+
+    monkeypatch.setenv("HC_RECORDING_CPUS", "10-11")
+    monkeypatch.setattr("middleware.core.recording.mcap_writer_worker.os.sched_getaffinity", lambda _pid: {8, 9}, raising=False)
+    assert _resolve_recording_cpu_affinity(cpu_count=12) == {10, 11}
+
+    # 3. [P1-7.3 & P2-5.2] Partial generic override HC_SUPPORT_CPUS=5-6 must NOT strip X1L CPU 4 protection!
+    monkeypatch.setenv("HC_CPU_TOPOLOGY_FILE", str(empty_topo))
+    monkeypatch.setenv("HC_TOPOLOGY_EXPLICIT_GENERIC", "0")
+    monkeypatch.setenv("HC_TOPOLOGY_DERIVED_MODE", "std")
+    monkeypatch.setenv("HC_SUPPORT_CPUS", "5-6")
+    monkeypatch.setenv("HC_MARVIN_RT_CPU", "1")
+    monkeypatch.setenv("HC_RT_EXCLUSIVE_CPUS", "1-3")
+    monkeypatch.setenv(
+        "HC_TOPOLOGY_AUTO_EXPORTS",
+        "HC_MARVIN_RT_CPU=1\nHC_RT_EXCLUSIVE_CPUS=1-3",
+    )
+    x1l_topo = load_cpu_topology(has_ethercat_master=True)
+    assert x1l_topo.support_cpus == {5, 6}
+    assert x1l_topo.marvin_rt_cpu == 4
+    assert x1l_topo.rt_exclusive_cpus == {1, 2, 3, 4}
+
+    # qos_observer on X1L with isolcpus=1-3 must NOT include RT CPU 4!
+    pol_qos = resolve_role_policy(
+        "qos_observer",
+        topology=x1l_topo,
+        online_cpus=set(range(12)),
+        allowed_cpus={2},
+        cpuset_cpus=set(range(12)),
+        isolated_cpus={1, 2, 3},
+    )
+    assert 4 not in pol_qos.cpus
+    assert {1, 2, 3, 4}.isdisjoint(pol_qos.cpus)
+
+    # HC_CONTROL_CPU=auto in os.environ must respect HC_CONTROL_CPU=off in cpu_topology.local.env!
+    off_ctrl_env = tmp_path / "ctrl_off.env"
+    off_ctrl_env.write_text("HC_CONTROL_CPU=off\n", encoding="utf-8")
+    for k in list(os.environ):
+        if k.startswith("HC_"):
+            monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("HC_CPU_TOPOLOGY_FILE", str(off_ctrl_env))
+    monkeypatch.setenv("HC_CONTROL_CPU", "auto")
+    real_open = builtins.open
+    monkeypatch.setattr(
+        builtins,
+        "open",
+        lambda p, *a, **kw: (
+            mock_open(read_data="0-11\n")()
+            if p == "/sys/devices/system/cpu/online"
+            else (mock_open(read_data="1-3\n")() if p == "/sys/devices/system/cpu/isolated" else real_open(p, *a, **kw))
+        ),
+    )
+    assert control_worker._pin_control_actor_cpu() == (None, None, None)
+    monkeypatch.setattr(builtins, "open", real_open)
+
+    # 4. [P1-7.4] hc_rt_cpu_fence protects openarmx/humanoid_driver/control_v2_3_ros2.py/SCHED_FIFO,
+    # evicts intruder pinned inside forbidden {2} onto safe_system_cores, and gates print_status() on min_cores!
+    assert hc_rt_cpu_fence._is_protected_rt_tid(200, 200, "openarmx_hc_rob", "/opt/openarmx_hc_robot_adapter")
+    assert hc_rt_cpu_fence._is_protected_rt_tid(201, 201, "humanoid_driver", "/opt/humanoid_driver_runtime_node")
+    assert hc_rt_cpu_fence._is_protected_rt_tid(202, 202, "python3", "/usr/bin/python3 adapters/v23/control_v2_3_ros2.py")
+    assert not hc_rt_cpu_fence._is_protected_rt_tid(203, 203, "python3", "/usr/bin/python3 rogue_script.py")
+
+    fp2 = tmp_path / "fake_proc_evict"
+    (fp2 / "301" / "task" / "301").mkdir(parents=True)
+    (fp2 / "301" / "cmdline").write_bytes(b"/usr/bin/python3\x00rogue.py\x00")
+    (fp2 / "301" / "task" / "301" / "comm").write_text("python3\n", encoding="utf-8")
+    evicted_calls: list[tuple[int, set[int]]] = []
+    monkeypatch.setattr(
+        hc_rt_cpu_fence.os,
+        "listdir",
+        lambda p: ["301"] if str(p) == "/proc" or "301/task" in str(p) else [],
+    )
+    monkeypatch.setattr(hc_rt_cpu_fence, "Path", lambda p: fp2 if str(p) == "/proc" else Path(p))
+    monkeypatch.setattr(hc_rt_cpu_fence.os, "sched_getaffinity", lambda _tid: {2}, raising=False)
+    monkeypatch.setattr(hc_rt_cpu_fence.os, "sched_getscheduler", lambda _tid: 0, raising=False)
+    monkeypatch.setattr(
+        hc_rt_cpu_fence.os,
+        "sched_setaffinity",
+        lambda tid, mask: evicted_calls.append((tid, set(mask))),
+        raising=False,
+    )
+    assert (
+        hc_rt_cpu_fence.sweep_once(
+            {
+                "min_cores": 12,
+                "online_cores": set(range(12)),
+                "cam_target": {8, 9, 10, 11},
+                "safe_system_cores": {0, 8, 9, 10, 11},
+                "rt_exclusive_cores": {1, 2, 3},
+                "system_forbidden_cores": {1, 2, 3, 4, 5, 6, 7},
+            }
+        )
+        == 1
+    )
+    assert evicted_calls == [(301, {0, 8, 9, 10, 11})]
+
+    monkeypatch.setattr(hc_rt_cpu_fence, "_detect_effective_online_cpus", lambda: {0, 1, 2, 3})
+    monkeypatch.setattr(
+        hc_rt_cpu_fence,
+        "_resolve_fence_policy",
+        lambda: {
+            "source_file": "test",
+            "min_cores": 12,
+            "has_ethercat_master": False,
+            "fence_daemon_cpu": 0,
+            "rt_exclusive_cores": {1, 2, 3},
+            "support_cores": {4, 5, 6},
+            "dataset_cores": {7},
+            "cam_target": {8, 9, 10, 11},
+            "safe_system_cores": {0, 8, 9, 10, 11},
+            "system_forbidden_cores": {1, 2, 3, 4, 5, 6, 7},
+            "fmt": lambda s: ",".join(map(str, sorted(s))),
+        },
+    )
+    assert hc_rt_cpu_fence.print_status() == 0
+
+    # 5. [P1-8 & P2-4.1..2 & P2-5.1] nohz_full /proc/stat idle regression, crashed camera metrics,
+    # diagnostic self-echo / [Clear Arm Error] classification, and Turbo Max 3.0 + 6C/12T + non-0 cpuset!
+    fake_proc_stat = tmp_path / "proc_nohz"
+    (fake_proc_stat / "pressure").mkdir(parents=True)
+    (fake_proc_stat / "stat").write_text(
+        "cpu  100 0 50 10000 10 0 0 0\n"
+        "cpu0 50 0 25 5000 5 0 0 0\n"
+        "cpu2 10 0 5 5000 5 0 0 0\n",
+        encoding="utf-8",
+    )
+    clk = [100.0]
+    sampler = SystemPerformanceSampler(fake_proc_stat, min_interval_sec=0.0, clock=lambda: clk[0])
+    sampler.sample()
+    # 1.0s later (100 ticks): cpu2 busy +2 ticks, but tickless idle regressed by -3 (5000 -> 4997)!
+    clk[0] = 101.0
+    (fake_proc_stat / "stat").write_text(
+        "cpu  112 0 50 10090 10 0 0 0\n"
+        "cpu0 60 0 25 5090 5 0 0 0\n"
+        "cpu2 12 0 5 4997 5 0 0 0\n",
+        encoding="utf-8",
+    )
+    snap_nohz = sampler.sample()
+    assert snap_nohz["cpu"]["sampled"] is True
+    assert snap_nohz["cpu"]["peak_pct"] < 20.0  # cpu0=10%, cpu2=2% (NEVER 100%!)
+
+    # Crashed / stale camera stream must zero out encode_ms and report media.active == False
+    cam_svc = CameraProcessService.__new__(CameraProcessService)
+    cam_svc._lock = threading.Lock()
+    cam_svc._status = {"state": "error", "webrtc_encode_ms": 42.0, "webrtc_submit_to_transport_p99_ms": 88.0}
+    cam_svc._status_at = time.monotonic()
+    st_err = cam_svc.status()
+    assert st_err["webrtc_encode_ms"] == 0.0
+    assert st_err["webrtc_submit_to_transport_p99_ms"] == 0.0
+    med_err = _summarize_media({"state": "error", "streams": [st_err]})
+    assert med_err["active"] is False and med_err["encode_ms"] == 0.0
+
+    # DiagnosticLogs: timestamp-prefixed [HC-DIAG ERROR] dropped, [Clear Arm Error] -> info, mark_runtime_restart()
+    dlog = DiagnosticLogs(tmp_path, log_dir=tmp_path / "dlogs", terminal_echo=False)
+    assert dlog._raw_entry("2026-12-26 22:00:00 [HC-DIAG ERROR] [hardware] echoed fault", "m.log", 1) == []
+    clear_entries = dlog._raw_entry("[Clear Arm Error] both sides acknowledged", "m.log", 2)
+    assert len(clear_entries) == 1 and clear_entries[0]["level"] == "info"
+    warn_entries = dlog._raw_entry("[my_node WARN] loop jitter", "m.log", 3)
+    assert len(warn_entries) == 1 and warn_entries[0]["level"] == "warning"
+    colon_entries = dlog._raw_entry("[camera: error] frame dropped", "m.log", 4)
+    assert len(colon_entries) == 1 and colon_entries[0]["level"] == "error"
+    dlog._append(colon_entries[0], persist=False)
+    assert dlog._summary(list(dlog._entries))[0]["recent_errors"] == 1
+    dlog.mark_runtime_restart()
+    assert dlog._summary(list(dlog._entries), min_recent_id=dlog._recent_error_floor_id)[0]["recent_errors"] == 0
+
+    # Turbo Boost Max 3.0 (5.8 GHz favored P + 5.0 GHz normal P + 3.8 GHz E) & 6C/12T & non-0 cpuset
+    sys_tm3 = tmp_path / "sys_tm3"
+    sys_tm3.mkdir()
+    (sys_tm3 / "online").write_text("0-11\n", encoding="utf-8")
+    for cid in range(2):
+        _write_sysfs_cpu(sys_tm3, cid, core_id=cid, siblings=f"{cid}", max_freq_khz=5_800_000)
+    for cid in range(2, 8):
+        _write_sysfs_cpu(sys_tm3, cid, core_id=cid, siblings=f"{cid}", max_freq_khz=5_000_000)
+    for cid in range(8, 12):
+        _write_sysfs_cpu(sys_tm3, cid, core_id=cid, siblings=f"{cid}", max_freq_khz=3_800_000)
+    topo_tm3 = ath.detect_cpu_topology(sys_tm3)
+    assert topo_tm3["p_cores"] == list(range(8))
+    assert topo_tm3["e_cores"] == [8, 9, 10, 11]
+
+    sys_6c12t = tmp_path / "sys_6c12t"
+    sys_6c12t.mkdir()
+    (sys_6c12t / "online").write_text("0-11\n", encoding="utf-8")
+    for core_idx in range(6):
+        a, b = core_idx, core_idx + 6
+        _write_sysfs_cpu(sys_6c12t, a, core_id=core_idx, siblings=f"{a},{b}", max_freq_khz=4_400_000)
+        _write_sysfs_cpu(sys_6c12t, b, core_id=core_idx, siblings=f"{a},{b}", max_freq_khz=4_400_000)
+    plan_6c12t = ath.plan_resource_allocation(ath.detect_cpu_topology(sys_6c12t))
+    media_6c12t = parse_cpu_list(plan_6c12t["env"]["HC_MEDIA_CPUS"])
+    assert len(media_6c12t) >= 2
+    assert media_6c12t.isdisjoint(parse_cpu_list(plan_6c12t["env"]["HC_X1L_RT_EXCLUSIVE_CPUS"]))
+
+    topo_non0 = ath.detect_cpu_topology(sys_tm3, allowed_cpus=set(range(4, 12)))
+    plan_non0 = ath.plan_resource_allocation(topo_non0)
+    assert plan_non0["env"]["HC_FENCE_DAEMON_CPU"] == "4"

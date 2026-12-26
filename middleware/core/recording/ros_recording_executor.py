@@ -210,38 +210,64 @@ def _salvage_subscription_waitables(
     node: Any, target_endpoint: Any, obs: Any = None
 ) -> None:
     """Restore or detach orphaned QoSEventHandlers so endpoint/node destruction never raises ValueError."""
+    from contextlib import nullcontext
+
+    try:
+        from ..control.qos_event_observer import _add_group_entity, _discard_group_entity
+    except ImportError:
+        def _discard_group_entity(group: Any, entity: Any) -> None:
+            entities = getattr(group, "entities", None)
+            if entities is None:
+                return
+            for candidate in list(entities):
+                resolved = candidate() if callable(candidate) else candidate
+                if resolved is entity or resolved is None:
+                    entities.discard(candidate)
+
+        def _add_group_entity(group: Any, entity: Any) -> None:
+            if group is not None and hasattr(group, "add_entity"):
+                _discard_group_entity(group, entity)
+                group.add_entity(entity)
+
     handlers = tuple(getattr(target_endpoint, "event_handlers", ()) or ())
     if not handlers:
         return
+    obs_group = getattr(obs, "_group", None) if obs is not None else None
     if obs is not None:
-        obs_node = getattr(obs, "_observer", None)
-        obs_group = getattr(obs, "_group", None)
-        if obs_node is not None:
-            try:
-                obs_waitables = tuple(getattr(obs_node, "waitables", ()) or ())
+        if bool((getattr(obs, "status", lambda: {})() or {}).get("thread_alive")):
+            return
+        obs_lock = getattr(obs, "_lock", None)
+        obs_exec_lock = getattr(obs, "_exec_lock", None)
+        with (
+            obs_lock if obs_lock is not None else nullcontext()
+        ), (
+            obs_exec_lock if obs_exec_lock is not None else nullcontext()
+        ):
+            obs_node = getattr(obs, "_observer", None)
+            if obs_node is not None:
+                try:
+                    obs_waitables = tuple(getattr(obs_node, "waitables", ()) or ())
+                    for h in handlers:
+                        if h in obs_waitables:
+                            obs_node.remove_waitable(h)
+                except Exception:
+                    pass
+            if obs_group is not None:
+                try:
+                    for h in handlers:
+                        _discard_group_entity(obs_group, h)
+                except Exception:
+                    pass
+            obs_entries = getattr(obs, "_entries", None)
+            if isinstance(obs_entries, list):
+                handler_set = set(handlers)
+                obs_entries[:] = [
+                    e for e in obs_entries if not (len(e) >= 2 and e[1] in handler_set)
+                ]
+            obs_meta = getattr(obs, "_handler_meta", None)
+            if isinstance(obs_meta, dict):
                 for h in handlers:
-                    if h in obs_waitables:
-                        obs_node.remove_waitable(h)
-            except Exception:
-                pass
-        if obs_group is not None:
-            try:
-                from ..control.qos_event_observer import _discard_group_entity
-
-                for h in handlers:
-                    _discard_group_entity(obs_group, h)
-            except Exception:
-                pass
-        obs_entries = getattr(obs, "_entries", None)
-        if isinstance(obs_entries, list):
-            handler_set = set(handlers)
-            obs_entries[:] = [
-                e for e in obs_entries if not (len(e) >= 2 and e[1] in handler_set)
-            ]
-        obs_meta = getattr(obs, "_handler_meta", None)
-        if isinstance(obs_meta, dict):
-            for h in handlers:
-                obs_meta.pop(h, None)
+                    obs_meta.pop(h, None)
     try:
         cur_waitables = set(tuple(getattr(node, "waitables", ()) or ()))
     except Exception:
@@ -249,14 +275,32 @@ def _salvage_subscription_waitables(
     default_group = getattr(node, "default_callback_group", None)
     for h in handlers:
         if h in cur_waitables:
+            cur_group = getattr(h, "callback_group", None)
+            if default_group is not None and (
+                cur_group is None or (obs_group is not None and cur_group is obs_group)
+            ):
+                cur_group = default_group
+                h.callback_group = default_group
+            if cur_group is not None:
+                try:
+                    _add_group_entity(cur_group, h)
+                except Exception:
+                    pass
             continue
         try:
             h._executor_event = False
         except Exception:
             pass
         try:
-            if getattr(h, "callback_group", None) is None and default_group is not None:
+            target_group = getattr(h, "callback_group", None)
+            if default_group is not None and (
+                target_group is None
+                or (obs_group is not None and target_group is obs_group)
+            ):
+                target_group = default_group
                 h.callback_group = default_group
+            if target_group is not None:
+                _add_group_entity(target_group, h)
             node.add_waitable(h)
             cur_waitables.add(h)
         except Exception:
@@ -870,11 +914,14 @@ def _raw_recording_process(
     finally:
         flush_pending_events()
         frame_log.close()
+        obs_still_alive = False
         if qos_observer is not None:
             try:
                 qos_observer.close()
             except Exception:
-                pass
+                obs_still_alive = bool(
+                    (qos_observer.status() or {}).get("thread_alive")
+                )
         if executor is not None:
             try:
                 if node is not None:
@@ -882,7 +929,7 @@ def _raw_recording_process(
                 executor.shutdown(timeout_sec=2.0)
             except Exception:
                 pass
-        if node is not None:
+        if node is not None and not obs_still_alive:
             _reset_recording_executor_iterator(executor)
             for deferred_sub in deferred_destroy_subscriptions:
                 try:

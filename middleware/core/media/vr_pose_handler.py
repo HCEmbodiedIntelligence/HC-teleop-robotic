@@ -20,6 +20,7 @@ class VrPoseHandler:
         self.last_both_sticks_held = False
         self.last_replay_status_sent_at = 0.0
         self.last_denied_notice_sent_at = 0.0
+        self._suppress_intervention_a_until_release = False
 
     def _send_denied_notice(
         self,
@@ -80,6 +81,8 @@ class VrPoseHandler:
     ) -> None:
         # 右手柄 A 键 (bit 0) 上升沿，或裸手 UDP 会话首帧虚拟 A：非人工介入模式下解除软急停 / 恢复遥操作。
         a_held = bool(right_held & 1)
+        if not a_held:
+            self._suppress_intervention_a_until_release = False
         a_down = bool(right_pressed & 1) or (a_held and not self.last_a_held)
         self.last_a_held = a_held
 
@@ -91,7 +94,11 @@ class VrPoseHandler:
         intervention_active = bool(
             ros is not None and getattr(ros, "ownership", None) and ros.ownership.active
         )
-        if a_down and not intervention_active:
+        safety_latched = bool(getattr(self._runtime, "_safety_reason", ""))
+        if a_down and (not intervention_active or safety_latched):
+            if intervention_active and safety_latched:
+                # 防止同一帧 /vrdata 的 A 键同时被下游解析为 resume_requested=True 而一步跨越 HOLD 直接进入 AUTO。
+                self._suppress_intervention_a_until_release = True
             reason = (
                 "VR hand tracking session started"
                 if input_mode == "hand"
@@ -159,6 +166,22 @@ class VrPoseHandler:
         if ros is None or not self._runtime.config["vr"].get("publish_to_ros", True):
             return
         frame = pose_dict if pose_dict is not None else packet.as_dict()
+        if self._suppress_intervention_a_until_release and isinstance(frame, dict):
+            inputs = frame.get("inputs")
+            right_in = inputs.get("right") if isinstance(inputs, dict) else None
+            if isinstance(right_in, dict):
+                stripped_right = dict(right_in)
+                stripped_right["held_mask"] = int(stripped_right.get("held_mask", 0)) & ~1
+                stripped_right["pressed_mask"] = int(stripped_right.get("pressed_mask", 0)) & ~1
+                if isinstance(stripped_right.get("held"), list):
+                    stripped_right["held"] = [
+                        b for b in stripped_right["held"] if str(b).lower() != "a"
+                    ]
+                if isinstance(stripped_right.get("pressed"), list):
+                    stripped_right["pressed"] = [
+                        b for b in stripped_right["pressed"] if str(b).lower() != "a"
+                    ]
+                frame = {**frame, "inputs": {**inputs, "right": stripped_right}}
         ros.publish(
             self._runtime.config["vr"]["data_topic"],
             "std_msgs/msg/String",

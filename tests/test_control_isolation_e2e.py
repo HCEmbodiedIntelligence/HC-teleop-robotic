@@ -403,6 +403,45 @@ def test_isolated_intervention_estop_and_fault_safety_resume_unlatches_parent_an
             'stale resume must fail', expected_fence=stale_fault_fence
         ) is False
         assert runtime._safety_reason == 'concurrent stop revokes fence'
+
+        # 5. [P1-2 & P2-1] Even AFTER child applies negative generation (applied_negative_generation == parent_generation),
+        # child _estop_latched blocks direct /events/teleop/clutch resume_requested=True, while disabling drag teaching
+        # (op='drag', all False) STILL succeeds as a negative/non-motion safety action!
+        wait_until(
+            lambda: (proxy.status().get('control_process') or {}).get('pending_negative_generation') is None
+        )
+        clutch_pub = loopback.node.create_publisher(String, '/events/teleop/clutch', 10)
+        drag_received = []
+        drag_sub = loopback.node.create_subscription(
+            String, '/control/arms/drag', lambda m: drag_received.append(m.data), 10
+        )
+        try:
+            clutch_pub.publish(
+                String(
+                    data=json.dumps(
+                        {
+                            'device_instance': 'vr-iso-bypass-test',
+                            'sequence': 1,
+                            'valid': True,
+                            'gripped': False,
+                            'stamp_ns': time.time_ns(),
+                            'pause_requested': False,
+                            'resume_requested': True,
+                        }
+                    )
+                )
+            )
+            time.sleep(0.15)
+            assert (proxy.status().get('ownership') or {}).get('state') == 'ESTOP'
+            assert proxy.status()['command_mux']['output_enabled'] is False
+
+            # Enabling drag must be rejected during ESTOP, while disabling drag must be accepted and published!
+            assert proxy.submit_jog_command({'op': 'drag', 'cmd_json': '{"left":true,"right":false}'}) is False
+            assert proxy.submit_jog_command({'op': 'drag', 'cmd_json': '{"left":false,"right":false}'}) is True
+            wait_until(lambda: any('"left":false' in d for d in drag_received))
+        finally:
+            loopback.node.destroy_subscription(drag_sub)
+            loopback.node.destroy_publisher(clutch_pub)
     finally:
         stop_heartbeats.set()
         hb_thread.join(timeout=1.0)

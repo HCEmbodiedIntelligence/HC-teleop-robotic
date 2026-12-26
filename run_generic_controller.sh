@@ -3,9 +3,14 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="${SCRIPT_DIR}"
+_HC_CALLER_V23_SET="${HC_V23_CPU+1}"
+_HC_CALLER_V23_RAW="${HC_V23_CPU-}"
 source "${PROJECT_ROOT}/tools/runtime/common_env.sh"
 hc_init_runtime_paths "${PROJECT_ROOT}"
 hc_load_cpu_topology "${PROJECT_ROOT}"
+if [[ "${_HC_CALLER_V23_SET}" == "1" && -z "${_HC_CALLER_V23_RAW//[[:space:]]/}" ]]; then
+  export HC_V23_CPU="off"
+fi
 source "${PROJECT_ROOT}/tools/runtime/motion_paths.sh"
 CONTROLLER_PREFIX="${HC_CONTROLLER_PREFIX:-${HOME:+${HOME}/miniconda3/envs/hc-teleop-controller}}"
 MIDDLEWARE_CONFIG="${HC_MIDDLEWARE_CONFIG:-${SCRIPT_DIR}/middleware/config.yaml}"
@@ -30,19 +35,20 @@ hc_source_ros_humble "${PROJECT_ROOT}" 0
 
 _resolve_v23_cpu() {
   local raw="${HC_V23_CPU-auto}"
-  local lower="${raw//[[:space:]]/}"
-  lower="${lower,,}"
+  local trimmed
+  trimmed="$(_hc_trim_ws "${raw}")"
+  local lower="${trimmed,,}"
   local is_auto=0 cpu=""
-  if [[ "${lower}" == "off" || "${lower}" == "none" || "${lower}" == "false" ]]; then
+  if [[ -z "${lower}" || "${lower}" == "off" || "${lower}" == "none" || "${lower}" == "false" ]]; then
     printf '%s' ""
     return 0
   fi
-  if [[ -z "${lower}" || "${lower}" == "auto" ]]; then
+  if [[ "${lower}" == "auto" ]]; then
     is_auto=1
   elif hc_is_auto_exported_topology_var "HC_V23_CPU" "${raw}" && [[ "${HC_TOPOLOGY_ACTIVE:-0}" != "1" ]]; then
     is_auto=1
   elif _hc_parse_cpu_spec "${lower}" >/dev/null 2>&1; then
-    cpu="${lower}"
+    cpu="${lower//[[:space:]]/}"
   else
     is_auto=1
   fi
@@ -59,13 +65,13 @@ _resolve_v23_cpu() {
     if ! command -v taskset >/dev/null 2>&1; then
       cpu=""
     else
-      # Validate target cores are permitted in current affinity (or active launcher support pool)
+      # Validate target cores are permitted in current affinity (or active launcher support/media pool)
       # and executable by taskset under the current cgroup cpuset.
-      if ! /usr/bin/python3 - "${cpu}" "${HC_TOPOLOGY_ACTIVE:-0}" "${HC_SUPPORT_CPUS:-}" <<'PY'
+      if ! /usr/bin/python3 - "${cpu}" "${HC_TOPOLOGY_ACTIVE:-0}" "${HC_SUPPORT_CPUS:-}" "${HC_MEDIA_CPUS:-}" <<'PY'
 import os
 import sys
 
-spec, topo_active, support_spec = sys.argv[1], sys.argv[2], sys.argv[3]
+spec, topo_active, support_spec, media_spec = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 
 
 def parse_set(raw: str) -> set[int]:
@@ -87,11 +93,31 @@ if not requested:
     raise SystemExit(1)
 if hasattr(os, "sched_getaffinity"):
     cur_aff = set(os.sched_getaffinity(0))
+    eff_online: set[int] = set()
+    try:
+        from tools.runtime.process_policy import _detect_cgroup_cpuset, _detect_online_cpus
+
+        on = _detect_online_cpus()
+        cg = _detect_cgroup_cpuset()
+        eff_online = (on & cg) if (on and cg) else (on or cg)
+    except Exception:
+        eff_online = set()
     support_set = parse_set(support_spec)
-    # Escape inherited affinity ONLY when launched under adapters/start.sh's active HC_SUPPORT_CPUS taskset.
-    if not (topo_active == "1" and support_set and cur_aff == support_set):
-        if not (requested <= cur_aff):
+    media_set = parse_set(media_spec)
+    launcher_masks = set()
+    for pool in (support_set, media_set):
+        if pool:
+            launcher_masks.add(frozenset(pool))
+            if eff_online:
+                clipped = pool & eff_online
+                if clipped:
+                    launcher_masks.add(frozenset(clipped))
+    can_escape_launcher = topo_active == "1" and frozenset(cur_aff) in launcher_masks
+    if can_escape_launcher:
+        if eff_online and not (requested <= eff_online):
             raise SystemExit(1)
+    elif not (requested <= cur_aff):
+        raise SystemExit(1)
 raise SystemExit(0)
 PY
       then

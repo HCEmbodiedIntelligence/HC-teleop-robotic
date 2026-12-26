@@ -355,3 +355,100 @@ def test_real_rclpy_degraded_qos_close_salvages_waitables_before_destroy_subscri
         node.destroy_node()
         if ctx.ok():
             ctx.shutdown()
+
+
+def test_real_rclpy_salvaged_waitables_spin_cleanly_under_mutually_exclusive_group_and_concurrent_shutdown():
+    import os
+    import rclpy
+    from rclpy.context import Context
+    from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+    from std_msgs.msg import String
+    from middleware.core.control.ros_executor import CachedWaitSetExecutor
+    from middleware.core.recording.ros_recording_executor import (
+        _salvage_node_waitables,
+        _salvage_subscription_waitables,
+    )
+
+    domain_id = int(os.environ.get('ROS_DOMAIN_ID', '78'))
+    ctx = Context()
+    rclpy.init(args=[], context=ctx, domain_id=domain_id)
+    node = rclpy.create_node(
+        'test_rec_qos_spin_after_salvage',
+        context=ctx,
+        enable_rosout=False,
+        start_parameter_services=False,
+    )
+    pub_node = rclpy.create_node(
+        'test_rec_qos_incompat_pub',
+        context=ctx,
+        enable_rosout=False,
+        start_parameter_services=False,
+    )
+    ex = CachedWaitSetExecutor(context=ctx)
+    try:
+        sub_qos = QoSProfile(
+            depth=5,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+        )
+        pub_qos = QoSProfile(
+            depth=5,
+            reliability=ReliabilityPolicy.BEST_EFFORT,
+            durability=DurabilityPolicy.VOLATILE,
+        )
+        sub = node.create_subscription(String, '/test/qos_salvage_spin', lambda _m: None, sub_qos)
+        obs = module.QosEventObserver([node], enabled=True)
+        assert obs.start() is True
+
+        # Simulate degraded restore leaving handler callback_group pointing to dead obs._group with cleared entities!
+        def _broken_restore():
+            for _o, h, _orig_g in obs._entries:
+                module._discard_group_entity(obs._group, h)
+            obs._update(error='simulated half-restored group')
+
+        obs._restore = _broken_restore
+        with pytest.raises(RuntimeError, match='simulated half-restored group'):
+            obs.close()
+
+        _salvage_subscription_waitables(node, sub, obs)
+        _salvage_node_waitables(node, obs)
+
+        # Now attach node to real CachedWaitSetExecutor and trigger a REAL DDS QoS incompatibility event!
+        # Humble MutuallyExclusiveCallbackGroup.can_execute() asserts weakref.ref(entity) in default_group.entities!
+        ex.add_node(node)
+        incompat_pub = pub_node.create_publisher(String, '/test/qos_salvage_spin', pub_qos)
+        deadline = time.monotonic() + 0.35
+        while time.monotonic() < deadline:
+            ex.spin_once(timeout_sec=0.02)
+
+        # Also stress concurrent CachedWaitSetExecutor.shutdown() while another thread spins!
+        spin_errors: list[BaseException] = []
+        stop_spin = threading.Event()
+
+        def _spin_worker():
+            try:
+                while not stop_spin.is_set():
+                    try:
+                        ex.spin_once(timeout_sec=0.05)
+                    except Exception as exc:
+                        if 'shutdown' not in str(exc).lower():
+                            spin_errors.append(exc)
+                        break
+            except BaseException as exc:
+                spin_errors.append(exc)
+
+        t = threading.Thread(target=_spin_worker, daemon=True)
+        t.start()
+        time.sleep(0.03)
+        ex.shutdown(timeout_sec=1.0)
+        stop_spin.set()
+        t.join(timeout=1.0)
+        assert spin_errors == []
+        pub_node.destroy_publisher(incompat_pub)
+        node.destroy_subscription(sub)
+    finally:
+        ex.shutdown()
+        pub_node.destroy_node()
+        node.destroy_node()
+        if ctx.ok():
+            ctx.shutdown()

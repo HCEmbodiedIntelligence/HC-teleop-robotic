@@ -323,10 +323,10 @@ def resolve_role_policy(
             )
         explicit_rec = None if rec_auto_exp else _parse_explicit_cpu_override(rec_env)
         if explicit_rec is not None:
-            effective = _safe_set(explicit_rec)
+            effective = _safe_assignable_set(explicit_rec)
             degraded = not bool(effective)
         elif enough_cores:
-            effective = _safe_set(set(topo.recording_cpus))
+            effective = _safe_assignable_set(set(topo.recording_cpus))
             degraded = not bool(effective)
         else:
             effective = frozenset()
@@ -352,10 +352,10 @@ def resolve_role_policy(
             )
         explicit_rec = None if rec_auto_exp else _parse_explicit_cpu_override(rec_env)
         if explicit_rec is not None:
-            effective = _safe_set(explicit_rec)
+            effective = _safe_assignable_set(explicit_rec)
             degraded = not bool(effective)
         elif enough_cores:
-            effective = _safe_set(set(topo.recording_cpus))
+            effective = _safe_assignable_set(set(topo.recording_cpus))
             degraded = not bool(effective)
         else:
             effective = frozenset()
@@ -404,7 +404,7 @@ def resolve_role_policy(
             )
         explicit_tr = None if tr_auto_exp else _parse_explicit_cpu_override(tr_env)
         if explicit_tr is not None:
-            effective = _safe_set(explicit_tr)
+            effective = _safe_assignable_set(explicit_tr)
             return RolePolicy(
                 role=role,
                 cpus=effective,
@@ -414,16 +414,18 @@ def resolve_role_policy(
                 source_file=topo.source_file,
             )
         if enough_cores:
-            pool = (allowed & topo.recording_cpus & topo.media_cpus & topo.safe_system_cpus) - reserved
+            pool = (assignable & topo.recording_cpus & topo.media_cpus & topo.safe_system_cpus) - reserved
             if not pool:
-                pool = (allowed & topo.recording_cpus & topo.safe_system_cpus) - reserved
+                pool = (assignable & topo.recording_cpus & topo.safe_system_cpus) - reserved
+            if not pool:
+                pool = (assignable & topo.recording_cpus) - reserved
             target = {max(pool)} if pool else set()
-            effective = _safe_set(target)
+            effective = _safe_assignable_set(target)
             return RolePolicy(
                 role=role,
                 cpus=effective,
                 nice=10,
-                transcode_pool_cpus=_safe_set(pool),
+                transcode_pool_cpus=_safe_assignable_set(pool),
                 degraded=not bool(effective),
                 source_file=topo.source_file,
             )
@@ -436,10 +438,19 @@ def resolve_role_policy(
             source_file=topo.source_file,
         )
 
-    # role == "qos_observer": escape single-core isolated RT affinity if pinned there.
+    # role == "qos_observer": escape single-core isolated/RT affinity without landing on other RT cores.
+    rt_reserved: set[int] = set(topo.rt_exclusive_cpus) | {topo.marvin_rt_cpu}
+    if topo.v23_cpu is not None:
+        rt_reserved.add(topo.v23_cpu)
+    if topo.control_cpu is not None:
+        rt_reserved.add(topo.control_cpu)
+    if topo.ecat_cpu is not None:
+        rt_reserved.add(topo.ecat_cpu)
     target = set()
-    if len(allowed) == 1 and isolated and allowed <= isolated:
-        non_iso = assignable - isolated
+    if len(allowed) == 1 and ((isolated and allowed <= isolated) or (allowed <= rt_reserved)):
+        non_iso = assignable - isolated - rt_reserved
+        if not non_iso:
+            non_iso = assignable - isolated
         if non_iso:
             target = non_iso
     return RolePolicy(

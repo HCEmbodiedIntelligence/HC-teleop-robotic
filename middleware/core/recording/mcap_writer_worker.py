@@ -45,6 +45,7 @@ def _resolve_recording_cpu_affinity(
     recording_cpus_env: str | None = None,
 ) -> set[int] | None:
     """Pick non-control CPUs for recording workers when >= 4 cores are available."""
+    explicit_allowed = allowed is not None
     if allowed is None:
         if not hasattr(os, "sched_getaffinity"):
             return None
@@ -57,7 +58,20 @@ def _resolve_recording_cpu_affinity(
     if not allowed:
         return None
 
-    total_cpus = cpu_count if cpu_count is not None else (os.cpu_count() or len(allowed))
+    assignable = set(allowed)
+    if not explicit_allowed:
+        try:
+            from tools.runtime.process_policy import _detect_cgroup_cpuset, _detect_online_cpus
+
+            on = _detect_online_cpus()
+            cg = _detect_cgroup_cpuset()
+            eff = (on & cg) if (on and cg) else (on or cg)
+            if eff:
+                assignable = eff
+        except Exception:
+            assignable = set(allowed)
+
+    total_cpus = cpu_count if cpu_count is not None else (os.cpu_count() or len(assignable))
     topology_active_env = os.environ.get("HC_TOPOLOGY_ACTIVE", "").strip()
     if topology_active_env == "1":
         topology_active = True
@@ -68,7 +82,8 @@ def _resolve_recording_cpu_affinity(
             min_cores = max(1, int(_load_cpu_topology(prefer_mode_specific=True).min_cores))
         except Exception:
             min_cores = 12
-        topology_active = total_cpus >= min_cores and len(allowed) >= min_cores
+        host_avail = len(allowed) if explicit_allowed else len(assignable)
+        topology_active = total_cpus >= min_cores and host_avail >= min_cores
 
     raw_rec_choice = (
         os.environ.get("HC_RECORDING_CPUS", "auto")
@@ -89,7 +104,8 @@ def _resolve_recording_cpu_affinity(
             requested = _parse_cpu_list(rec_choice)
         except ValueError:
             return None
-        candidate = allowed & requested
+        pool = allowed if explicit_allowed else assignable
+        candidate = pool & requested
         return candidate if candidate and candidate != allowed else None
 
     if total_cpus < 4 or len(allowed) < 4:

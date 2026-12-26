@@ -308,6 +308,9 @@ class MiddlewareRuntime:
             dataset_config["camera_metadata"] = load_camera_metadata(
                 self.config, self.config_dir
             )
+        self.config["ros"]["stop_topic"] = str(
+            self.config.get("safety", {}).get("stop_topic", "/control/emergency_stop")
+        )
         self.ros = control_bridge_class(self.config["ros"])(
             self.config["ros"],
             self.emit,
@@ -335,6 +338,7 @@ class MiddlewareRuntime:
 
     async def start(self) -> None:
         self._stopping = False
+        self.started_at = time.time()
         self.loop = asyncio.get_running_loop()
         configured_domain_id = int(self.config.get("ros", {}).get("domain_id", 14))
         domain_id = configure_environment(configured_domain_id)
@@ -389,7 +393,7 @@ class MiddlewareRuntime:
                 "loading control configuration; explicit resume required", force=True
             )
         elif self.config["safety"].get("stop_on_startup", True):
-            self._on_safety_event("middleware startup")
+            self._on_safety_event("middleware startup", force=True)
         self._safety_sync_task = asyncio.create_task(self._sync_safety_state())
         if control_enabled:
             await self.control_runtime.start(self.config)
@@ -508,6 +512,10 @@ class MiddlewareRuntime:
     async def restart(self, config: dict[str, Any]) -> None:
         async with self._restart_lock:
             await self.stop()
+            self._diag_summary_cache = None
+            diagnostics = getattr(self, "diagnostics", None)
+            if callable(getattr(diagnostics, "mark_runtime_restart", None)):
+                diagnostics.mark_runtime_restart()
             self.config = copy.deepcopy(config)
             if self.control_runtime is not None and self.control_runtime.enabled:
                 os.environ["ROS_DOMAIN_ID"] = str(config["ros"]["domain_id"])
@@ -727,7 +735,18 @@ class MiddlewareRuntime:
                         entries, _ = causes_fn(
                             entries, getattr(diagnostics, "current_session_id", "")
                         )
-                    diag_summary = diagnostics._summary(entries)
+                    floor_id = int(
+                        getattr(diagnostics, "_recent_error_floor_id", 0) or 0
+                    )
+                    if floor_id > 0:
+                        try:
+                            diag_summary = diagnostics._summary(
+                                entries, min_recent_id=floor_id
+                            )
+                        except TypeError:
+                            diag_summary = diagnostics._summary(entries)
+                    else:
+                        diag_summary = diagnostics._summary(entries)
                     if cache_key is not None:
                         self._diag_summary_cache = (cache_key, diag_summary)
             except Exception:
@@ -1012,6 +1031,72 @@ async def cors_middleware(request: web.Request, handler: Any) -> web.StreamRespo
     )
 
 
+def redact_config_for_client(config: dict[str, Any]) -> dict[str, Any]:
+    snapshot = copy.deepcopy(config)
+    if isinstance(snapshot, dict):
+        server_cfg = snapshot.get("server")
+        auth_cfg = server_cfg.get("auth") if isinstance(server_cfg, dict) else None
+        if isinstance(auth_cfg, dict) and auth_cfg.get("token"):
+            auth_cfg["token"] = "***"
+    return snapshot
+
+
+def runtime_mutation_conflict(runtime: Any) -> tuple[str, str] | None:
+    """Return (code, reason) when recording, background export, replay, or intervention forbids runtime reload."""
+    recorder = getattr(runtime, "recorder", None)
+    if recorder is not None:
+        if callable(getattr(recorder, "is_recording", None)) and recorder.is_recording():
+            return (
+                "RECORDING_ACTIVE",
+                "请先停止录制，再修改配置或机器人型号",
+            )
+        status_fn = getattr(recorder, "status", None)
+        if callable(status_fn):
+            try:
+                rec_status = status_fn()
+            except Exception:
+                return (
+                    "RECORDING_STATUS_ERROR",
+                    "无法确认录制或后台导出状态，请稍后重试",
+                )
+            if isinstance(rec_status, dict):
+                export_state = str(rec_status.get("export_state") or "").strip().lower()
+                corr = rec_status.get("corrections")
+                corr_active = isinstance(corr, dict) and bool(corr.get("active"))
+                if (
+                    rec_status.get("recording")
+                    or rec_status.get("writer_pid") is not None
+                    or export_state in {"pending", "exporting", "draining", "queued", "running"}
+                    or corr_active
+                ):
+                    return (
+                        "EXPORT_ACTIVE",
+                        "录制或后台导出尚未完成，请等待完成后再修改配置或机器人型号",
+                    )
+    player = getattr(runtime, "player", None)
+    if player is not None and callable(getattr(player, "status", None)):
+        try:
+            player_status = player.status()
+        except Exception:
+            return (
+                "REPLAY_STATUS_ERROR",
+                "无法确认数据集回放状态，请稍后重试",
+            )
+        if isinstance(player_status, dict) and bool(player_status.get("is_active")):
+            return (
+                "REPLAY_ACTIVE",
+                "请先停止当前数据集回放，再修改配置或机器人型号",
+            )
+    ros_obj = getattr(runtime, "ros", None)
+    own_obj = getattr(ros_obj, "ownership", None) if ros_obj is not None else None
+    if own_obj is not None and bool(getattr(own_obj, "active", False)):
+        return (
+            "INTERVENTION_ACTIVE",
+            "请先退出人工干预会话，再修改配置或机器人型号",
+        )
+    return None
+
+
 def _build_simulation_guard_middleware(
     store: ConfigStore, runtime: MiddlewareRuntime, simulation: SimulationService
 ):
@@ -1022,15 +1107,13 @@ def _build_simulation_guard_middleware(
             request.path.startswith("/api/robot-profiles")
             or request.path == "/api/config"
         ):
-            if runtime.recorder is not None and runtime.recorder.is_recording():
-                raise web.HTTPConflict(text="请先停止录制，再修改配置或机器人型号")
-            if (
-                runtime.ros
-                and getattr(runtime.ros, "ownership", None)
-                and runtime.ros.ownership.active
-            ):
-                raise web.HTTPConflict(text="请先退出人工干预会话，再修改配置或机器人型号")
+            conflict = runtime_mutation_conflict(runtime)
+            if conflict is not None and request.path != "/api/config":
+                raise web.HTTPConflict(text=conflict[1])
             async with simulation.lock:
+                conflict = runtime_mutation_conflict(runtime)
+                if conflict is not None and request.path != "/api/config":
+                    raise web.HTTPConflict(text=conflict[1])
                 stop_required = True
                 if request.path == "/api/config":
                     try:
@@ -1227,22 +1310,29 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
         return web.json_response(result, headers={"Cache-Control": "no-store"})
 
     async def get_config(_request: web.Request) -> web.Response:
-        snapshot = copy.deepcopy(store.value)
-        auth_cfg = snapshot.get("server", {}).get("auth")
-        if isinstance(auth_cfg, dict) and auth_cfg.get("token"):
-            auth_cfg["token"] = "***"
-        return web.json_response(snapshot)
+        return web.json_response(redact_config_for_client(store.value))
+
+    def _put_config_conflict_response(code: str, reason: str) -> web.Response:
+        msg = (
+            "请先停止录制，再保存配置；新保存方式用于下一段录制"
+            if code == "RECORDING_ACTIVE"
+            else reason
+        )
+        return web.json_response(
+            {
+                "ok": False,
+                "code": code,
+                "reason": msg,
+                "error": msg,
+            },
+            status=409,
+            dumps=lambda obj: json.dumps(obj, ensure_ascii=False),
+        )
 
     async def put_config(request: web.Request) -> web.Response:
-        if runtime.recorder is not None and runtime.recorder.is_recording():
-            return web.json_response(
-                {
-                    "ok": False,
-                    "code": "RECORDING_ACTIVE",
-                    "reason": "请先停止当前录制，再保存配置；新保存方式用于下一段录制",
-                },
-                status=409,
-            )
+        pre_conflict = runtime_mutation_conflict(runtime)
+        if pre_conflict is not None:
+            return _put_config_conflict_response(*pre_conflict)
         try:
             proposed = await request.json()
             old_server: dict[str, Any] = {}
@@ -1267,23 +1357,18 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
                 return candidate
 
             async with runtime._restart_lock:
-                if runtime.recorder is not None and runtime.recorder.is_recording():
-                    return web.json_response(
-                        {
-                            "ok": False,
-                            "code": "RECORDING_ACTIVE",
-                            "reason": "请先停止当前录制，再保存配置；新保存方式用于下一段录制",
-                        },
-                        status=409,
-                    )
+                locked_conflict = runtime_mutation_conflict(runtime)
+                if locked_conflict is not None:
+                    return _put_config_conflict_response(*locked_conflict)
                 saved = await asyncio.to_thread(store.update, _save_full_config)
                 await runtime.restart(saved)
+            redacted_saved = redact_config_for_client(saved)
             control_status = runtime.control_runtime.status()
             if control_status["state"] == "failed":
                 return web.json_response(
                     {
                         "ok": False,
-                        "config": saved,
+                        "config": redacted_saved,
                         "error": "配置已保存，但控制进程启动失败；输出保持停止",
                         "control_runtime": control_status,
                     },
@@ -1296,7 +1381,7 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
             return web.json_response(
                 {
                     "ok": True,
-                    "config": saved,
+                    "config": redacted_saved,
                     "server_restart_required": restart_required,
                     "control_runtime": control_status,
                 }
@@ -1339,123 +1424,132 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
             )
             if not ok:
                 return ws
+            async def _ws_reply(payload: dict[str, Any]) -> None:
+                await asyncio.wait_for(ws.send_json(payload), timeout=1.0)
+
             jog_watchdog_task = asyncio.create_task(_jog_watchdog())
             async for message in ws:
                 if message.type == WSMsgType.TEXT:
                     try:
                         data = json.loads(message.data)
                     except json.JSONDecodeError:
-                        await ws.send_json({"error": "invalid JSON"})
+                        try:
+                            await _ws_reply({"error": "invalid JSON"})
+                        except (asyncio.TimeoutError, ConnectionError, RuntimeError):
+                            break
                         continue
-                    if data.get("kind") == "ping":
-                        await ws.send_json(envelope("pong", "middleware", {}))
-                    elif data.get("type") == "simulation_viewer":
-                        if data.get("data", {}).get("enabled", True):
-                            simulation.set_viewer(
-                                ws, True, data.get("data", {}).get("render_mode", "native")
-                            )
-                        else:
-                            simulation.set_viewer(ws, False)
-                        await ws.send_json(
-                            {
-                                "type": "simulation_viewer_ack",
-                                "data": {"registered": ws in simulation.viewers},
-                            }
-                        )
-                    elif data.get("kind") == "jog_command":
-                        payload = data.get("payload")
-                        want_ack = bool(data.get("want_ack"))
-                        if not isinstance(payload, dict):
-                            if want_ack:
-                                await ws.send_json({"kind": "jog_ack", "accepted": False})
-                            continue
-                        op = str(payload.get("op") or "").strip()
-                        if op == "estop":
-                            jog_base_moving = False
-                            try:
-                                runtime._on_safety_event(
-                                    "waist_jog_panel_ws_estop", force=True
+                    try:
+                        if data.get("kind") == "ping":
+                            await _ws_reply(envelope("pong", "middleware", {}))
+                        elif data.get("type") == "simulation_viewer":
+                            if data.get("data", {}).get("enabled", True):
+                                simulation.set_viewer(
+                                    ws, True, data.get("data", {}).get("render_mode", "native")
                                 )
-                            except TypeError:
-                                runtime._on_safety_event("waist_jog_panel_ws_estop")
-                            if want_ack:
-                                await ws.send_json({"kind": "jog_ack", "accepted": True})
-                        else:
-                            if op == "base":
-                                raw_d = payload.get("data")
+                            else:
+                                simulation.set_viewer(ws, False)
+                            await _ws_reply(
+                                {
+                                    "type": "simulation_viewer_ack",
+                                    "data": {"registered": ws in simulation.viewers},
+                                }
+                            )
+                        elif data.get("kind") == "jog_command":
+                            payload = data.get("payload")
+                            want_ack = bool(data.get("want_ack"))
+                            if not isinstance(payload, dict):
+                                if want_ack:
+                                    await _ws_reply({"kind": "jog_ack", "accepted": False})
+                                continue
+                            op = str(payload.get("op") or "").strip()
+                            if op == "estop":
+                                jog_base_moving = False
                                 try:
-                                    is_nz = (
-                                        isinstance(raw_d, (list, tuple))
-                                        and len(raw_d) == 3
-                                        and any(abs(float(x)) > 1e-6 for x in raw_d)
+                                    runtime._on_safety_event(
+                                        "waist_jog_panel_ws_estop", force=True
                                     )
-                                except (TypeError, ValueError):
-                                    is_nz = False
-                                jog_base_moving = bool(is_nz)
-                                if jog_base_moving:
-                                    jog_last_base_mono = time.monotonic()
-                            elif op == "base_stop":
-                                jog_base_moving = False
-                            submit_fn = (
-                                getattr(runtime.ros, "submit_jog_command", None)
-                                if runtime.ros
-                                else None
+                                except TypeError:
+                                    runtime._on_safety_event("waist_jog_panel_ws_estop")
+                                if want_ack:
+                                    await _ws_reply({"kind": "jog_ack", "accepted": True})
+                            else:
+                                if op == "base":
+                                    raw_d = payload.get("data")
+                                    try:
+                                        is_nz = (
+                                            isinstance(raw_d, (list, tuple))
+                                            and len(raw_d) == 3
+                                            and any(abs(float(x)) > 1e-6 for x in raw_d)
+                                        )
+                                    except (TypeError, ValueError):
+                                        is_nz = False
+                                    jog_base_moving = bool(is_nz)
+                                    if jog_base_moving:
+                                        jog_last_base_mono = time.monotonic()
+                                elif op == "base_stop":
+                                    jog_base_moving = False
+                                submit_fn = (
+                                    getattr(runtime.ros, "submit_jog_command", None)
+                                    if runtime.ros
+                                    else None
+                                )
+                                accepted = (
+                                    bool(await asyncio.to_thread(submit_fn, payload))
+                                    if callable(submit_fn)
+                                    else False
+                                )
+                                if not accepted and op == "base":
+                                    jog_base_moving = False
+                                if want_ack:
+                                    await _ws_reply({"kind": "jog_ack", "accepted": accepted})
+                        elif data.get("kind") == "ros_publish":
+                            security = get_security_config()
+                            if not security["ws_ros_publish_enabled"]:
+                                await _ws_reply(
+                                    {
+                                        "kind": "publish_ack",
+                                        "accepted": False,
+                                        "error": "ros_publish disabled",
+                                    }
+                                )
+                                continue
+                            topic = data.get("topic", "")
+                            msg_type = data.get("msg_type", "")
+                            payload = data.get("payload", {})
+                            allowed_topics = security["ws_ros_publish_topics"]
+                            allowed_types = security["ws_ros_publish_topic_types"]
+                            if (
+                                not isinstance(topic, str)
+                                or topic not in allowed_topics
+                                or not isinstance(msg_type, str)
+                                or msg_type.count("/") != 2
+                                or not isinstance(payload, dict)
+                            ):
+                                await _ws_reply(
+                                    {
+                                        "kind": "publish_ack",
+                                        "accepted": False,
+                                        "error": "topic not in ros_publish allowlist",
+                                    }
+                                )
+                                continue
+                            expected_type = allowed_types.get(topic)
+                            if expected_type and expected_type != msg_type:
+                                await _ws_reply(
+                                    {
+                                        "kind": "publish_ack",
+                                        "accepted": False,
+                                        "error": "msg_type not allowed for topic",
+                                    }
+                                )
+                                continue
+                            accepted = bool(
+                                runtime.ros
+                                and runtime.ros.publish(topic, msg_type, payload)
                             )
-                            accepted = (
-                                bool(await asyncio.to_thread(submit_fn, payload))
-                                if callable(submit_fn)
-                                else False
-                            )
-                            if not accepted and op == "base":
-                                jog_base_moving = False
-                            if want_ack:
-                                await ws.send_json({"kind": "jog_ack", "accepted": accepted})
-                    elif data.get("kind") == "ros_publish":
-                        security = get_security_config()
-                        if not security["ws_ros_publish_enabled"]:
-                            await ws.send_json(
-                                {
-                                    "kind": "publish_ack",
-                                    "accepted": False,
-                                    "error": "ros_publish disabled",
-                                }
-                            )
-                            continue
-                        topic = data.get("topic", "")
-                        msg_type = data.get("msg_type", "")
-                        payload = data.get("payload", {})
-                        allowed_topics = security["ws_ros_publish_topics"]
-                        allowed_types = security["ws_ros_publish_topic_types"]
-                        if (
-                            not isinstance(topic, str)
-                            or topic not in allowed_topics
-                            or not isinstance(msg_type, str)
-                            or msg_type.count("/") != 2
-                            or not isinstance(payload, dict)
-                        ):
-                            await ws.send_json(
-                                {
-                                    "kind": "publish_ack",
-                                    "accepted": False,
-                                    "error": "topic not in ros_publish allowlist",
-                                }
-                            )
-                            continue
-                        expected_type = allowed_types.get(topic)
-                        if expected_type and expected_type != msg_type:
-                            await ws.send_json(
-                                {
-                                    "kind": "publish_ack",
-                                    "accepted": False,
-                                    "error": "msg_type not allowed for topic",
-                                }
-                            )
-                            continue
-                        accepted = bool(
-                            runtime.ros
-                            and runtime.ros.publish(topic, msg_type, payload)
-                        )
-                        await ws.send_json({"kind": "publish_ack", "accepted": accepted})
+                            await _ws_reply({"kind": "publish_ack", "accepted": accepted})
+                    except (asyncio.TimeoutError, ConnectionError, RuntimeError):
+                        break
                 elif message.type == WSMsgType.ERROR:
                     break
         finally:

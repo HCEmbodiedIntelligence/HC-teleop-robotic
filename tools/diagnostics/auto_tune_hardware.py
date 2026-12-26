@@ -117,10 +117,28 @@ def detect_cpu_topology(
         metric_key = ""
 
     scores = [r[metric_key] for r in raw_records if metric_key and r[metric_key] > 0]
-    max_score = max(scores) if scores else 0
-    min_score = min(scores) if scores else 0
-    heterogeneous = bool(max_score > 0 and min_score > 0 and (max_score / max(1, min_score)) >= 1.12)
-    p_cutoff = int(max_score * 0.88) if heterogeneous else 0
+    unique_scores = sorted(set(scores))
+    max_score = unique_scores[-1] if unique_scores else 0
+    min_score = unique_scores[0] if unique_scores else 0
+    p_cutoff = 0
+    heterogeneous = False
+    if len(unique_scores) >= 2 and min_score > 0:
+        best_gap_ratio = 1.0
+        best_idx = 0
+        for idx in range(len(unique_scores) - 1):
+            gap_ratio = unique_scores[idx + 1] / max(1, unique_scores[idx])
+            if gap_ratio > best_gap_ratio:
+                best_gap_ratio = gap_ratio
+                best_idx = idx
+        # Use largest relative frequency/capacity gap (>= 18%) to separate true P-cores
+        # (including both normal P-cores and Intel Turbo Boost Max 3.0 favored P-cores)
+        # from E-cores, without mislabeling normal P-cores as E-cores on 10-16% Turbo Max steps.
+        if best_gap_ratio >= 1.18:
+            heterogeneous = True
+            p_cutoff = unique_scores[best_idx + 1]
+        elif (max_score / max(1, min_score)) >= 1.22:
+            heterogeneous = True
+            p_cutoff = int(max_score * 0.85)
 
     logical: list[LogicalCpuInfo] = []
     physical_keys: set[tuple[int, int]] = set()
@@ -279,6 +297,7 @@ def plan_resource_allocation(
             "notes": [f"逻辑核心仅 {logical_count} 个，保持 HC_TOPOLOGY_MIN_CORES=12 使用共享调度而非独占绑核"],
             "env": {
                 "HC_TOPOLOGY_MIN_CORES": "12",
+                **({"HC_FENCE_DAEMON_CPU": str(c0)} if c0 != 0 else {}),
                 "HC_V23_CPU": "off",
                 "HC_CONTROL_CPU": "off",
                 "HC_STD_MARVIN_RT_CPU": str(c0),
@@ -425,7 +444,9 @@ def plan_resource_allocation(
         elif len(ordered) >= 2:
             support = {ordered[0]}
             dataset = {ordered[0]}
-            media = set(ordered[1:])
+            # Avoid squeezing all camera/WebRTC/recording work onto a single SMT sibling thread
+            # (e.g. 6C/12T where only 1 non-system physical core = 2 threads remains outside RT).
+            media = (set(ordered) | sys_sibs) - rt_reserved
         else:
             support = set(ordered)
             dataset = set(ordered)
@@ -481,6 +502,7 @@ def plan_resource_allocation(
             )
     env_map = {
         "HC_TOPOLOGY_MIN_CORES": min_cores_out,
+        **({"HC_FENCE_DAEMON_CPU": str(sys_cpu)} if sys_cpu != 0 else {}),
         "HC_V23_CPU": v23_cpu_out,
         "HC_CONTROL_CPU": ctrl_cpu_out,
         "HC_STD_MARVIN_RT_CPU": str(std_marvin),

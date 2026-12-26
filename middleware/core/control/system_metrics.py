@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import deque
+import os
 from pathlib import Path
 import threading
 import time
@@ -9,6 +10,10 @@ from typing import Any
 
 
 _RECENT_STALL_WINDOW_NS = 10_000_000_000  # 10 seconds
+try:
+    _CLK_TCK = max(1, int(os.sysconf("SC_CLK_TCK")))
+except (AttributeError, OSError, ValueError):
+    _CLK_TCK = 100
 
 
 def parse_psi_text(text: str) -> dict[str, float]:
@@ -80,6 +85,7 @@ class SystemPerformanceSampler:
         self._clock = clock
         self._lock = threading.Lock()
         self._last_at = -1e9
+        self._prev_cores_at: float | None = None
         self._prev_cores: dict[int, tuple[int, int, int]] = {}
         self._cached: dict[str, Any] | None = None
         self._prev_rec_dropped: int | None = None
@@ -128,6 +134,9 @@ class SystemPerformanceSampler:
                 "peak_iowait_pct": 0.0,
                 "hot_cores": [],
             }
+        now_at = float(self._clock())
+        prev_at = self._prev_cores_at
+        self._prev_cores_at = now_at
         prev = self._prev_cores
         self._prev_cores = current
         if not prev:
@@ -140,17 +149,32 @@ class SystemPerformanceSampler:
                 "peak_iowait_pct": 0.0,
                 "hot_cores": [],
             }
+        elapsed_sec = max(0.0, now_at - prev_at) if prev_at is not None else 0.0
+        elapsed_ticks = elapsed_sec * _CLK_TCK
         per_core: list[tuple[int, float, float]] = []
         for cpu_id in sorted(current):
             cur_busy, cur_total, cur_iowait = current[cpu_id]
             old = prev.get(cpu_id)
             if old is None:
                 continue
-            d_total = cur_total - old[1]
+            cur_idle = cur_total - cur_busy - cur_iowait
+            old_idle = old[1] - old[0] - old[2]
+            raw_d_idle = cur_idle - old_idle
+            raw_d_iowait = cur_iowait - old[2]
+            d_busy = max(0, cur_busy - old[0])
+            d_iowait = max(0, raw_d_iowait)
+            d_idle = max(0, raw_d_idle)
+            d_total: float = float(d_busy + d_idle + d_iowait)
+            if raw_d_idle < 0 or raw_d_iowait < 0:
+                # Linux nohz_full tickless kernels can step idle/iowait backwards by a few jiffies
+                # when exiting idle; use monotonic elapsed ticks as the denominator floor so an
+                # idle core with d_busy=1..2 and regressed idle is never misreported as 100% saturated.
+                if elapsed_ticks >= max(1.0, float(d_busy + d_iowait)):
+                    d_total = max(d_total, elapsed_ticks)
+                else:
+                    continue
             if d_total <= 0:
                 continue
-            d_busy = max(0, cur_busy - old[0])
-            d_iowait = max(0, cur_iowait - old[2])
             busy_pct = min(100.0, round(d_busy * 100.0 / d_total, 1))
             iowait_pct = min(100.0, round(d_iowait * 100.0 / d_total, 1))
             per_core.append((cpu_id, busy_pct, iowait_pct))
@@ -364,30 +388,38 @@ def _summarize_control_and_callbacks(
 
 def _summarize_media(camera_status: dict[str, Any] | None) -> dict[str, Any]:
     cam = camera_status if isinstance(camera_status, dict) else {}
-    streams = [
+    raw_streams = [s for s in (cam.get("streams") or []) if isinstance(s, dict)]
+    active_streams = [
         s
-        for s in (cam.get("streams") or [])
-        if isinstance(s, dict) and s.get("state") not in {"disabled", "stopped"}
+        for s in raw_streams
+        if str(s.get("state") or "") == "running" and not bool(s.get("receiver_stale"))
     ]
+    top_running = (
+        not raw_streams
+        and str(cam.get("state") or "") == "running"
+        and not bool(cam.get("receiver_stale"))
+    )
+    metric_sources = active_streams if active_streams else ([cam] if top_running else [])
     target = (
-        max(streams, key=lambda s: float(s.get("webrtc_encode_ms") or 0.0))
-        if streams
-        else cam
+        max(metric_sources, key=lambda s: float(s.get("webrtc_encode_ms") or 0.0))
+        if metric_sources
+        else (raw_streams[0] if raw_streams else cam)
     )
     encode_ms = max(
-        (float(s.get("webrtc_encode_ms") or 0.0) for s in (streams or [target])),
+        (float(s.get("webrtc_encode_ms") or 0.0) for s in metric_sources),
         default=0.0,
     )
     send_p95_ms = max(
-        (float(s.get("webrtc_submit_to_transport_p95_ms") or 0.0) for s in (streams or [target])),
+        (float(s.get("webrtc_submit_to_transport_p95_ms") or 0.0) for s in metric_sources),
         default=0.0,
     )
     send_p99_ms = max(
-        (float(s.get("webrtc_submit_to_transport_p99_ms") or 0.0) for s in (streams or [target])),
+        (float(s.get("webrtc_submit_to_transport_p99_ms") or 0.0) for s in metric_sources),
         default=0.0,
     )
-    overwritten = sum(int(s.get("decode_frames_overwritten") or 0) for s in (streams or [target]))
-    skipped = sum(int(s.get("webrtc_frames_skipped") or 0) for s in (streams or [target]))
+    count_sources = active_streams if active_streams else (raw_streams or ([cam] if cam else []))
+    overwritten = sum(int(s.get("decode_frames_overwritten") or 0) for s in count_sources)
+    skipped = sum(int(s.get("webrtc_frames_skipped") or 0) for s in count_sources)
     backend = str(
         target.get("encoder_backend_actual")
         or target.get("webrtc_codec")
@@ -395,7 +427,7 @@ def _summarize_media(camera_status: dict[str, Any] | None) -> dict[str, Any]:
         or ""
     ).strip()
     return {
-        "active": bool(streams) or str(cam.get("state") or "") == "running",
+        "active": bool(active_streams) or top_running,
         "backend": backend,
         "encode_ms": round(encode_ms, 2),
         "send_p95_ms": round(send_p95_ms, 2),

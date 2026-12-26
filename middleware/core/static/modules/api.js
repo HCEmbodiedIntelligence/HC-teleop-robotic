@@ -148,17 +148,55 @@ export async function ensureAuthenticated() {
 
 export async function api(url, options={}) {
   const retried = Boolean(options._authRetried);
+  const background = Boolean(options._background);
+  const timeoutMs = Number(options._timeoutMs) > 0 ? Number(options._timeoutMs) : 0;
   const request = {credentials: 'same-origin', ...options};
   delete request._authRetried;
+  delete request._background;
+  delete request._timeoutMs;
   if (request.body && !(request.body instanceof FormData)) {
     request.headers = {'Content-Type':'application/json', ...(request.headers||{})};
   }
-  const response = await fetch(url, request);
+  let timeoutTimer = null;
+  let onParentAbort = null;
+  const parentSignal = request.signal;
+  if (timeoutMs > 0 && typeof AbortController === 'function') {
+    const timedController = new AbortController();
+    if (parentSignal) {
+      if (parentSignal.aborted) {
+        timedController.abort();
+      } else if (typeof parentSignal.addEventListener === 'function') {
+        onParentAbort = () => {
+          try { timedController.abort(); } catch (_) {}
+        };
+        parentSignal.addEventListener('abort', onParentAbort, { once: true });
+      }
+    }
+    timeoutTimer = setTimeout(() => {
+      try { timedController.abort(); } catch (_) {}
+    }, timeoutMs);
+    request.signal = timedController.signal;
+  }
+  let response;
+  try {
+    response = await fetch(url, request);
+  } finally {
+    if (timeoutTimer !== null) clearTimeout(timeoutTimer);
+    if (onParentAbort && parentSignal && typeof parentSignal.removeEventListener === 'function') {
+      parentSignal.removeEventListener('abort', onParentAbort);
+    }
+  }
   if (!response.ok) {
     const body=await response.text();
     let payload;
     try {payload=JSON.parse(body);} catch(_) {}
-    if (response.status === 401 && url !== '/api/auth/login' && !retried && typeof ensureAuthenticated === 'function') {
+    if (
+      response.status === 401
+      && !background
+      && url !== '/api/auth/login'
+      && !retried
+      && typeof ensureAuthenticated === 'function'
+    ) {
       if (await ensureAuthenticated()) {
         return api(url, { ...options, _authRetried: true });
       }

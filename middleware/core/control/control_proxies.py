@@ -438,12 +438,29 @@ class IsolatedRosBridge:
             return self._client.submit_replay_raw(topic, msg_type, raw_data)
         return self._telemetry.publish_raw(topic, msg_type, raw_data)
 
+    @staticmethod
+    def _is_non_motion_jog_payload(payload: Any) -> bool:
+        if not isinstance(payload, dict):
+            return False
+        op = payload.get("op")
+        if op in {"base_stop", "clear_arms", "reset_inference"}:
+            return True
+        if op == "drag":
+            cmd_json = payload.get("cmd_json")
+            if isinstance(cmd_json, str) and cmd_json.strip():
+                try:
+                    import json as _json
+
+                    parsed = _json.loads(cmd_json)
+                    return isinstance(parsed, dict) and not any(
+                        bool(v) for v in parsed.values()
+                    )
+                except ValueError:
+                    return False
+        return False
+
     def submit_jog_command(self, payload: dict[str, Any], *, expected_fence: Any = None) -> bool:
-        non_motion = isinstance(payload, dict) and payload.get("op") in {
-            "base_stop",
-            "clear_arms",
-            "reset_inference",
-        }
+        non_motion = self._is_non_motion_jog_payload(payload)
         fence = None if non_motion else (expected_fence or self.authorization_fence())
         try:
             return bool(

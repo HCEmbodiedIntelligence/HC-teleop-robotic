@@ -202,15 +202,29 @@ class MiddlewareHttpClient:
         present = {str(p) for p in peers_raw.keys()} if isinstance(peers_raw, dict) else set()
         raw_safety = data.get("safety_stop_active")
         raw_hw = mux.get("hardware_ready")
+        raw_gen = data.get("safety_generation")
         return {
             "safety_stop_active": raw_safety if isinstance(raw_safety, bool) else None,
+            "safety_generation": (
+                raw_gen
+                if isinstance(raw_gen, int) and not isinstance(raw_gen, bool)
+                else None
+            ),
             "hardware_ready": raw_hw if isinstance(raw_hw, bool) else None,
             "missing_peers": sorted(required - present),
             "ownership_state": str(own.get("state") or "").upper(),
         }
 
     def safety_resume(self) -> dict[str, Any]:
-        return self._request("POST", "/api/safety/resume", {"reason": "waist_jog_panel_resume"})
+        body: dict[str, Any] = {"reason": "waist_jog_panel_resume"}
+        try:
+            st = self._request("GET", "/api/status", timeout=1.2)
+            gen = st.get("safety_generation") if isinstance(st, dict) else None
+            if isinstance(gen, int) and not isinstance(gen, bool):
+                body["safety_generation"] = gen
+        except Exception:
+            pass
+        return self._request("POST", "/api/safety/resume", body)
 
     def intervention_action(self, action: str, cancelled: threading.Event | None = None) -> dict[str, Any]:
         snap = self.get_ownership()

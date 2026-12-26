@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 import json
+import math
 from typing import Any, Awaitable, Callable
 
 from aiohttp import web
@@ -15,6 +16,37 @@ def _json_default(obj: Any) -> Any:
     if hasattr(obj, "tolist"):
         return obj.tolist()
     return str(obj)
+
+
+def _sanitize_json_numbers(obj: Any) -> Any:
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: _sanitize_json_numbers(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json_numbers(v) for v in obj]
+    if hasattr(obj, "tolist"):
+        return _sanitize_json_numbers(obj.tolist())
+    return obj
+
+
+def _dumps_strict_json(payload: dict[str, Any]) -> str:
+    try:
+        return json.dumps(
+            payload,
+            ensure_ascii=False,
+            separators=(",", ":"),
+            allow_nan=False,
+            default=_json_default,
+        )
+    except ValueError:
+        return json.dumps(
+            _sanitize_json_numbers(payload),
+            ensure_ascii=False,
+            separators=(",", ":"),
+            allow_nan=False,
+            default=_json_default,
+        )
 
 
 class WebSocketBroadcaster:
@@ -108,28 +140,34 @@ class WebSocketBroadcaster:
         """Send the initial connected snapshot, then flush buffered discrete events in FIFO order."""
         safe_event = {k: v for k, v in connected_event.items() if k != "_raw"}
         try:
-            connected_msg = json.dumps(
-                safe_event,
-                ensure_ascii=False,
-                separators=(",", ":"),
-                default=_json_default,
-            )
+            connected_msg = _dumps_strict_json(safe_event)
             await asyncio.wait_for(ws.send_str(connected_msg), timeout=self._send_timeout)
+        except asyncio.CancelledError:
+            self.discard(ws)
+            raise
         except Exception:
             self.discard(ws)
             await self._close_client(ws)
             return False
-        while ws in self.clients:
-            buffered = self._handshaking.get(ws)
-            if not buffered:
-                self._handshaking.pop(ws, None)
-                return True
-            msg = buffered.popleft()
-            failed = await self._send_one(ws, msg)
-            if failed is not None:
-                self.discard(ws)
-                await self._close_client(ws)
-                return False
+        buffered_ref = self._handshaking.get(ws)
+        max_flush = ((buffered_ref.maxlen or 64) if buffered_ref is not None else 64) * 2
+        flushed = 0
+        try:
+            while ws in self.clients:
+                buffered = self._handshaking.get(ws)
+                if not buffered or flushed >= max_flush:
+                    self._handshaking.pop(ws, None)
+                    return True
+                msg = buffered.popleft()
+                flushed += 1
+                failed = await self._send_one(ws, msg)
+                if failed is not None:
+                    self.discard(ws)
+                    await self._close_client(ws)
+                    return False
+        except asyncio.CancelledError:
+            self.discard(ws)
+            raise
         self._handshaking.pop(ws, None)
         return False
 
@@ -139,12 +177,7 @@ class WebSocketBroadcaster:
             return
         safe_event = {k: v for k, v in event.items() if k != "_raw"}
         try:
-            message = json.dumps(
-                safe_event,
-                ensure_ascii=False,
-                separators=(",", ":"),
-                default=_json_default,
-            )
+            message = _dumps_strict_json(safe_event)
         except Exception:
             return
         kind = str(event.get("kind", ""))

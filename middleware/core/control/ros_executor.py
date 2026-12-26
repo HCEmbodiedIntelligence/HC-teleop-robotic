@@ -127,10 +127,12 @@ class CachedWaitSetExecutor(SingleThreadedExecutor):
         return handles
 
     def _get_wait_set(self, counts: tuple[int, int, int, int, int, int]) -> Any:
-        if self._cached_wait_set is None or counts != self._cached_counts:
-            self._cached_wait_set = _rclpy.WaitSet(*counts, self._context.handle)
+        ws = self._cached_wait_set
+        if ws is None or counts != self._cached_counts:
+            ws = _rclpy.WaitSet(*counts, self._context.handle)
+            self._cached_wait_set = ws
             self._cached_counts = counts
-        return self._cached_wait_set
+        return ws
 
     def _drain_pending_tasks(self, nodes_to_use: list[Any]):
         if hasattr(self, '_ready_tasks'):
@@ -431,11 +433,9 @@ class CachedWaitSetExecutor(SingleThreadedExecutor):
 
     def shutdown(self, timeout_sec: float | None = None) -> bool:
         try:
-            reset_executor_iterator(self)
             return super().shutdown(timeout_sec=timeout_sec)
         finally:
-            self._cached_wait_set = None
-            self._cached_counts = None
+            reset_executor_iterator(self)
 
 
 def reset_executor_iterator(executor: Any) -> None:

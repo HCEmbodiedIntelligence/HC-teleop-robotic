@@ -115,6 +115,12 @@ class CameraProcessService:
         with self._lock:
             status = dict(self._status)
             stale = time.monotonic() - self._status_at > 2
+        inactive_state = str(status.get("state") or "") in {
+            "error",
+            "failed",
+            "stopped",
+            "disabled",
+        }
         if stale:
             status['receiver_stale'] = True
             status['receiver_age_ms'] = None
@@ -123,7 +129,17 @@ class CameraProcessService:
                         'receiver_stale', 'receiver_reported', 'receiver_session_id',
                         'receiver_metrics_source', 'receiver_loss_pattern'}:
                     status[key] = None
-            for key in ("capture_fps", "decoded_fps", "webrtc_send_fps", "webrtc_submit_fps", "webrtc_output_fps"):
+        if stale or inactive_state:
+            for key in (
+                "capture_fps",
+                "decoded_fps",
+                "webrtc_send_fps",
+                "webrtc_submit_fps",
+                "webrtc_output_fps",
+                "webrtc_encode_ms",
+                "webrtc_submit_to_transport_p95_ms",
+                "webrtc_submit_to_transport_p99_ms",
+            ):
                 status[key] = 0.0
         return status
 

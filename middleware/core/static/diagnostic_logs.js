@@ -1147,8 +1147,6 @@
         return false;
       }
       if (existing) removeCard(id, false);
-      evictIfNeeded(normLevel);
-      if (cards.size >= maxVisible) return false;
       if ((source || 'log') === 'log' && subsystem && (normLevel === 'error' || normLevel === 'critical')) {
         const existingBlocker = cards.get(`blocker:recent_subsystem_error:${subsystem}`);
         if (existingBlocker) {
@@ -1164,6 +1162,8 @@
         dismissedSubsystems.delete(subsystem);
         removeCard(`blocker:recent_subsystem_error:${subsystem}`, false);
       }
+      evictIfNeeded(normLevel);
+      if (cards.size >= maxVisible) return false;
 
       const node = el('div', `alert-popup ${normLevel}`);
       node.setAttribute('role', normLevel === 'warning' ? 'status' : 'alert');

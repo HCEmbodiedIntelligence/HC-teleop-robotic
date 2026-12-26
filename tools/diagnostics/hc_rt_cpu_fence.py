@@ -19,7 +19,42 @@ PROTECTED_COMMS = {
     "control-actor",
     "hc_tj_marvin_br",
     "controller_v2_3",
+    "openarmx_hc_rob",
+    "humanoid_driver",
+    "control_v2_3_ro",
 }
+
+PROTECTED_CMDLINE_TOKENS = (
+    "openarmx_hc_robot_adapter",
+    "humanoid_driver_runtime_node",
+    "control_v2_3_ros2.py",
+    "controller_v2_3_ros2_cpp",
+    "humanoid_motion_control_node",
+    "hc_tj_marvin_bridge",
+)
+
+
+def _is_protected_rt_tid(pid: int, tid: int, comm: str, cmdline: str) -> bool:
+    if comm in PROTECTED_COMMS:
+        return True
+    if tid == pid and cmdline and any(tok in cmdline for tok in PROTECTED_CMDLINE_TOKENS):
+        return True
+    if hasattr(os, "sched_getscheduler"):
+        try:
+            sched = os.sched_getscheduler(tid)
+            rt_policies = {
+                p
+                for p in (
+                    getattr(os, "SCHED_FIFO", None),
+                    getattr(os, "SCHED_RR", None),
+                )
+                if p is not None
+            }
+            if sched in rt_policies:
+                return True
+        except OSError:
+            pass
+    return False
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 if (_REPO_ROOT / "tools" / "runtime" / "cpu_topology.py").is_file():
@@ -116,7 +151,11 @@ def _resolve_fence_policy() -> dict[str, object]:
             src = str(cand)
             for raw in cand.read_text(encoding="utf-8", errors="replace").splitlines():
                 line = raw.strip()
-                if not line or line.startswith("#") or "=" not in line:
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("export ") or line.startswith("export\t"):
+                    line = line[6:].lstrip()
+                if "=" not in line or line.startswith("#"):
                     continue
                 k, v = line.split("=", 1)
                 v = v.strip()
@@ -249,9 +288,11 @@ def sweep_once(policy: dict[str, object] | None = None) -> int:
                 if not (cur & forbidden):
                     continue
                 comm = (p / "task" / str(tid) / "comm").read_text(encoding="utf-8", errors="replace").strip()
-                if comm in PROTECTED_COMMS:
+                if _is_protected_rt_tid(pid, tid, comm, cmdline):
                     continue
                 nxt = (cur - forbidden) & effective_online
+                if not nxt:
+                    nxt = safe_system_cores or (effective_online - forbidden)
                 if nxt and nxt != cur:
                     os.sched_setaffinity(tid, nxt)
                     moved += 1
@@ -263,36 +304,48 @@ def sweep_once(policy: dict[str, object] | None = None) -> int:
 def print_status() -> int:
     pol = _resolve_fence_policy()
     fmt = pol["fmt"]  # type: ignore[assignment]
+    min_cores = max(1, int(pol.get("min_cores", 12)))  # type: ignore[arg-type]
+    raw_online = pol.get("online_cores")
+    eff_online: set[int] = (
+        set(raw_online)  # type: ignore[arg-type]
+        if isinstance(raw_online, (set, frozenset, list, tuple))
+        else _detect_effective_online_cpus()
+    )
+    fence_active = len(eff_online) >= min_cores
     rt_cores: set[int] = pol["rt_exclusive_cores"]  # type: ignore[assignment]
     occupants: dict[int, list[str]] = {c: [] for c in sorted(rt_cores)}
     leaks = 0
-    for entry in os.listdir("/proc"):
-        if not entry.isdigit():
-            continue
-        p = Path("/proc") / entry
-        try:
-            raw_cmd = (p / "cmdline").read_bytes()
-            if not raw_cmd:
+    if fence_active:
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
                 continue
-            task_dir = p / "task"
-            for t in os.listdir(task_dir):
-                if not t.isdigit():
+            pid = int(entry)
+            p = Path("/proc") / entry
+            try:
+                raw_cmd = (p / "cmdline").read_bytes()
+                if not raw_cmd:
                     continue
-                tid = int(t)
-                aff = set(os.sched_getaffinity(tid))
-                overlap = aff & rt_cores
-                if not overlap:
-                    continue
-                comm = (task_dir / t / "comm").read_text(encoding="utf-8", errors="replace").strip()
-                for c in sorted(overlap):
-                    occupants[c].append(f"PID={entry}/TID={tid}({comm})")
-                if comm not in PROTECTED_COMMS:
-                    leaks += 1
-        except OSError:
-            continue
+                cmdline = raw_cmd.replace(b"\x00", b" ").decode("utf-8", errors="replace")
+                task_dir = p / "task"
+                for t in os.listdir(task_dir):
+                    if not t.isdigit():
+                        continue
+                    tid = int(t)
+                    aff = set(os.sched_getaffinity(tid))
+                    overlap = aff & rt_cores
+                    if not overlap:
+                        continue
+                    comm = (task_dir / t / "comm").read_text(encoding="utf-8", errors="replace").strip()
+                    for c in sorted(overlap):
+                        occupants[c].append(f"PID={entry}/TID={tid}({comm})")
+                    if not _is_protected_rt_tid(pid, tid, comm, cmdline):
+                        leaks += 1
+            except OSError:
+                continue
 
     report = {
         "topology_source": pol["source_file"],
+        "active": fence_active,
         "has_ethercat_master": pol["has_ethercat_master"],
         "fence_daemon_cpu": pol["fence_daemon_cpu"],
         "rt_exclusive_cpus": fmt(rt_cores),
@@ -324,9 +377,15 @@ def main() -> None:
     if "--daemon" in sys.argv:
         while True:
             # Re-read topology file every 5s so live edits take effect without daemon restart
-            pol = _resolve_fence_policy()
+            try:
+                pol = _resolve_fence_policy()
+            except Exception as exc:
+                sys.stderr.write(f"[hc-rt-cpu-fence] warning: reload failed: {exc}\n")
             for _ in range(10):
-                sweep_once(pol)
+                try:
+                    sweep_once(pol)
+                except Exception as exc:
+                    sys.stderr.write(f"[hc-rt-cpu-fence] warning: sweep failed: {exc}\n")
                 time.sleep(0.5)
     else:
         moved = sweep_once(pol)

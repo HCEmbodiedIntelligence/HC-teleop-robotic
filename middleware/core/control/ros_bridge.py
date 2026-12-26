@@ -131,6 +131,7 @@ class RosBridge:
             right_gripper_override=self._legacy_enabled,
             begin_return_hold=self._begin_return_hold,
             begin_takeover_hold=self._begin_takeover_hold,
+            output_blocked=lambda: bool(self._estop_latched or self._actor_output_blocked()),
         )
         self._trackers: dict[str, TopicHealthTracker] = {}
         mux_config = config.get("command_mux", {})
@@ -140,6 +141,8 @@ class RosBridge:
             mux_config.get("output_topic", "/action/joint_states")
         )
         self._command_output_enabled = True
+        self._estop_latched = False
+        self._stop_topic = str(config.get("stop_topic") or "/control/emergency_stop")
         self._hardware_ready = False
         self._hardware_ready_last = -math.inf
         self._ready_timeout = float(mux_config.get("hardware_ready_timeout_sec", 0.5))
@@ -644,6 +647,9 @@ class RosBridge:
 
     def emergency_stop(self, topic: str, reason: str) -> bool:
         with self._lock:
+            self._estop_latched = True
+            if topic:
+                self._stop_topic = str(topic)
             self.ownership.fault(reason, estop=True)
             self._revoke_locked()
             self._command_output_enabled = False
@@ -668,6 +674,8 @@ class RosBridge:
                 if enabled:
                     raise ValueError("intervention resume must return to HOLD")
                 self.ownership.hold()
+            if enabled:
+                self._estop_latched = False
             self._revoke_locked()
             self._command_output_enabled = bool(enabled)
             epoch = self._output_epoch
@@ -746,7 +754,15 @@ class RosBridge:
             self._command_source = "vr"
             self._enqueue("control_source", "vr")
             self._enqueue(
-                "publish", ("/control/teleop/enabled", "std_msgs/msg/Bool", {"data": True})
+                "publish",
+                (
+                    "/control/teleop/enabled",
+                    "std_msgs/msg/Bool",
+                    {
+                        "data": bool(self._command_output_enabled)
+                        and not bool(getattr(self, "_estop_latched", False))
+                    },
+                ),
             )
         if self._permit_sender is not None:
             self._permit_sender(token, phase, cutoff_ns, active)
@@ -762,8 +778,18 @@ class RosBridge:
     def _handover_control_ready_locked(self) -> bool:
         return HandoverHoldController.handover_control_ready_locked(self)
 
-    def recover_intervention(self) -> None:
+    def recover_intervention(self, stop_topic: str | None = None) -> None:
         with self._lock:
+            if getattr(self, "_estop_latched", False):
+                raise ValueError(
+                    "safety stop is active; clear emergency stop before recovering intervention"
+                )
+            if stop_topic:
+                self._recovery_stop_topic = str(stop_topic)
+            elif not getattr(self, "_recovery_stop_topic", ""):
+                self._recovery_stop_topic = str(
+                    getattr(self, "_stop_topic", "") or "/control/emergency_stop"
+                )
             control = self.ownership
             if control.state not in {"FAULT", "ESTOP"}:
                 control.recover(control_ready=self.control_ready())
@@ -781,19 +807,27 @@ class RosBridge:
     def resume_safety_during_intervention(
         self, stop_topic: str = "/control/emergency_stop"
     ) -> dict[str, Any]:
-        topic = str(stop_topic or "/control/emergency_stop")
+        topic = str(
+            stop_topic or getattr(self, "_stop_topic", "") or "/control/emergency_stop"
+        )
         with self._lock:
             control = self.ownership
             if not control.active:
                 return {"pending_recovery": False, "state": control.state}
-            if control.state in {"FAULT", "ESTOP"}:
-                self._recovery_stop_topic = topic
-                self.recover_intervention()
-                pending = bool(
-                    getattr(self, "_recovery", None)
-                    and control.state in {"FAULT", "ESTOP"}
-                )
-                return {"pending_recovery": pending, "state": control.state}
+            prev_latched = bool(getattr(self, "_estop_latched", False))
+            self._estop_latched = False
+            self._recovery_stop_topic = topic
+            try:
+                if control.state in {"FAULT", "ESTOP"}:
+                    self.recover_intervention(stop_topic=topic)
+                    pending = bool(
+                        getattr(self, "_recovery", None)
+                        and control.state in {"FAULT", "ESTOP"}
+                    )
+                    return {"pending_recovery": pending, "state": control.state}
+            except Exception:
+                self._estop_latched = prev_latched
+                raise
             # In HOLD or active AUTO/MANUAL/TAKEOVER/RETURNING, unlatch ROS emergency stop
             # and hardware enable without interrupting running control or deadlocking HOLD
             # on hardware_ready before E-Stop clears.
@@ -928,12 +962,20 @@ class RosBridge:
                     callback_input_work_ms=(time.monotonic_ns() - acquired_ns) / 1e6,
                 )
             if accepted and resume and not pause and control.active:
-                if control.state == "HOLD" and not self._actor_output_blocked():
+                if (
+                    control.state == "HOLD"
+                    and not getattr(self, "_estop_latched", False)
+                    and not self._actor_output_blocked()
+                ):
                     control.start_auto(
                         recording_ready=control.capture_ready(),
                         control_ready=self.control_ready(),
                     )
-                elif control.state in {"FAULT", "ESTOP"} and not self._actor_output_blocked():
+                elif (
+                    control.state in {"FAULT", "ESTOP"}
+                    and not getattr(self, "_estop_latched", False)
+                    and not self._actor_output_blocked()
+                ):
                     self.recover_intervention()
             if (
                 accepted

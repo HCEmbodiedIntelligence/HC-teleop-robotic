@@ -138,9 +138,24 @@ hc_is_auto_exported_topology_var() {
   return 1
 }
 
+_hc_trim_ws() {
+  local s="${1-}"
+  s="${s#"${s%%[![:space:]]*}"}"
+  s="${s%"${s##*[![:space:]]}"}"
+  printf '%s' "${s}"
+}
+
+_hc_compact_cpu_spec() {
+  local raw
+  raw="$(_hc_trim_ws "${1-}")"
+  _hc_parse_cpu_spec "${raw}" >/dev/null 2>&1 || return 1
+  printf '%s' "${raw//[[:space:]]/}"
+}
+
 _hc_normalize_single_cpu_spec() {
   local raw="${1-}"
-  local trimmed="${raw//[[:space:]]/}"
+  local trimmed
+  trimmed="$(_hc_trim_ws "${raw}")"
   local lower="${trimmed,,}"
   if [[ -z "${lower}" ]]; then
     printf '%s' ""
@@ -148,6 +163,8 @@ _hc_normalize_single_cpu_spec() {
     printf '%s' "off"
   elif [[ "${lower}" == "auto" ]]; then
     printf '%s' "auto"
+  elif _hc_compact_cpu_spec "${trimmed}"; then
+    return 0
   else
     printf '%s' "${trimmed}"
   fi
@@ -156,12 +173,15 @@ _hc_normalize_single_cpu_spec() {
 _hc_normalize_pool_spec() {
   local raw="${1:-}"
   local fallback="${2:-}"
-  local trimmed="${raw//[[:space:]]/}"
+  local trimmed
+  trimmed="$(_hc_trim_ws "${raw}")"
   local lower="${trimmed,,}"
   if [[ -z "${lower}" || "${lower}" == "auto" ]]; then
     printf '%s' "${fallback}"
   elif [[ "${lower}" == "off" || "${lower}" == "none" || "${lower}" == "false" ]]; then
     printf '%s' "off"
+  elif _hc_compact_cpu_spec "${trimmed}"; then
+    return 0
   else
     printf '%s' "${trimmed}"
   fi
@@ -170,7 +190,7 @@ _hc_normalize_pool_spec() {
 hc_load_cpu_topology() {
   local root="${1:-}"
   local _managed_vars=(
-    HC_SUPPORT_CPUS HC_X1_SUPPORT_CPUS
+    HC_SUPPORT_CPUS HC_X1_SUPPORT_CPUS HC_TELEOP_CPU
     HC_MEDIA_CPUS HC_X1_MEDIA_CPUS
     HC_RECORDING_CPUS HC_DATASET_CPUS
     HC_V23_CPU HC_CONTROL_CPU
@@ -211,6 +231,7 @@ hc_load_cpu_topology() {
   # Preserve any explicit caller overrides passed via environment before sourcing defaults
   local _ov_support="${HC_SUPPORT_CPUS-__UNSET__}"
   local _ov_x1_support="${HC_X1_SUPPORT_CPUS-__UNSET__}"
+  local _ov_teleop_cpu="${HC_TELEOP_CPU-__UNSET__}"
   local _ov_media="${HC_MEDIA_CPUS-__UNSET__}"
   local _ov_x1_media="${HC_X1_MEDIA_CPUS-__UNSET__}"
   local _ov_rec_cpus="${HC_RECORDING_CPUS-__UNSET__}"
@@ -319,6 +340,24 @@ hc_load_cpu_topology() {
   else
     HC_X1_SUPPORT_CPUS="$(_hc_normalize_pool_spec "${HC_X1_SUPPORT_CPUS}" "${HC_SUPPORT_CPUS}")"
   fi
+  # Keep adapters/start.sh unmodified: when HC_SUPPORT_CPUS is "off", its _resolve_teleop_cpu()
+  # falls back to printing HC_SUPPORT_CPUS ("off") for HC_TELEOP_CPU=auto or 1..4 unless
+  # HC_TELEOP_CPU itself is normalized to "off".
+  if [[ "${HC_SUPPORT_CPUS}" == "off" ]]; then
+    local _teleop_norm=""
+    [[ "${_ov_teleop_cpu}" != "__UNSET__" ]] && _teleop_norm="$(_hc_trim_ws "${_ov_teleop_cpu}")"
+    _teleop_norm="${_teleop_norm,,}"
+    if [[ "${_ov_teleop_cpu}" == "__UNSET__" || "${_teleop_norm}" == "auto" || "${_teleop_norm}" =~ ^[1-4]$ ]]; then
+      HC_TELEOP_CPU="off"
+      export HC_TELEOP_CPU
+    else
+      HC_TELEOP_CPU="${_ov_teleop_cpu}"
+      export HC_TELEOP_CPU
+    fi
+  elif [[ "${_ov_teleop_cpu}" != "__UNSET__" ]]; then
+    HC_TELEOP_CPU="${_ov_teleop_cpu}"
+    export HC_TELEOP_CPU
+  fi
 
   if [[ "${_ov_media}" != "__UNSET__" ]]; then
     HC_MEDIA_CPUS="${_ov_media}"
@@ -402,12 +441,14 @@ hc_load_cpu_topology() {
 }
 
 _hc_parse_cpu_spec() {
-  local spec="${1//[[:space:]]/}"
+  local spec
+  spec="$(_hc_trim_ws "${1-}")"
   [[ -z "${spec}" || "${spec}" == *, || "${spec}" == ,* || "${spec}" == *,,* ]] && return 1
   local -a parts=()
   local IFS=',' part start end idx emitted=0
   read -r -a parts <<< "${spec}"
   for part in "${parts[@]}"; do
+    part="$(_hc_trim_ws "${part}")"
     [[ -z "${part}" ]] && return 1
     if [[ "${part}" =~ ^([0-9]+)-([0-9]+)$ ]]; then
       start="$(( 10#${BASH_REMATCH[1]} ))"
