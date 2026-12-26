@@ -328,6 +328,7 @@ class IsolatedRosBridge:
             "slow_command_stages",
             "control_contention_samples",
             "control_process",
+            "recovery_pending",
             "authorization_fence",
             "snapshot_monotonic_ns",
         ):
@@ -537,6 +538,15 @@ class IsolatedRosBridge:
 
     def recover_intervention(self, *, expected_fence: Any = None) -> Any:
         return self._rpc("recover_intervention", expected_fence=expected_fence)
+
+    def resume_safety_during_intervention(
+        self, stop_topic: str = "/control/emergency_stop", *, expected_fence: Any = None
+    ) -> Any:
+        return self._rpc(
+            "resume_safety_during_intervention",
+            stop_topic,
+            expected_fence=expected_fence,
+        )
 
     def set_control_source(self, source: str) -> Any:
         source = str(source).strip().lower()

@@ -778,6 +778,28 @@ class RosBridge:
                 self._recovery = (control.token, time.monotonic())
                 self._enqueue("ownership_recover", self._recovery)
 
+    def resume_safety_during_intervention(
+        self, stop_topic: str = "/control/emergency_stop"
+    ) -> dict[str, Any]:
+        topic = str(stop_topic or "/control/emergency_stop")
+        with self._lock:
+            control = self.ownership
+            if not control.active:
+                return {"pending_recovery": False, "state": control.state}
+            if control.state in {"FAULT", "ESTOP"}:
+                self._recovery_stop_topic = topic
+                self.recover_intervention()
+                pending = bool(
+                    getattr(self, "_recovery", None)
+                    and control.state in {"FAULT", "ESTOP"}
+                )
+                return {"pending_recovery": pending, "state": control.state}
+            # In HOLD or active AUTO/MANUAL/TAKEOVER/RETURNING, unlatch ROS emergency stop
+            # and hardware enable without interrupting running control or deadlocking HOLD
+            # on hardware_ready before E-Stop clears.
+            self._enqueue("resume_intervention_estop", (topic, control.token))
+            return {"pending_recovery": False, "state": control.state}
+
     def _timed_callback(self, name: str, callback: Callable) -> Callable:
         def measured(*args: Any, **kwargs: Any) -> Any:
             if self._control_actor_mode:

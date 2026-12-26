@@ -1064,10 +1064,35 @@ class CommandDispatcher:
                             continue
                         from std_msgs.msg import Bool
 
+                        recover_stop_topic = str(
+                            getattr(bridge, "_recovery_stop_topic", "")
+                            or "/control/emergency_stop"
+                        )
                         bridge._publisher(
                             node,
                             publishers,
-                            "/control/emergency_stop",
+                            recover_stop_topic,
+                            "std_msgs/msg/Bool",
+                            Bool,
+                        ).publish(Bool(data=False))
+                        bridge._hardware_enable_sent_epoch = None
+                        bridge._publish_hardware_enable_locked(node, publishers, True)
+                elif command == "resume_intervention_estop":
+                    stop_topic, expected_token = args
+                    with bridge._lock:
+                        if (
+                            not bridge.ownership.active
+                            or bridge.ownership.state in {"FAULT", "ESTOP"}
+                            or bridge.ownership.token != expected_token
+                            or bridge._actor_output_blocked()
+                        ):
+                            continue
+                        from std_msgs.msg import Bool
+
+                        bridge._publisher(
+                            node,
+                            publishers,
+                            str(stop_topic or "/control/emergency_stop"),
                             "std_msgs/msg/Bool",
                             Bool,
                         ).publish(Bool(data=False))

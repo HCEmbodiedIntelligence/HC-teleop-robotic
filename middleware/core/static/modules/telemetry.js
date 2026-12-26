@@ -3,9 +3,12 @@ import {
   $$,
   beginControlMutation,
   config,
+  configActionInFlight,
   controlMutationPending,
   endControlMutation,
+  latestRecordingActive,
   setControlMutationPending,
+  setLatestRecordingActive,
   setLatestTopicHealth,
   setState,
   setText,
@@ -122,8 +125,19 @@ function syncBlockerActionDisabled() {
   }
 }
 
+export function syncConfigActionButtons() {
+  const busy = configActionInFlight || isControlBusy();
+  for (const id of ['activateProfile', 'saveConfig', 'saveCameras']) {
+    const btn = $('#' + id);
+    if (btn) btn.disabled = busy;
+  }
+  const saveRec = $('#saveRecording');
+  if (saveRec) saveRec.disabled = busy || latestRecordingActive;
+}
+
 export function syncControlBusyUi() {
   syncSafetyButtonDisabled();
+  syncConfigActionButtons();
   if (typeof document?.querySelectorAll === 'function') {
     renderIntervention(interventionStatus, interventionCapture);
     if (latestRosSnapshot) {
@@ -934,15 +948,15 @@ export function renderStatus(data) {
   setText('#wsClients',data.websocket_clients||0);
   const recording=data.recording||{};
   const isRecording=Boolean(recording.recording);
+  setLatestRecordingActive(isRecording);
   if($('#recordingBadge')) {
     $('#recordingBadge').className = isRecording ? 'recording-badge active' : 'recording-badge';
     $('#recordingBadgeText').textContent = isRecording ? `正在录制 (${recording.messages||0} 条)` : '未录制';
   }
   if($('#startRecordingBtn')) $('#startRecordingBtn').disabled = isRecording;
   if($('#stopRecordingBtn')) $('#stopRecordingBtn').disabled = !isRecording;
-  for (const id of ['#topicRecordingFormat', '#saveRecording']) {
-    if ($(id)) $(id).disabled = isRecording;
-  }
+  if ($('#topicRecordingFormat')) $('#topicRecordingFormat').disabled = isRecording;
+  syncConfigActionButtons();
   if($('#recordingMeta')) {
     $('#recordingMeta').textContent = isRecording
       ? `正在录制：已写入 ${recording.messages||0} 条消息到 ${recording.path||''}`

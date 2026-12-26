@@ -87,16 +87,16 @@
             <button id="interventionHome" disabled>回零</button>
             <button data-intervention="recover" disabled>故障复位</button>
             <!-- TODO(inference-reset): 待推理机客户端订阅 /control/motion/reset 并回传确认后去掉待支持提示 -->
-            <button type="button" id="interventionResetInference" title="TODO 待推理端接入 /control/motion/reset 订阅后自动重置会话；当前仍需在推理机重启推理客户端">重置推理 · 待推理端支持</button>
+            <button type="button" id="interventionResetInference" disabled title="TODO 待推理端接入 /control/motion/reset 订阅后自动重置会话；当前仍需在推理机重启推理客户端">重置推理 · 待推理端支持</button>
             <button data-intervention="disable" disabled>结束模型控制，切回 VR</button>
           </div>
         </article>
         <article class="panel source-panel">
           <div class="panel-title"><div><h2>控制源切换</h2><p id="controlSourceHint">用于普通控制时选择 VR、程序或外骨骼；DAgger 接管内由 Grip 自动接管和交还，无需手动切源。</p></div><span id="muxSafetyBadge" class="tag">等待状态</span></div>
           <div class="source-switch">
-            <button id="sourceVr" data-source="vr"><strong>VR / IK</strong><small id="vrSourceStatus">未检测</small></button>
-            <button id="sourceMotion" data-source="motion"><strong>Move / Servo</strong><small>模型/程序控制</small></button>
-            <button id="sourceExoskeleton" data-source="exoskeleton"><strong>外骨骼</strong><small id="exoSourceStatus">未检测</small></button>
+            <button id="sourceVr" data-source="vr" disabled><strong>VR / IK</strong><small id="vrSourceStatus">未检测</small></button>
+            <button id="sourceMotion" data-source="motion" disabled><strong>Move / Servo</strong><small>模型/程序控制</small></button>
+            <button id="sourceExoskeleton" data-source="exoskeleton" disabled><strong>外骨骼</strong><small id="exoSourceStatus">未检测</small></button>
           </div>
           <dl class="monitor-stats"><div><dt>VR 输入</dt><dd><code id="vrCommandTopic">/control/vr/joint_states</code></dd></div><div><dt>外骨骼输入</dt><dd><code id="exoCommandTopic">/control/exoskeleton/joint_states</code></dd></div><div><dt>机器人输出</dt><dd><code id="outputCommandTopic">/action/joint_states</code></dd></div><div><dt>硬件状态</dt><dd id="hardwareReadyState">未知</dd></div><div><dt>状态时效</dt><dd id="hardwareReadyAge">未知</dd></div><div><dt>累计拒绝</dt><dd id="muxRejected">0</dd></div><div><dt>累计转发（各通道合计）</dt><dd id="muxForwarded">0</dd></div></dl>
         </article>
@@ -905,7 +905,7 @@
 
   <div id="alertPopupStack" class="alert-popup-stack" aria-live="polite" aria-label="实时异常提醒"></div>
   <script src="/static/storage_panel.js?v=10"></script>
-  <script src="/static/diagnostic_logs.js?v=13-clear-decay"></script>
-  <script type="module" src="/static/modules/main.js?v=5-safety-source-sync"></script>
+  <script src="/static/diagnostic_logs.js?v=14-session-scoped"></script>
+  <script type="module" src="/static/modules/main.js?v=6-scoped-config"></script>
 </body>
 </html>

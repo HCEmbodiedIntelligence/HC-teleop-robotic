@@ -145,7 +145,13 @@ def _lower_recording_priority(nice_delta: int | None = None) -> None:
     """Best-effort process priority reduction and CPU isolation for recording workers."""
     try:
         if os.name == "posix":
-            os.nice(_resolve_recording_nice(nice_delta))
+            target_nice = _resolve_recording_nice(nice_delta)
+            cur_nice = os.nice(0)
+            if isinstance(cur_nice, int) and not isinstance(cur_nice, bool):
+                if cur_nice < target_nice:
+                    os.nice(target_nice - cur_nice)
+            else:
+                os.nice(target_nice)
         elif os.name == "nt":
             import ctypes
 

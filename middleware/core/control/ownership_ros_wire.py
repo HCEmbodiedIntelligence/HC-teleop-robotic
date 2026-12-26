@@ -176,6 +176,7 @@ class OwnershipRosWiring:
 
     def tick(self) -> None:
         bridge = self.bridge
+        recovery_settled = False
         with bridge._lock:
             ownership = bridge.ownership
             ownership.watchdog()
@@ -188,9 +189,11 @@ class OwnershipRosWiring:
                     bridge._recovery = None
                     bridge._hardware_enable_sent_epoch = None
                     bridge._publish_hardware_enable_locked(self.node, self.publishers, False)
+                    recovery_settled = True
                 elif bridge._hardware_ready_last > recovery[1] and bridge.control_ready():
                     bridge._recovery = None
                     ownership.recover(control_ready=True)
+                    recovery_settled = True
             if (
                 ownership.state in {"AUTO", "MANUAL"}
                 and bridge._boundary
@@ -219,6 +222,10 @@ class OwnershipRosWiring:
                 bridge._source_cutoff = ownership.cutoff_ns * 1e-9
                 bridge._command_output_enabled = True
                 bridge._publish_hardware_enable_locked(self.node, self.publishers, True)
+        if recovery_settled:
+            dirty_cb = getattr(bridge, "_on_state_snapshot_dirty", None)
+            if callable(dirty_cb):
+                dirty_cb()
         bridge._tick_handover_holds()
 
     def on_ack(self, msg: Any) -> None:

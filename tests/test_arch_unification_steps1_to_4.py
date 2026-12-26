@@ -1035,3 +1035,146 @@ def test_round3_qos_observer_detach_prunes_mismatches_and_unblocks_active_blocke
         assert evaluate_active_blockers(cleared_status)["state"] == "ready"
     finally:
         obs.close()
+
+
+def test_round7_non_isolated_mux_joint_obs_ingestion_and_teardown_executor_order(monkeypatch):
+    pytest.importorskip("rclpy")
+    from middleware.core.control.command_dispatcher import CommandDispatcher
+    from middleware.core.control.ros_bridge import RosBridge
+    from middleware.core.control.ros_bridge_runner import RosBridgeRunner
+    from rosidl_runtime_py.convert import message_to_ordereddict
+    from rosidl_runtime_py.utilities import get_message
+    from sensor_msgs.msg import JointState
+
+    # 1. P2-1: Real non-isolated RosBridge + RosBridgeRunner where _setup_command_mux runs before
+    # _setup_telemetry_subscriptions and /observation/joint_states has outputs: ["record"] (no
+    # websocket telemetry subscription): mux's observation_callback MUST populate
+    # bridge._latest_observed_joint_names for hardware_manifest!
+    monkeypatch.setattr(
+        CommandDispatcher,
+        "expected_action_joints",
+        staticmethod(lambda _b: ("Joint1_L", "Joint1_R")),
+    )
+    domain_id = int(os.environ.get("ROS_DOMAIN_ID", "181"))
+    live_bridge = RosBridge(
+        {
+            "enabled": True,
+            "domain_id": domain_id,
+            "node_name": "test_r7_non_iso_mux_obs",
+            "rosout_diagnostics": False,
+            "command_mux": {"enabled": True, "observation_topic": "/observation/joint_states"},
+            "subscriptions": [
+                {
+                    "topic": "/observation/joint_states",
+                    "type": "sensor_msgs/msg/JointState",
+                    "enabled": True,
+                    "outputs": ["record"],
+                }
+            ],
+        },
+        lambda *_a, **_kw: None,
+    )
+    live_runner = RosBridgeRunner(live_bridge)
+    try:
+        live_runner._init_nodes_and_executors(domain_id)
+        live_runner._setup_command_mux()
+        live_runner._setup_telemetry_subscriptions(get_message, message_to_ordereddict)
+        assert live_runner._joint_obs_ingested is True
+        pub = live_runner.node.create_publisher(JointState, "/observation/joint_states", 10)
+        msg = JointState()
+        msg.name = ["Joint1_L", "Joint2_L", "Joint1_R"]
+        msg.position = [0.1, 0.2, 0.3]
+        deadline = time.monotonic() + 2.0
+        while not getattr(live_bridge, "_latest_observed_joint_names", None) and time.monotonic() < deadline:
+            pub.publish(msg)
+            live_runner.control_executor.spin_once(timeout_sec=0.05)
+        assert live_bridge._latest_observed_joint_names == ["Joint1_L", "Joint2_L", "Joint1_R"]
+        assert live_bridge._latest_observed_joints_mono > 0.0
+    finally:
+        live_runner._teardown()
+
+    # 2. P2-2: _teardown() shuts down and joins ALL 6 executor threads BEFORE calling
+    # QosEventObserver.close(), and catches RuntimeError from close() without leaking nodes or dataset_process!
+    class _FakeNode:
+        def __init__(self, label: str):
+            self.label = label
+            self.destroyed = False
+
+        def destroy_node(self):
+            self.destroyed = True
+
+    events: list[str] = []
+
+    class _RecExec:
+        def __init__(self, tag: str):
+            self.tag = tag
+
+        def shutdown(self, timeout_sec=None):
+            events.append(f"shutdown:{self.tag}")
+
+        def remove_node(self, n):
+            events.append(f"remove:{self.tag}:{n.label}")
+
+    class _RecThread:
+        def __init__(self, tag: str):
+            self.tag = tag
+
+        def join(self, timeout=None):
+            events.append(f"join:{self.tag}")
+
+    class _FailingObserver:
+        def close(self):
+            events.append("qos_close")
+            raise RuntimeError("simulated hung observer timeout")
+
+    stub_bridge = SimpleNamespace(
+        _control_actor_mode=False,
+        _qos_event_observer=_FailingObserver(),
+        _permit_sender=object(),
+        _control_clock=SimpleNamespace(close=lambda: events.append("clock_close")),
+        status=lambda: {"state": "running"},
+        _set_status=lambda **kw: events.append(f"status:{kw}"),
+    )
+    runner = RosBridgeRunner(stub_bridge)
+    runner.node = _FakeNode("main")
+    runner.command_node = _FakeNode("cmd")
+    runner.control_node = _FakeNode("ctrl")
+    runner.telemetry_node = _FakeNode("tel")
+    runner.hand_node = _FakeNode("hand")
+    runner.camera_node = _FakeNode("camera")
+    runner.telemetry_executor = _RecExec("telemetry")
+    runner.telemetry_executor_thread = _RecThread("telemetry")
+    runner.control_executor = _RecExec("control")
+    runner.control_executor_thread = _RecThread("control")
+    runner.command_executor = _RecExec("command")
+    runner.command_executor_thread = _RecThread("command")
+    runner.hand_executor = _RecExec("hand")
+    runner.hand_executor_thread = _RecThread("hand")
+    runner.camera_executor = _RecExec("camera")
+    runner.camera_executor_thread = _RecThread("camera")
+    runner.executor = _RecExec("main")
+    runner.executor_thread = _RecThread("main")
+    runner.dataset_process = SimpleNamespace(close=lambda: events.append("dataset_close"))
+    runner.robot_api_boundary = SimpleNamespace(close=lambda: events.append("boundary_close"))
+    runner.context = SimpleNamespace(try_shutdown=lambda: events.append("ctx_shutdown"))
+
+    runner._teardown()
+
+    qos_idx = events.index("qos_close")
+    for tag in ("telemetry", "control", "command", "hand", "camera", "main"):
+        assert events.index(f"shutdown:{tag}") < qos_idx
+        assert events.index(f"join:{tag}") < qos_idx
+    # Even though qos_close raised RuntimeError, dataset_process and all 6 nodes were still cleaned up!
+    assert "dataset_close" in events
+    assert "boundary_close" in events
+    assert "clock_close" in events
+    assert "ctx_shutdown" in events
+    for n in (
+        runner.telemetry_node,
+        runner.camera_node,
+        runner.command_node,
+        runner.hand_node,
+        runner.control_node,
+        runner.node,
+    ):
+        assert n.destroyed is True

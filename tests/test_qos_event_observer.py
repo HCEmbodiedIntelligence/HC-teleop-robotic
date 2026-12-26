@@ -265,14 +265,16 @@ def test_detach_endpoint_restores_waitables_before_destroy(fake):
 
 
 def test_real_cached_waitset_executor_destroy_subscription_after_iterator_reset():
+    import os
     import rclpy
     from rclpy.context import Context
     from std_msgs.msg import String
     from middleware.core.control.ros_executor import CachedWaitSetExecutor, reset_executor_iterator
     from middleware.core.recording.ros_recording_executor import _reset_recording_executor_iterator
 
+    domain_id = int(os.environ.get('ROS_DOMAIN_ID', '78'))
     ctx = Context()
-    rclpy.init(args=[], context=ctx, domain_id=78)
+    rclpy.init(args=[], context=ctx, domain_id=domain_id)
     node = rclpy.create_node('test_waitset_reset_node', context=ctx, enable_rosout=False, start_parameter_services=False)
     ex = CachedWaitSetExecutor(context=ctx)
     ex.add_node(node)
@@ -283,11 +285,14 @@ def test_real_cached_waitset_executor_destroy_subscription_after_iterator_reset(
         sub1 = node.create_subscription(String, '/test/ws_reset_1', lambda m: received.append(m.data), 10)
         sub2 = node.create_subscription(String, '/test/ws_reset_2', lambda m: received.append(m.data), 10)
         ex.spin_once(timeout_sec=0.05)
-        pub1.publish(String(data='m1'))
-        pub2.publish(String(data='m2'))
-        time.sleep(0.05)
-        # First spin_once consumes 1 callback and leaves _cb_iter suspended on the 2nd ready subscription.
-        ex.spin_once(timeout_sec=0.05)
+        deadline = time.monotonic() + 2.0
+        while ex._cb_iter is None and time.monotonic() < deadline:
+            pub1.publish(String(data='m1'))
+            pub2.publish(String(data='m2'))
+            time.sleep(0.02)
+            # Consuming 1 callback when 2 subscriptions are ready leaves _cb_iter suspended.
+            ex.spin_once(timeout_sec=0.05)
+        assert ex._cb_iter is not None, 'expected CachedWaitSetExecutor._cb_iter to be suspended with a pending ready entity'
         _reset_recording_executor_iterator(ex)
         reset_executor_iterator(ex)
         assert ex._cb_iter is None

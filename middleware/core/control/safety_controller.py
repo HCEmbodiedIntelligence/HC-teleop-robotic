@@ -380,23 +380,66 @@ class SafetyController:
             return False
         if isolated and expected_fence is None:
             expected_fence = runtime.ros.authorization_fence()
+        stop_topic = runtime.config["safety"].get("stop_topic", "/control/emergency_stop")
         if (
             runtime.ros is not None
             and getattr(runtime.ros, "ownership", None)
             and runtime.ros.ownership.active
         ):
+            pending_recovery = False
+            resume_iv_fn = getattr(runtime.ros, "resume_safety_during_intervention", None)
             try:
-                if isolated:
+                if callable(resume_iv_fn):
+                    result = (
+                        resume_iv_fn(stop_topic, expected_fence=expected_fence)
+                        if isolated
+                        else resume_iv_fn(stop_topic)
+                    )
+                elif isolated:
                     result = runtime.ros.recover_intervention(expected_fence=expected_fence)
-                    if isinstance(result, dict):
-                        resumed_fence = result.get("authorization_fence")
                 else:
-                    runtime.ros.recover_intervention()
+                    result = runtime.ros.recover_intervention()
+                if isinstance(result, dict):
+                    resumed_fence = result.get("authorization_fence")
+                    pending_recovery = bool(result.get("pending_recovery"))
             except (ValueError, RuntimeError) as exc:
                 runtime._log("warning", str(exc))
                 return False
+
+            if pending_recovery:
+                deadline = time.monotonic() + 2.3
+                recovered_ok = False
+                while time.monotonic() < deadline:
+                    if (
+                        getattr(runtime, "_stopping", False)
+                        or safety_generation != getattr(runtime, "_safety_event_generation", 0)
+                    ):
+                        return False
+                    if isolated:
+                        st = runtime.ros.status() or {}
+                        own_dict = st.get("ownership") if isinstance(st.get("ownership"), dict) else {}
+                        cur_state = str(own_dict.get("state") or "").upper()
+                        still_pending = bool(st.get("recovery_pending", False))
+                    else:
+                        cur_state = str(getattr(runtime.ros.ownership, "state", "") or "").upper()
+                        still_pending = bool(getattr(runtime.ros, "_recovery", None))
+                    if cur_state and cur_state not in {"FAULT", "ESTOP"}:
+                        recovered_ok = True
+                        break
+                    if not still_pending and cur_state in {"FAULT", "ESTOP"}:
+                        runtime._log(
+                            "warning",
+                            "intervention fault recovery did not complete; safety stop remains active",
+                        )
+                        return False
+                    time.sleep(0.02)
+                if not recovered_ok:
+                    runtime._log(
+                        "warning",
+                        "intervention fault recovery timed out; safety stop remains active",
+                    )
+                    return False
         elif runtime.ros is not None:
-            stop_topic = runtime.config["safety"].get("stop_topic", "/control/emergency_stop")
             if isolated:
                 try:
                     result = runtime.ros.resume_output(stop_topic, expected_fence=expected_fence)
@@ -439,16 +482,21 @@ class SafetyController:
                     )
                 )
 
+        safety_lock = getattr(runtime, "_safety_event_lock", None)
         if isolated:
             # 较慢的 RPC 响应不得覆盖在其传输期间新到达的急停原因与 UI 事件。
-            with runtime._safety_event_lock:
+            check_fence = resumed_fence if resumed_fence is not None else expected_fence
+            with safety_lock:
                 if (
                     safety_generation != runtime._safety_event_generation
-                    or (
-                        resumed_fence is not None
-                        and tuple(resumed_fence) != runtime.ros.authorization_fence()
-                    )
+                    or check_fence is None
+                    or tuple(check_fence) != tuple(runtime.ros.authorization_fence())
                 ):
+                    return False
+                notify_resumed()
+        elif safety_lock is not None:
+            with safety_lock:
+                if safety_generation != getattr(runtime, "_safety_event_generation", 0):
                     return False
                 notify_resumed()
         else:

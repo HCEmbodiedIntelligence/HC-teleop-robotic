@@ -107,7 +107,9 @@ hc_find_cpu_topology_file() {
     "${HOME}/.config/hc-robot/cpu_topology.env" \
     "${root:+$root/runtime/cpu_topology.local.env}" \
     "${root:+$root/tools/runtime/cpu_topology.env}" \
+    "${root:+$root/../HC-teleop-robotic/runtime/cpu_topology.local.env}" \
     "${root:+$root/../HC-teleop-robotic/tools/runtime/cpu_topology.env}" \
+    "/home/niic/HC-teleop-robotic/runtime/cpu_topology.local.env" \
     "/home/niic/HC-teleop-robotic/tools/runtime/cpu_topology.env"; do
     if [[ -n "${cand}" && -f "${cand}" ]]; then
       printf '%s' "${cand}"
@@ -115,6 +117,20 @@ hc_find_cpu_topology_file() {
     fi
   done
   return 1
+}
+
+_hc_normalize_pool_spec() {
+  local raw="${1:-}"
+  local fallback="${2:-}"
+  local trimmed="${raw//[[:space:]]/}"
+  local lower="${trimmed,,}"
+  if [[ -z "${lower}" || "${lower}" == "auto" ]]; then
+    printf '%s' "${fallback}"
+  elif [[ "${lower}" == "off" || "${lower}" == "none" || "${lower}" == "false" ]]; then
+    printf '%s' "off"
+  else
+    printf '%s' "${trimmed}"
+  fi
 }
 
 hc_load_cpu_topology() {
@@ -250,8 +266,13 @@ hc_load_cpu_topology() {
   else
     HC_SUPPORT_CPUS="${def_support}"
   fi
+  HC_SUPPORT_CPUS="$(_hc_normalize_pool_spec "${HC_SUPPORT_CPUS}" "${def_support}")"
   HC_X1_SUPPORT_CPUS="${_ov_x1_support}"
-  [[ "${HC_X1_SUPPORT_CPUS}" == "__UNSET__" ]] && HC_X1_SUPPORT_CPUS="${HC_SUPPORT_CPUS}"
+  if [[ "${HC_X1_SUPPORT_CPUS}" == "__UNSET__" ]]; then
+    HC_X1_SUPPORT_CPUS="${HC_SUPPORT_CPUS}"
+  else
+    HC_X1_SUPPORT_CPUS="$(_hc_normalize_pool_spec "${HC_X1_SUPPORT_CPUS}" "${HC_SUPPORT_CPUS}")"
+  fi
 
   if [[ "${_ov_media}" != "__UNSET__" ]]; then
     HC_MEDIA_CPUS="${_ov_media}"
@@ -260,8 +281,13 @@ hc_load_cpu_topology() {
   else
     HC_MEDIA_CPUS="${HC_MEDIA_CPUS:-8-11}"
   fi
+  HC_MEDIA_CPUS="$(_hc_normalize_pool_spec "${HC_MEDIA_CPUS}" "8-11")"
   HC_X1_MEDIA_CPUS="${_ov_x1_media}"
-  [[ "${HC_X1_MEDIA_CPUS}" == "__UNSET__" ]] && HC_X1_MEDIA_CPUS="${HC_MEDIA_CPUS}"
+  if [[ "${HC_X1_MEDIA_CPUS}" == "__UNSET__" ]]; then
+    HC_X1_MEDIA_CPUS="${HC_MEDIA_CPUS}"
+  else
+    HC_X1_MEDIA_CPUS="$(_hc_normalize_pool_spec "${HC_X1_MEDIA_CPUS}" "${HC_MEDIA_CPUS}")"
+  fi
 
   [[ "${_ov_dataset}" != "__UNSET__" ]] && HC_DATASET_CPUS="${_ov_dataset}" || HC_DATASET_CPUS="${HC_DATASET_CPUS:-7}"
   [[ "${_ov_rec_cpus}" != "__UNSET__" ]] && HC_RECORDING_CPUS="${_ov_rec_cpus}" || HC_RECORDING_CPUS="${HC_RECORDING_CPUS:-${HC_MEDIA_CPUS}}"
@@ -322,7 +348,7 @@ hc_load_cpu_topology() {
     unset HC_TOPOLOGY_AUTO_EXPORTS
   fi
 
-  if command -v taskset >/dev/null 2>&1 && _hc_topology_cpus_satisfy_min_cores "${min_cores}" "${HC_MEDIA_CPUS:-}"; then
+  if command -v taskset >/dev/null 2>&1 && _hc_topology_cpus_satisfy_min_cores "${min_cores}" "${HC_MEDIA_CPUS:-}" "${HC_SUPPORT_CPUS:-}"; then
     export HC_TOPOLOGY_ACTIVE=1
   else
     export HC_TOPOLOGY_ACTIVE=0
@@ -378,7 +404,7 @@ _hc_read_cgroup_cpuset_spec() {
     stop_dir="${cg_root}"
     [[ "${cur}" == "${cg_root}/cpuset/"* ]] && stop_dir="${cg_root}/cpuset"
     while [[ -n "${cur}" ]]; do
-      for fname in cpuset.cpus.effective cpuset.cpus; do
+      for fname in cpuset.cpus.effective cpuset.effective_cpus cpuset.cpus; do
         if [[ -r "${cur}/${fname}" ]]; then
           raw="$(<"${cur}/${fname}")"
           raw="${raw//[[:space:]]/}"
@@ -398,6 +424,7 @@ _hc_read_cgroup_cpuset_spec() {
 _hc_topology_cpus_satisfy_min_cores() {
   local min_cores="$1"
   local media_spec="${2:-}"
+  local support_spec="${3:-}"
   local online_file="${_HC_CPU_ONLINE_FILE:-/sys/devices/system/cpu/online}"
   local -A online_set=() cgroup_set=() effective_set=()
   local has_online=0 has_cgroup=0 cpu raw_online raw_cg parsed
@@ -444,17 +471,19 @@ _hc_topology_cpus_satisfy_min_cores() {
 
   (( ${#effective_set[@]} >= min_cores )) || return 1
 
-  if [[ -n "${media_spec}" ]] && [[ ! "${media_spec,,}" =~ ^(auto|off|none|false)$ ]]; then
-    if parsed="$(_hc_parse_cpu_spec "${media_spec}" 2>/dev/null)" && [[ -n "${parsed}" ]]; then
-      local media_hit=0
-      while IFS= read -r cpu; do
-        if [[ -n "${cpu}" && -n "${effective_set[${cpu}]:-}" ]]; then
-          media_hit=1
-          break
-        fi
-      done <<< "${parsed}"
-      (( media_hit == 1 )) || return 1
-    fi
-  fi
+  local pool_spec pool_hit
+  for pool_spec in "${media_spec}" "${support_spec}"; do
+    [[ -z "${pool_spec}" || "${pool_spec}" == "off" ]] && continue
+    parsed="$(_hc_parse_cpu_spec "${pool_spec}" 2>/dev/null)" || return 1
+    [[ -n "${parsed}" ]] || return 1
+    pool_hit=0
+    while IFS= read -r cpu; do
+      if [[ -n "${cpu}" && -n "${effective_set[${cpu}]:-}" ]]; then
+        pool_hit=1
+        break
+      fi
+    done <<< "${parsed}"
+    (( pool_hit == 1 )) || return 1
+  done
   return 0
 }

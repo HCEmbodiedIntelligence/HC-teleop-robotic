@@ -96,7 +96,11 @@ def register_teleop_routes(
                 origin="dashboard",
             )
             if isolated
-            else runtime._on_safety_resume(reason, origin="dashboard")
+            else await asyncio.to_thread(
+                runtime._on_safety_resume,
+                reason,
+                origin="dashboard",
+            )
         )
         if not accepted:
             return web.json_response(
@@ -191,19 +195,6 @@ def register_teleop_routes(
                             status=429,
                         )
 
-                    # 立即切换实时控制仲裁与头显状态，再在 store._lock 下原子校验当前 profile 并落盘。
-                    runtime.config["ros"]["command_mux"]["source"] = source
-                    runtime.ros.publish(
-                        "/control/teleop/enabled",
-                        "std_msgs/msg/Bool",
-                        {"data": source == "vr"},
-                    )
-                    runtime.emit(
-                        envelope("control_source", "middleware", {"source": source}),
-                        ["websocket"],
-                    )
-                    SafetyController.send_snapshot(runtime, source_override=source)
-
                     profile_conflict = False
                     conflict_target_source = ""
 
@@ -242,11 +233,15 @@ def register_teleop_routes(
                         if rolled_back:
                             runtime.config["ros"]["command_mux"]["source"] = rollback_source
                             try:
-                                runtime.ros.publish(
+                                await asyncio.to_thread(
+                                    runtime.ros.publish,
                                     "/control/teleop/enabled",
                                     "std_msgs/msg/Bool",
                                     {"data": rollback_source == "vr"},
                                 )
+                            except Exception:
+                                pass
+                            try:
                                 runtime.emit(
                                     envelope("control_source", "middleware", {"source": rollback_source}),
                                     ["websocket"],
@@ -263,6 +258,7 @@ def register_teleop_routes(
                                 },
                                 status=409 if profile_conflict else 500,
                             )
+                        runtime.config["ros"]["command_mux"]["source"] = source
                         return web.json_response(
                             {
                                 "accepted": False,
@@ -272,6 +268,26 @@ def register_teleop_routes(
                             },
                             status=500,
                         )
+
+                    # store.update 已原子校验当前 profile 并完成落盘，再同步内存配置、头显状态与遥测快照。
+                    runtime.config["ros"]["command_mux"]["source"] = source
+                    try:
+                        await asyncio.to_thread(
+                            runtime.ros.publish,
+                            "/control/teleop/enabled",
+                            "std_msgs/msg/Bool",
+                            {"data": source == "vr"},
+                        )
+                    except (ValueError, RuntimeError, TimeoutError, OSError) as exc:
+                        runtime._log(
+                            "warning",
+                            f"control source switched to {source}, but /control/teleop/enabled sync skipped: {exc}",
+                        )
+                    runtime.emit(
+                        envelope("control_source", "middleware", {"source": source}),
+                        ["websocket"],
+                    )
+                    SafetyController.send_snapshot(runtime, source_override=source)
                     return web.json_response({"accepted": True, "source": source}, status=202)
 
     async def clear_arm_errors(request: web.Request) -> web.Response:
@@ -417,11 +433,9 @@ def register_teleop_routes(
         ros_obj = getattr(runtime, "ros", None)
         own_obj = getattr(ros_obj, "ownership", None) if ros_obj is not None else None
         own_state = str(getattr(own_obj, "state", "") or "").upper()
-        if own_state in {"HOLD", "AUTO", "MANUAL", "TAKEOVER", "RETURNING"} or bool(
-            getattr(own_obj, "dagger_enabled", False)
-        ):
+        if own_state in {"HOLD", "AUTO", "MANUAL", "TAKEOVER", "RETURNING"}:
             return web.json_response(
-                {"ok": False, "error": "请先暂停或结束当前模型控制与人工接管，再重启控制进程"},
+                {"ok": False, "error": "请先结束当前模型控制与 DAgger 会话，再重启控制进程"},
                 status=409,
             )
         return None

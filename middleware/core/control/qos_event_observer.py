@@ -186,6 +186,13 @@ class QosEventObserver:
         """Close any suspended CachedWaitSetExecutor generator while holding _exec_lock."""
         if self._executor is None:
             return
+        try:
+            from .ros_executor import reset_executor_iterator
+
+            reset_executor_iterator(self._executor)
+            return
+        except Exception:
+            pass
         cb_iter = getattr(self._executor, '_cb_iter', None)
         if cb_iter is not None:
             try:
@@ -196,11 +203,12 @@ class QosEventObserver:
                 self._executor._cb_iter = None
             except Exception:
                 pass
-        if hasattr(self._executor, '_cached_counts'):
-            try:
-                self._executor._cached_counts = None
-            except Exception:
-                pass
+        for attr in ('_cached_wait_set', '_cached_counts'):
+            if hasattr(self._executor, attr):
+                try:
+                    setattr(self._executor, attr, None)
+                except Exception:
+                    pass
 
     def detach_endpoint(self, owner, endpoint):
         """Restore moved QoS waitables to owner before destroying endpoint."""

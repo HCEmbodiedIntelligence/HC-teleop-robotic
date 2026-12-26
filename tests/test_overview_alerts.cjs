@@ -1155,20 +1155,33 @@ test('round3: failed PUT /api/config on #saveConfig, #saveCameras, and #saveReco
     doc.querySelector('#topicRecordingDirectory').value = 'runtime/rejected_dir';
 
     await doc.querySelector('#saveConfig').onclick();
-    assert.equal(lastPutBody.ros.recording.directory, 'runtime/rejected_dir');
+    // Scoped #saveConfig must NOT leak unsaved #topics recording directory!
+    assert.equal(lastPutBody.ros.recording.directory, 'runtime/orig');
+    assert.equal(lastPutBody.ros.intervention.peer_heartbeat_timeout_sec, 4.5);
     // In-memory global config MUST roll back to serverCfg!
     assert.equal(vm.runInContext('config.ros.recording.directory', ctx), 'runtime/orig');
     assert.equal(vm.runInContext('config.ros.intervention.peer_heartbeat_timeout_sec', ctx), 1.0);
 
-    // Same rollback protection on #saveCameras and #saveRecording when server rejects PUT.
+    // Same rollback protection on #saveCameras and #saveRecording when server rejects PUT,
+    // and scoped #saveRecording must NOT leak unsaved #config peer_heartbeat_timeout_sec!
     await doc.querySelector('#saveCameras').onclick();
+    assert.equal(lastPutBody.ros.intervention.peer_heartbeat_timeout_sec, 1.0);
     assert.equal(vm.runInContext('config.ros.recording.directory', ctx), 'runtime/orig');
     await doc.querySelector('#saveRecording').onclick();
+    assert.equal(lastPutBody.ros.recording.directory, 'runtime/rejected_dir');
+    assert.equal(lastPutBody.ros.intervention.peer_heartbeat_timeout_sec, 1.0);
     assert.equal(vm.runInContext('config.ros.recording.directory', ctx), 'runtime/orig');
 
-    // Once server accepts PUT /api/config (200 OK), in-memory config updates cleanly.
+    // Once server accepts PUT /api/config (200 OK), each scoped save persists only its own page's fields!
     rejectPut = false;
     await doc.querySelector('#saveRecording').onclick();
+    assert.equal(vm.runInContext('config.ros.recording.directory', ctx), 'runtime/rejected_dir');
+    assert.equal(vm.runInContext('config.ros.intervention.peer_heartbeat_timeout_sec', ctx), 1.0);
+    for (const numInput of doc.querySelectorAll('input[type="number"][data-path]')) {
+      if (!String(numInput.value || '').trim()) numInput.value = '10';
+    }
+    heartbeatInput.value = '4.5';
+    await doc.querySelector('#saveConfig').onclick();
     assert.equal(vm.runInContext('config.ros.recording.directory', ctx), 'runtime/rejected_dir');
     assert.equal(vm.runInContext('config.ros.intervention.peer_heartbeat_timeout_sec', ctx), 4.5);
   } finally {
@@ -1593,7 +1606,7 @@ test('round6: source switches sync config & select without save overwrite, E-Sto
     if (url === '/api/config' && method === 'PUT') {
       lastPutBody = JSON.parse(opts.body);
       if (putMode === '409') {
-        const body = JSON.stringify({ok: false, error: '录制中禁止保存'});
+        const body = JSON.stringify({ok: false, code: 'RECORDING_ACTIVE', reason: '录制中禁止保存'});
         return {ok: false, status: 409, text: async () => body, json: async () => JSON.parse(body)};
       }
       if (putMode === '503') {
@@ -1748,7 +1761,298 @@ test('round6: source switches sync config & select without save overwrite, E-Sto
     doc.querySelector('#topicRecordingDirectory').value = 'runtime/persisted_despite_503';
     await doc.querySelector('#saveRecording').onclick();
     assert.equal(vm.runInContext('config.ros.recording.directory', ctx), 'runtime/persisted_despite_503');
+    // P2-6: 503 toast preserves top-level persisted message alongside control_runtime.error!
+    assert.ok(
+      doc.querySelector('#toast').textContent.includes('配置已保存，但控制进程启动失败；输出保持停止'),
+      `unexpected 503 toast: ${doc.querySelector('#toast').textContent}`
+    );
+    assert.ok(doc.querySelector('#toast').textContent.includes('launch failed'));
   } finally {
     dom.window.close();
+  }
+});
+
+test('round7: resetSafetyTuningDefaults dirty flag, configAction busy lock, camera rename rollback, and alert center session/order invariants', async () => {
+  const html = fs.readFileSync(
+    path.join(__dirname, '../middleware/core/static/index.html'),
+    'utf8'
+  );
+  const appCode = fs.readFileSync(
+    path.join(__dirname, '../middleware/core/static/app.js'),
+    'utf8'
+  ).replace(/init\(\);\s*$/, '');
+  const vm = require('node:vm');
+  const dom = new JSDOM(html, {url: 'http://localhost/#config'});
+  const doc = dom.window.document;
+
+  let putGate = null;
+  let putShould409 = false;
+  let recordingNow = false;
+  const baseCfg = {
+    robot_profiles: {active: 'x1'},
+    server: {host: '127.0.0.1', port: 8080},
+    ros: {
+      domain_id: 79,
+      node_name: 'hc_teleop_middleware',
+      command_mux: {source: 'motion'},
+      intervention: {peer_heartbeat_timeout_sec: 1.0, hardware_ready_timeout_sec: 0.5, recording_enabled: false},
+      recording: {directory: 'runtime/orig', format: 'mcap', lerobot_fps: 15, lerobot_task: '遥操作'},
+      subscriptions: [
+        {enabled: true, topic: '/cam/orig/compressed', type: 'sensor_msgs/msg/CompressedImage', max_hz: 0, outputs: ['record']},
+      ],
+    },
+    vr: {listen_host: '0.0.0.0', listen_port: 9001, web_pose_hz: 20, input_timeout_ms: 500},
+    safety: {stop_on_startup: true, stop_on_disconnect: true, max_arm_velocity_rad_s: 1.5, max_hand_velocity_rad_s: 3.0},
+    camera: {
+      enabled: true,
+      encoder_backend: 'x264',
+      codec: 'H264',
+      fec: {enabled: false},
+      streams: [
+        {id: 'head', name: '头部相机', enabled: true, topic: '/cam/orig/compressed', width: 640, height: 400, fps: 30, codec: 'H264'},
+      ],
+    },
+    simulation: {headless: true, with_control: true},
+  };
+
+  const fetchMock = async (url, opts) => {
+    const method = (opts && opts.method) || 'GET';
+    if (url === '/api/auth/status') {
+      return {ok: true, status: 200, text: async () => '{}', json: async () => ({auth_required: false, authenticated: true})};
+    }
+    if (url === '/api/config' && method === 'GET') {
+      return {ok: true, status: 200, text: async () => JSON.stringify(baseCfg), json: async () => structuredClone(baseCfg)};
+    }
+    if (url.startsWith('/api/config/defaults')) {
+      const defs = {profile_id: 'x1', defaults: {'ros.command_mux.source': 'vr', 'safety.max_arm_velocity_rad_s': 1.2}};
+      return {ok: true, status: 200, text: async () => JSON.stringify(defs), json: async () => defs};
+    }
+    if (url === '/api/status') {
+      const st = {
+        safety_stop_active: false,
+        recording: {recording: recordingNow, messages: 0},
+        ros: {
+          state: 'running',
+          domain_id: 79,
+          subscriptions: [],
+          messages: 5,
+          command_mux: {source: 'motion', output_enabled: true},
+          ownership: {session_id: 's-r7', epoch: 1, state: 'OFF', dagger_enabled: false, peers: {}},
+        },
+        active_blockers: {state: 'ready', headline: '就绪', items: []},
+      };
+      return {ok: true, status: 200, text: async () => JSON.stringify(st), json: async () => st};
+    }
+    if (url === '/api/config' && method === 'PUT') {
+      if (putGate) {
+        await new Promise(resolve => { putGate.release = resolve; });
+      }
+      if (putShould409) {
+        const body = JSON.stringify({ok: false, code: 'RECORDING_ACTIVE', reason: '请先停止当前录制，再修改并应用系统配置'});
+        return {ok: false, status: 409, text: async () => body, json: async () => JSON.parse(body)};
+      }
+      const parsed = JSON.parse(opts.body);
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ok: true, config: parsed, control_runtime: {state: 'running'}}),
+        json: async () => ({ok: true, config: structuredClone(parsed), control_runtime: {state: 'running'}}),
+      };
+    }
+    if (url === '/api/robot-profiles') {
+      return {ok: true, status: 200, text: async () => '{}', json: async () => ({active: 'x1', profiles: [], standard_topics: {}})};
+    }
+    return {ok: true, status: 200, text: async () => '{}', json: async () => ({})};
+  };
+
+  class FakeWS {
+    constructor() { this.readyState = 1; }
+    send() {}
+    close() {}
+  }
+
+  const ctx = vm.createContext({
+    window: dom.window,
+    document: doc,
+    location: dom.window.location,
+    navigator: dom.window.navigator,
+    localStorage: dom.window.localStorage,
+    FormData: dom.window.FormData,
+    Option: dom.window.Option,
+    Event: dom.window.Event,
+    CustomEvent: dom.window.CustomEvent,
+    HTMLElement: dom.window.HTMLElement,
+    WebSocket: FakeWS,
+    fetch: fetchMock,
+    structuredClone,
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    setInterval: () => 1,
+    clearInterval: () => {},
+    requestAnimationFrame: (fn) => { fn(); return 1; },
+    console, Date, Math, JSON, Number, String, Boolean, Array, Object, Map, Set, Promise, Error, RegExp,
+    encodeURIComponent, decodeURIComponent, parseFloat, parseInt,
+  });
+  ctx.globalThis = ctx;
+
+  try {
+    vm.runInContext(appCode, ctx);
+    await vm.runInContext('init()', ctx);
+    for (const numInput of doc.querySelectorAll('input[type="number"][data-path]')) {
+      if (!String(numInput.value || '').trim()) numInput.value = '10';
+    }
+
+    // 1. P2-5a: #resetSafetyTuningDefaults sets dirty='1' so 1Hz status push (live source='motion')
+    // does NOT overwrite the restored 'vr' select value before #saveConfig!
+    const srcSelect = doc.querySelector('[data-path="ros.command_mux.source"]');
+    assert.equal(srcSelect.value, 'motion');
+    await doc.querySelector('#resetSafetyTuningDefaults').onclick();
+    assert.equal(srcSelect.value, 'vr');
+    assert.equal(srcSelect.dataset.dirty, '1');
+    await vm.runInContext('refreshStatus()', ctx);
+    assert.equal(srcSelect.value, 'vr');
+
+    // 2. P2-5c: configAction engages global isControlBusy() while in flight (disabling source/config buttons
+    // while keeping #stopButton E-Stop enabled!), and dynamically respects recording state on completion!
+    putGate = {};
+    const savePromise = doc.querySelector('#saveConfig').onclick();
+    await settle();
+    assert.equal(vm.runInContext('isControlBusy()', ctx), true);
+    assert.equal(doc.querySelector('#saveCameras').disabled, true);
+    assert.equal(doc.querySelector('#sourceVr').disabled, true);
+    assert.equal(doc.querySelector('#stopButton').disabled, false);
+    // Simulate recording starting WHILE configAction is in flight: #saveRecording must stay disabled in finally!
+    recordingNow = true;
+    await vm.runInContext('refreshStatus()', ctx);
+    putGate.release();
+    putGate = null;
+    await savePromise;
+    assert.equal(vm.runInContext('isControlBusy()', ctx), false);
+    assert.equal(doc.querySelector('#saveCameras').disabled, false);
+    assert.equal(doc.querySelector('#saveRecording').disabled, true);
+    recordingNow = false;
+    await vm.runInContext('refreshStatus()', ctx);
+    assert.equal(doc.querySelector('#saveRecording').disabled, false);
+
+    // 3. P2-6: Renaming a camera-bound custom topic and hitting 409 extracts payload.reason cleanly
+    // AND restores 1号相机 select back to '/cam/orig/compressed' instead of wiping it to ''!
+    const headCamSelect = doc.querySelector('[data-camera-select="head"]');
+    assert.equal(headCamSelect.value, '/cam/orig/compressed');
+    vm.runInContext(`
+      config.ros.subscriptions[0].topic = '/cam/renamed/compressed';
+      config.camera.streams[0].topic = '/cam/renamed/compressed';
+      document.querySelector('[data-camera-select="head"]').options[1].value = '/cam/renamed/compressed';
+      renderCameraTopicOptions();
+    `, ctx);
+    assert.equal(doc.querySelector('[data-camera-select="head"]').value, '/cam/renamed/compressed');
+    putShould409 = true;
+    await doc.querySelector('#saveRecording').onclick();
+    assert.equal(doc.querySelector('#toast').textContent, '请先停止当前录制，再修改并应用系统配置');
+    assert.equal(doc.querySelector('[data-camera-select="head"]').value, '/cam/orig/compressed');
+  } finally {
+    dom.window.close();
+  }
+
+  // 4. P2-7: Alert center session rotation startup alerts, retired session anti-ping-pong,
+  // newest-to-oldest close entryId monotonicity, and temporary blocked-masking memory!
+  const dom2 = new JSDOM('<a data-page="logs"></a><div id="alertPopupStack"></div>', {url: 'http://localhost/#overview'});
+  const doc2 = dom2.window.document;
+  Object.defineProperty(doc2, 'hidden', {get: () => false});
+  const timers = createMockTimers();
+  const center = createAlertCenter(doc2.getElementById('alertPopupStack'), {
+    window: dom2.window,
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout,
+    maxVisible: 3,
+    warnAutoDismissMs: 9000,
+  });
+  const polls = [
+    {session_id: 'sess-1', summary: [{subsystem: 'control', recent_errors: 0, latest_error: null}]},
+    // Live session rotation to sess-2 with startup error id=1 in its VERY FIRST poll -> must NOT be swallowed!
+    {
+      session_id: 'sess-2',
+      summary: [{
+        subsystem: 'control',
+        recent_errors: 1,
+        latest_error: {id: 1, level: 'error', source: 'ctrl', kind: 'startup_err', message: '[ctrl] [ERROR] startup fault on sess-2'},
+      }],
+    },
+    // Delayed out-of-order response from retired sess-1 -> must be ignored without clearing sess-2 card!
+    {session_id: 'sess-1', summary: []},
+  ];
+  let idx = 0;
+  const origSetTimeout = global.setTimeout;
+  const origClearTimeout = global.clearTimeout;
+  global.setTimeout = timers.setTimeout;
+  global.clearTimeout = timers.clearTimeout;
+  let watcher;
+  try {
+    watcher = watchBadge(doc2.querySelector('a'), {
+      alertCenter: center,
+      interval: 5000,
+      fetch: async () => {
+        const p = polls[Math.min(idx++, polls.length - 1)];
+        return {ok: true, json: async () => p};
+      },
+    });
+    await settle();
+    assert.equal(center.size(), 0);
+    timers.fireAll();
+    await settle();
+    assert.equal(center.size(), 1, 'startup error in first poll of rotated session must pop immediately');
+    timers.fireAll();
+    await settle();
+    assert.equal(center.size(), 1, 'out-of-order retired session poll must not clear active session cards');
+
+    // Newest-to-oldest close on two distinct log cards in same subsystem keeps max entryId=12!
+    center.clear();
+    center.pushLogEntry({id: 10, level: 'error', subsystem: 'hardware', source: 'drv', kind: 'k_old', message: 'unmatched fault ten'});
+    center.pushLogEntry({id: 12, level: 'error', subsystem: 'hardware', source: 'drv', kind: 'k_new', message: 'unmatched fault twelve'});
+    assert.equal(center.size(), 2);
+    const closeBtns = doc2.querySelectorAll('#alertPopupStack .alert-popup-close');
+    // Prepend puts id=12 first (top) and id=10 second (bottom); close top-to-bottom!
+    closeBtns[0].click();
+    closeBtns[1].click();
+    assert.equal(center.size(), 0);
+    center.syncBlockers({
+      session_id: 'sess-2',
+      items: [{code: 'recent_subsystem_error', severity: 'warning', subsystem: 'hardware', latest_error_id: 12, title: 'hardware 子系统近期有 2 条错误', detail: 'unmatched fault twelve'}],
+    });
+    assert.equal(center.size(), 0, 'closing older card second must not regress dismissedSubsystems.entryId below 12');
+
+    // 9s auto-dismissed recent_subsystem_error (id=42) masked temporarily by a blocked item does NOT re-pop!
+    center.syncBlockers({
+      session_id: 'sess-2',
+      items: [{code: 'recent_subsystem_error', severity: 'warning', subsystem: 'camera', latest_error_id: 42, title: 'camera 子系统近期有 1 条错误', detail: 'cam timeout 42'}],
+    });
+    assert.equal(center.size(), 1);
+    timers.fireAll();
+    assert.equal(center.size(), 0);
+    // Temporary blocked item on camera masks recent_subsystem_error on next 1Hz tick
+    center.syncBlockers({
+      session_id: 'sess-2',
+      items: [{code: 'topic_no_data', severity: 'blocked', subsystem: 'camera', title: '相机无数据', detail: 'no frames'}],
+    });
+    assert.equal(center.size(), 1);
+    // Blocked item resolves and recent_subsystem_error (still id=42) returns -> must stay suppressed!
+    center.syncBlockers({
+      session_id: 'sess-2',
+      items: [{code: 'recent_subsystem_error', severity: 'warning', subsystem: 'camera', latest_error_id: 42, title: 'camera 子系统近期有 1 条错误', detail: 'cam timeout 42'}],
+    });
+    assert.equal(center.size(), 0);
+    // New error id=43 on camera -> pops immediately!
+    center.syncBlockers({
+      session_id: 'sess-2',
+      items: [{code: 'recent_subsystem_error', severity: 'warning', subsystem: 'camera', latest_error_id: 43, title: 'camera 子系统近期有 2 条错误', detail: 'cam timeout 43'}],
+    });
+    assert.equal(center.size(), 1);
+    await settle();
+  } finally {
+    if (watcher) watcher.dispose();
+    await settle();
+    center.dispose();
+    global.setTimeout = origSetTimeout;
+    global.clearTimeout = origClearTimeout;
+    dom2.window.close();
   }
 });

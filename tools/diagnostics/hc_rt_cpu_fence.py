@@ -78,6 +78,7 @@ def _resolve_fence_policy() -> dict[str, object]:
         Path("/etc/hc-robot/cpu_topology.env"),
         Path("/home/niic/.config/hc-robot/cpu_topology.env"),
         Path.home() / ".config" / "hc-robot" / "cpu_topology.env",
+        Path("/home/niic/HC-teleop-robotic/runtime/cpu_topology.local.env"),
         Path("/home/niic/HC-teleop-robotic/tools/runtime/cpu_topology.env"),
     ]
     cfg: dict[str, str] = {}

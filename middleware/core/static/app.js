@@ -145,7 +145,15 @@ let simulationLastState = null;
 let datasetFormat = 'mcap';
 let controlMutationDepth = 0;
 let controlMutationPending = false;
+let configActionInFlight = false;
+let latestRecordingActive = false;
 let persistedConfig = null;
+function setConfigActionInFlight(value) {
+  configActionInFlight = Boolean(value);
+}
+function setLatestRecordingActive(value) {
+  latestRecordingActive = Boolean(value);
+}
 function cloneConfig(value) {
   if (!value || typeof value !== 'object') return value;
   return typeof structuredClone === 'function'
@@ -358,7 +366,12 @@ async function api(url, options={}) {
       }
     }
     if(payload?.control_runtime)renderControlRuntime(payload.control_runtime);
-    const error = new Error(payload?.control_runtime?.error||payload?.error||payload?.detail||payload?.message||body||`${response.status}`);
+    const topError = payload?.error || payload?.reason || payload?.detail || payload?.message;
+    const runtimeError = payload?.control_runtime?.error;
+    const errText = (topError && runtimeError && !String(topError).includes(String(runtimeError)))
+      ? `${topError}（${runtimeError}）`
+      : (topError || runtimeError || body || `${response.status}`);
+    const error = new Error(errText);
     error.status = response.status;
     if (payload && typeof payload === 'object') error.payload = payload;
     throw error;
@@ -377,13 +390,18 @@ function notifyConfigApplied(result,message) {
 }
 
 async function configAction(action) {
-  const buttons=['activateProfile','saveConfig','saveCameras','saveRecording'].map(id=>$('#'+id)).filter(Boolean);
-  const disabled=buttons.map(button=>button.disabled);
-  buttons.forEach(button=>button.disabled=true);
+  if (isControlBusy()) return;
+  setConfigActionInFlight(true);
+  beginControlMutation();
+  syncControlBusyUi();
   setText('#controlRuntimeStatus','正在应用配置并等待控制进程重启…');
   try {await action();}
   catch(error){toast(`配置应用未完成：${error.message}`,true);}
-  finally {buttons.forEach((button,index)=>button.disabled=disabled[index]);}
+  finally {
+    setConfigActionInFlight(false);
+    endControlMutation();
+    syncControlBusyUi();
+  }
 }
 
 // --- modules/telemetry.js ---
@@ -488,8 +506,19 @@ function syncBlockerActionDisabled() {
   }
 }
 
+function syncConfigActionButtons() {
+  const busy = configActionInFlight || isControlBusy();
+  for (const id of ['activateProfile', 'saveConfig', 'saveCameras']) {
+    const btn = $('#' + id);
+    if (btn) btn.disabled = busy;
+  }
+  const saveRec = $('#saveRecording');
+  if (saveRec) saveRec.disabled = busy || latestRecordingActive;
+}
+
 function syncControlBusyUi() {
   syncSafetyButtonDisabled();
+  syncConfigActionButtons();
   if (typeof document?.querySelectorAll === 'function') {
     renderIntervention(interventionStatus, interventionCapture);
     if (latestRosSnapshot) {
@@ -1300,15 +1329,15 @@ function renderStatus(data) {
   setText('#wsClients',data.websocket_clients||0);
   const recording=data.recording||{};
   const isRecording=Boolean(recording.recording);
+  setLatestRecordingActive(isRecording);
   if($('#recordingBadge')) {
     $('#recordingBadge').className = isRecording ? 'recording-badge active' : 'recording-badge';
     $('#recordingBadgeText').textContent = isRecording ? `正在录制 (${recording.messages||0} 条)` : '未录制';
   }
   if($('#startRecordingBtn')) $('#startRecordingBtn').disabled = isRecording;
   if($('#stopRecordingBtn')) $('#stopRecordingBtn').disabled = !isRecording;
-  for (const id of ['#topicRecordingFormat', '#saveRecording']) {
-    if ($(id)) $(id).disabled = isRecording;
-  }
+  if ($('#topicRecordingFormat')) $('#topicRecordingFormat').disabled = isRecording;
+  syncConfigActionButtons();
   if($('#recordingMeta')) {
     $('#recordingMeta').textContent = isRecording
       ? `正在录制：已写入 ${recording.messages||0} 条消息到 ${recording.path||''}`
@@ -2041,11 +2070,8 @@ function describeConfigInput(input) {
   return labelText || String(input?.dataset?.path || '配置项');
 }
 
-function collectConfig() {
-  const draft = typeof structuredClone === 'function'
-    ? structuredClone(config || {})
-    : JSON.parse(JSON.stringify(config || {}));
-  for (const input of $$('[data-path]')) {
+function readDataPathInputs(draft, inputs) {
+  for (const input of inputs) {
     let value = input.type === 'checkbox' ? input.checked : input.value;
     if (input.type === 'number') {
       const raw = String(input.value ?? '').trim();
@@ -2059,6 +2085,9 @@ function collectConfig() {
     }
     setPath(draft, input.dataset.path, value);
   }
+}
+
+function readRecordingFields(draft) {
   if($('#topicRecordingDirectory')) {
     if(!draft.ros) draft.ros = {};
     if(!draft.ros.recording) draft.ros.recording = {};
@@ -2071,6 +2100,54 @@ function collectConfig() {
     }
     if($('#topicRecordingLerobotTask')) draft.ros.recording.lerobot_task=$('#topicRecordingLerobotTask').value.trim() || '遥操作';
   }
+}
+
+function collectConfig(scope = 'all') {
+  const normalizedScope = String(scope || 'all').trim().toLowerCase();
+  if (normalizedScope === 'config') {
+    const draft = cloneConfig(persistedConfig || config || {}) || {};
+    const configRoot = $('#config');
+    const inputs = configRoot
+      ? $$('[data-path]', configRoot)
+      : $$('[data-path]').filter(el => !String(el?.dataset?.path || '').startsWith('camera.'));
+    readDataPathInputs(draft, inputs);
+    return draft;
+  }
+  if (normalizedScope === 'cameras') {
+    const draft = cloneConfig(persistedConfig || config || {}) || {};
+    const camInputs = $$('[data-path]').filter(el => String(el?.dataset?.path || '').startsWith('camera.'));
+    readDataPathInputs(draft, camInputs);
+    collectCameraStreams(draft);
+    const liveSubs = Array.isArray(config?.ros?.subscriptions) ? config.ros.subscriptions : [];
+    if (liveSubs.length && Array.isArray(draft.camera?.streams)) {
+      if (!draft.ros || typeof draft.ros !== 'object') draft.ros = {};
+      if (!Array.isArray(draft.ros.subscriptions)) draft.ros.subscriptions = [];
+      for (const stream of draft.camera.streams) {
+        if (!stream?.enabled || !stream?.topic) continue;
+        if (!draft.ros.subscriptions.some(item => item?.topic === stream.topic)) {
+          const match = liveSubs.find(item => item?.topic === stream.topic);
+          if (match) draft.ros.subscriptions.push(cloneConfig(match));
+        }
+      }
+    }
+    return draft;
+  }
+  if (normalizedScope === 'recording') {
+    const draft = cloneConfig(persistedConfig || config || {}) || {};
+    if (Array.isArray(config?.ros?.subscriptions)) {
+      if (!draft.ros || typeof draft.ros !== 'object') draft.ros = {};
+      draft.ros.subscriptions = cloneConfig(config.ros.subscriptions);
+    }
+    if (Array.isArray(config?.camera?.streams)) {
+      if (!draft.camera || typeof draft.camera !== 'object') draft.camera = {};
+      draft.camera.streams = cloneConfig(config.camera.streams);
+    }
+    readRecordingFields(draft);
+    return draft;
+  }
+  const draft = cloneConfig(config || {}) || {};
+  readDataPathInputs(draft, $$('[data-path]'));
+  readRecordingFields(draft);
   collectCameraStreams(draft);
   return draft;
 }
@@ -4185,6 +4262,7 @@ function route() {
 
 
 async function init() {
+  if($('#stopButton'))$('#stopButton').onclick=toggleSafety;
   restoreDatasetDownloadJobs();
   bindInterventionControls();
   route();
@@ -4287,7 +4365,8 @@ async function init() {
         setConfig(rollbackCfg);
         renderRecordingRules();
         renderStandardTopics();
-        renderCameraTopicOptions();
+        renderCameraStreams();
+        renderCameraCompatibilityHint();
       }
     }
     toast(error.message,true);
@@ -4295,7 +4374,7 @@ async function init() {
   $('#saveConfig').onclick=()=>configAction(async()=>{
     const prevConfig=snapshotConfigState();
     try {
-      const result=await api('/api/config',{method:'PUT',body:JSON.stringify(collectConfig())});
+      const result=await api('/api/config',{method:'PUT',body:JSON.stringify(collectConfig('config'))});
       applySavedConfig(result.config);
       notifyConfigApplied(result,'配置已保存');
     }catch(error){
@@ -4323,6 +4402,7 @@ async function init() {
         if(!input)continue;
         if(input.type==='checkbox')input.checked=Boolean(value);
         else input.value=String(value);
+        if(input.dataset)input.dataset.dirty='1';
       }
       const label=resolvedProfile?`机型 ${resolvedProfile} `:'';
       if(!activeProfile){
@@ -4342,7 +4422,7 @@ async function init() {
   $('#saveCameras').onclick=()=>configAction(async()=>{
     const prevConfig=snapshotConfigState();
     try {
-      const result=await api('/api/config',{method:'PUT',body:JSON.stringify(collectConfig())});
+      const result=await api('/api/config',{method:'PUT',body:JSON.stringify(collectConfig('cameras'))});
       applySavedConfig(result.config);
       notifyConfigApplied(result,'四路相机话题绑定已保存');
     }catch(error){
@@ -4352,7 +4432,7 @@ async function init() {
   $('#saveRecording').onclick=()=>configAction(async()=>{
     const prevConfig=snapshotConfigState();
     try {
-      const result=await api('/api/config',{method:'PUT',body:JSON.stringify(collectConfig())});
+      const result=await api('/api/config',{method:'PUT',body:JSON.stringify(collectConfig('recording'))});
       applySavedConfig(result.config);
       notifyConfigApplied(result,'录制配置已保存');
     }catch(error){

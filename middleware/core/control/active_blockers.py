@@ -287,7 +287,10 @@ def evaluate_active_blockers(
 
     # 7. Non-VR control source while VR is connected
     active_source = _active_control_source(status_payload)
-    vr_connected = bool(vr_status.get("connected") or vr_status.get("peer"))
+    vr_connected = bool(
+        (vr_status.get("connected") or vr_status.get("peer"))
+        and not vr_status.get("timeout")
+    )
     if (
         vr_connected
         and active_source

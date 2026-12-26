@@ -34,7 +34,9 @@ _AUTH = re.compile(r'(?i)(\b(?:Bearer|Basic)\s+)\S+')
 _URL_AUTH = re.compile(r'(https?://)[^\s/@:]+:[^\s/@]+@', re.I)
 _ANSI = re.compile(r'\x1b\[[0-9;?]*[ -/]*[@-~]')
 _EPOCH_STAMP = re.compile(r'\[(\d{9,}\.\d+)\]')
-_LOCAL_STAMP = re.compile(r'\[(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?)\]')
+_LOCAL_STAMP = re.compile(
+    r'\[?(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2}(?:[.,]\d{1,9})?)(Z|[+-]\d{2}:?\d{2})?\]?'
+)
 _LEVELS = {'debug': 10, 'info': 20, 'warning': 30, 'error': 40, 'critical': 50}
 _SKIP = {'vr_pose', 'ros_message', 'camera_frame', 'camera_status', 'status'}
 _CONTROL_DIAGNOSTICS = {'manual_input_timeout', 'heartbeat_timeout', 'recording_failed'}
@@ -69,9 +71,13 @@ _MODULE_BRACKET_LEVEL_RE = re.compile(
     r')\s*\]'
 )
 _UNBRACKETED_EXC_RE = re.compile(
-    r'(?:^|\n)\s*'
-    r'(?:(?:\[?\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?\]?|\[\d{9,}\.\d+\])\s+)*'
-    r'(?:(WARN(?:ING)?|ERR(?:OR)?|FATAL|CRITICAL):|(Traceback \(most recent call last\)|(?:[a-z_][a-z0-9_]*\.)*[A-Z][A-Za-z0-9_]*(?:Error|Exception|Fault):))'
+    r'(?:^|\n)\s*(?:'
+    r'(?:(?:\[?\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?\]?|\[\d{9,}\.\d+\])\s+)+'
+    r'(?:-\s+[A-Za-z0-9_./-]+\s+-\s+)?'
+    r'(?:(?P<ts_lvl>WARN(?:ING)?|ERR(?:OR)?|FATAL|CRITICAL)(?:[:\s-]\s*)|(?:Traceback \(most recent call last\)|(?:[a-z_][a-z0-9_]*\.)*[A-Z][A-Za-z0-9_]*(?:Error|Exception|Fault):))'
+    r'|'
+    r'(?:(?P<bare_lvl>WARN(?:ING)?|ERR(?:OR)?|FATAL|CRITICAL):|(?:Traceback \(most recent call last\)|(?:[a-z_][a-z0-9_]*\.)*[A-Z][A-Za-z0-9_]*(?:Error|Exception|Fault):))'
+    r')'
 )
 _TERMINAL_DEDUP_SECONDS = 3.0
 _ROSOUT_LEVELS = {10: 'debug', 20: 'info', 30: 'warning', 40: 'error', 50: 'critical'}
@@ -350,7 +356,16 @@ def _extract_log_epoch(text):
     local = _LOCAL_STAMP.search(text)
     if local:
         try:
-            return datetime.fromisoformat(f'{local[1]}T{local[2]}').timestamp()
+            time_part = local[2].replace(',', '.')
+            if '.' in time_part:
+                hms, frac = time_part.split('.', 1)
+                time_part = f'{hms}.{frac[:6]}'
+            tz_part = local[3] or ''
+            if tz_part == 'Z':
+                tz_part = '+00:00'
+            elif len(tz_part) == 5 and tz_part[0] in '+-' and ':' not in tz_part:
+                tz_part = f'{tz_part[:3]}:{tz_part[3:]}'
+            return datetime.fromisoformat(f'{local[1]}T{time_part}{tz_part}').timestamp()
         except ValueError:
             pass
     return None
@@ -476,6 +491,7 @@ class DiagnosticLogs:
         self._tail_paths = []
         self._next_catalog = 0.
         self._started_at = time.time()
+        self._initial_external_scan_done = False
         self._version = 0
 
     @property
@@ -762,7 +778,8 @@ class DiagnosticLogs:
         for mod_match in _MODULE_BRACKET_LEVEL_RE.finditer(text):
             candidate_levels.append((mod_match.group('colon_lvl') or mod_match.group('space_lvl')).lower())
         for exc_match in _UNBRACKETED_EXC_RE.finditer(text):
-            candidate_levels.append(exc_match[1].lower() if exc_match[1] else 'error')
+            raw_lvl = exc_match.group('ts_lvl') or exc_match.group('bare_lvl')
+            candidate_levels.append(raw_lvl.lower() if raw_lvl else 'error')
         norm_candidates = [
             {'warn': 'warning', 'err': 'error', 'fatal': 'critical'}.get(lv, lv)
             for lv in candidate_levels
@@ -889,15 +906,22 @@ class DiagnosticLogs:
                     state = self._tails.get(path)
                     if state is None or state['inode'] != stat.st_ino or stat.st_size < state['offset']:
                         preexisting = False
+                        preexisting_end = 0
                         if label and state is None:
                             if stat.st_mtime < self._started_at - _EXTERNAL_HISTORY_GRACE_SECONDS:
                                 # Dormant external logs older than the grace window are skipped.
                                 start_offset = stat.st_size
+                                preexisting_end = stat.st_size
                             else:
                                 # Active external stacks (e.g. HC_X1) may have started minutes before
-                                # middleware; scan the recent tail for timestamped warnings/errors.
+                                # middleware and keep writing past _started_at; mark all bytes already
+                                # present on disk during the initial external scan (or predating startup)
+                                # as preexisting backfill so un-timestamped historical lines are ignored
+                                # while timestamped recent alerts and post-scan bytes are still ingested.
                                 start_offset = max(0, stat.st_size - 65536)
-                                preexisting = stat.st_mtime < self._started_at
+                                if (not self._initial_external_scan_done) or (stat.st_mtime < self._started_at):
+                                    preexisting = start_offset < stat.st_size
+                                    preexisting_end = stat.st_size
                         else:
                             start_offset = max(0, stat.st_size - self.max_bytes)
                         need_align = 0 < start_offset < stat.st_size
@@ -909,8 +933,8 @@ class DiagnosticLogs:
                                 skip_orphan_cont = True
                         state = {'inode': stat.st_ino, 'offset': start_offset,
                                  'line': 0, 'partial': b'', 'pending': [], 'pending_line': 1,
-                                 'preexisting': preexisting, 'align_line': need_align,
-                                 'skip_orphan_cont': skip_orphan_cont}
+                                 'preexisting': preexisting, 'preexisting_end': preexisting_end,
+                                 'align_line': need_align, 'skip_orphan_cont': skip_orphan_cont}
                         self._tails[path] = state
                     if state.get('align_line'):
                         if state['offset'] >= stat.st_size:
@@ -925,14 +949,21 @@ class DiagnosticLogs:
                                 state['skip_orphan_cont'] = True
                                 break
                         state['offset'] = stream.tell()
+                        if state.get('preexisting') and state['offset'] >= state.get('preexisting_end', 0):
+                            state['preexisting'] = False
                         if state.get('align_line'):
                             continue
-                    stream.seek(state['offset'])
+                    read_start_offset = state['offset']
+                    prev_partial_len = len(state['partial'])
+                    stream.seek(read_start_offset)
                     chunk = stream.read(65536)
                     state['offset'] += len(chunk)
                     lines = (state['partial'] + chunk).split(b'\n')
                     state['partial'] = lines.pop()[:65536]
+                    line_cursor = read_start_offset - prev_partial_len
                     for raw in lines:
+                        line_start_offset = line_cursor
+                        line_cursor += len(raw) + 1
                         state['line'] += 1
                         text = raw.decode('utf-8', 'replace')[:16384]
                         is_orphan_cont = bool(text[:1].isspace() or text.startswith(('During handling', 'The above exception')))
@@ -943,6 +974,14 @@ class DiagnosticLogs:
                             if is_orphan_cont and not state['pending']:
                                 continue
                             state['skip_orphan_cont'] = False
+                        if (
+                            state.get('preexisting')
+                            and line_start_offset >= state.get('preexisting_end', 0)
+                            and not continuation
+                        ):
+                            if state['pending']:
+                                self._flush_raw(path, state, root, label)
+                            state['preexisting'] = False
                         if state['pending'] and not continuation:
                             self._flush_raw(path, state, root, label)
                         if not state['pending']:
@@ -952,7 +991,11 @@ class DiagnosticLogs:
                             self._flush_raw(path, state, root, label)
                     if not chunk and state['pending']:
                         self._flush_raw(path, state, root, label)
-                    if state.get('preexisting') and state['offset'] >= stat.st_size and not state['partial']:
+                    if (
+                        state.get('preexisting')
+                        and state['offset'] >= state.get('preexisting_end', stat.st_size)
+                        and not state['partial']
+                    ):
                         if state['pending']:
                             self._flush_raw(path, state, root, label)
                         state['preexisting'] = False
@@ -962,6 +1005,7 @@ class DiagnosticLogs:
                 # One malformed or unformattable source must not terminate
                 # collection for all the other sources and future events.
                 self._processing_failed(exc, 'saved log processing failed')
+        self._initial_external_scan_done = True
 
     def _flush_raw(self, path, state, root=None, label=None):
         text = '\n'.join(state['pending'])

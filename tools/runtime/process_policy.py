@@ -7,7 +7,12 @@ import os
 from pathlib import Path
 from typing import Any
 
-from tools.runtime.cpu_topology import CpuTopology, load_cpu_topology, parse_cpu_list
+from tools.runtime.cpu_topology import (
+    CpuTopology,
+    is_auto_exported_topology_var,
+    load_cpu_topology,
+    parse_cpu_list,
+)
 
 
 PROCESS_ROLES: frozenset[str] = frozenset(
@@ -158,21 +163,35 @@ def resolve_role_policy(
     # Roles launched inside middleware/start.sh's taskset (e.g. HC_MEDIA_CPUS=8-11)
     # must be able to escape the inherited affinity mask onto their dedicated cores,
     # bounded only by online CPUs and any hard cgroup cpuset ceiling.
+    cgroup_set: set[int] = set()
     if cpuset_cpus is not None:
         assignable = set(cpuset_cpus) & online if online else set(cpuset_cpus)
+        cgroup_effective_online = set(assignable)
     elif allowed_cpus is not None:
         assignable = set(allowed)
+        cgroup_effective_online = set(online) if online_cpus is not None else set(allowed)
+    elif online_cpus is not None:
+        assignable = set(online)
+        cgroup_effective_online = set(online)
     else:
         cgroup_set = _detect_cgroup_cpuset()
         assignable = (online & cgroup_set) if cgroup_set else set(online)
+        cgroup_effective_online = set(assignable)
 
     isolated = set(isolated_cpus) if isolated_cpus is not None else _read_cpu_file("/sys/devices/system/cpu/isolated")
-    enough_cores = len(online) >= topo.min_cores
+    enough_cores = len(cgroup_effective_online) >= topo.min_cores
 
-    # Explicit overrides for recording / dataset / transcode roles remain honored on smaller hosts.
-    rec_env = os.environ.get("HC_RECORDING_CPUS", "").strip().lower()
-    ds_env = os.environ.get("HC_DATASET_CPUS", "").strip().lower()
-    tr_env = os.environ.get("HC_TRANSCODE_CPUS", "").strip().lower()
+    # Explicit overrides for recording / dataset / transcode roles remain honored on smaller hosts,
+    # whereas auto-derived defaults exported by common_env.sh stay gated on enough_cores.
+    rec_raw = os.environ.get("HC_RECORDING_CPUS", "")
+    ds_raw = os.environ.get("HC_DATASET_CPUS", "")
+    tr_raw = os.environ.get("HC_TRANSCODE_CPUS", "")
+    rec_env = rec_raw.strip().lower()
+    ds_env = ds_raw.strip().lower()
+    tr_env = tr_raw.strip().lower()
+    rec_auto_exp = is_auto_exported_topology_var("HC_RECORDING_CPUS", rec_raw)
+    ds_auto_exp = is_auto_exported_topology_var("HC_DATASET_CPUS", ds_raw)
+    tr_auto_exp = is_auto_exported_topology_var("HC_TRANSCODE_CPUS", tr_raw)
 
     def _safe_set(cpus: set[int] | frozenset[int]) -> frozenset[int]:
         return frozenset(int(c) for c in cpus if int(c) in allowed and int(c) >= 0)
@@ -223,7 +242,7 @@ def resolve_role_policy(
                 disabled=True,
                 source_file=topo.source_file,
             )
-        explicit_ds = _parse_explicit_cpu_override(ds_env)
+        explicit_ds = None if ds_auto_exp else _parse_explicit_cpu_override(ds_env)
         if explicit_ds is not None:
             effective = _safe_assignable_set(explicit_ds)
             degraded = not bool(effective)
@@ -252,7 +271,7 @@ def resolve_role_policy(
                 disabled=True,
                 source_file=topo.source_file,
             )
-        explicit_ds = _parse_explicit_cpu_override(ds_env)
+        explicit_ds = None if ds_auto_exp else _parse_explicit_cpu_override(ds_env)
         if explicit_ds is not None:
             target = explicit_ds | (set(topo.media_cpus) if enough_cores else set())
             effective = _safe_assignable_set(target)
@@ -282,7 +301,7 @@ def resolve_role_policy(
                 disabled=True,
                 source_file=topo.source_file,
             )
-        explicit_rec = _parse_explicit_cpu_override(rec_env)
+        explicit_rec = None if rec_auto_exp else _parse_explicit_cpu_override(rec_env)
         if explicit_rec is not None:
             effective = _safe_set(explicit_rec)
             degraded = not bool(effective)
@@ -311,7 +330,7 @@ def resolve_role_policy(
                 disabled=True,
                 source_file=topo.source_file,
             )
-        explicit_rec = _parse_explicit_cpu_override(rec_env)
+        explicit_rec = None if rec_auto_exp else _parse_explicit_cpu_override(rec_env)
         if explicit_rec is not None:
             effective = _safe_set(explicit_rec)
             degraded = not bool(effective)
@@ -359,7 +378,7 @@ def resolve_role_policy(
                 disabled=True,
                 source_file=topo.source_file,
             )
-        explicit_tr = _parse_explicit_cpu_override(tr_env)
+        explicit_tr = None if tr_auto_exp else _parse_explicit_cpu_override(tr_env)
         if explicit_tr is not None:
             effective = _safe_set(explicit_tr)
             return RolePolicy(

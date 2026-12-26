@@ -38,7 +38,7 @@ import {
   toggleSafety,
   updateStatusPolling,
 } from './telemetry.js';
-import { renderCameraCompatibilityHint, renderCameraTopicOptions } from './camera.js';
+import { renderCameraCompatibilityHint, renderCameraStreams, renderCameraTopicOptions } from './camera.js';
 import {
   loadTopics,
   openRecordingEditor,
@@ -91,6 +91,7 @@ export function route() {
 
 
 export async function init() {
+  if($('#stopButton'))$('#stopButton').onclick=toggleSafety;
   restoreDatasetDownloadJobs();
   bindInterventionControls();
   route();
@@ -193,7 +194,8 @@ export async function init() {
         setConfig(rollbackCfg);
         renderRecordingRules();
         renderStandardTopics();
-        renderCameraTopicOptions();
+        renderCameraStreams();
+        renderCameraCompatibilityHint();
       }
     }
     toast(error.message,true);
@@ -201,7 +203,7 @@ export async function init() {
   $('#saveConfig').onclick=()=>configAction(async()=>{
     const prevConfig=snapshotConfigState();
     try {
-      const result=await api('/api/config',{method:'PUT',body:JSON.stringify(collectConfig())});
+      const result=await api('/api/config',{method:'PUT',body:JSON.stringify(collectConfig('config'))});
       applySavedConfig(result.config);
       notifyConfigApplied(result,'配置已保存');
     }catch(error){
@@ -229,6 +231,7 @@ export async function init() {
         if(!input)continue;
         if(input.type==='checkbox')input.checked=Boolean(value);
         else input.value=String(value);
+        if(input.dataset)input.dataset.dirty='1';
       }
       const label=resolvedProfile?`机型 ${resolvedProfile} `:'';
       if(!activeProfile){
@@ -248,7 +251,7 @@ export async function init() {
   $('#saveCameras').onclick=()=>configAction(async()=>{
     const prevConfig=snapshotConfigState();
     try {
-      const result=await api('/api/config',{method:'PUT',body:JSON.stringify(collectConfig())});
+      const result=await api('/api/config',{method:'PUT',body:JSON.stringify(collectConfig('cameras'))});
       applySavedConfig(result.config);
       notifyConfigApplied(result,'四路相机话题绑定已保存');
     }catch(error){
@@ -258,7 +261,7 @@ export async function init() {
   $('#saveRecording').onclick=()=>configAction(async()=>{
     const prevConfig=snapshotConfigState();
     try {
-      const result=await api('/api/config',{method:'PUT',body:JSON.stringify(collectConfig())});
+      const result=await api('/api/config',{method:'PUT',body:JSON.stringify(collectConfig('recording'))});
       applySavedConfig(result.config);
       notifyConfigApplied(result,'录制配置已保存');
     }catch(error){

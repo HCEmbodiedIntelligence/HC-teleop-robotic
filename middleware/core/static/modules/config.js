@@ -1,8 +1,10 @@
 import {
   $,
   $$,
+  cloneConfig,
   config,
   getPath,
+  persistedConfig,
   profilesData,
   setPath,
   setProfilesData,
@@ -58,11 +60,8 @@ function describeConfigInput(input) {
   return labelText || String(input?.dataset?.path || '配置项');
 }
 
-export function collectConfig() {
-  const draft = typeof structuredClone === 'function'
-    ? structuredClone(config || {})
-    : JSON.parse(JSON.stringify(config || {}));
-  for (const input of $$('[data-path]')) {
+function readDataPathInputs(draft, inputs) {
+  for (const input of inputs) {
     let value = input.type === 'checkbox' ? input.checked : input.value;
     if (input.type === 'number') {
       const raw = String(input.value ?? '').trim();
@@ -76,6 +75,9 @@ export function collectConfig() {
     }
     setPath(draft, input.dataset.path, value);
   }
+}
+
+function readRecordingFields(draft) {
   if($('#topicRecordingDirectory')) {
     if(!draft.ros) draft.ros = {};
     if(!draft.ros.recording) draft.ros.recording = {};
@@ -88,6 +90,54 @@ export function collectConfig() {
     }
     if($('#topicRecordingLerobotTask')) draft.ros.recording.lerobot_task=$('#topicRecordingLerobotTask').value.trim() || '遥操作';
   }
+}
+
+export function collectConfig(scope = 'all') {
+  const normalizedScope = String(scope || 'all').trim().toLowerCase();
+  if (normalizedScope === 'config') {
+    const draft = cloneConfig(persistedConfig || config || {}) || {};
+    const configRoot = $('#config');
+    const inputs = configRoot
+      ? $$('[data-path]', configRoot)
+      : $$('[data-path]').filter(el => !String(el?.dataset?.path || '').startsWith('camera.'));
+    readDataPathInputs(draft, inputs);
+    return draft;
+  }
+  if (normalizedScope === 'cameras') {
+    const draft = cloneConfig(persistedConfig || config || {}) || {};
+    const camInputs = $$('[data-path]').filter(el => String(el?.dataset?.path || '').startsWith('camera.'));
+    readDataPathInputs(draft, camInputs);
+    collectCameraStreams(draft);
+    const liveSubs = Array.isArray(config?.ros?.subscriptions) ? config.ros.subscriptions : [];
+    if (liveSubs.length && Array.isArray(draft.camera?.streams)) {
+      if (!draft.ros || typeof draft.ros !== 'object') draft.ros = {};
+      if (!Array.isArray(draft.ros.subscriptions)) draft.ros.subscriptions = [];
+      for (const stream of draft.camera.streams) {
+        if (!stream?.enabled || !stream?.topic) continue;
+        if (!draft.ros.subscriptions.some(item => item?.topic === stream.topic)) {
+          const match = liveSubs.find(item => item?.topic === stream.topic);
+          if (match) draft.ros.subscriptions.push(cloneConfig(match));
+        }
+      }
+    }
+    return draft;
+  }
+  if (normalizedScope === 'recording') {
+    const draft = cloneConfig(persistedConfig || config || {}) || {};
+    if (Array.isArray(config?.ros?.subscriptions)) {
+      if (!draft.ros || typeof draft.ros !== 'object') draft.ros = {};
+      draft.ros.subscriptions = cloneConfig(config.ros.subscriptions);
+    }
+    if (Array.isArray(config?.camera?.streams)) {
+      if (!draft.camera || typeof draft.camera !== 'object') draft.camera = {};
+      draft.camera.streams = cloneConfig(config.camera.streams);
+    }
+    readRecordingFields(draft);
+    return draft;
+  }
+  const draft = cloneConfig(config || {}) || {};
+  readDataPathInputs(draft, $$('[data-path]'));
+  readRecordingFields(draft);
   collectCameraStreams(draft);
   return draft;
 }

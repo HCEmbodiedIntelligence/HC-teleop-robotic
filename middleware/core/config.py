@@ -971,7 +971,7 @@ def validate_config(config: dict[str, Any]) -> dict[str, Any]:
     return value
 
 
-_GIT_HEAD_BYTES_CACHE: dict[str, tuple[tuple[int, int] | None, bytes | None]] = {}
+_GIT_HEAD_BYTES_CACHE: dict[str, tuple[tuple[int, int] | None, str, bytes | None]] = {}
 
 
 def _git_head_signature(git_parent: Path) -> tuple[int, int] | None:

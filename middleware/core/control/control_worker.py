@@ -26,6 +26,7 @@ _BRIDGE_METHODS = {
     "set_control_source",
     "set_command_output_enabled",
     "recover_intervention",
+    "resume_safety_during_intervention",
     "control_ready",
     "start_replay_alignment",
     "replay_alignment_status",
@@ -93,7 +94,10 @@ def _generation(shared: Any) -> int:
         return int(shared.value)
 
 
-from tools.runtime.cpu_topology import parse_cpu_list as _parse_cpu_list
+from tools.runtime.cpu_topology import (
+    is_auto_exported_topology_var as _is_auto_exported_topology_var,
+    parse_cpu_list as _parse_cpu_list,
+)
 
 
 def _load_topology_and_assignable(online: set[int]) -> tuple[Any, int, set[int]]:
@@ -139,8 +143,13 @@ def _resolve_support_cpus(
         if assignable is None:
             assignable = loaded_assign
     avail = set(assignable)
-    spec = os.environ.get("HC_SUPPORT_CPUS", "").strip().lower()
-    if spec and spec not in {"off", "none", "false", "auto"}:
+    spec_raw = os.environ.get("HC_SUPPORT_CPUS", "")
+    spec = spec_raw.strip().lower()
+    if (
+        spec
+        and spec not in {"off", "none", "false", "auto"}
+        and (len(avail) >= min_cores or not _is_auto_exported_topology_var("HC_SUPPORT_CPUS", spec_raw))
+    ):
         try:
             parsed = (_parse_cpu_list(spec) & avail) - {target}
             if parsed:
@@ -211,7 +220,8 @@ def _pin_control_actor_cpu() -> tuple[set[int] | None, set[int] | None, int | No
     """可用时将控制 Actor 主循环绑定到隔离核或高编号专用核，并让辅助线程远离该核。"""
     if not hasattr(os, "sched_getaffinity") or not hasattr(os, "sched_setaffinity"):
         return None, None, None
-    choice = os.environ.get("HC_CONTROL_CPU", "auto").strip().lower()
+    raw_choice = os.environ.get("HC_CONTROL_CPU", "auto")
+    choice = raw_choice.strip().lower()
     if choice in {"off", "none", "false", ""}:
         return None, None, None
     try:
@@ -225,7 +235,11 @@ def _pin_control_actor_cpu() -> tuple[set[int] | None, set[int] | None, int | No
     topo, min_cores, assignable = _load_topology_and_assignable(online)
     if not assignable:
         return None, None, None
-    if choice == "auto":
+    effective_auto = choice == "auto" or (
+        _is_auto_exported_topology_var("HC_CONTROL_CPU", raw_choice)
+        and len(assignable) < min_cores
+    )
+    if effective_auto:
         isolated_online = isolated & assignable
         if 3 in isolated_online:
             target = 3
@@ -435,6 +449,7 @@ class ControlWorkerHost:
             self.bridge._output_epoch,
         )
         self.bridge._actor_command_allowed = self._allowed_command
+        self.bridge._on_state_snapshot_dirty = lambda: self.update_snapshot(True)
 
     def emit(self, event: dict[str, Any], outputs: list[str]) -> None:
         try:
@@ -567,6 +582,7 @@ class ControlWorkerHost:
             **self.counters,
         )
         result["control_ready"] = self.bridge.control_ready()
+        result["recovery_pending"] = bool(getattr(self.bridge, "_recovery", None))
         capture = getattr(self.bridge, "_publication_capture", None)
         result["publication_capture"] = capture.status() if capture else None
         result["authorization_fence"] = self.fence()
@@ -747,6 +763,42 @@ class ControlWorkerHost:
                 return dict(authorization_fence=self.fence(), ownership=self.owner.snapshot())
 
             return self.guarded(resume, expected)
+        if op in {"resume_safety_during_intervention", "recover_intervention"}:
+            def resume_intervention() -> dict[str, Any]:
+                if op == "resume_safety_during_intervention":
+                    topic = (
+                        args[0]
+                        if args
+                        else self.config.get("stop_topic", "/control/emergency_stop")
+                    )
+                    fn = getattr(self.bridge, "resume_safety_during_intervention", None)
+                    if callable(fn):
+                        raw = fn(topic)
+                    else:
+                        self.bridge.recover_intervention()
+                        raw = None
+                else:
+                    raw = self.bridge.recover_intervention(*args, **kwargs)
+                flush = getattr(self.bridge, "_actor_flush_commands", None)
+                if flush is not None:
+                    flush()
+                self.update_snapshot(True)
+                out = dict(raw) if isinstance(raw, dict) else {}
+                out.setdefault(
+                    "pending_recovery",
+                    bool(
+                        getattr(self.bridge, "_recovery", None)
+                        and self.owner.state in {"FAULT", "ESTOP"}
+                    ),
+                )
+                out.setdefault("state", self.owner.state)
+                out.update(
+                    authorization_fence=self.fence(),
+                    ownership=self.owner.snapshot(),
+                )
+                return out
+
+            return self.guarded(resume_intervention, expected)
         if op == "apply_intervention":
             name, data = args
             return self.intervention(name, data, expected=expected, **kwargs)

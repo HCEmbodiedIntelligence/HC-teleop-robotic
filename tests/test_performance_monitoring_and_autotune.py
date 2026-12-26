@@ -797,6 +797,9 @@ def test_round2_audit_cgroup_subslice_octal_env_smt_and_window_peak(tmp_path: Pa
     # 2. P3-1 & P3-2: common_env.sh handles leading-zero "08"/"09" without octal failure,
     # and parses HC_HAS_ETHERCAT_MASTER case-insensitively (YES/ON/OFF/NO).
     repo_root = Path(__file__).resolve().parents[1]
+    default_topo_file = str(repo_root / "tools" / "runtime" / "cpu_topology.env")
+    isolated_home = tmp_path / "isolated_home_r2"
+    isolated_home.mkdir()
     for raw_min, raw_ecat, exp_min, exp_mode, exp_marvin in (
         ("08", "YES", "8", "x1l", "4"),
         ("09", "Off", "9", "std", "1"),
@@ -812,6 +815,8 @@ def test_round2_audit_cgroup_subslice_octal_env_smt_and_window_peak(tmp_path: Pa
             ],
             env={
                 **{k: v for k, v in os.environ.items() if not k.startswith("HC_")},
+                "HOME": str(isolated_home),
+                "HC_CPU_TOPOLOGY_FILE": default_topo_file,
                 "HC_TOPOLOGY_MIN_CORES": raw_min,
                 "HC_HAS_ETHERCAT_MASTER": raw_ecat,
             },
@@ -887,9 +892,16 @@ def test_round2_audit_cgroup_subslice_octal_env_smt_and_window_peak(tmp_path: Pa
 
 def test_round3_nested_hc_load_cpu_topology_reentry_and_mode_transition(tmp_path: Path):
     import json
+    import sys
 
     repo_root = Path(__file__).resolve().parents[1]
-    clean_base_env = {k: v for k, v in os.environ.items() if not k.startswith("HC_")}
+    isolated_home = tmp_path / "isolated_home_r3"
+    isolated_home.mkdir()
+    clean_base_env = {
+        **{k: v for k, v in os.environ.items() if not k.startswith("HC_")},
+        "HOME": str(isolated_home),
+        "HC_CPU_TOPOLOGY_FILE": str(repo_root / "tools" / "runtime" / "cpu_topology.env"),
+    }
 
     # 1. Auto-derived parent (run.sh, has_ecat=0) -> child (middleware/start.sh, has_ecat=0) ->
     # grandchild after EtherCAT starts (adapters/start.sh, has_ecat=1):
@@ -897,6 +909,7 @@ def test_round3_nested_hc_load_cpu_topology_reentry_and_mode_transition(tmp_path
     nested_script = r'''
 set -euo pipefail
 ROOT="$1"
+PY_BIN="$2"
 export HC_HAS_ETHERCAT_MASTER=0
 source "$ROOT/tools/runtime/common_env.sh"
 hc_load_cpu_topology "$ROOT"
@@ -913,7 +926,7 @@ L3_JSON="$(HC_HAS_ETHERCAT_MASTER=1 bash -c '
   set -euo pipefail
   source "$1/tools/runtime/common_env.sh"
   hc_load_cpu_topology "$1"
-  PYTHONPATH="$1" /usr/bin/python3 -c "
+  PYTHONPATH="$1" "$2" -c "
 import json, os
 from tools.runtime.process_policy import resolve_role_policy
 pol = resolve_role_policy(\"control_support\", online_cpus=set(range(12)), allowed_cpus=set(range(12)))
@@ -927,12 +940,12 @@ print(json.dumps({
   \"py_support\": sorted(pol.cpus),
 }))
 "
-' -- "$ROOT")"
+' -- "$ROOT" "$PY_BIN")"
 
 printf '%s\n%s\n%s\n' "$L1" "$L2" "$L3_JSON"
 '''
     res = subprocess.run(
-        ["bash", "-c", nested_script, "--", str(repo_root)],
+        ["bash", "-c", nested_script, "--", str(repo_root), sys.executable],
         env=clean_base_env,
         capture_output=True,
         text=True,
@@ -990,7 +1003,13 @@ printf '%s\n%s\n%s\n' "$L1" "$L2" "$L3_JSON"
 
 def test_round4_common_env_preserves_safe_sys_fence_overrides_and_refreshes_nongeneric_topo_updates(tmp_path: Path):
     repo_root = Path(__file__).resolve().parents[1]
-    clean_base_env = {k: v for k, v in os.environ.items() if not k.startswith("HC_")}
+    isolated_home = tmp_path / "isolated_home_r4"
+    isolated_home.mkdir()
+    clean_base_env = {
+        **{k: v for k, v in os.environ.items() if not k.startswith("HC_")},
+        "HOME": str(isolated_home),
+        "HC_CPU_TOPOLOGY_FILE": str(repo_root / "tools" / "runtime" / "cpu_topology.env"),
+    }
 
     # 1. Explicit HC_SAFE_SYSTEM_CPUS and HC_FENCE_DAEMON_CPU overrides survive sourcing cpu_topology.env
     # AND survive nested child hc_load_cpu_topology re-entry.
@@ -1154,7 +1173,13 @@ def test_round6_8core_autotune_control_worker_escapes_media_cpus_and_common_env_
     # 2. P1-7b: tools/runtime/common_env.sh filters /sys/devices/system/cpu/online intersected
     # with cgroup cpuset instead of blind `nproc --all`.
     repo_root = Path(__file__).resolve().parents[1]
-    clean_env = {k: v for k, v in os.environ.items() if not k.startswith("HC_")}
+    isolated_home = tmp_path / "isolated_home_r6"
+    isolated_home.mkdir()
+    clean_env = {
+        **{k: v for k, v in os.environ.items() if not k.startswith("HC_")},
+        "HOME": str(isolated_home),
+        "HC_CPU_TOPOLOGY_FILE": str(repo_root / "tools" / "runtime" / "cpu_topology.env"),
+    }
 
     fake_online = tmp_path / "online"
     fake_proc_cg = tmp_path / "proc_cgroup"
@@ -1198,3 +1223,242 @@ def test_round6_8core_autotune_control_worker_escapes_media_cpus_and_common_env_
     assert _probe_active("0-7\n", "0-7\n", {"HC_CPU_TOPOLOGY_FILE": str(ov_8)}) == "1"
     # Full 12-core host -> active (1)!
     assert _probe_active("0-11\n", "0-11\n") == "1"
+
+
+def test_round7_cgroup_enough_cores_common_env_support_disable_4core_autotune_cross_repo_and_nice(
+    tmp_path: Path, monkeypatch
+):
+    import builtins
+    from unittest.mock import mock_open
+    from middleware.core.control import control_worker
+    from middleware.core.recording import background_process, mcap_writer_worker
+    from middleware.core.recording.video_bundle import resolve_encode_thread_count
+    from tools.runtime.cpu_topology import find_topology_env_file, load_cpu_topology
+    from tools.runtime.process_policy import resolve_role_policy
+
+    repo_root = Path(__file__).resolve().parents[1]
+    default_topo_file = str(repo_root / "tools" / "runtime" / "cpu_topology.env")
+
+    # 1. P1-3a: 16-core host inside an 8-core restricted cgroup (< min_cores=12), even when
+    # common_env.sh auto-exported HC_DATASET_CPUS=7, HC_RECORDING_CPUS=8-11, HC_CONTROL_CPU=3:
+    # enough_cores MUST be False (degraded=True, cpus=frozenset()) instead of pinning dataset
+    # and reader workers onto single-core CPU 7!
+    for var in list(os.environ):
+        if var.startswith("HC_"):
+            monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("HC_CPU_TOPOLOGY_FILE", default_topo_file)
+    monkeypatch.setenv("HC_DATASET_CPUS", "7")
+    monkeypatch.setenv("HC_RECORDING_CPUS", "8-11")
+    monkeypatch.setenv("HC_CONTROL_CPU", "3")
+    monkeypatch.setenv(
+        "HC_TOPOLOGY_AUTO_EXPORTS",
+        "HC_DATASET_CPUS=7\nHC_RECORDING_CPUS=8-11\nHC_CONTROL_CPU=3",
+    )
+    monkeypatch.setattr("tools.runtime.process_policy._detect_online_cpus", lambda: set(range(16)))
+    monkeypatch.setattr("tools.runtime.process_policy._detect_cgroup_cpuset", lambda: set(range(8)))
+
+    for role in ("dataset_projection", "recording_reader_shared", "recording_writer", "control_rt"):
+        pol = resolve_role_policy(role)
+        assert pol.cpus == frozenset(), f"{role} unexpectedly pinned to {pol.cpus} in 8-core cgroup"
+        assert pol.degraded is True
+
+    # background_process._init_artifact_worker_scheduling also respects cgroup ceiling on /sys/devices/system/cpu/online!
+    prev_art = (background_process._artifact_cpus, background_process._artifact_online_cpus)
+    real_read_text = Path.read_text
+
+    def _fake_read_text(self: Path, *a, **kw):
+        if str(self) == "/sys/devices/system/cpu/online":
+            return "0-15\n"
+        return real_read_text(self, *a, **kw)
+
+    try:
+        monkeypatch.setattr(Path, "read_text", _fake_read_text)
+        background_process._init_artifact_worker_scheduling(
+            process_name="hc-artifact-worker",
+            online_path="/sys/devices/system/cpu/online",
+        )
+        assert background_process._artifact_cpus == frozenset()
+    finally:
+        background_process._artifact_cpus, background_process._artifact_online_cpus = prev_art
+        monkeypatch.setattr(Path, "read_text", real_read_text)
+
+    # 2. P1-3b: common_env.sh validates HC_SUPPORT_CPUS against effective cgroup/online CPUs,
+    # normalizes disable/auto tokens (none/false/OFF -> "off", auto -> default), rejects bad specs,
+    # and honors cgroup v1 cpuset.effective_cpus.
+    isolated_home = tmp_path / "home_r7"
+    isolated_home.mkdir()
+    clean_env = {
+        **{k: v for k, v in os.environ.items() if not k.startswith("HC_")},
+        "HOME": str(isolated_home),
+        "HC_CPU_TOPOLOGY_FILE": default_topo_file,
+        "HC_HAS_ETHERCAT_MASTER": "0",
+    }
+    fake_online = tmp_path / "online_r7"
+    fake_proc_cg = tmp_path / "proc_cgroup_r7"
+    fake_cg_root = tmp_path / "cgroup_r7"
+    fake_v1_slice = fake_cg_root / "cpuset" / "kubepods" / "pod1"
+    fake_v1_slice.mkdir(parents=True)
+    fake_proc_cg.write_text("5:cpuset:/kubepods/pod1\n", encoding="utf-8")
+
+    def _run_common_env(online_txt: str, cg_txt: str, extra: dict[str, str]) -> tuple[str, str, str]:
+        fake_online.write_text(online_txt, encoding="utf-8")
+        # Use cgroup v1 cpuset.effective_cpus filename (P3-4)
+        (fake_v1_slice / "cpuset.effective_cpus").write_text(cg_txt, encoding="utf-8")
+        res = subprocess.run(
+            [
+                "bash",
+                "-c",
+                'set -euo pipefail; source "$1/tools/runtime/common_env.sh"; '
+                'hc_load_cpu_topology "$1"; '
+                'printf "%s|%s|%s\\n" "$HC_TOPOLOGY_ACTIVE" "$HC_MEDIA_CPUS" "$HC_SUPPORT_CPUS"',
+                "--",
+                str(repo_root),
+            ],
+            env={
+                **clean_env,
+                "_HC_CPU_ONLINE_FILE": str(fake_online),
+                "_HC_PROC_CGROUP_FILE": str(fake_proc_cg),
+                "_HC_CGROUP_ROOT_DIR": str(fake_cg_root),
+                **extra,
+            },
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        a, m, s = res.stdout.strip().split("|")
+        return a, m, s
+
+    # 12-core cgroup 8-19 has HC_MEDIA_CPUS=8-11 but misses HC_SUPPORT_CPUS=4-6 -> inactive ("0")!
+    assert _run_common_env("0-23\n", "8-19\n", {})[0] == "0"
+    # Invalid HC_MEDIA_CPUS or HC_SUPPORT_CPUS -> inactive ("0") rather than crashing taskset!
+    assert _run_common_env("0-11\n", "0-11\n", {"HC_MEDIA_CPUS": "bad_spec"})[0] == "0"
+    assert _run_common_env("0-11\n", "0-11\n", {"HC_SUPPORT_CPUS": "bad_spec"})[0] == "0"
+    # Disable tokens ("none", "false", "OFF") normalize to "off" so start.sh skips taskset cleanly!
+    assert _run_common_env("0-11\n", "0-11\n", {"HC_MEDIA_CPUS": "none", "HC_SUPPORT_CPUS": "FALSE"}) == (
+        "1",
+        "off",
+        "off",
+    )
+    assert _run_common_env("0-11\n", "0-11\n", {"HC_MEDIA_CPUS": "auto", "HC_SUPPORT_CPUS": "AUTO"}) == (
+        "1",
+        "8-11",
+        "4-6",
+    )
+
+    # 3. P1-3c: 4-core and 6-core hosts running auto_tune_hardware --write-local keep shared
+    # scheduling (HC_TOPOLOGY_MIN_CORES=12, HC_V23_CPU=off, HC_CONTROL_CPU=off) and never
+    # force single-core RT pinning!
+    for small_n in (4, 6):
+        sys_small = tmp_path / f"sys_{small_n}c"
+        sys_small.mkdir()
+        (sys_small / "online").write_text(f"0-{small_n - 1}\n", encoding="utf-8")
+        for cid in range(small_n):
+            _write_sysfs_cpu(sys_small, cid, core_id=cid, siblings=f"{cid}", max_freq_khz=3_000_000)
+        topo_s = ath.detect_cpu_topology(sys_small)
+        plan_s = ath.plan_resource_allocation(topo_s, has_ethercat=False)
+        assert plan_s["env"]["HC_TOPOLOGY_MIN_CORES"] == "12"
+        assert plan_s["env"]["HC_V23_CPU"] == "off"
+        assert plan_s["env"]["HC_CONTROL_CPU"] == "off"
+        assert "HC_VIDEO_ENCODE_THREADS" not in plan_s["env"]
+        assert "HC_DEPTH_ENCODE_THREADS" not in plan_s["env"]
+
+        ov_s = ath.write_local_override(
+            ath.render_topology_env_text(plan_s, topo_s),
+            None,
+            repo_root=tmp_path / f"repo_{small_n}c",
+        )
+        monkeypatch.setenv("HC_CPU_TOPOLOGY_FILE", str(ov_s))
+        monkeypatch.setenv("HC_CONTROL_CPU", plan_s["env"]["HC_CONTROL_CPU"])
+        real_open = builtins.open
+        monkeypatch.setattr(
+            builtins,
+            "open",
+            lambda p, *a, _n=small_n, **kw: (
+                mock_open(read_data=f"0-{_n - 1}\n")()
+                if p == "/sys/devices/system/cpu/online"
+                else (mock_open(read_data="\n")() if p == "/sys/devices/system/cpu/isolated" else real_open(p, *a, **kw))
+            ),
+        )
+        assert control_worker._pin_control_actor_cpu() == (None, None, None)
+        monkeypatch.setattr(builtins, "open", real_open)
+
+    # 4. P2-8a: Direct Python invocation (no common_env.sh / no HC_TOPOLOGY_AUTO_EXPORTS) honors
+    # explicit caller HC_SUPPORT_CPUS / HC_MARVIN_RT_CPU / HC_RT_EXCLUSIVE_CPUS over static file
+    # HC_STD_* / HC_X1L_* even with prefer_mode_specific=True!
+    monkeypatch.delenv("HC_TOPOLOGY_AUTO_EXPORTS", raising=False)
+    monkeypatch.delenv("HC_TOPOLOGY_EXPLICIT_GENERIC", raising=False)
+    monkeypatch.delenv("HC_TOPOLOGY_DERIVED_MODE", raising=False)
+    monkeypatch.setenv("HC_CPU_TOPOLOGY_FILE", default_topo_file)
+    monkeypatch.setenv("HC_HAS_ETHERCAT_MASTER", "0")
+    monkeypatch.setenv("HC_SUPPORT_CPUS", "2")
+    monkeypatch.setenv("HC_MARVIN_RT_CPU", "3")
+    monkeypatch.setenv("HC_RT_EXCLUSIVE_CPUS", "2-3")
+    direct_topo = load_cpu_topology(prefer_mode_specific=True)
+    assert direct_topo.support_cpus == {2}
+    assert direct_topo.marvin_rt_cpu == 3
+    assert direct_topo.rt_exclusive_cpus == {2, 3}
+
+    # 5. P2-8b: Sibling HC_X1 checkout discovers ../HC-teleop-robotic/runtime/cpu_topology.local.env
+    # before ../HC-teleop-robotic/tools/runtime/cpu_topology.env in both Python and common_env.sh!
+    ws_parent = tmp_path / "ws_sibling"
+    sibling_x1 = ws_parent / "HC_X1"
+    sibling_main = ws_parent / "HC-teleop-robotic"
+    (sibling_x1 / "tools").mkdir(parents=True)
+    (sibling_main / "runtime").mkdir(parents=True)
+    (sibling_main / "tools" / "runtime").mkdir(parents=True)
+    sib_local = sibling_main / "runtime" / "cpu_topology.local.env"
+    sib_tpl = sibling_main / "tools" / "runtime" / "cpu_topology.env"
+    sib_local.write_text('HC_TOPOLOGY_MIN_CORES="8"\n', encoding="utf-8")
+    sib_tpl.write_text('HC_TOPOLOGY_MIN_CORES="12"\n', encoding="utf-8")
+    monkeypatch.delenv("HC_CPU_TOPOLOGY_FILE", raising=False)
+    if not Path("/etc/hc-robot/cpu_topology.env").is_file() and not (
+        Path.home() / ".config" / "hc-robot" / "cpu_topology.env"
+    ).is_file():
+        assert find_topology_env_file(sibling_x1).resolve() == sib_local.resolve()
+    if not Path("/etc/hc-robot/cpu_topology.env").is_file():
+        sib_sh = subprocess.run(
+            [
+                "bash",
+                "-c",
+                'set -euo pipefail; source "$1/tools/runtime/common_env.sh"; '
+                'hc_find_cpu_topology_file "$2"',
+                "--",
+                str(repo_root),
+                str(sibling_x1),
+            ],
+            env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(isolated_home)},
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert Path(sib_sh.stdout.strip()).resolve() == sib_local.resolve()
+
+    # 6. P2-8c: idle_pool=True caps per-stream encoder threads at 1 even if a topology file
+    # auto-exported HC_VIDEO_ENCODE_THREADS=3, while explicit user env overrides still work!
+    monkeypatch.setenv("HC_VIDEO_ENCODE_THREADS", "3")
+    monkeypatch.setenv("HC_TOPOLOGY_AUTO_EXPORTS", "HC_VIDEO_ENCODE_THREADS=3")
+    assert resolve_encode_thread_count("rgb", {}, cpu_count=4, idle_pool=True) == 1
+    assert resolve_encode_thread_count("rgb", {}, cpu_count=4, idle_pool=False) == 3
+    monkeypatch.delenv("HC_TOPOLOGY_AUTO_EXPORTS", raising=False)
+    assert resolve_encode_thread_count("rgb", {}, cpu_count=4, idle_pool=True) == 3
+
+    # 7. P2-8d: mcap_writer_worker._lower_recording_priority applies absolute target nice
+    # rather than compounding relative +5 deltas on an already-niced parent!
+    nice_calls: list[int] = []
+    cur_nice_box = [4]
+
+    def _fake_os_nice(delta: int) -> int:
+        nice_calls.append(delta)
+        cur_nice_box[0] += delta
+        return cur_nice_box[0]
+
+    monkeypatch.setenv("HC_RECORDING_NICE", "5")
+    monkeypatch.setattr(mcap_writer_worker.os, "nice", _fake_os_nice)
+    mcap_writer_worker._lower_recording_priority()
+    assert nice_calls == [0, 1]
+    assert cur_nice_box[0] == 5
+    # Calling a second time at nice=5 must NOT compound to nice=10!
+    nice_calls.clear()
+    mcap_writer_worker._lower_recording_priority()
+    assert nice_calls == [0]
+    assert cur_nice_box[0] == 5

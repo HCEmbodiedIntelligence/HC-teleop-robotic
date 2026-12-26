@@ -142,7 +142,15 @@ export let simulationLastState = null;
 export let datasetFormat = 'mcap';
 export let controlMutationDepth = 0;
 export let controlMutationPending = false;
+export let configActionInFlight = false;
+export let latestRecordingActive = false;
 export let persistedConfig = null;
+export function setConfigActionInFlight(value) {
+  configActionInFlight = Boolean(value);
+}
+export function setLatestRecordingActive(value) {
+  latestRecordingActive = Boolean(value);
+}
 export function cloneConfig(value) {
   if (!value || typeof value !== 'object') return value;
   return typeof structuredClone === 'function'

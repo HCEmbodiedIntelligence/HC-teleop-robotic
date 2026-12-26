@@ -161,6 +161,7 @@ def detect_cpu_topology(
 
 def _probe_pyav_encoder(codec_name: str) -> bool:
     """Verify a PyAV H.264 encoder can actually open and encode one tiny frame."""
+    ctx = None
     try:
         import av
         import numpy as np
@@ -181,6 +182,12 @@ def _probe_pyav_encoder(codec_name: str) -> bool:
         return True
     except Exception:
         return False
+    finally:
+        if ctx is not None and hasattr(ctx, "close"):
+            try:
+                ctx.close()
+            except Exception:
+                pass
 
 
 def detect_video_encoders(*, smoke_test: bool = True) -> dict[str, Any]:
@@ -272,8 +279,8 @@ def plan_resource_allocation(
             "notes": [f"逻辑核心仅 {logical_count} 个，保持 HC_TOPOLOGY_MIN_CORES=12 使用共享调度而非独占绑核"],
             "env": {
                 "HC_TOPOLOGY_MIN_CORES": "12",
-                "HC_V23_CPU": str(c0),
-                "HC_CONTROL_CPU": str(all_ids[-1]),
+                "HC_V23_CPU": "off",
+                "HC_CONTROL_CPU": "off",
                 "HC_STD_MARVIN_RT_CPU": str(c0),
                 "HC_STD_RT_EXCLUSIVE_CPUS": format_cpu_set({c0}),
                 "HC_STD_SUPPORT_CPUS": format_cpu_set(only),
@@ -285,8 +292,6 @@ def plan_resource_allocation(
                 "HC_MEDIA_CPUS": format_cpu_set(only),
                 "HC_RECORDING_CPUS": format_cpu_set(only),
                 "HC_SAFE_SYSTEM_CPUS": format_cpu_set(only),
-                "HC_VIDEO_ENCODE_THREADS": "1",
-                "HC_DEPTH_ENCODE_THREADS": "1",
             },
         }
 
@@ -447,14 +452,16 @@ def plan_resource_allocation(
     depth_threads = min(2, max(1, rec_cores // 4))
 
     min_cores_out = str(min(12, logical_count)) if logical_count >= 8 else "12"
+    v23_cpu_out = str(v23_cpu) if logical_count >= 8 else "off"
+    ctrl_cpu_out = str(ctrl_cpu) if logical_count >= 8 else "off"
     if logical_count < 8:
         plan_notes.append(
             f"逻辑核心为 {logical_count} 个（少于 8），保持 HC_TOPOLOGY_MIN_CORES=12 以默认使用共享调度"
         )
     env_map = {
         "HC_TOPOLOGY_MIN_CORES": min_cores_out,
-        "HC_V23_CPU": str(v23_cpu),
-        "HC_CONTROL_CPU": str(ctrl_cpu),
+        "HC_V23_CPU": v23_cpu_out,
+        "HC_CONTROL_CPU": ctrl_cpu_out,
         "HC_STD_MARVIN_RT_CPU": str(std_marvin),
         "HC_STD_RT_EXCLUSIVE_CPUS": format_cpu_set(std_rt_set),
         "HC_STD_SUPPORT_CPUS": format_cpu_set(std_support),
@@ -466,8 +473,6 @@ def plan_resource_allocation(
         "HC_MEDIA_CPUS": format_cpu_set(media_pool),
         "HC_RECORDING_CPUS": format_cpu_set(media_pool),
         "HC_SAFE_SYSTEM_CPUS": format_cpu_set(safe_system),
-        "HC_VIDEO_ENCODE_THREADS": str(rgb_threads),
-        "HC_DEPTH_ENCODE_THREADS": str(depth_threads),
     }
 
     return {
@@ -475,6 +480,7 @@ def plan_resource_allocation(
         "has_ethercat": has_ethercat,
         "active_rt_cpus": sorted(active_rt_set),
         "media_pool_count": len(media_pool),
+        "recommended_encode_threads": {"rgb": rgb_threads, "depth": depth_threads},
         "notes": plan_notes,
         "env": env_map,
     }
@@ -501,19 +507,20 @@ def run_micro_benchmark(
     p99_idx = min(len(jitters_sorted) - 1, int(len(jitters_sorted) * 0.99))
 
     encode_bench: dict[str, Any] = {"available": False}
+    bench_ctx = None
     try:
         import av
         import numpy as np
 
-        ctx = av.CodecContext.create("libx264", "w")
-        ctx.width = 640
-        ctx.height = 480
-        ctx.pix_fmt = "yuv420p"
-        ctx.time_base = Fraction(1, 30)
-        ctx.bit_rate = 1_500_000
-        ctx.options = {"preset": "ultrafast", "tune": "zerolatency"}
-        ctx.thread_count = 2
-        ctx.open()
+        bench_ctx = av.CodecContext.create("libx264", "w")
+        bench_ctx.width = 640
+        bench_ctx.height = 480
+        bench_ctx.pix_fmt = "yuv420p"
+        bench_ctx.time_base = Fraction(1, 30)
+        bench_ctx.bit_rate = 1_500_000
+        bench_ctx.options = {"preset": "ultrafast", "tune": "zerolatency"}
+        bench_ctx.thread_count = 2
+        bench_ctx.open()
         raw = np.zeros((480, 640, 3), dtype=np.uint8)
         raw[::4, ::4] = (80, 160, 220)
         frame = av.VideoFrame.from_ndarray(raw, format="rgb24").reformat(format="yuv420p")
@@ -521,9 +528,9 @@ def run_micro_benchmark(
         for pts in range(20):
             frame.pts = pts
             t0 = time.monotonic_ns()
-            ctx.encode(frame)
+            bench_ctx.encode(frame)
             frame_times.append((time.monotonic_ns() - t0) / 1e6)
-        ctx.encode(None)
+        bench_ctx.encode(None)
         avg_enc = sum(frame_times) / len(frame_times)
         encode_bench = {
             "available": True,
@@ -534,6 +541,12 @@ def run_micro_benchmark(
         }
     except Exception:
         pass
+    finally:
+        if bench_ctx is not None and hasattr(bench_ctx, "close"):
+            try:
+                bench_ctx.close()
+            except Exception:
+                pass
 
     target_dir = work_dir if work_dir is not None else (REPO_ROOT / "runtime")
     target_dir.mkdir(parents=True, exist_ok=True)

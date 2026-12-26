@@ -70,10 +70,17 @@ def find_topology_env_file(repo_root: Path | None = None) -> Path | None:
     candidates.append(Path("/etc/hc-robot/cpu_topology.env"))
     candidates.append(Path.home() / ".config" / "hc-robot" / "cpu_topology.env")
     if repo_root is not None:
-        candidates.append(Path(repo_root) / "runtime" / "cpu_topology.local.env")
-        candidates.append(Path(repo_root) / "tools" / "runtime" / "cpu_topology.env")
-    candidates.append(Path(__file__).resolve().parents[2] / "runtime" / "cpu_topology.local.env")
+        rroot = Path(repo_root)
+        candidates.append(rroot / "runtime" / "cpu_topology.local.env")
+        candidates.append(rroot / "tools" / "runtime" / "cpu_topology.env")
+        candidates.append(rroot / ".." / "HC-teleop-robotic" / "runtime" / "cpu_topology.local.env")
+        candidates.append(rroot / ".." / "HC-teleop-robotic" / "tools" / "runtime" / "cpu_topology.env")
+    self_repo = Path(__file__).resolve().parents[2]
+    candidates.append(self_repo / "runtime" / "cpu_topology.local.env")
     candidates.append(Path(__file__).resolve().with_name("cpu_topology.env"))
+    candidates.append(self_repo / ".." / "HC-teleop-robotic" / "runtime" / "cpu_topology.local.env")
+    candidates.append(self_repo / ".." / "HC-teleop-robotic" / "tools" / "runtime" / "cpu_topology.env")
+    candidates.append(Path("/home/niic/HC-teleop-robotic/runtime/cpu_topology.local.env"))
     candidates.append(Path("/home/niic/HC-teleop-robotic/tools/runtime/cpu_topology.env"))
     for path in candidates:
         try:
@@ -82,6 +89,18 @@ def find_topology_env_file(repo_root: Path | None = None) -> Path | None:
         except OSError:
             continue
     return None
+
+
+def is_auto_exported_topology_var(name: str, raw_val: str | None = None) -> bool:
+    """Return True when `name` matches an auto-derived export recorded by common_env.sh."""
+    auto_raw = os.environ.get("HC_TOPOLOGY_AUTO_EXPORTS", "")
+    if not auto_raw:
+        return False
+    cur = os.environ.get(name) if raw_val is None else raw_val
+    if cur is None:
+        return False
+    target = f"{name}={cur}"
+    return any(line.strip() == target for line in auto_raw.splitlines())
 
 
 def strip_env_value(raw_val: str) -> str:
@@ -264,6 +283,18 @@ def load_cpu_topology(
     ) or (
         not explicit_generic and bool(derived_mode) and derived_mode != expected_mode
     )
+    cross_mode_probe = (
+        has_ethercat_master is not None
+        and bool(has_ethercat_master) != detect_ethercat_master()
+    )
+
+    def _explicit_generic_env(name: str) -> str | None:
+        if cross_mode_probe:
+            return None
+        val = os.environ.get(name)
+        if val is None or is_auto_exported_topology_var(name, val):
+            return None
+        return val
 
     if ecat:
         ecat_cpu: int | None = _pick_valid_int(
@@ -272,6 +303,7 @@ def load_cpu_topology(
         if use_mode_first:
             marvin_cpu = _pick_valid_int(
                 os.environ.get("HC_X1L_MARVIN_RT_CPU"),
+                _explicit_generic_env("HC_MARVIN_RT_CPU"),
                 cfg.get("HC_X1L_MARVIN_RT_CPU"),
                 os.environ.get("HC_MARVIN_RT_CPU"),
                 cfg.get("HC_MARVIN_RT_CPU"),
@@ -280,6 +312,7 @@ def load_cpu_topology(
             )
             rt_excl = _pick_valid_cpu_set(
                 os.environ.get("HC_X1L_RT_EXCLUSIVE_CPUS"),
+                _explicit_generic_env("HC_RT_EXCLUSIVE_CPUS"),
                 cfg.get("HC_X1L_RT_EXCLUSIVE_CPUS"),
                 os.environ.get("HC_RT_EXCLUSIVE_CPUS"),
                 cfg.get("HC_RT_EXCLUSIVE_CPUS"),
@@ -287,6 +320,8 @@ def load_cpu_topology(
             )
             support_cpus = _pick_valid_cpu_set(
                 os.environ.get("HC_X1L_SUPPORT_CPUS"),
+                _explicit_generic_env("HC_SUPPORT_CPUS"),
+                _explicit_generic_env("HC_X1_SUPPORT_CPUS"),
                 cfg.get("HC_X1L_SUPPORT_CPUS"),
                 os.environ.get("HC_SUPPORT_CPUS"),
                 os.environ.get("HC_X1_SUPPORT_CPUS"),
@@ -324,6 +359,7 @@ def load_cpu_topology(
         if use_mode_first:
             marvin_cpu = _pick_valid_int(
                 os.environ.get("HC_STD_MARVIN_RT_CPU"),
+                _explicit_generic_env("HC_MARVIN_RT_CPU"),
                 cfg.get("HC_STD_MARVIN_RT_CPU"),
                 os.environ.get("HC_MARVIN_RT_CPU"),
                 cfg.get("HC_MARVIN_RT_CPU"),
@@ -332,6 +368,7 @@ def load_cpu_topology(
             )
             rt_excl = _pick_valid_cpu_set(
                 os.environ.get("HC_STD_RT_EXCLUSIVE_CPUS"),
+                _explicit_generic_env("HC_RT_EXCLUSIVE_CPUS"),
                 cfg.get("HC_STD_RT_EXCLUSIVE_CPUS"),
                 os.environ.get("HC_RT_EXCLUSIVE_CPUS"),
                 cfg.get("HC_RT_EXCLUSIVE_CPUS"),
@@ -339,6 +376,8 @@ def load_cpu_topology(
             )
             support_cpus = _pick_valid_cpu_set(
                 os.environ.get("HC_STD_SUPPORT_CPUS"),
+                _explicit_generic_env("HC_SUPPORT_CPUS"),
+                _explicit_generic_env("HC_X1_SUPPORT_CPUS"),
                 cfg.get("HC_STD_SUPPORT_CPUS"),
                 os.environ.get("HC_SUPPORT_CPUS"),
                 os.environ.get("HC_X1_SUPPORT_CPUS"),

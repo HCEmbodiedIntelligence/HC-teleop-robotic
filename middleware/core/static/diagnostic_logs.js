@@ -1054,12 +1054,17 @@
         const isLogError = record.source === 'log' && record.subsystem && (record.level === 'error' || record.level === 'critical');
         const isRecentSubBlocker = userDismissed && record.source === 'blocker' && record.subsystem && record.id === `blocker:recent_subsystem_error:${record.subsystem}`;
         if (isLogError || isRecentSubBlocker) {
-          dismissedSubsystems.set(record.subsystem, {
-            entryId: Number(record.entryId) || 0,
-            rawLine: String(record.rawLine || ''),
-            cleanedLine: String(record.cleanedLine || ''),
-            detail: String(record.detail || record.title || ''),
-          });
+          const nextEntryId = Number(record.entryId) || 0;
+          const prevSup = dismissedSubsystems.get(record.subsystem);
+          const prevEntryId = (prevSup && typeof prevSup === 'object') ? (Number(prevSup.entryId) || 0) : 0;
+          if (!(prevEntryId > 0 && nextEntryId > 0 && nextEntryId < prevEntryId)) {
+            dismissedSubsystems.set(record.subsystem, {
+              entryId: Math.max(prevEntryId, nextEntryId),
+              rawLine: String(record.rawLine || ''),
+              cleanedLine: String(record.cleanedLine || ''),
+              detail: String(record.detail || record.title || ''),
+            });
+          }
         }
       }
     }
@@ -1155,6 +1160,9 @@
               openLogs();
               return;
             }
+            if (actId === 'open_config' || actId === 'open_topics') {
+              removeCard(id, true);
+            }
             const handler = onAction || global.TeleopBlockerAction;
             if (typeof handler === 'function') {
               void Promise.resolve(handler(actId, {id, source, subsystem: subsystem || ''}));
@@ -1235,15 +1243,38 @@
       dismissedSubsystems.clear();
     }
 
+    const retiredSessions = new Set();
+
+    function rememberRetiredSession(id) {
+      const norm = String(id || '').trim();
+      if (!norm) return;
+      retiredSessions.add(norm);
+      while (retiredSessions.size > 32) {
+        const oldest = retiredSessions.values().next().value;
+        if (oldest === undefined) break;
+        retiredSessions.delete(oldest);
+      }
+    }
+
+    function isRetiredSession(nextId) {
+      const normalized = String(nextId || '').trim();
+      return Boolean(normalized && retiredSessions.has(normalized));
+    }
+
     function setSessionId(nextId) {
       const normalized = String(nextId || '').trim();
-      if (!normalized || normalized === currentSessionId) return;
+      if (!normalized || normalized === currentSessionId) return false;
+      if (retiredSessions.has(normalized)) return false;
       const hadPreviousSession = Boolean(currentSessionId);
+      if (hadPreviousSession) {
+        rememberRetiredSession(currentSessionId);
+      }
       currentSessionId = normalized;
       if (hadPreviousSession) {
         clearAll();
       }
       pruneClearedCards();
+      return true;
     }
 
     const unsubscribeCleared = subscribeClearedChange(doc, (changedSession) => {
@@ -1330,7 +1361,13 @@
         if (record.source === 'blocker' && !activeIds.has(id)) removeCard(id, false);
       }
       for (const fp of Array.from(dismissedKeys)) {
-        if (fp.startsWith('blocker:') && !activeFingerprints.has(fp)) dismissedKeys.delete(fp);
+        if (
+          fp.startsWith('blocker:')
+          && !fp.startsWith('blocker:recent_subsystem_error:')
+          && !activeFingerprints.has(fp)
+        ) {
+          dismissedKeys.delete(fp);
+        }
       }
     }
 
@@ -1411,6 +1448,7 @@
       isLogEntryBlockedByCapacity,
       setActionHandler,
       setSessionId,
+      isRetiredSession,
       clear: clearAll,
       size: () => cards.size,
       dispose() {
@@ -1431,11 +1469,23 @@
     badge.className = 'diagnostic-log-badge'; badge.hidden = true;
     link.append(badge);
     let timer = null;
+    let disposed = false;
     let lastSessionId = '';
     let lastSummary = [];
     let baselineReady = false;
+    const retiredBadgeSessions = new Set();
     const seenErrorIds = new Map();
     const seenWarningIds = new Map();
+    function rememberRetiredBadgeSession(id) {
+      const norm = String(id || '').trim();
+      if (!norm) return;
+      retiredBadgeSessions.add(norm);
+      while (retiredBadgeSessions.size > 32) {
+        const oldest = retiredBadgeSessions.values().next().value;
+        if (oldest === undefined) break;
+        retiredBadgeSessions.delete(oldest);
+      }
+    }
     function applyBadge() {
       const cleared = lastSessionId ? loadClearedState(doc, lastSessionId) : null;
       const count = recentErrors(lastSummary, cleared);
@@ -1482,14 +1532,28 @@
       if (!lastSessionId || changedSession === lastSessionId) applyBadge();
     });
     async function poll() {
+      if (disposed) return;
       try {
         if (!doc.hidden) {
           const response = await fetcher('/api/logs?limit=1&level=error&priority=0', {headers: {'Accept': 'application/json'}});
+          if (disposed) return;
           if (response.ok) {
             const data = await response.json();
-            const nextSession = data.session_id || '';
+            if (disposed) return;
+            const nextSession = String(data.session_id || '').trim();
+            if (
+              nextSession
+              && (retiredBadgeSessions.has(nextSession) || Boolean(alertCenter?.isRetiredSession?.(nextSession)))
+            ) {
+              if (!disposed) timer = global.setTimeout(poll, options.interval || 5000);
+              return;
+            }
             if (lastSessionId && nextSession && nextSession !== lastSessionId) {
-              baselineReady = false;
+              rememberRetiredBadgeSession(lastSessionId);
+              // Keep baselineReady = true on live runtime session rotation so startup errors
+              // emitted in the first 5s of the new session are immediately notified rather
+              // than swallowed as historical baseline.
+              baselineReady = true;
               seenErrorIds.clear();
               seenWarningIds.clear();
               if (typeof alertCenter?.setSessionId === 'function') {
@@ -1498,18 +1562,32 @@
                 alertCenter?.clear?.();
               }
             }
-            lastSessionId = nextSession;
-            if (nextSession) alertCenter?.setSessionId?.(nextSession);
+            if (nextSession) {
+              lastSessionId = nextSession;
+              alertCenter?.setSessionId?.(nextSession);
+            }
             lastSummary = Array.isArray(data.summary) ? data.summary : [];
             applyBadge();
             notifyNewEntries();
           }
         }
       } catch (_) { /* the connection indicator already reports middleware loss */ }
-      timer = global.setTimeout(poll, options.interval || 5000);
+      if (!disposed) {
+        timer = global.setTimeout(poll, options.interval || 5000);
+      }
     }
     void poll();
-    return {badge, dispose() { unsubscribe(); if (timer) global.clearTimeout(timer); }};
+    return {
+      badge,
+      dispose() {
+        disposed = true;
+        unsubscribe();
+        if (timer) {
+          global.clearTimeout(timer);
+          timer = null;
+        }
+      },
+    };
   }
   const api = {
     mount, watchBadge, createAlertCenter, recentErrors, subsystemLabel, sourceLabel, kindLabel,

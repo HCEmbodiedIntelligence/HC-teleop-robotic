@@ -133,9 +133,18 @@ def _init_artifact_worker_scheduling(
     try:
         from pathlib import Path
         from tools.runtime.cpu_topology import load_cpu_topology, parse_cpu_list
-        from tools.runtime.process_policy import apply_process_role
+        from tools.runtime.process_policy import (
+            _detect_cgroup_cpuset,
+            _detect_online_cpus,
+            apply_process_role,
+        )
 
         online = parse_cpu_list(Path(online_path).read_text(encoding='utf-8'))
+        if online_path == '/sys/devices/system/cpu/online':
+            cg = _detect_cgroup_cpuset()
+            real_online = _detect_online_cpus()
+            if cg and (not real_online or (cg & real_online) != real_online):
+                online = online & cg
         topo = load_cpu_topology(prefer_mode_specific=True)
         proc_name = mp.current_process().name if process_name is None else process_name
         # Save the inherited mask before pinning the reader. Never grant

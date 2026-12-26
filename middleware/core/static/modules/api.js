@@ -1,10 +1,13 @@
 import {
   $,
+  beginControlMutation,
+  endControlMutation,
+  setConfigActionInFlight,
   setText,
   ws,
   wsConnected,
 } from './state.js';
-import { connectWebSocket, renderControlRuntime } from './telemetry.js';
+import { connectWebSocket, isControlBusy, renderControlRuntime, syncControlBusyUi } from './telemetry.js';
 
 export let authPromptPromise = null;
 
@@ -162,7 +165,12 @@ export async function api(url, options={}) {
       }
     }
     if(payload?.control_runtime)renderControlRuntime(payload.control_runtime);
-    const error = new Error(payload?.control_runtime?.error||payload?.error||payload?.detail||payload?.message||body||`${response.status}`);
+    const topError = payload?.error || payload?.reason || payload?.detail || payload?.message;
+    const runtimeError = payload?.control_runtime?.error;
+    const errText = (topError && runtimeError && !String(topError).includes(String(runtimeError)))
+      ? `${topError}（${runtimeError}）`
+      : (topError || runtimeError || body || `${response.status}`);
+    const error = new Error(errText);
     error.status = response.status;
     if (payload && typeof payload === 'object') error.payload = payload;
     throw error;
@@ -181,11 +189,16 @@ export function notifyConfigApplied(result,message) {
 }
 
 export async function configAction(action) {
-  const buttons=['activateProfile','saveConfig','saveCameras','saveRecording'].map(id=>$('#'+id)).filter(Boolean);
-  const disabled=buttons.map(button=>button.disabled);
-  buttons.forEach(button=>button.disabled=true);
+  if (isControlBusy()) return;
+  setConfigActionInFlight(true);
+  beginControlMutation();
+  syncControlBusyUi();
   setText('#controlRuntimeStatus','正在应用配置并等待控制进程重启…');
   try {await action();}
   catch(error){toast(`配置应用未完成：${error.message}`,true);}
-  finally {buttons.forEach((button,index)=>button.disabled=disabled[index]);}
+  finally {
+    setConfigActionInFlight(false);
+    endControlMutation();
+    syncControlBusyUi();
+  }
 }

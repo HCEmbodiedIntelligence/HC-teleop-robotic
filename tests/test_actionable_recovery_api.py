@@ -1710,10 +1710,16 @@ def test_round6_jog_recovery_drains_under_active_ownership_resume_unlatches_and_
         emitted: list[tuple[dict, list[str]]] = []
         fake_ros = SimpleNamespace(
             isolated_control_process=isolated,
-            ownership=SimpleNamespace(active=True, state="ESTOP"),
-            status=lambda: {"state": "running", "ownership": {"state": "ESTOP", "dagger_enabled": True}},
+            ownership=SimpleNamespace(active=True, state="HOLD"),
+            status=lambda: {"state": "running", "ownership": {"state": "HOLD", "dagger_enabled": True}},
             authorization_fence=lambda: ("boot-1", 2, 5),
-            recover_intervention=Mock(return_value=None),
+            resume_safety_during_intervention=Mock(
+                return_value={
+                    "authorization_fence": ("boot-1", 2, 5),
+                    "pending_recovery": False,
+                    "state": "HOLD",
+                }
+            ),
             _command_source="vr",
         )
         rt = SimpleNamespace(
@@ -1732,7 +1738,7 @@ def test_round6_jog_recovery_drains_under_active_ownership_resume_unlatches_and_
             _log=lambda *_a, **_kw: None,
         )
         assert SafetyController.resume(rt, "dashboard safety resume", origin="dashboard") is True
-        fake_ros.recover_intervention.assert_called_once()
+        fake_ros.resume_safety_during_intervention.assert_called_once()
         assert rt._safety_reason == ""
         assert rt._operator_button_claim is None
         assert rt._vr_release_receipt is None
@@ -1797,3 +1803,245 @@ def test_round6_jog_recovery_drains_under_active_ownership_resume_unlatches_and_
                 assert store.value["ros"]["command_mux"]["source"] == "motion"
 
     asyncio.run(exercise_lock())
+
+
+def test_round7_intervention_safety_resume_source_ipc_splitbrain_restart_and_log_backfill(
+    tmp_path: Path, monkeypatch
+):
+    import os
+    import sys as _sys
+    import threading
+    import time
+    import types
+    from unittest.mock import AsyncMock, patch
+    from middleware.core.app import create_app
+    from middleware.core.control.command_dispatcher import CommandDispatcher
+    from middleware.core.control.ros_bridge import RosBridge
+    from middleware.core.control.safety_controller import SafetyController
+    from middleware.core.diagnostic_logs import DiagnosticLogs
+
+    # 1. P1-1a & P1-1b: RosBridge.resume_safety_during_intervention in HOLD (even with
+    # control_ready=False due to latched E-Stop!) and in AUTO/MANUAL unlatches ROS
+    # /control/emergency_stop=False + /control/hardware/enabled=True WITHOUT 409 deadlock
+    # and WITHOUT interrupting AUTO/MANUAL to HOLD!
+    bridge = RosBridge({"enabled": False, "domain_id": 79}, lambda *_a, **_kw: None)
+    for peer in bridge.ownership.required_peers:
+        bridge.ownership.peer(peer, peer)
+    bridge.ownership.enable(preparing_capture=False)
+    assert bridge.ownership.state == "HOLD"
+    # Even while hardware_ready is False (latched startup E-Stop), HOLD resume succeeds!
+    bridge._hardware_ready = False
+    res_hold = bridge.resume_safety_during_intervention("/control/emergency_stop")
+    assert res_hold == {"pending_recovery": False, "state": "HOLD"}
+    assert bridge._command_output_enabled is False
+
+    published_wire: list[tuple[str, Any]] = []
+
+    class _FakeBool:
+        def __init__(self, data: bool = False):
+            self.data = data
+
+    fake_std_msg = types.SimpleNamespace(Bool=_FakeBool, String=object, Header=object)
+    monkeypatch.setitem(_sys.modules, "std_msgs", types.SimpleNamespace(msg=fake_std_msg))
+    monkeypatch.setitem(_sys.modules, "std_msgs.msg", fake_std_msg)
+
+    class _Pub:
+        def __init__(self, topic: str):
+            self.topic = topic
+
+        def publish(self, msg: Any):
+            published_wire.append((self.topic, getattr(msg, "data", msg)))
+
+    fake_node = SimpleNamespace(
+        create_publisher=lambda _t, topic, _q: _Pub(topic),
+        get_logger=lambda: SimpleNamespace(info=lambda *_a: None, warning=lambda *_a: None),
+    )
+    CommandDispatcher.drain_commands(bridge, fake_node, {}, lambda _n: _FakeBool, lambda *_a: None)
+    assert ("/control/emergency_stop", False) in published_wire
+    assert ("/control/hardware/enabled", True) in published_wire
+
+    # Transition to AUTO and verify resume_safety_during_intervention does NOT revoke AUTO to HOLD!
+    bridge._hardware_ready = True
+    bridge._hardware_ready_last = time.monotonic()
+    bridge.ownership.start_model(control_ready=True, recording_ready=True)
+    for phase_name in ("revoke", "grant"):
+        for peer in bridge.ownership.required_peers:
+            bridge.ownership.acknowledge(bridge.ownership.token, phase_name, peer, peer)
+        bridge.ownership.advance(control_ready=True, manual_ready=False)
+    assert bridge.ownership.state == "AUTO"
+    published_wire.clear()
+    res_auto = bridge.resume_safety_during_intervention("/control/emergency_stop")
+    assert res_auto == {"pending_recovery": False, "state": "AUTO"}
+    assert bridge.ownership.state == "AUTO"
+    CommandDispatcher.drain_commands(bridge, fake_node, {}, lambda _n: _FakeBool, lambda *_a: None)
+    assert ("/control/emergency_stop", False) in published_wire
+
+    # 2. P1-1c: Isolated SafetyController.resume rejects missing/mismatched resumed_fence AND
+    # keeps runtime._safety_reason latched when async 2s recovery fails to clear ESTOP!
+    fence_now = [("boot-1", 3, 7)]
+    state_now = ["ESTOP"]
+    pending_now = [False]
+    fake_iso_ros = SimpleNamespace(
+        isolated_control_process=True,
+        ownership=SimpleNamespace(active=True, state="ESTOP"),
+        status=lambda: {
+            "state": "running",
+            "recovery_pending": pending_now[0],
+            "ownership": {"state": state_now[0], "dagger_enabled": True},
+        },
+        authorization_fence=lambda: fence_now[0],
+        resume_safety_during_intervention=lambda _topic, expected_fence=None: {
+            "authorization_fence": expected_fence,
+            "pending_recovery": True,
+            "state": "ESTOP",
+        },
+    )
+    rt_iso = SimpleNamespace(
+        _stopping=False,
+        _safety_reason="physical estop pressed",
+        _safety_event_lock=threading.RLock(),
+        _safety_event_generation=1,
+        _operator_button_claim=None,
+        _vr_release_receipt=None,
+        control_runtime=None,
+        player=None,
+        config={"safety": {"stop_topic": "/control/emergency_stop"}, "ros": {"command_mux": {"source": "vr"}}},
+        ros=fake_iso_ros,
+        vr=None,
+        emit=lambda *_a, **_kw: None,
+        _log=lambda *_a, **_kw: None,
+    )
+    # Recovery finishes in child with state still ESTOP -> resume returns False, _safety_reason stays latched!
+    assert SafetyController.resume(rt_iso, "dashboard safety resume", origin="dashboard") is False
+    assert rt_iso._safety_reason == "physical estop pressed"
+
+    # Recovery transitions to HOLD, THEN fence revokes mid-flight -> rejected, _safety_reason stays latched!
+    state_now[0] = "HOLD"
+    fake_iso_ros.resume_safety_during_intervention = lambda _topic, expected_fence=None: (
+        fence_now.__setitem__(0, ("boot-1", 4, 8))
+        or {"authorization_fence": expected_fence, "pending_recovery": True, "state": "ESTOP"}
+    )
+    assert SafetyController.resume(rt_iso, "dashboard safety resume", origin="dashboard") is False
+    assert rt_iso._safety_reason == "physical estop pressed"
+
+    # Recovery transitions to HOLD with matching fence -> accepted, _safety_reason cleared!
+    fence_now[0] = ("boot-1", 5, 9)
+    fake_iso_ros.resume_safety_during_intervention = lambda _topic, expected_fence=None: {
+        "authorization_fence": expected_fence,
+        "pending_recovery": True,
+        "state": "ESTOP",
+    }
+    assert SafetyController.resume(rt_iso, "dashboard safety resume", origin="dashboard") is True
+    assert rt_iso._safety_reason == ""
+
+    # 3. P1-2 & P2-3: POST /api/teleop/source does NOT return 500 or split-brain when
+    # publish("/control/teleop/enabled", ...) raises ValueError (concurrent fence revoke),
+    # and POST /api/control/restart permits FAULT/ESTOP DAgger recovery while rejecting HOLD with clear message!
+    async def exercise_source_and_restart():
+        cfg_file = tmp_path / "config_r7.yaml"
+        cfg_file.write_text(
+            "server:\n  host: 127.0.0.1\n  port: 8099\n"
+            "ros:\n  enabled: false\n  domain_id: 79\n  command_mux:\n    source: vr\n"
+            "vr:\n  enabled: false\ncamera:\n  enabled: false\n",
+            encoding="utf-8",
+        )
+        store = ConfigStore(cfg_file)
+        store.load()
+        captured: dict[str, Any] = {}
+        orig_init = MiddlewareRuntime.__init__
+
+        def _cap_init(self, *a, **kw):
+            orig_init(self, *a, **kw)
+            captured["rt"] = self
+
+        with patch.object(MiddlewareRuntime, "__init__", _cap_init), patch.object(
+            MiddlewareRuntime, "start", AsyncMock()
+        ), patch.object(MiddlewareRuntime, "stop", AsyncMock()), patch.object(
+            MiddlewareRuntime, "restart", AsyncMock()
+        ) as restart_mock:
+            app = create_app(store)
+            rt = captured["rt"]
+            rt.control_runtime = SimpleNamespace(enabled=True, status=lambda: {"state": "running", "profile_id": ""})
+            mux_live = ["vr"]
+            own_stub = SimpleNamespace(active=False, state="OFF", dagger_enabled=False)
+
+            def _set_src(s: str) -> bool:
+                mux_live[0] = s
+                return True
+
+            def _revoked_publish(topic: str, *_a, **_kw):
+                if topic == "/control/teleop/enabled":
+                    raise ValueError("authorization revoked during request")
+                return True
+
+            rt.ros = SimpleNamespace(
+                status=lambda: {"state": "running", "command_mux": {"source": mux_live[0], "output_enabled": False}},
+                ownership=own_stub,
+                set_control_source=_set_src,
+                publish=_revoked_publish,
+            )
+
+            async with TestClient(TestServer(app)) as client:
+                # Concurrent fence revoke on /control/teleop/enabled must NOT throw 500 or split-brain!
+                r_src = await client.post("/api/teleop/source", json={"source": "motion"})
+                assert r_src.status == 202
+                assert mux_live[0] == "motion"
+                assert rt.config["ros"]["command_mux"]["source"] == "motion"
+                assert store.value["ros"]["command_mux"]["source"] == "motion"
+
+                # P2-3: DAgger session in FAULT/ESTOP (with dagger_enabled=True) allows POST /api/control/restart!
+                own_stub.state = "FAULT"
+                own_stub.dagger_enabled = True
+                r_fault_restart = await client.post("/api/control/restart", json={})
+                assert r_fault_restart.status == 200
+                assert restart_mock.await_count == 1
+
+                # HOLD state returns non-contradictory 409 message asking to end the session first.
+                own_stub.state = "HOLD"
+                r_hold_restart = await client.post("/api/control/restart", json={})
+                assert r_hold_restart.status == 409
+                hold_body = await r_hold_restart.json()
+                assert "结束当前模型控制与 DAgger 会话" in hold_body["error"]
+
+    asyncio.run(exercise_source_and_restart())
+
+    # 4. P2-4: Active external HC_X1 log updated AFTER DiagnosticLogs.__init__ does NOT ingest
+    # pre-startup un-timestamped tracebacks or stale comma-ms errors, while keeping recent
+    # comma-ms errors and new un-timestamped errors appended after the initial scan!
+    ext_base = tmp_path / "ext_x1_logs"
+    ext_sess = ext_base / "session_20261226_150000"
+    ext_sess.mkdir(parents=True)
+    ext_file = ext_sess / "marvin_driver.log"
+    stale_dt = "2020-01-01 00:00:00,123"
+    ext_file.write_text(
+        "Traceback (most recent call last):\n"
+        "  File \"driver.py\", line 10, in <module>\n"
+        "RuntimeError: pre-startup historical crash without timestamp\n"
+        f"{stale_dt} ERROR stale python logging error from years ago\n",
+        encoding="utf-8",
+    )
+    diag = DiagnosticLogs(
+        tmp_path,
+        log_dir=tmp_path / "mw_logs" / "session_test",
+        external_roots=[("hardware", ext_base)],
+        terminal_echo=False,
+    )
+    # Simulate external process still actively flushing right AFTER DiagnosticLogs.__init__!
+    recent_dt = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(diag._started_at - 5.0)) + ",456"
+    with ext_file.open("a", encoding="utf-8") as fh:
+        fh.write(f"{recent_dt} ERROR recent comma-ms driver error within grace window\n")
+    os.utime(ext_file, (diag._started_at + 1.0, diag._started_at + 1.0))
+
+    diag._tail()
+    first_scan_msgs = [e["message"] for e in diag._entries]
+    assert not any("pre-startup historical crash" in m for m in first_scan_msgs)
+    assert not any("stale python logging error" in m for m in first_scan_msgs)
+    assert any("recent comma-ms driver error" in m for m in first_scan_msgs)
+
+    # Now append a brand-new un-timestamped error AFTER the initial scan -> MUST be ingested!
+    with ext_file.open("a", encoding="utf-8") as fh:
+        fh.write("RuntimeError: live post-startup driver fault\n")
+    diag._tail()
+    diag._tail()
+    second_scan_msgs = [e["message"] for e in diag._entries]
+    assert any("live post-startup driver fault" in m for m in second_scan_msgs)
