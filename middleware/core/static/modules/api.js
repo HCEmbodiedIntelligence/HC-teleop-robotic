@@ -164,6 +164,7 @@ export async function api(url, options={}) {
     if(payload?.control_runtime)renderControlRuntime(payload.control_runtime);
     const error = new Error(payload?.control_runtime?.error||payload?.error||payload?.detail||payload?.message||body||`${response.status}`);
     error.status = response.status;
+    if (payload && typeof payload === 'object') error.payload = payload;
     throw error;
   }
   return response.json();

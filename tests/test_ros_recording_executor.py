@@ -349,3 +349,29 @@ def test_outside_window_cannot_consume_first_in_window_rate_slot():
     assert [event["_raw"] for event in recorder.events] == [b"in"]
     assert reader.status()["outside_capture_window"] == 1
     assert reader.status()["throttled"] == 1
+
+
+def test_reset_executor_iterator_closes_suspended_waitset_generator_before_destroy():
+    from middleware.core.recording.ros_recording_executor import _reset_recording_executor_iterator
+
+    closed_handles: list[str] = []
+
+    def _suspended_cb_gen():
+        try:
+            yield ("handler_1", "sub_1", "node")
+            yield ("handler_2_destroyed", "sub_2", "node")
+        finally:
+            closed_handles.append("exited_cleanly")
+
+    gen = _suspended_cb_gen()
+    assert next(gen)[0] == "handler_1"
+    fake_exec = SimpleNamespace(
+        _cb_iter=gen,
+        _cached_wait_set="cached_ws",
+        _cached_counts=(2, 0, 0, 0, 0, 0),
+    )
+    _reset_recording_executor_iterator(fake_exec)
+    assert closed_handles == ["exited_cleanly"]
+    assert fake_exec._cb_iter is None
+    assert fake_exec._cached_wait_set is None
+    assert fake_exec._cached_counts is None

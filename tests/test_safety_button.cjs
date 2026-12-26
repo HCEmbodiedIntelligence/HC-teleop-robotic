@@ -10,12 +10,16 @@ function setup(){
  vm.runInContext(`renderStatus=data=>renderSafetyButton(data.ros);toast=()=>{};api=async(url)=>{calls.push(url);return {ros:{state:'running',command_mux:{output_enabled:true}}};};`,ctx);
  return {ctx,button,calls};
 }
-test('button reflects reported gate state and unknown state',()=>{
- const {ctx,button}=setup();
+test('button reflects reported gate state and unknown state remains fail-safe stop',async()=>{
+ const {ctx,button,calls}=setup();
  vm.runInContext(`renderSafetyButton({state:'running',command_mux:{output_enabled:false}})`,ctx);
  assert.equal(button.textContent,'解除急停');assert.equal(button.disabled,false);
  vm.runInContext('renderSafetyButton({})',ctx);
- assert.equal(button.textContent,'急停状态未知');assert.equal(button.disabled,true);
+ assert.equal(button.textContent,'急停状态未知');
+ assert.equal(button.className,'danger');
+ assert.equal(button.disabled,false);
+ await vm.runInContext('toggleSafety()',ctx);
+ assert.deepEqual(calls,['/api/safety/stop','/api/status']);
 });
 test('stop does not assume success; uses state fetched after POST',async()=>{
  const {ctx,button,calls}=setup();

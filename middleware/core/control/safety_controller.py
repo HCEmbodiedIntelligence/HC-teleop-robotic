@@ -387,14 +387,15 @@ class SafetyController:
         ):
             try:
                 if isolated:
-                    runtime.ros.recover_intervention(expected_fence=expected_fence)
+                    result = runtime.ros.recover_intervention(expected_fence=expected_fence)
+                    if isinstance(result, dict):
+                        resumed_fence = result.get("authorization_fence")
                 else:
                     runtime.ros.recover_intervention()
             except (ValueError, RuntimeError) as exc:
                 runtime._log("warning", str(exc))
                 return False
-            return True
-        if runtime.ros is not None:
+        elif runtime.ros is not None:
             stop_topic = runtime.config["safety"].get("stop_topic", "/control/emergency_stop")
             if isolated:
                 try:

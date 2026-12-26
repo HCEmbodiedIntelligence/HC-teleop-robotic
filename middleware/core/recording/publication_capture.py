@@ -270,6 +270,22 @@ class PublicationCapture:
             # Keep in-process publication tap thread on HC_SUPPORT_CPUS (not overloaded media
             # cores 6-11) so it can never be preempted by FFmpeg/camera workers while holding
             # control_worker's CPython GIL.
+            assignable = set(online)
+            min_cores = 12
+            topo_support: set[int] = set()
+            try:
+                from tools.runtime.cpu_topology import load_cpu_topology
+                from tools.runtime.process_policy import _detect_cgroup_cpuset, _detect_online_cpus
+
+                topo = load_cpu_topology(prefer_mode_specific=True)
+                min_cores = max(1, int(topo.min_cores))
+                topo_support = set(topo.support_cpus)
+                cg = _detect_cgroup_cpuset()
+                real_online = _detect_online_cpus()
+                if cg and (not real_online or (cg & real_online) != real_online):
+                    assignable = online & cg
+            except Exception:
+                pass
             spec = (os.environ.get('HC_SUPPORT_CPUS') or '').strip().lower()
             target = set()
             if spec and spec not in {'auto', 'off', 'none', 'false'}:
@@ -282,9 +298,13 @@ class PublicationCapture:
                         target.update(range(a, b + 1))
                     else:
                         target.add(int(part))
-                target &= online
-            elif len(online) >= 12:
-                target = {5} if 5 in online else {4, 5} & online
+                target &= assignable
+            elif len(assignable) >= min_cores:
+                cand = topo_support & assignable
+                if cand:
+                    target = {min(cand)} if 5 not in cand else {5}
+                elif min_cores >= 12:
+                    target = {5} if 5 in assignable else {4, 5} & assignable
             if target:
                 os.sched_setaffinity(0, target)
         except OSError:

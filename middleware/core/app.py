@@ -96,6 +96,43 @@ def local_ip() -> str:
         sock.close()
 
 
+class _TaskReentrantAsyncLock:
+    """asyncio.Lock that allows re-entry by the same asyncio.Task without deadlocking."""
+
+    def __init__(self) -> None:
+        self._lock = asyncio.Lock()
+        self._owner: asyncio.Task[Any] | None = None
+        self._depth = 0
+
+    def locked(self) -> bool:
+        return self._lock.locked()
+
+    async def acquire(self) -> bool:
+        cur = asyncio.current_task()
+        if cur is not None and self._owner is cur:
+            self._depth += 1
+            return True
+        await self._lock.acquire()
+        self._owner = cur
+        self._depth = 1
+        return True
+
+    def release(self) -> None:
+        if self._depth > 1:
+            self._depth -= 1
+            return
+        self._depth = 0
+        self._owner = None
+        self._lock.release()
+
+    async def __aenter__(self) -> "_TaskReentrantAsyncLock":
+        await self.acquire()
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.release()
+
+
 class MiddlewareRuntime:
     """中间件运行时组合根：负责子系统生命周期编排，并将具体逻辑委托给各领域协作者。"""
 
@@ -127,7 +164,7 @@ class MiddlewareRuntime:
         self._broadcast_pending: dict[str, dict[str, Any]] = self.broadcaster.pending
         self.events: deque[dict[str, Any]] = deque(maxlen=300)
         self.started_at = time.time()
-        self._restart_lock = asyncio.Lock()
+        self._restart_lock = _TaskReentrantAsyncLock()
         self._intervention_lifecycle_lock = asyncio.Lock()
         self._safety_sync_task = None
         self._safety_reason = ""
@@ -1223,8 +1260,18 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
                         p_server["auth"]["token"] = cur_auth["token"]
                 return candidate
 
-            saved = await asyncio.to_thread(store.update, _save_full_config)
-            await runtime.restart(saved)
+            async with runtime._restart_lock:
+                if runtime.recorder is not None and runtime.recorder.is_recording():
+                    return web.json_response(
+                        {
+                            "ok": False,
+                            "code": "RECORDING_ACTIVE",
+                            "reason": "请先停止当前录制，再保存配置；新保存方式用于下一段录制",
+                        },
+                        status=409,
+                    )
+                saved = await asyncio.to_thread(store.update, _save_full_config)
+                await runtime.restart(saved)
             control_status = runtime.control_runtime.status()
             if control_status["state"] == "failed":
                 return web.json_response(

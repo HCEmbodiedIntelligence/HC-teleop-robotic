@@ -142,7 +142,42 @@ export let simulationLastState = null;
 export let datasetFormat = 'mcap';
 export let controlMutationDepth = 0;
 export let controlMutationPending = false;
+export let persistedConfig = null;
+export function cloneConfig(value) {
+  if (!value || typeof value !== 'object') return value;
+  return typeof structuredClone === 'function'
+    ? structuredClone(value)
+    : JSON.parse(JSON.stringify(value));
+}
 export function setConfig(value) { config = value; }
+export function setPersistedConfig(value) {
+  persistedConfig = value && typeof value === 'object' ? cloneConfig(value) : null;
+}
+export function syncControlSourceState(source, { forceInput = false } = {}) {
+  const normalized = String(source || '').trim().toLowerCase();
+  if (!['vr', 'motion', 'exoskeleton'].includes(normalized)) return;
+  if (config && typeof config === 'object') {
+    if (!config.ros || typeof config.ros !== 'object') config.ros = {};
+    if (!config.ros.command_mux || typeof config.ros.command_mux !== 'object') config.ros.command_mux = {};
+    config.ros.command_mux.source = normalized;
+  }
+  if (persistedConfig && typeof persistedConfig === 'object') {
+    if (!persistedConfig.ros || typeof persistedConfig.ros !== 'object') persistedConfig.ros = {};
+    if (!persistedConfig.ros.command_mux || typeof persistedConfig.ros.command_mux !== 'object') {
+      persistedConfig.ros.command_mux = {};
+    }
+    persistedConfig.ros.command_mux.source = normalized;
+  }
+  const input = $('[data-path="ros.command_mux.source"]');
+  if (input) {
+    if (forceInput || input.dataset?.dirty !== '1') {
+      input.value = normalized;
+      if (forceInput && input.dataset) {
+        delete input.dataset.dirty;
+      }
+    }
+  }
+}
 export function setProfilesData(value) { profilesData = value; }
 export function setWs(value) { ws = value; }
 export function setWsConnected(value) { wsConnected = value; }

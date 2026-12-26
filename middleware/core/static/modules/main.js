@@ -3,17 +3,21 @@ import {
   $$,
   DEFAULT_TOPIC_DESCRIPTIONS,
   beginControlMutation,
+  cloneConfig,
   config,
   controlMutationPending,
   datasetFormat,
   discoveredTopics,
   endControlMutation,
+  persistedConfig,
   profilesData,
   setConfig,
   setControlMutationPending,
   setDatasetFormat,
+  setPersistedConfig,
   setProfilesData,
   setText,
+  syncControlSourceState,
   titles,
   updateUploadPanel,
 } from './state.js';
@@ -34,7 +38,7 @@ import {
   toggleSafety,
   updateStatusPolling,
 } from './telemetry.js';
-import { renderCameraCompatibilityHint } from './camera.js';
+import { renderCameraCompatibilityHint, renderCameraTopicOptions } from './camera.js';
 import {
   loadTopics,
   openRecordingEditor,
@@ -106,10 +110,12 @@ export async function init() {
     }
   } catch (_) {}
   try {
-    setConfig(await api('/api/config'));
-    for(const item of config.ros?.subscriptions||[]) {
+    const loadedCfg = await api('/api/config');
+    for(const item of loadedCfg?.ros?.subscriptions||[]) {
       if(!item.description&&DEFAULT_TOPIC_DESCRIPTIONS[item.topic])item.description=DEFAULT_TOPIC_DESCRIPTIONS[item.topic];
     }
+    setPersistedConfig(loadedCfg);
+    setConfig(cloneConfig(loadedCfg));
     renderConfig();
     renderRecordTypeOptions();
     setText('#cameraConfigError','');
@@ -143,6 +149,7 @@ export async function init() {
       if(result.cleared_active){
         profilesData.active='';
         if(config?.robot_profiles)config.robot_profiles.active='';
+        if(persistedConfig?.robot_profiles)persistedConfig.robot_profiles.active='';
       }
       toast(`已删除机器人配置：${name}`);
       await loadProfiles();
@@ -154,25 +161,51 @@ export async function init() {
     try {
       const result=await api(`/api/robot-profiles/${encodeURIComponent(profileId)}/activate`,{method:'POST'});
       profilesData.active=result.active;
-      setConfig(result.config);
+      setPersistedConfig(result.config);
+      setConfig(cloneConfig(result.config));
       renderConfig();
       await loadProfiles(result.active);
       notifyConfigApplied(result,'机器人配置已保存');
-    } catch(error){toast(`应用失败：${error.message}`,true);}
+    } catch(error){
+      if (error?.payload?.config && typeof error.payload.config === 'object') {
+        if (error.payload.active) profilesData.active = error.payload.active;
+        setPersistedConfig(error.payload.config);
+        setConfig(cloneConfig(error.payload.config));
+        renderConfig();
+        await loadProfiles(profilesData.active).catch(()=>{});
+      }
+      toast(`应用失败：${error.message}`,true);
+    }
   });
-  const snapshotConfigState=()=>config
-    ?(typeof structuredClone==='function'?structuredClone(config):JSON.parse(JSON.stringify(config)))
-    :null;
+  const snapshotConfigState=()=>config?cloneConfig(config):null;
+  const applySavedConfig=(nextCfg)=>{
+    setPersistedConfig(nextCfg);
+    setConfig(cloneConfig(nextCfg));
+    renderConfig();
+  };
+  const handleFailedConfigSave=(prevConfig,error)=>{
+    // 503 means the server already persisted payload.config on disk before control_runtime failed.
+    if (error?.payload?.config && typeof error.payload.config === 'object') {
+      applySavedConfig(error.payload.config);
+    } else {
+      const rollbackCfg = persistedConfig ? cloneConfig(persistedConfig) : prevConfig;
+      if (rollbackCfg) {
+        setConfig(rollbackCfg);
+        renderRecordingRules();
+        renderStandardTopics();
+        renderCameraTopicOptions();
+      }
+    }
+    toast(error.message,true);
+  };
   $('#saveConfig').onclick=()=>configAction(async()=>{
     const prevConfig=snapshotConfigState();
     try {
       const result=await api('/api/config',{method:'PUT',body:JSON.stringify(collectConfig())});
-      setConfig(result.config);
-      renderConfig();
+      applySavedConfig(result.config);
       notifyConfigApplied(result,'配置已保存');
     }catch(error){
-      if(prevConfig)setConfig(prevConfig);
-      toast(error.message,true);
+      handleFailedConfigSave(prevConfig,error);
     }
   });
   const resetSafetyBtn=$('#resetSafetyTuningDefaults');
@@ -216,21 +249,20 @@ export async function init() {
     const prevConfig=snapshotConfigState();
     try {
       const result=await api('/api/config',{method:'PUT',body:JSON.stringify(collectConfig())});
-      setConfig(result.config);renderConfig();notifyConfigApplied(result,'四路相机话题绑定已保存');
+      applySavedConfig(result.config);
+      notifyConfigApplied(result,'四路相机话题绑定已保存');
     }catch(error){
-      if(prevConfig)setConfig(prevConfig);
-      toast(error.message,true);
+      handleFailedConfigSave(prevConfig,error);
     }
   });
   $('#saveRecording').onclick=()=>configAction(async()=>{
     const prevConfig=snapshotConfigState();
     try {
       const result=await api('/api/config',{method:'PUT',body:JSON.stringify(collectConfig())});
-      setConfig(result.config); renderConfig();
+      applySavedConfig(result.config);
       notifyConfigApplied(result,'录制配置已保存');
     }catch(error){
-      if(prevConfig)setConfig(prevConfig);
-      toast(error.message,true);
+      handleFailedConfigSave(prevConfig,error);
     }
   });
   if($('#topicRecordingFormat')) $('#topicRecordingFormat').onchange=updateRecordingFormatFields;
@@ -637,6 +669,7 @@ export async function init() {
     try {
       const label=source==='motion'?'Move / Servo':source==='exoskeleton'?'外骨骼':'VR / IK';
       await api('/api/teleop/source',{method:'POST',body:JSON.stringify({source})});
+      syncControlSourceState(source,{forceInput:true});
       toast(`控制源已切换为 ${label}`);
     }catch(error){
       targetActive=prevActive;

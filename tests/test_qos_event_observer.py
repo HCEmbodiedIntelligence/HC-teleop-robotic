@@ -262,3 +262,43 @@ def test_detach_endpoint_restores_waitables_before_destroy(fake):
         assert observer.detach_endpoint(fake.owner, fake.endpoint) == 0
     finally:
         observer.close()
+
+
+def test_real_cached_waitset_executor_destroy_subscription_after_iterator_reset():
+    import rclpy
+    from rclpy.context import Context
+    from std_msgs.msg import String
+    from middleware.core.control.ros_executor import CachedWaitSetExecutor, reset_executor_iterator
+    from middleware.core.recording.ros_recording_executor import _reset_recording_executor_iterator
+
+    ctx = Context()
+    rclpy.init(args=[], context=ctx, domain_id=78)
+    node = rclpy.create_node('test_waitset_reset_node', context=ctx, enable_rosout=False, start_parameter_services=False)
+    ex = CachedWaitSetExecutor(context=ctx)
+    ex.add_node(node)
+    received: list[str] = []
+    try:
+        pub1 = node.create_publisher(String, '/test/ws_reset_1', 10)
+        pub2 = node.create_publisher(String, '/test/ws_reset_2', 10)
+        sub1 = node.create_subscription(String, '/test/ws_reset_1', lambda m: received.append(m.data), 10)
+        sub2 = node.create_subscription(String, '/test/ws_reset_2', lambda m: received.append(m.data), 10)
+        ex.spin_once(timeout_sec=0.05)
+        pub1.publish(String(data='m1'))
+        pub2.publish(String(data='m2'))
+        time.sleep(0.05)
+        # First spin_once consumes 1 callback and leaves _cb_iter suspended on the 2nd ready subscription.
+        ex.spin_once(timeout_sec=0.05)
+        _reset_recording_executor_iterator(ex)
+        reset_executor_iterator(ex)
+        assert ex._cb_iter is None
+        node.destroy_subscription(sub2)
+        # Subsequent non-blocking poll must not raise InvalidHandle on destroyed sub2!
+        ex.spin_once(timeout_sec=0.0)
+        node.destroy_subscription(sub1)
+        node.destroy_publisher(pub1)
+        node.destroy_publisher(pub2)
+    finally:
+        ex.shutdown()
+        node.destroy_node()
+        if ctx.ok():
+            ctx.shutdown()

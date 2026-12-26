@@ -67,7 +67,7 @@ def test_ros_bridge_submit_jog_command_reset_inference():
     body = json.dumps({"action": "reset_session", "reason": "timeout"})
     assert bridge.submit_jog_command({"op": "reset_inference", "cmd_json": body}) is True
     assert enqueued == [
-        ("publish", ("/control/motion/reset", "std_msgs/msg/String", {"data": body}))
+        ("jog_publish", ("/control/motion/reset", "std_msgs/msg/String", {"data": body}))
     ]
 
 
@@ -1615,3 +1615,185 @@ def test_round4_set_control_source_serializes_with_put_config_and_restart(tmp_pa
                 assert live_source["val"] == "exoskeleton"
 
     asyncio.run(exercise())
+
+
+def test_round6_jog_recovery_drains_under_active_ownership_resume_unlatches_and_restart_lock_covers_store_update(
+    tmp_path: Path,
+):
+    import threading
+    from unittest.mock import AsyncMock, Mock, patch
+
+    # 1. P1-1: clear_arms and reset_inference actually drain & publish while ownership.active is True
+    # (FAULT / ESTOP), even under _control_actor_mode + _actor_authority_blocked, while generic publish()
+    # onto /control/* stays blocked and stale positive base/drag jogs are dropped at drain time.
+    bridge = RosBridge(validate_config({})["ros"], on_event=lambda *_a, **_kw: None)
+    published_msgs: list[tuple[str, str, Any]] = []
+
+    class _FakeMsg:
+        def __init__(self):
+            self.fields: dict[str, Any] = {}
+
+    class _FakePub:
+        def __init__(self, topic: str, msg_type: str):
+            self.topic = topic
+            self.msg_type = msg_type
+
+        def publish(self, msg: _FakeMsg) -> None:
+            published_msgs.append((self.topic, self.msg_type, dict(msg.fields)))
+
+    class _FakeNode:
+        def create_publisher(self, _cls, topic, _qos):
+            return _FakePub(topic, _cls.__name__)
+
+    publishers: dict[tuple[str, str], Any] = {}
+    bridge._publisher = lambda _n, pubs, topic, mtype, _mcls: pubs.setdefault(  # type: ignore[method-assign]
+        (topic, mtype), _FakePub(topic, mtype)
+    )
+
+    def _get_msg(_mtype: str):
+        return _FakeMsg
+
+    def _set_fields(msg: _FakeMsg, data: dict[str, Any]) -> None:
+        msg.fields.update(data)
+
+    for fault_state in ("FAULT", "ESTOP"):
+        published_msgs.clear()
+        bridge.ownership.state = fault_state
+        assert bridge.ownership.active is True
+
+        # Unvalidated generic publish() must remain rejected and dropped if pre-queued.
+        assert bridge.publish("/control/arms/clear_errors", "std_msgs/msg/String", {"data": "{}"}) is False
+        bridge._enqueue("publish", ("/control/arms/clear_errors", "std_msgs/msg/String", {"data": "{}"}))
+
+        # Validated recovery jog ops must enqueue AND drain/publish during FAULT and ESTOP.
+        assert bridge.submit_jog_command({"op": "clear_arms", "cmd_json": '{"side":"both"}'}) is True
+        reset_json = json.dumps({"action": "reset_session", "reason": fault_state})
+        assert bridge.submit_jog_command({"op": "reset_inference", "cmd_json": reset_json}) is True
+
+        # Positive jog items pre-queued before transitioning to FAULT/ESTOP must be dropped at drain time,
+        # while base_stop [0,0,0] and drag disable {"both":false} still drain safely.
+        bridge._enqueue("jog_publish", ("/action/base/command", "std_msgs/msg/Float64MultiArray", {"data": [0.3, 0.0, 0.0]}))
+        bridge._enqueue("jog_publish", ("/control/arms/drag", "std_msgs/msg/String", {"data": '{"left":true}'}))
+        assert bridge.submit_jog_command({"op": "base_stop"}) is True
+        assert bridge.submit_jog_command({"op": "drag", "cmd_json": '{"both":false}'}) is True
+
+        bridge._drain_commands(_FakeNode(), publishers, _get_msg, _set_fields)
+        assert [item[0] for item in published_msgs] == [
+            "/control/arms/clear_errors",
+            "/control/motion/reset",
+            "/action/base/command",
+            "/control/arms/drag",
+        ]
+        assert published_msgs[0][2] == {"data": '{"side":"both"}'}
+        assert published_msgs[1][2] == {"data": reset_json}
+        assert published_msgs[2][2] == {"data": [0.0, 0.0, 0.0]}
+        assert published_msgs[3][2] == {"data": '{"both":false}'}
+
+    # Also verify _control_actor_mode=True with _actor_authority_blocked returning True.
+    published_msgs.clear()
+    bridge._control_actor_mode = True
+    bridge._actor_thread_ident = threading.get_ident()
+    bridge._actor_authority_blocked = lambda: True  # type: ignore[attr-defined]
+    assert bridge.submit_jog_command({"op": "clear_arms", "cmd_json": '{"side":"left"}'}) is True
+    assert bridge.submit_jog_command({"op": "reset_inference", "cmd_json": reset_json}) is True
+    bridge._drain_commands(_FakeNode(), publishers, _get_msg, _set_fields)
+    assert [item[0] for item in published_msgs] == [
+        "/control/arms/clear_errors",
+        "/control/motion/reset",
+    ]
+
+    # 2. P1-2: SafetyController.resume clears runtime._safety_reason even when ownership.active is True
+    # (both in-process and isolated_control_process=True), unlatching safety_stop_active.
+    from middleware.core.control.safety_controller import SafetyController
+
+    for isolated in (False, True):
+        emitted: list[tuple[dict, list[str]]] = []
+        fake_ros = SimpleNamespace(
+            isolated_control_process=isolated,
+            ownership=SimpleNamespace(active=True, state="ESTOP"),
+            status=lambda: {"state": "running", "ownership": {"state": "ESTOP", "dagger_enabled": True}},
+            authorization_fence=lambda: ("boot-1", 2, 5),
+            recover_intervention=Mock(return_value=None),
+            _command_source="vr",
+        )
+        rt = SimpleNamespace(
+            _stopping=False,
+            _safety_reason="dashboard emergency stop",
+            _safety_event_lock=threading.RLock(),
+            _safety_event_generation=4,
+            _operator_button_claim=("stale",),
+            _vr_release_receipt=("stale",),
+            control_runtime=None,
+            player=SimpleNamespace(acknowledge_reset=Mock()),
+            config={"safety": {"stop_topic": "/control/emergency_stop"}, "ros": {"command_mux": {"source": "vr"}}},
+            ros=fake_ros,
+            vr=Mock(),
+            emit=lambda ev, outs: emitted.append((ev, outs)),
+            _log=lambda *_a, **_kw: None,
+        )
+        assert SafetyController.resume(rt, "dashboard safety resume", origin="dashboard") is True
+        fake_ros.recover_intervention.assert_called_once()
+        assert rt._safety_reason == ""
+        assert rt._operator_button_claim is None
+        assert rt._vr_release_receipt is None
+        rt.player.acknowledge_reset.assert_called_once()
+        assert len(emitted) == 1
+        assert emitted[0][0]["kind"] == "safety_resume"
+        assert emitted[0][1] == ["websocket"]
+
+    # 3. P1-3 (backend): put_config holds runtime._restart_lock BEFORE store.update executes.
+    from middleware.core.app import create_app
+
+    async def exercise_lock():
+        cfg_file = tmp_path / "config_r6.yaml"
+        cfg_file.write_text(
+            "server:\n  host: 127.0.0.1\n  port: 8099\n"
+            "ros:\n  enabled: false\n  domain_id: 79\n  command_mux:\n    source: vr\n"
+            "vr:\n  enabled: false\ncamera:\n  enabled: false\n",
+            encoding="utf-8",
+        )
+        store = ConfigStore(cfg_file)
+        store.load()
+        captured: dict[str, Any] = {}
+        orig_init = MiddlewareRuntime.__init__
+
+        def _cap_init(self, *a, **kw):
+            orig_init(self, *a, **kw)
+            captured["rt"] = self
+
+        with patch.object(MiddlewareRuntime, "__init__", _cap_init), patch.object(
+            MiddlewareRuntime, "start", AsyncMock()
+        ), patch.object(MiddlewareRuntime, "stop", AsyncMock()):
+            app = create_app(store)
+            rt = captured["rt"]
+            rt.control_runtime = SimpleNamespace(enabled=True, status=lambda: {"state": "running", "profile_id": ""})
+
+            async with TestClient(TestServer(app)) as client:
+                # Hold rt._restart_lock from an external task and verify PUT /api/config does NOT
+                # persist store.value until rt._restart_lock is released!
+                release_ext = asyncio.Event()
+                ext_acquired = asyncio.Event()
+
+                async def _hold_restart_lock():
+                    async with rt._restart_lock:
+                        ext_acquired.set()
+                        await release_ext.wait()
+
+                holder = asyncio.create_task(_hold_restart_lock())
+                await asyncio.wait_for(ext_acquired.wait(), timeout=2.0)
+
+                proposed = validate_config(store.value)
+                proposed["ros"]["command_mux"]["source"] = "motion"
+                put_task = asyncio.create_task(client.put("/api/config", json=proposed))
+                try:
+                    await asyncio.sleep(0.05)
+                    # store.update must still be blocked behind rt._restart_lock!
+                    assert store.value["ros"]["command_mux"]["source"] == "vr"
+                finally:
+                    release_ext.set()
+                    await holder
+                    resp = await put_task
+                assert resp.status == 200
+                assert store.value["ros"]["command_mux"]["source"] == "motion"
+
+    asyncio.run(exercise_lock())

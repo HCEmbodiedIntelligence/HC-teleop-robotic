@@ -24,6 +24,15 @@ export function renderConfig() {
     const value=getPath(config,input.dataset.path);
     if(input.type==='checkbox') input.checked=Boolean(value);
     else input.value=value??'';
+    if (input.dataset?.path === 'ros.command_mux.source') {
+      delete input.dataset.dirty;
+      if (!input.dataset.dirtyBound && typeof input.addEventListener === 'function') {
+        input.dataset.dirtyBound = '1';
+        input.addEventListener('change', () => {
+          if (input.dataset) input.dataset.dirty = '1';
+        });
+      }
+    }
   });
   if($('#topicRecordingDirectory')) {
     $('#topicRecordingDirectory').value = config?.ros?.recording?.directory || 'runtime/topic_recordings';

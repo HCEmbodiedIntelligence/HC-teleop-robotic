@@ -11,6 +11,7 @@ import {
   setText,
   setWs,
   setWsConnected,
+  syncControlSourceState,
   ws,
   wsConnected,
 } from './state.js';
@@ -78,12 +79,37 @@ export function isControlBusy() {
   return controlMutationPending || interventionPending || blockerActionPending || safetyRequestPending;
 }
 
+let safetyStopInFlight = false;
+let safetyResumeInFlight = false;
+let blockerResumeInFlight = false;
+let latestReplayWaiting = false;
+
+function updateSafetyPendingFlag() {
+  safetyRequestPending = safetyStopInFlight || safetyResumeInFlight;
+}
+
+function isEmergencyStopMode() {
+  return safetyOutputEnabled !== false || safetyResumeInFlight || blockerResumeInFlight;
+}
+
 function syncSafetyButtonDisabled() {
   const button = $('#stopButton');
   if (!button) return;
-  const isEmergencyStopAction = safetyOutputEnabled === true;
-  const locked = isEmergencyStopAction ? safetyRequestPending : (safetyRequestPending || isControlBusy());
-  button.disabled = locked || safetyOutputEnabled === null;
+  if (isEmergencyStopMode()) {
+    button.disabled = safetyStopInFlight;
+    button.className = 'danger';
+    button.textContent = safetyStopInFlight
+      ? '正在处理…'
+      : (safetyOutputEnabled === null && !safetyResumeInFlight && !blockerResumeInFlight
+        ? '急停状态未知'
+        : '急停');
+  } else {
+    button.disabled = safetyStopInFlight || isControlBusy();
+    button.className = 'primary';
+    button.textContent = safetyResumeInFlight
+      ? '正在处理…'
+      : (latestReplayWaiting ? '恢复遥操作' : '解除急停');
+  }
 }
 
 function syncBlockerActionDisabled() {
@@ -274,6 +300,8 @@ export async function executeBlockerAction(actionId) {
   try {
     if (actionId === 'resume_safety') {
       shouldRefresh = true;
+      blockerResumeInFlight = true;
+      syncControlBusyUi();
       await api('/api/safety/resume', {
         method: 'POST',
         body: JSON.stringify({reason: 'dashboard blocker resume'}),
@@ -296,6 +324,7 @@ export async function executeBlockerAction(actionId) {
         method: 'POST',
         body: JSON.stringify({source: 'vr'}),
       });
+      syncControlSourceState('vr', {forceInput: true});
       toast('已请求切回 VR 控制源');
       return;
     }
@@ -326,6 +355,7 @@ export async function executeBlockerAction(actionId) {
     shouldRefresh = true;
     toast(humanizeInterventionError(error.message), true);
   } finally {
+    blockerResumeInFlight = false;
     blockerActionPending = false;
     endControlMutation();
     syncControlBusyUi();
@@ -426,6 +456,9 @@ export function renderInterventionCaptureHint() {
 export function renderCommandMux(ros) {
   const mux=ros.command_mux||{};
   const source=mux.source||'vr';
+  if (ros?.state === 'running' && typeof mux.source === 'string') {
+    syncControlSourceState(mux.source, {forceInput: false});
+  }
   const sourceLabel=source==='motion'?'Move / Servo':source==='exoskeleton'?'外骨骼':'VR / IK';
   setText('#controlSourceState',sourceLabel);
   setText('#controlSourceMeta',mux.output_enabled===false?'急停门控已关闭':'命令输出已使能');
@@ -563,6 +596,7 @@ export let safetyRequestPending=false;
 export let safetyStatusReceivedAt=0;
 
 export function renderSafetyButton(ros, replayWaiting = false) {
+  latestReplayWaiting = Boolean(replayWaiting);
   const button=$('#stopButton');
   if(!button)return;
   const enabled=ros?.command_mux?.output_enabled;
@@ -572,44 +606,82 @@ export function renderSafetyButton(ros, replayWaiting = false) {
   safetyOutputEnabled=ros?.state==='running'&&typeof effectiveEnabled==='boolean'?effectiveEnabled:null;
   safetyStatusReceivedAt=Date.now();
   syncSafetyButtonDisabled();
-  button.textContent=safetyRequestPending?'正在处理…':safetyOutputEnabled===null?'急停状态未知':safetyOutputEnabled?'急停':replayWaiting?'恢复遥操作':'解除急停';
-  button.className=safetyOutputEnabled===false?'primary':'danger';
   button.title='状态来自中间件命令输出开关，不代表实体硬件急停按钮状态';
 }
 
 export async function toggleSafety() {
-  if(safetyRequestPending)return;
-  const resume=safetyOutputEnabled===false;
-  if(safetyOutputEnabled===null||(resume&&Date.now()-safetyStatusReceivedAt>3000)) {
-    if(isControlBusy())return;
-    renderSafetyButton({});
-    try {renderStatus(await api('/api/status'));}catch(error){toast(error.message,true);}
+  const emergencyStop = isEmergencyStopMode();
+  if (emergencyStop) {
+    if (safetyStopInFlight) return;
+    safetyStopInFlight = true;
+    updateSafetyPendingFlag();
+    syncControlBusyUi();
+    try {
+      await api('/api/safety/stop', {
+        method: 'POST',
+        body: JSON.stringify({reason: 'dashboard emergency stop'}),
+      });
+    } catch (error) {
+      toast(error.message, true);
+    } finally {
+      // Never infer the new state from the click or a successful POST.
+      try {
+        const status = await api('/api/status');
+        safetyStopInFlight = false;
+        updateSafetyPendingFlag();
+        renderStatus(status);
+        syncControlBusyUi();
+      } catch (error) {
+        safetyStopInFlight = false;
+        updateSafetyPendingFlag();
+        renderSafetyButton({});
+        syncControlBusyUi();
+        toast(error.message, true);
+      }
+    }
     return;
   }
-  if(resume&&isControlBusy())return;
-  safetyRequestPending=true;
-  if(resume)beginControlMutation();
+
+  if (safetyRequestPending || isControlBusy()) return;
+  if (Date.now() - safetyStatusReceivedAt > 3000) {
+    renderSafetyButton({});
+    try { renderStatus(await api('/api/status')); } catch (error) { toast(error.message, true); }
+    return;
+  }
+  safetyResumeInFlight = true;
+  updateSafetyPendingFlag();
+  beginControlMutation();
   syncControlBusyUi();
-  const button=$('#stopButton');
-  if(button){button.disabled=true;button.textContent='正在处理…';}
   try {
-    await api(resume?'/api/safety/resume':'/api/safety/stop',{
-      method:'POST',body:JSON.stringify({reason:resume?'dashboard safety resume':'dashboard emergency stop'})});
-  } catch(error) {toast(error.message,true);}
-  finally {
-    // Never infer the new state from the click or a successful POST.
-    try {
-      const status=await api('/api/status');
-      safetyRequestPending=false;
-      if(resume)endControlMutation();
-      renderStatus(status);
+    await api('/api/safety/resume', {
+      method: 'POST',
+      body: JSON.stringify({reason: 'dashboard safety resume'}),
+    });
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    if (safetyStopInFlight) {
+      // An emergency stop preempted this resume; let the stop request settle final status.
+      safetyResumeInFlight = false;
+      updateSafetyPendingFlag();
+      endControlMutation();
       syncControlBusyUi();
-    } catch(error) {
-      safetyRequestPending=false;
-      if(resume)endControlMutation();
-      renderSafetyButton({});
-      syncControlBusyUi();
-      toast(error.message,true);
+    } else {
+      try {
+        const status = await api('/api/status');
+        safetyResumeInFlight = false;
+        updateSafetyPendingFlag();
+        endControlMutation();
+        renderStatus(status);
+        syncControlBusyUi();
+      } catch (error) {
+        safetyResumeInFlight = false;
+        updateSafetyPendingFlag();
+        endControlMutation();
+        renderSafetyButton({});
+        syncControlBusyUi();
+        toast(error.message, true);
+      }
     }
   }
 }
@@ -1070,7 +1142,10 @@ export function connectWebSocket() {
       else if(value.kind==='ros_message'&&value.topic==='/status/teleop')renderTeleopStatus(value);
       else if(value.kind==='ros_message'&&value.topic==='/action/joint_states')updateJointMonitor(value,'command');
       else if(value.kind==='ros_message'&&value.topic==='/observation/joint_states')updateJointMonitor(value,'feedback');
-      else if(value.kind==='control_source')api('/api/status').then(renderStatus).catch(()=>{});
+      else if(value.kind==='control_source'){
+        if(value.payload?.source)syncControlSourceState(value.payload.source,{forceInput:true});
+        api('/api/status').then(renderStatus).catch(()=>{});
+      }
       else if(String(value.kind||'').startsWith('replay_') || value.kind==='safety_resume' || value.kind==='safety_stop') {
         api('/api/status').then(renderStatus).catch(()=>{});
         if(value.payload?.message) toast(value.payload.message, value.kind==='replay_error');

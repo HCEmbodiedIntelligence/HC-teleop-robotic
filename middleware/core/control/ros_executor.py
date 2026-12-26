@@ -431,10 +431,33 @@ class CachedWaitSetExecutor(SingleThreadedExecutor):
 
     def shutdown(self, timeout_sec: float | None = None) -> bool:
         try:
+            reset_executor_iterator(self)
             return super().shutdown(timeout_sec=timeout_sec)
         finally:
             self._cached_wait_set = None
             self._cached_counts = None
+
+
+def reset_executor_iterator(executor: Any) -> None:
+    """Close any suspended CachedWaitSetExecutor generator before destroying entities."""
+    if executor is None:
+        return
+    cb_iter = getattr(executor, '_cb_iter', None)
+    if cb_iter is not None:
+        try:
+            cb_iter.close()
+        except Exception:
+            pass
+        try:
+            executor._cb_iter = None
+        except Exception:
+            pass
+    for attr in ('_cached_wait_set', '_cached_counts'):
+        if hasattr(executor, attr):
+            try:
+                setattr(executor, attr, None)
+            except Exception:
+                pass
 
 
 def create_single_threaded_executor(

@@ -395,7 +395,7 @@ class RosBridge:
 
         if op == "base_stop":
             return self._enqueue(
-                "publish",
+                "jog_publish",
                 ("/action/base/command", "std_msgs/msg/Float64MultiArray", {"data": [0.0, 0.0, 0.0]}),
             )
         if op == "clear_arms":
@@ -403,7 +403,7 @@ class RosBridge:
             if not isinstance(cmd_json, str) or not cmd_json.strip():
                 return False
             return self._enqueue(
-                "publish",
+                "jog_publish",
                 ("/control/arms/clear_errors", "std_msgs/msg/String", {"data": cmd_json}),
             )
         if op == "reset_inference":
@@ -427,7 +427,7 @@ class RosBridge:
             if "stamp_ns" in parsed and type(parsed["stamp_ns"]) is not int:
                 return False
             return self._enqueue(
-                "publish",
+                "jog_publish",
                 ("/control/motion/reset", "std_msgs/msg/String", {"data": cmd_json}),
             )
         if op == "drag":
@@ -446,7 +446,7 @@ class RosBridge:
                     if not _verify_auto_session_locked():
                         return False
             return self._enqueue(
-                "publish",
+                "jog_publish",
                 ("/control/arms/drag", "std_msgs/msg/String", {"data": cmd_json}),
             )
         if op == "base":
@@ -464,7 +464,7 @@ class RosBridge:
                     if not _verify_auto_session_locked():
                         return False
             return self._enqueue(
-                "publish",
+                "jog_publish",
                 ("/action/base/command", "std_msgs/msg/Float64MultiArray", {"data": vels}),
             )
         if op in ("joints", "hand"):

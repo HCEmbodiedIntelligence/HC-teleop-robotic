@@ -322,9 +322,139 @@ hc_load_cpu_topology() {
     unset HC_TOPOLOGY_AUTO_EXPORTS
   fi
 
-  if command -v taskset >/dev/null 2>&1 && [[ "$(nproc --all 2>/dev/null || echo 1)" -ge "${min_cores}" ]]; then
+  if command -v taskset >/dev/null 2>&1 && _hc_topology_cpus_satisfy_min_cores "${min_cores}" "${HC_MEDIA_CPUS:-}"; then
     export HC_TOPOLOGY_ACTIVE=1
   else
     export HC_TOPOLOGY_ACTIVE=0
   fi
+}
+
+_hc_parse_cpu_spec() {
+  local spec="${1//[[:space:]]/}"
+  [[ -z "${spec}" ]] && return 0
+  local IFS=',' part start end idx
+  for part in ${spec}; do
+    [[ -z "${part}" ]] && continue
+    if [[ "${part}" =~ ^([0-9]+)-([0-9]+)$ ]]; then
+      start="$(( 10#${BASH_REMATCH[1]} ))"
+      end="$(( 10#${BASH_REMATCH[2]} ))"
+      (( end < start )) && return 1
+      for (( idx = start; idx <= end; idx++ )); do
+        printf '%s\n' "${idx}"
+      done
+    elif [[ "${part}" =~ ^([0-9]+)$ ]]; then
+      printf '%s\n' "$(( 10#${BASH_REMATCH[1]} ))"
+    else
+      return 1
+    fi
+  done
+}
+
+_hc_read_cgroup_cpuset_spec() {
+  local proc_cg="${_HC_PROC_CGROUP_FILE:-/proc/self/cgroup}"
+  local cg_root="${_HC_CGROUP_ROOT_DIR:-/sys/fs/cgroup}"
+  cg_root="${cg_root%/}"
+  local v2_rel="" v1_rel="" _hid _ctls _rel
+  if [[ -r "${proc_cg}" ]]; then
+    while IFS=':' read -r _hid _ctls _rel || [[ -n "${_hid}${_ctls}${_rel}" ]]; do
+      if [[ -z "${_ctls}" && -z "${v2_rel}" ]]; then
+        v2_rel="${_rel#/}"
+      elif [[ ",${_ctls}," == *",cpuset,"* && -z "${v1_rel}" ]]; then
+        v1_rel="${_rel#/}"
+      fi
+    done < "${proc_cg}"
+  fi
+
+  local -a bases=()
+  [[ -n "${v2_rel}" ]] && bases+=("${cg_root}/${v2_rel}")
+  if [[ -n "${v1_rel}" ]]; then
+    bases+=("${cg_root}/cpuset/${v1_rel}" "${cg_root}/${v1_rel}")
+  fi
+  bases+=("${cg_root}")
+
+  local cur stop_dir fname raw
+  for cur in "${bases[@]}"; do
+    cur="${cur%/}"
+    stop_dir="${cg_root}"
+    [[ "${cur}" == "${cg_root}/cpuset/"* ]] && stop_dir="${cg_root}/cpuset"
+    while [[ -n "${cur}" ]]; do
+      for fname in cpuset.cpus.effective cpuset.cpus; do
+        if [[ -r "${cur}/${fname}" ]]; then
+          raw="$(<"${cur}/${fname}")"
+          raw="${raw//[[:space:]]/}"
+          if [[ -n "${raw}" ]]; then
+            printf '%s\n' "${raw}"
+            return 0
+          fi
+        fi
+      done
+      [[ "${cur}" == "${stop_dir}" || "${cur}" == "${cg_root}" || "${cur}" == "/" ]] && break
+      cur="${cur%/*}"
+    done
+  done
+  return 0
+}
+
+_hc_topology_cpus_satisfy_min_cores() {
+  local min_cores="$1"
+  local media_spec="${2:-}"
+  local online_file="${_HC_CPU_ONLINE_FILE:-/sys/devices/system/cpu/online}"
+  local -A online_set=() cgroup_set=() effective_set=()
+  local has_online=0 has_cgroup=0 cpu raw_online raw_cg parsed
+
+  if [[ -r "${online_file}" ]]; then
+    raw_online="$(<"${online_file}")"
+    if parsed="$(_hc_parse_cpu_spec "${raw_online}" 2>/dev/null)" && [[ -n "${parsed}" ]]; then
+      has_online=1
+      while IFS= read -r cpu; do
+        [[ -n "${cpu}" ]] && online_set["${cpu}"]=1
+      done <<< "${parsed}"
+    fi
+  fi
+
+  raw_cg="$(_hc_read_cgroup_cpuset_spec 2>/dev/null || true)"
+  if [[ -n "${raw_cg}" ]]; then
+    if parsed="$(_hc_parse_cpu_spec "${raw_cg}" 2>/dev/null)" && [[ -n "${parsed}" ]]; then
+      has_cgroup=1
+      while IFS= read -r cpu; do
+        [[ -n "${cpu}" ]] && cgroup_set["${cpu}"]=1
+      done <<< "${parsed}"
+    fi
+  fi
+
+  if (( has_online && has_cgroup )); then
+    for cpu in "${!online_set[@]}"; do
+      [[ -n "${cgroup_set[${cpu}]:-}" ]] && effective_set["${cpu}"]=1
+    done
+  elif (( has_online )); then
+    for cpu in "${!online_set[@]}"; do
+      effective_set["${cpu}"]=1
+    done
+  elif (( has_cgroup )); then
+    for cpu in "${!cgroup_set[@]}"; do
+      effective_set["${cpu}"]=1
+    done
+  else
+    local fallback_cnt
+    fallback_cnt="$(nproc 2>/dev/null || echo 1)"
+    [[ "${fallback_cnt}" =~ ^[0-9]+$ ]] || fallback_cnt=1
+    (( 10#${fallback_cnt} >= min_cores ))
+    return $?
+  fi
+
+  (( ${#effective_set[@]} >= min_cores )) || return 1
+
+  if [[ -n "${media_spec}" ]] && [[ ! "${media_spec,,}" =~ ^(auto|off|none|false)$ ]]; then
+    if parsed="$(_hc_parse_cpu_spec "${media_spec}" 2>/dev/null)" && [[ -n "${parsed}" ]]; then
+      local media_hit=0
+      while IFS= read -r cpu; do
+        if [[ -n "${cpu}" && -n "${effective_set[${cpu}]:-}" ]]; then
+          media_hit=1
+          break
+        fi
+      done <<< "${parsed}"
+      (( media_hit == 1 )) || return 1
+    fi
+  fi
+  return 0
 }

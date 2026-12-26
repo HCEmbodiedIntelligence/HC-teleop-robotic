@@ -1504,3 +1504,251 @@ test('round5: recent_subsystem_error does not re-pop on 5-minute count decay and
     dom.window.close();
   }
 });
+
+test('round6: source switches sync config & select without save overwrite, E-Stop works during blocker resume & status error, and 503/409 handle persisted vs pre-mutated recording rules', async () => {
+  const html = fs.readFileSync(path.join(__dirname, '../middleware/core/static/index.html'), 'utf8');
+  const dom = new JSDOM(html, {url: 'http://localhost/#overview'});
+  const doc = dom.window.document;
+  const appCode = fs.readFileSync(path.join(__dirname, '../middleware/core/static/app.js'), 'utf8')
+    .replace(/init\(\);\s*$/, '');
+  const vm = require('node:vm');
+
+  let liveSource = 'vr';
+  let outputEnabled = false;
+  let statusShouldFail = false;
+  let putMode = 'ok'; // 'ok' | '409' | '503'
+  let releaseResume = null;
+  let lastPutBody = null;
+  const calls = [];
+
+  const baseCfg = {
+    server: {host: '0.0.0.0', port: 8080},
+    vr: {listen_port: 9000, web_pose_hz: 30},
+    safety: {enabled: true, stop_on_startup: true},
+    robot_profiles: {active: 'x1', root: 'adapters/robots'},
+    ros: {
+      domain_id: 79,
+      command_mux: {source: 'vr', hardware_ready_timeout_sec: 1.0},
+      intervention: {
+        legacy_topics: false,
+        automatic_recording: true,
+        first_point_jump_rad: 0.35,
+        max_target_error_rad: 0.5,
+        max_arm_velocity_rad_s: 1.0,
+        max_arm_acceleration_rad_s2: 4.0,
+        peer_heartbeat_timeout_sec: 1.0,
+      },
+      recording: {directory: 'runtime/orig', format: 'mcap', lerobot_fps: 15, lerobot_task: '遥操作'},
+      subscriptions: [],
+    },
+    camera: {enabled: false, codec: 'H264', width: 640, height: 400, fps: 30, bitrate_mbps: 2, fec: {enabled: false}, streams: []},
+    simulation: {headless: true, with_control: true},
+  };
+
+  const makeStatusPayload = () => ({
+    safety_stop_active: !outputEnabled,
+    ros: {
+      state: 'running',
+      domain_id: 79,
+      subscriptions: [],
+      messages: 5,
+      command_mux: {source: liveSource, output_enabled: outputEnabled},
+      ownership: {session_id: 's-r6', epoch: 1, state: 'OFF', dagger_enabled: false, peers: {motion: true, teleop: true}},
+    },
+    active_blockers: {state: 'ready', headline: '就绪', items: []},
+  });
+
+  const fetchMock = async (url, opts) => {
+    const method = (opts && opts.method) || 'GET';
+    calls.push({url, method});
+    if (url === '/api/auth/status') {
+      return {ok: true, status: 200, text: async () => '{}', json: async () => ({auth_required: false, authenticated: true})};
+    }
+    if (url === '/api/config' && method === 'GET') {
+      return {ok: true, status: 200, text: async () => JSON.stringify(baseCfg), json: async () => structuredClone(baseCfg)};
+    }
+    if (url === '/api/status') {
+      if (statusShouldFail) {
+        return {ok: false, status: 500, text: async () => '{"error":"status timeout"}', json: async () => ({error: 'status timeout'})};
+      }
+      const st = makeStatusPayload();
+      return {ok: true, status: 200, text: async () => JSON.stringify(st), json: async () => st};
+    }
+    if (url === '/api/teleop/source' && method === 'POST') {
+      const req = JSON.parse(opts.body);
+      liveSource = req.source;
+      return {ok: true, status: 202, text: async () => JSON.stringify({accepted: true, source: liveSource}), json: async () => ({accepted: true, source: liveSource})};
+    }
+    if (url === '/api/safety/resume' && method === 'POST') {
+      if (releaseResume) {
+        await new Promise(resolve => { releaseResume.wait = resolve; });
+      }
+      outputEnabled = true;
+      return {ok: true, status: 202, text: async () => '{"accepted":true}', json: async () => ({accepted: true})};
+    }
+    if (url === '/api/safety/stop' && method === 'POST') {
+      outputEnabled = false;
+      return {ok: true, status: 202, text: async () => '{"accepted":true}', json: async () => ({accepted: true})};
+    }
+    if (url === '/api/config' && method === 'PUT') {
+      lastPutBody = JSON.parse(opts.body);
+      if (putMode === '409') {
+        const body = JSON.stringify({ok: false, error: '录制中禁止保存'});
+        return {ok: false, status: 409, text: async () => body, json: async () => JSON.parse(body)};
+      }
+      if (putMode === '503') {
+        const body = JSON.stringify({
+          ok: false,
+          config: lastPutBody,
+          error: '配置已保存，但控制进程启动失败；输出保持停止',
+          control_runtime: {state: 'failed', error: 'launch failed'},
+        });
+        return {ok: false, status: 503, text: async () => body, json: async () => JSON.parse(body)};
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ok: true, config: lastPutBody, control_runtime: {state: 'running'}}),
+        json: async () => ({ok: true, config: structuredClone(lastPutBody), control_runtime: {state: 'running'}}),
+      };
+    }
+    if (url === '/api/robot-profiles') {
+      return {
+        ok: true,
+        status: 200,
+        text: async () => '{}',
+        json: async () => ({active: 'x1', profiles: [], standard_topics: {joint_state: '/observation/joint_states'}}),
+      };
+    }
+    return {ok: true, status: 200, text: async () => '{}', json: async () => ({})};
+  };
+
+  let lastWs = null;
+  class FakeWS {
+    constructor() {
+      this.readyState = 1;
+      lastWs = this;
+    }
+    send() {}
+    close() {}
+  }
+
+  const ctx = vm.createContext({
+    window: dom.window,
+    document: doc,
+    location: dom.window.location,
+    navigator: dom.window.navigator,
+    localStorage: dom.window.localStorage,
+    FormData: dom.window.FormData,
+    Option: dom.window.Option,
+    Event: dom.window.Event,
+    CustomEvent: dom.window.CustomEvent,
+    HTMLElement: dom.window.HTMLElement,
+    WebSocket: FakeWS,
+    fetch: fetchMock,
+    structuredClone,
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    setInterval: () => 1,
+    clearInterval: () => {},
+    requestAnimationFrame: (fn) => { fn(); return 1; },
+    console,
+    Date,
+    Math,
+    JSON,
+    Number,
+    String,
+    Boolean,
+    Array,
+    Object,
+    Map,
+    Set,
+    Promise,
+    Error,
+    RegExp,
+    encodeURIComponent,
+    decodeURIComponent,
+    parseFloat,
+    parseInt,
+  });
+  ctx.globalThis = ctx;
+
+  try {
+    vm.runInContext(appCode, ctx);
+    await vm.runInContext('init()', ctx);
+    for (const numInput of doc.querySelectorAll('input[type="number"][data-path]')) {
+      if (!String(numInput.value || '').trim()) numInput.value = '10';
+    }
+
+    // 1. P1-3 (frontend): Switching control source via button updates state.config AND <select data-path="ros.command_mux.source">
+    // so saving cameras/recording does NOT overwrite live source back to 'vr'.
+    const srcSelect = doc.querySelector('[data-path="ros.command_mux.source"]');
+    assert.equal(srcSelect.value, 'vr');
+    await doc.querySelector('#sourceMotion').onclick();
+    assert.equal(srcSelect.value, 'motion');
+    assert.equal(vm.runInContext('config.ros.command_mux.source', ctx), 'motion');
+
+    await doc.querySelector('#saveCameras').onclick();
+    assert.equal(lastPutBody.ros.command_mux.source, 'motion');
+
+    // WS control_source broadcast from another tab also updates <select> & state.config!
+    liveSource = 'exoskeleton';
+    lastWs.onmessage({data: JSON.stringify({kind: 'control_source', payload: {source: 'exoskeleton'}})});
+    await settle();
+    assert.equal(srcSelect.value, 'exoskeleton');
+    assert.equal(vm.runInContext('config.ros.command_mux.source', ctx), 'exoskeleton');
+
+    // Manual unsaved dropdown edit on #config sets dirty='1' so 1Hz status push does NOT clobber user's pending selection.
+    srcSelect.value = 'vr';
+    srcSelect.dispatchEvent(new dom.window.Event('change'));
+    await vm.runInContext('refreshStatus()', ctx);
+    assert.equal(srcSelect.value, 'vr');
+
+    // 2. P1-4: While executeBlockerAction('resume_safety') is in flight, #stopButton MUST be enabled in E-Stop mode
+    // and clicking it MUST fire POST /api/safety/stop immediately!
+    const stopBtn = doc.querySelector('#stopButton');
+    outputEnabled = false;
+    await vm.runInContext('refreshStatus()', ctx);
+    assert.equal(stopBtn.textContent, '解除急停');
+
+    const gate = {};
+    releaseResume = gate;
+    const resumeTask = vm.runInContext("executeBlockerAction('resume_safety')", ctx);
+    await settle();
+    assert.equal(stopBtn.disabled, false);
+    assert.equal(stopBtn.textContent, '急停');
+    const stopCountBefore = calls.filter(c => c.url === '/api/safety/stop').length;
+    await stopBtn.onclick();
+    assert.equal(calls.filter(c => c.url === '/api/safety/stop').length, stopCountBefore + 1);
+    releaseResume = null;
+    gate.wait();
+    await resumeTask;
+
+    // Also when /api/status fails (safetyOutputEnabled === null), #stopButton stays enabled and fires POST /api/safety/stop!
+    statusShouldFail = true;
+    await vm.runInContext('refreshStatus()', ctx);
+    assert.equal(stopBtn.textContent, '急停状态未知');
+    assert.equal(stopBtn.disabled, false);
+    const stopBeforeUnknown = calls.filter(c => c.url === '/api/safety/stop').length;
+    await stopBtn.onclick();
+    assert.equal(calls.filter(c => c.url === '/api/safety/stop').length, stopBeforeUnknown + 1);
+    statusShouldFail = false;
+    await vm.runInContext('refreshStatus()', ctx);
+
+    // 3. P1-5b: Pre-mutated recording rules (setTopicRecording mutating config.ros.subscriptions before click)
+    // roll back to server persistedConfig ([]) on 409!
+    vm.runInContext("setTopicRecording('/custom/pre_mutated', 'std_msgs/msg/String', true)", ctx);
+    assert.equal(vm.runInContext('config.ros.subscriptions.length', ctx), 1);
+    putMode = '409';
+    await doc.querySelector('#saveRecording').onclick();
+    assert.equal(vm.runInContext('config.ros.subscriptions.length', ctx), 0);
+
+    // 4. P1-5a: On 503 where server ALREADY persisted payload.config on disk, state.config retains payload.config!
+    putMode = '503';
+    doc.querySelector('#topicRecordingDirectory').value = 'runtime/persisted_despite_503';
+    await doc.querySelector('#saveRecording').onclick();
+    assert.equal(vm.runInContext('config.ros.recording.directory', ctx), 'runtime/persisted_despite_503');
+  } finally {
+    dom.window.close();
+  }
+});

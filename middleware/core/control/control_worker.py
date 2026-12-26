@@ -96,35 +96,69 @@ def _generation(shared: Any) -> int:
 from tools.runtime.cpu_topology import parse_cpu_list as _parse_cpu_list
 
 
+def _load_topology_and_assignable(online: set[int]) -> tuple[Any, int, set[int]]:
+    topo = None
+    min_cores = 12
+    try:
+        from tools.runtime.cpu_topology import load_cpu_topology
+
+        topo = load_cpu_topology(prefer_mode_specific=True)
+        min_cores = max(1, int(topo.min_cores))
+    except Exception:
+        pass
+    assignable = set(online)
+    try:
+        from tools.runtime.process_policy import _detect_cgroup_cpuset, _detect_online_cpus
+
+        cg = _detect_cgroup_cpuset()
+        real_online = _detect_online_cpus()
+        # Enforce cgroup cpuset ceiling when running inside a restricted cgroup sub-slice.
+        if cg and (not real_online or (cg & real_online) != real_online):
+            assignable = online & cg
+    except Exception:
+        pass
+    return topo, min_cores, assignable
+
+
 def _resolve_support_cpus(
     online: set[int],
     isolated: set[int],
     orig: set[int],
     target: int,
+    *,
+    topo: Any = None,
+    min_cores: int | None = None,
+    assignable: set[int] | None = None,
 ) -> set[int]:
+    if topo is None or min_cores is None or assignable is None:
+        loaded_topo, loaded_min, loaded_assign = _load_topology_and_assignable(online)
+        if topo is None:
+            topo = loaded_topo
+        if min_cores is None:
+            min_cores = loaded_min
+        if assignable is None:
+            assignable = loaded_assign
+    avail = set(assignable)
     spec = os.environ.get("HC_SUPPORT_CPUS", "").strip().lower()
     if spec and spec not in {"off", "none", "false", "auto"}:
         try:
-            parsed = (_parse_cpu_list(spec) & online) - {target}
+            parsed = (_parse_cpu_list(spec) & avail) - {target}
             if parsed:
                 return parsed
         except ValueError:
             pass
-    if len(online) >= 12:
-        try:
-            from tools.runtime.cpu_topology import load_cpu_topology
-            topo_support = (load_cpu_topology().support_cpus & online) - {target}
+    if len(avail) >= min_cores:
+        if topo is not None:
+            topo_support = (set(topo.support_cpus) & avail) - {target}
             if topo_support:
                 return topo_support
-        except Exception:
-            pass
-        if {5, 6} <= (online - isolated) and target not in {5, 6}:
+        if min_cores >= 12 and {5, 6} <= (avail - isolated) and target not in {5, 6}:
             return {5, 6}
-    non_isolated = ((online - isolated) & orig) - {target}
+    non_isolated = ((avail - isolated) & orig) - {target}
     if not non_isolated:
-        non_isolated = (online - isolated - {0, target}) or (orig - {target})
+        non_isolated = (avail - isolated - {0, target}) or ((orig & avail) - {target})
     if target not in orig and not non_isolated:
-        non_isolated = non_isolated | orig
+        non_isolated = non_isolated | (orig & avail)
     return non_isolated
 
 
@@ -188,14 +222,23 @@ def _pin_control_actor_cpu() -> tuple[set[int] | None, set[int] | None, int | No
             isolated = _parse_cpu_list(f.read())
     except OSError:
         return None, None, None
+    topo, min_cores, assignable = _load_topology_and_assignable(online)
+    if not assignable:
+        return None, None, None
     if choice == "auto":
-        isolated_online = isolated & online
+        isolated_online = isolated & assignable
         if 3 in isolated_online:
             target = 3
         elif isolated_online:
             target = max(isolated_online)
+        elif (
+            len(assignable) >= min_cores
+            and topo is not None
+            and int(topo.control_cpu) in assignable
+        ):
+            target = int(topo.control_cpu)
         else:
-            available = orig & online
+            available = orig & assignable
             if len(available) < 4:
                 return None, None, None
             target = max(available)
@@ -204,11 +247,19 @@ def _pin_control_actor_cpu() -> tuple[set[int] | None, set[int] | None, int | No
             target = int(choice)
         except ValueError:
             return None, None, None
-        if target not in online:
+        if target not in assignable:
             return None, None, None
-    if target not in orig and target not in isolated and len(online) < 12:
+    if target not in orig and target not in isolated and len(assignable) < min_cores:
         return None, None, None
-    non_isolated = _resolve_support_cpus(online, isolated, orig, target)
+    non_isolated = _resolve_support_cpus(
+        online,
+        isolated,
+        orig,
+        target,
+        topo=topo,
+        min_cores=min_cores,
+        assignable=assignable,
+    )
     try:
         if non_isolated:
             os.sched_setaffinity(0, non_isolated)
@@ -722,18 +773,23 @@ class ControlWorkerHost:
             }
             or (op == "set_command_output_enabled" and args[0])
         )
-        is_jog_brake = (
+        is_non_motion_jog = (
             op == "submit_jog_command"
             and bool(args)
             and isinstance(args[0], dict)
-            and args[0].get("op") == "base_stop"
+            and args[0].get("op") in {"base_stop", "clear_arms", "reset_inference"}
         )
         data_request = op in {"publish", "publish_raw", "publish_replay_servo"} or (
-            op == "submit_jog_command" and not is_jog_brake
+            op == "submit_jog_command" and not is_non_motion_jog
         )
         if positive or data_request:
             return self.guarded(lambda: getattr(self.bridge, op)(*args, **kwargs), expected)
-        return getattr(self.bridge, op)(*args, **kwargs)
+        result = getattr(self.bridge, op)(*args, **kwargs)
+        if is_non_motion_jog and result:
+            flush = getattr(self.bridge, "_actor_flush_commands", None)
+            if callable(flush):
+                flush()
+        return result
 
     def urgent_check(self) -> bool:
         if not self.parent_liveness.is_alive():
@@ -1029,7 +1085,23 @@ def run_control_worker(
                 online = _parse_cpu_list(f.read())
             with open("/sys/devices/system/cpu/isolated", encoding="utf-8") as f:
                 isolated = _parse_cpu_list(f.read())
-            support = _resolve_support_cpus(online, isolated, os.sched_getaffinity(0), 3)
+            topo, min_cores, assignable = _load_topology_and_assignable(online)
+            ctrl_choice = os.environ.get("HC_CONTROL_CPU", "").strip().lower()
+            target_cpu = int(topo.control_cpu) if topo is not None else 3
+            if ctrl_choice and ctrl_choice not in {"auto", "off", "none", "false"}:
+                try:
+                    target_cpu = int(ctrl_choice)
+                except ValueError:
+                    pass
+            support = _resolve_support_cpus(
+                online,
+                isolated,
+                os.sched_getaffinity(0),
+                target_cpu,
+                topo=topo,
+                min_cores=min_cores,
+                assignable=assignable,
+            )
             if support:
                 os.sched_setaffinity(0, support)
         except OSError:

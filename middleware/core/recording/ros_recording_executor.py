@@ -184,6 +184,28 @@ def _should_release_subscriptions(
     )
 
 
+def _reset_recording_executor_iterator(executor: Any) -> None:
+    """Close any suspended CachedWaitSetExecutor generator before destroying subscriptions."""
+    if executor is None:
+        return
+    cb_iter = getattr(executor, "_cb_iter", None)
+    if cb_iter is not None:
+        try:
+            cb_iter.close()
+        except Exception:
+            pass
+        try:
+            executor._cb_iter = None
+        except Exception:
+            pass
+    for attr in ("_cached_wait_set", "_cached_counts"):
+        if hasattr(executor, attr):
+            try:
+                setattr(executor, attr, None)
+            except Exception:
+                pass
+
+
 def _raw_recording_process(
     config: dict[str, Any],
     subscriptions: list[dict[str, Any]],
@@ -422,6 +444,9 @@ def _raw_recording_process(
 
         def destroy_subscription_safe(subscription: Any) -> None:
             nonlocal qos_observer
+            # Close any suspended CachedWaitSetExecutor callback generator first so open
+            # subscription handle contexts exit cleanly and stale ready pointers are dropped.
+            _reset_recording_executor_iterator(executor)
             if qos_observer is not None:
                 try:
                     qos_observer.detach_endpoint(node, subscription)
@@ -764,6 +789,7 @@ def _raw_recording_process(
             except Exception:
                 pass
         if node is not None:
+            _reset_recording_executor_iterator(executor)
             for deferred_sub in deferred_destroy_subscriptions:
                 try:
                     node.destroy_subscription(deferred_sub)

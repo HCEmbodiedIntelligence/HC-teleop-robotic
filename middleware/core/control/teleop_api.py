@@ -442,12 +442,15 @@ def register_teleop_routes(
             )
         sim_lock = getattr(simulation, "lock", None) if simulation is not None else None
         restart_lock = sim_lock if sim_lock is not None else fallback_restart_lock
+        rt_restart_lock = getattr(runtime, "_restart_lock", None)
         try:
             async with restart_lock:
-                conflict = _check_restart_conflicts()
-                if conflict is not None:
-                    return conflict
-                await runtime.restart(copy.deepcopy(store.value))
+                async with (rt_restart_lock if rt_restart_lock is not None else nullcontext()):
+                    conflict = _check_restart_conflicts()
+                    if conflict is not None:
+                        return conflict
+                    latest_cfg = copy.deepcopy(store.value)
+                    await runtime.restart(latest_cfg)
         except Exception as exc:
             return web.json_response(
                 {

@@ -145,7 +145,42 @@ let simulationLastState = null;
 let datasetFormat = 'mcap';
 let controlMutationDepth = 0;
 let controlMutationPending = false;
+let persistedConfig = null;
+function cloneConfig(value) {
+  if (!value || typeof value !== 'object') return value;
+  return typeof structuredClone === 'function'
+    ? structuredClone(value)
+    : JSON.parse(JSON.stringify(value));
+}
 function setConfig(value) { config = value; }
+function setPersistedConfig(value) {
+  persistedConfig = value && typeof value === 'object' ? cloneConfig(value) : null;
+}
+function syncControlSourceState(source, { forceInput = false } = {}) {
+  const normalized = String(source || '').trim().toLowerCase();
+  if (!['vr', 'motion', 'exoskeleton'].includes(normalized)) return;
+  if (config && typeof config === 'object') {
+    if (!config.ros || typeof config.ros !== 'object') config.ros = {};
+    if (!config.ros.command_mux || typeof config.ros.command_mux !== 'object') config.ros.command_mux = {};
+    config.ros.command_mux.source = normalized;
+  }
+  if (persistedConfig && typeof persistedConfig === 'object') {
+    if (!persistedConfig.ros || typeof persistedConfig.ros !== 'object') persistedConfig.ros = {};
+    if (!persistedConfig.ros.command_mux || typeof persistedConfig.ros.command_mux !== 'object') {
+      persistedConfig.ros.command_mux = {};
+    }
+    persistedConfig.ros.command_mux.source = normalized;
+  }
+  const input = $('[data-path="ros.command_mux.source"]');
+  if (input) {
+    if (forceInput || input.dataset?.dirty !== '1') {
+      input.value = normalized;
+      if (forceInput && input.dataset) {
+        delete input.dataset.dirty;
+      }
+    }
+  }
+}
 function setProfilesData(value) { profilesData = value; }
 function setWs(value) { ws = value; }
 function setWsConnected(value) { wsConnected = value; }
@@ -325,6 +360,7 @@ async function api(url, options={}) {
     if(payload?.control_runtime)renderControlRuntime(payload.control_runtime);
     const error = new Error(payload?.control_runtime?.error||payload?.error||payload?.detail||payload?.message||body||`${response.status}`);
     error.status = response.status;
+    if (payload && typeof payload === 'object') error.payload = payload;
     throw error;
   }
   return response.json();
@@ -409,12 +445,37 @@ function isControlBusy() {
   return controlMutationPending || interventionPending || blockerActionPending || safetyRequestPending;
 }
 
+let safetyStopInFlight = false;
+let safetyResumeInFlight = false;
+let blockerResumeInFlight = false;
+let latestReplayWaiting = false;
+
+function updateSafetyPendingFlag() {
+  safetyRequestPending = safetyStopInFlight || safetyResumeInFlight;
+}
+
+function isEmergencyStopMode() {
+  return safetyOutputEnabled !== false || safetyResumeInFlight || blockerResumeInFlight;
+}
+
 function syncSafetyButtonDisabled() {
   const button = $('#stopButton');
   if (!button) return;
-  const isEmergencyStopAction = safetyOutputEnabled === true;
-  const locked = isEmergencyStopAction ? safetyRequestPending : (safetyRequestPending || isControlBusy());
-  button.disabled = locked || safetyOutputEnabled === null;
+  if (isEmergencyStopMode()) {
+    button.disabled = safetyStopInFlight;
+    button.className = 'danger';
+    button.textContent = safetyStopInFlight
+      ? '正在处理…'
+      : (safetyOutputEnabled === null && !safetyResumeInFlight && !blockerResumeInFlight
+        ? '急停状态未知'
+        : '急停');
+  } else {
+    button.disabled = safetyStopInFlight || isControlBusy();
+    button.className = 'primary';
+    button.textContent = safetyResumeInFlight
+      ? '正在处理…'
+      : (latestReplayWaiting ? '恢复遥操作' : '解除急停');
+  }
 }
 
 function syncBlockerActionDisabled() {
@@ -605,6 +666,8 @@ async function executeBlockerAction(actionId) {
   try {
     if (actionId === 'resume_safety') {
       shouldRefresh = true;
+      blockerResumeInFlight = true;
+      syncControlBusyUi();
       await api('/api/safety/resume', {
         method: 'POST',
         body: JSON.stringify({reason: 'dashboard blocker resume'}),
@@ -627,6 +690,7 @@ async function executeBlockerAction(actionId) {
         method: 'POST',
         body: JSON.stringify({source: 'vr'}),
       });
+      syncControlSourceState('vr', {forceInput: true});
       toast('已请求切回 VR 控制源');
       return;
     }
@@ -657,6 +721,7 @@ async function executeBlockerAction(actionId) {
     shouldRefresh = true;
     toast(humanizeInterventionError(error.message), true);
   } finally {
+    blockerResumeInFlight = false;
     blockerActionPending = false;
     endControlMutation();
     syncControlBusyUi();
@@ -757,6 +822,9 @@ function renderInterventionCaptureHint() {
 function renderCommandMux(ros) {
   const mux=ros.command_mux||{};
   const source=mux.source||'vr';
+  if (ros?.state === 'running' && typeof mux.source === 'string') {
+    syncControlSourceState(mux.source, {forceInput: false});
+  }
   const sourceLabel=source==='motion'?'Move / Servo':source==='exoskeleton'?'外骨骼':'VR / IK';
   setText('#controlSourceState',sourceLabel);
   setText('#controlSourceMeta',mux.output_enabled===false?'急停门控已关闭':'命令输出已使能');
@@ -894,6 +962,7 @@ let safetyRequestPending=false;
 let safetyStatusReceivedAt=0;
 
 function renderSafetyButton(ros, replayWaiting = false) {
+  latestReplayWaiting = Boolean(replayWaiting);
   const button=$('#stopButton');
   if(!button)return;
   const enabled=ros?.command_mux?.output_enabled;
@@ -903,44 +972,82 @@ function renderSafetyButton(ros, replayWaiting = false) {
   safetyOutputEnabled=ros?.state==='running'&&typeof effectiveEnabled==='boolean'?effectiveEnabled:null;
   safetyStatusReceivedAt=Date.now();
   syncSafetyButtonDisabled();
-  button.textContent=safetyRequestPending?'正在处理…':safetyOutputEnabled===null?'急停状态未知':safetyOutputEnabled?'急停':replayWaiting?'恢复遥操作':'解除急停';
-  button.className=safetyOutputEnabled===false?'primary':'danger';
   button.title='状态来自中间件命令输出开关，不代表实体硬件急停按钮状态';
 }
 
 async function toggleSafety() {
-  if(safetyRequestPending)return;
-  const resume=safetyOutputEnabled===false;
-  if(safetyOutputEnabled===null||(resume&&Date.now()-safetyStatusReceivedAt>3000)) {
-    if(isControlBusy())return;
-    renderSafetyButton({});
-    try {renderStatus(await api('/api/status'));}catch(error){toast(error.message,true);}
+  const emergencyStop = isEmergencyStopMode();
+  if (emergencyStop) {
+    if (safetyStopInFlight) return;
+    safetyStopInFlight = true;
+    updateSafetyPendingFlag();
+    syncControlBusyUi();
+    try {
+      await api('/api/safety/stop', {
+        method: 'POST',
+        body: JSON.stringify({reason: 'dashboard emergency stop'}),
+      });
+    } catch (error) {
+      toast(error.message, true);
+    } finally {
+      // Never infer the new state from the click or a successful POST.
+      try {
+        const status = await api('/api/status');
+        safetyStopInFlight = false;
+        updateSafetyPendingFlag();
+        renderStatus(status);
+        syncControlBusyUi();
+      } catch (error) {
+        safetyStopInFlight = false;
+        updateSafetyPendingFlag();
+        renderSafetyButton({});
+        syncControlBusyUi();
+        toast(error.message, true);
+      }
+    }
     return;
   }
-  if(resume&&isControlBusy())return;
-  safetyRequestPending=true;
-  if(resume)beginControlMutation();
+
+  if (safetyRequestPending || isControlBusy()) return;
+  if (Date.now() - safetyStatusReceivedAt > 3000) {
+    renderSafetyButton({});
+    try { renderStatus(await api('/api/status')); } catch (error) { toast(error.message, true); }
+    return;
+  }
+  safetyResumeInFlight = true;
+  updateSafetyPendingFlag();
+  beginControlMutation();
   syncControlBusyUi();
-  const button=$('#stopButton');
-  if(button){button.disabled=true;button.textContent='正在处理…';}
   try {
-    await api(resume?'/api/safety/resume':'/api/safety/stop',{
-      method:'POST',body:JSON.stringify({reason:resume?'dashboard safety resume':'dashboard emergency stop'})});
-  } catch(error) {toast(error.message,true);}
-  finally {
-    // Never infer the new state from the click or a successful POST.
-    try {
-      const status=await api('/api/status');
-      safetyRequestPending=false;
-      if(resume)endControlMutation();
-      renderStatus(status);
+    await api('/api/safety/resume', {
+      method: 'POST',
+      body: JSON.stringify({reason: 'dashboard safety resume'}),
+    });
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    if (safetyStopInFlight) {
+      // An emergency stop preempted this resume; let the stop request settle final status.
+      safetyResumeInFlight = false;
+      updateSafetyPendingFlag();
+      endControlMutation();
       syncControlBusyUi();
-    } catch(error) {
-      safetyRequestPending=false;
-      if(resume)endControlMutation();
-      renderSafetyButton({});
-      syncControlBusyUi();
-      toast(error.message,true);
+    } else {
+      try {
+        const status = await api('/api/status');
+        safetyResumeInFlight = false;
+        updateSafetyPendingFlag();
+        endControlMutation();
+        renderStatus(status);
+        syncControlBusyUi();
+      } catch (error) {
+        safetyResumeInFlight = false;
+        updateSafetyPendingFlag();
+        endControlMutation();
+        renderSafetyButton({});
+        syncControlBusyUi();
+        toast(error.message, true);
+      }
     }
   }
 }
@@ -1401,7 +1508,10 @@ function connectWebSocket() {
       else if(value.kind==='ros_message'&&value.topic==='/status/teleop')renderTeleopStatus(value);
       else if(value.kind==='ros_message'&&value.topic==='/action/joint_states')updateJointMonitor(value,'command');
       else if(value.kind==='ros_message'&&value.topic==='/observation/joint_states')updateJointMonitor(value,'feedback');
-      else if(value.kind==='control_source')api('/api/status').then(renderStatus).catch(()=>{});
+      else if(value.kind==='control_source'){
+        if(value.payload?.source)syncControlSourceState(value.payload.source,{forceInput:true});
+        api('/api/status').then(renderStatus).catch(()=>{});
+      }
       else if(String(value.kind||'').startsWith('replay_') || value.kind==='safety_resume' || value.kind==='safety_stop') {
         api('/api/status').then(renderStatus).catch(()=>{});
         if(value.payload?.message) toast(value.payload.message, value.kind==='replay_error');
@@ -1897,6 +2007,15 @@ function renderConfig() {
     const value=getPath(config,input.dataset.path);
     if(input.type==='checkbox') input.checked=Boolean(value);
     else input.value=value??'';
+    if (input.dataset?.path === 'ros.command_mux.source') {
+      delete input.dataset.dirty;
+      if (!input.dataset.dirtyBound && typeof input.addEventListener === 'function') {
+        input.dataset.dirtyBound = '1';
+        input.addEventListener('change', () => {
+          if (input.dataset) input.dataset.dirty = '1';
+        });
+      }
+    }
   });
   if($('#topicRecordingDirectory')) {
     $('#topicRecordingDirectory').value = config?.ros?.recording?.directory || 'runtime/topic_recordings';
@@ -4085,10 +4204,12 @@ async function init() {
     }
   } catch (_) {}
   try {
-    setConfig(await api('/api/config'));
-    for(const item of config.ros?.subscriptions||[]) {
+    const loadedCfg = await api('/api/config');
+    for(const item of loadedCfg?.ros?.subscriptions||[]) {
       if(!item.description&&DEFAULT_TOPIC_DESCRIPTIONS[item.topic])item.description=DEFAULT_TOPIC_DESCRIPTIONS[item.topic];
     }
+    setPersistedConfig(loadedCfg);
+    setConfig(cloneConfig(loadedCfg));
     renderConfig();
     renderRecordTypeOptions();
     setText('#cameraConfigError','');
@@ -4122,6 +4243,7 @@ async function init() {
       if(result.cleared_active){
         profilesData.active='';
         if(config?.robot_profiles)config.robot_profiles.active='';
+        if(persistedConfig?.robot_profiles)persistedConfig.robot_profiles.active='';
       }
       toast(`已删除机器人配置：${name}`);
       await loadProfiles();
@@ -4133,25 +4255,51 @@ async function init() {
     try {
       const result=await api(`/api/robot-profiles/${encodeURIComponent(profileId)}/activate`,{method:'POST'});
       profilesData.active=result.active;
-      setConfig(result.config);
+      setPersistedConfig(result.config);
+      setConfig(cloneConfig(result.config));
       renderConfig();
       await loadProfiles(result.active);
       notifyConfigApplied(result,'机器人配置已保存');
-    } catch(error){toast(`应用失败：${error.message}`,true);}
+    } catch(error){
+      if (error?.payload?.config && typeof error.payload.config === 'object') {
+        if (error.payload.active) profilesData.active = error.payload.active;
+        setPersistedConfig(error.payload.config);
+        setConfig(cloneConfig(error.payload.config));
+        renderConfig();
+        await loadProfiles(profilesData.active).catch(()=>{});
+      }
+      toast(`应用失败：${error.message}`,true);
+    }
   });
-  const snapshotConfigState=()=>config
-    ?(typeof structuredClone==='function'?structuredClone(config):JSON.parse(JSON.stringify(config)))
-    :null;
+  const snapshotConfigState=()=>config?cloneConfig(config):null;
+  const applySavedConfig=(nextCfg)=>{
+    setPersistedConfig(nextCfg);
+    setConfig(cloneConfig(nextCfg));
+    renderConfig();
+  };
+  const handleFailedConfigSave=(prevConfig,error)=>{
+    // 503 means the server already persisted payload.config on disk before control_runtime failed.
+    if (error?.payload?.config && typeof error.payload.config === 'object') {
+      applySavedConfig(error.payload.config);
+    } else {
+      const rollbackCfg = persistedConfig ? cloneConfig(persistedConfig) : prevConfig;
+      if (rollbackCfg) {
+        setConfig(rollbackCfg);
+        renderRecordingRules();
+        renderStandardTopics();
+        renderCameraTopicOptions();
+      }
+    }
+    toast(error.message,true);
+  };
   $('#saveConfig').onclick=()=>configAction(async()=>{
     const prevConfig=snapshotConfigState();
     try {
       const result=await api('/api/config',{method:'PUT',body:JSON.stringify(collectConfig())});
-      setConfig(result.config);
-      renderConfig();
+      applySavedConfig(result.config);
       notifyConfigApplied(result,'配置已保存');
     }catch(error){
-      if(prevConfig)setConfig(prevConfig);
-      toast(error.message,true);
+      handleFailedConfigSave(prevConfig,error);
     }
   });
   const resetSafetyBtn=$('#resetSafetyTuningDefaults');
@@ -4195,21 +4343,20 @@ async function init() {
     const prevConfig=snapshotConfigState();
     try {
       const result=await api('/api/config',{method:'PUT',body:JSON.stringify(collectConfig())});
-      setConfig(result.config);renderConfig();notifyConfigApplied(result,'四路相机话题绑定已保存');
+      applySavedConfig(result.config);
+      notifyConfigApplied(result,'四路相机话题绑定已保存');
     }catch(error){
-      if(prevConfig)setConfig(prevConfig);
-      toast(error.message,true);
+      handleFailedConfigSave(prevConfig,error);
     }
   });
   $('#saveRecording').onclick=()=>configAction(async()=>{
     const prevConfig=snapshotConfigState();
     try {
       const result=await api('/api/config',{method:'PUT',body:JSON.stringify(collectConfig())});
-      setConfig(result.config); renderConfig();
+      applySavedConfig(result.config);
       notifyConfigApplied(result,'录制配置已保存');
     }catch(error){
-      if(prevConfig)setConfig(prevConfig);
-      toast(error.message,true);
+      handleFailedConfigSave(prevConfig,error);
     }
   });
   if($('#topicRecordingFormat')) $('#topicRecordingFormat').onchange=updateRecordingFormatFields;
@@ -4616,6 +4763,7 @@ async function init() {
     try {
       const label=source==='motion'?'Move / Servo':source==='exoskeleton'?'外骨骼':'VR / IK';
       await api('/api/teleop/source',{method:'POST',body:JSON.stringify({source})});
+      syncControlSourceState(source,{forceInput:true});
       toast(`控制源已切换为 ${label}`);
     }catch(error){
       targetActive=prevActive;

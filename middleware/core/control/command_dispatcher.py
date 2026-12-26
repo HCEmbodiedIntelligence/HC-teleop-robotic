@@ -916,6 +916,33 @@ class CommandDispatcher:
             or (command == "_actor_permit" and (not args[3] or args[1] == "revoke"))
         ):
             return True
+        if command == "jog_publish":
+            topic, kind, data = args
+            if topic in {"/control/arms/clear_errors", "/control/motion/reset"}:
+                return True
+            if (
+                topic == "/action/base/command"
+                and kind == "std_msgs/msg/Float64MultiArray"
+                and isinstance(data, dict)
+                and all(abs(float(v)) <= 1e-6 for v in (data.get("data") or ()))
+            ):
+                return True
+            if (
+                topic == "/control/arms/drag"
+                and kind == "std_msgs/msg/String"
+                and isinstance(data, dict)
+            ):
+                try:
+                    import json as _json
+
+                    parsed_drag = _json.loads(str(data.get("data") or "{}"))
+                    if isinstance(parsed_drag, dict) and not any(
+                        bool(v) for v in parsed_drag.values()
+                    ):
+                        return True
+                except Exception:
+                    return False
+            return False
         if command != "publish":
             return False
         topic, kind, data = args
@@ -1046,14 +1073,38 @@ class CommandDispatcher:
                         ).publish(Bool(data=False))
                         bridge._hardware_enable_sent_epoch = None
                         bridge._publish_hardware_enable_locked(node, publishers, True)
-                elif command == "publish":
+                elif command in {"publish", "jog_publish"}:
                     topic, msg_type_name, data = args
                     if str(topic) == "/control/joint_cmd" or "/msg/" not in str(
                         msg_type_name
                     ):
                         continue
-                    if bridge.ownership.active and bridge._ownership_control_topic(topic):
-                        continue
+                    if command == "publish":
+                        if bridge.ownership.active and bridge._ownership_control_topic(topic):
+                            continue
+                    else:
+                        requires_auto = False
+                        if str(topic) == "/action/base/command" and isinstance(data, dict):
+                            vels = data.get("data") or ()
+                            requires_auto = any(abs(float(v)) > 1e-6 for v in vels)
+                        elif str(topic) == "/control/arms/drag" and isinstance(data, dict):
+                            try:
+                                import json as _json
+
+                                parsed_drag = _json.loads(str(data.get("data") or "{}"))
+                                requires_auto = not isinstance(parsed_drag, dict) or any(
+                                    bool(v) for v in parsed_drag.values()
+                                )
+                            except Exception:
+                                requires_auto = True
+                        if requires_auto:
+                            with bridge._lock:
+                                if (
+                                    not bridge._command_output_enabled
+                                    or not bridge.ownership.active
+                                    or bridge.ownership.state != "AUTO"
+                                ):
+                                    continue
                     message_type = get_message(msg_type_name)
                     publisher = bridge._publisher(
                         node, publishers, topic, msg_type_name, message_type

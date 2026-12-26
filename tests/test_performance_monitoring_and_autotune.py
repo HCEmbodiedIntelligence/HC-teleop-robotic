@@ -1071,3 +1071,130 @@ printf '%s\n%s\n' "$BEFORE" "$AFTER"
         "0|0,8-11|2|7|8-11|8-11|-2",
         "1|0,6-7|3|5|6-7|6-7|-4",
     ]
+
+
+def test_round6_8core_autotune_control_worker_escapes_media_cpus_and_common_env_filters_cgroup_online(
+    tmp_path: Path, monkeypatch
+):
+    import builtins
+    from unittest.mock import mock_open
+    from middleware.core.control import control_worker
+
+    # 1. P1-7a: 8-core host with auto_tune_hardware --write-local (HC_TOPOLOGY_MIN_CORES=8):
+    # control_worker launched inside taskset HC_MEDIA_CPUS={6, 7} MUST escape onto dedicated
+    # HC_CONTROL_CPU (not stay trapped in HC_MEDIA_CPUS due to hardcoded len(online)<12),
+    # and fence auxiliary threads onto HC_SUPPORT_CPUS.
+    sys_8c = tmp_path / "sys_8c"
+    sys_8c.mkdir()
+    (sys_8c / "online").write_text("0-7\n", encoding="utf-8")
+    for cid in range(8):
+        _write_sysfs_cpu(sys_8c, cid, core_id=cid, siblings=f"{cid}", max_freq_khz=2_400_000)
+
+    topo_8 = ath.detect_cpu_topology(sys_8c)
+    plan_8 = ath.plan_resource_allocation(topo_8, has_ethercat=False)
+    repo_8 = tmp_path / "repo_8c"
+    ov_8 = ath.write_local_override(ath.render_topology_env_text(plan_8, topo_8), None, repo_root=repo_8)
+
+    for var in list(os.environ):
+        if var.startswith("HC_"):
+            monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("HC_CPU_TOPOLOGY_FILE", str(ov_8))
+    expected_ctrl_cpu = int(plan_8["env"]["HC_CONTROL_CPU"])
+    expected_support = ath.parse_cpu_list(plan_8["env"]["HC_STD_SUPPORT_CPUS"])
+    media_pool_8 = ath.parse_cpu_list(plan_8["env"]["HC_MEDIA_CPUS"])
+    assert expected_ctrl_cpu not in media_pool_8
+    assert expected_support.isdisjoint(media_pool_8)
+
+    set_calls: list[set[int]] = []
+    monkeypatch.setattr(control_worker.os, "sched_getaffinity", lambda _pid: set(media_pool_8), raising=False)
+    monkeypatch.setattr(
+        control_worker.os,
+        "sched_setaffinity",
+        lambda _pid, mask: set_calls.append(set(mask)),
+        raising=False,
+    )
+    monkeypatch.setattr("tools.runtime.process_policy._detect_online_cpus", lambda: set(range(8)))
+    monkeypatch.setattr("tools.runtime.process_policy._detect_cgroup_cpuset", lambda: set(range(8)))
+    real_open = builtins.open
+
+    def _fake_open_8c(path, *a, **kw):
+        if path == "/sys/devices/system/cpu/online":
+            return mock_open(read_data="0-7\n")()
+        if path == "/sys/devices/system/cpu/isolated":
+            return mock_open(read_data="\n")()
+        return real_open(path, *a, **kw)
+
+    monkeypatch.setattr(builtins, "open", _fake_open_8c)
+
+    # Works both with explicit HC_CONTROL_CPU exported and with default "auto" reading topology file!
+    for mode_val in (str(expected_ctrl_cpu), "auto"):
+        set_calls.clear()
+        monkeypatch.setenv("HC_CONTROL_CPU", mode_val)
+        orig, non_iso, target = control_worker._pin_control_actor_cpu()
+        assert orig == media_pool_8
+        assert target == expected_ctrl_cpu
+        assert non_iso == expected_support
+
+    # When restricted inside a 4-core cgroup sub-slice (0-3) on a 12-core host, a target outside
+    # the cgroup (e.g. HC_CONTROL_CPU=5) is safely rejected instead of violating cgroup bounds.
+    monkeypatch.setattr("tools.runtime.process_policy._detect_online_cpus", lambda: set(range(12)))
+    monkeypatch.setattr("tools.runtime.process_policy._detect_cgroup_cpuset", lambda: {0, 1, 2, 3})
+
+    def _fake_open_12c(path, *a, **kw):
+        if path == "/sys/devices/system/cpu/online":
+            return mock_open(read_data="0-11\n")()
+        if path == "/sys/devices/system/cpu/isolated":
+            return mock_open(read_data="\n")()
+        return real_open(path, *a, **kw)
+
+    monkeypatch.setattr(builtins, "open", _fake_open_12c)
+    monkeypatch.setenv("HC_CONTROL_CPU", "5")
+    assert control_worker._pin_control_actor_cpu() == (None, None, None)
+
+    # 2. P1-7b: tools/runtime/common_env.sh filters /sys/devices/system/cpu/online intersected
+    # with cgroup cpuset instead of blind `nproc --all`.
+    repo_root = Path(__file__).resolve().parents[1]
+    clean_env = {k: v for k, v in os.environ.items() if not k.startswith("HC_")}
+
+    fake_online = tmp_path / "online"
+    fake_proc_cg = tmp_path / "proc_cgroup"
+    fake_cg_root = tmp_path / "cgroup"
+    fake_slice = fake_cg_root / "system.slice" / "hc.service"
+    fake_slice.mkdir(parents=True)
+    fake_proc_cg.write_text("0::/system.slice/hc.service\n", encoding="utf-8")
+
+    def _probe_active(online_text: str, cg_text: str, extra_env: dict[str, str] | None = None) -> str:
+        fake_online.write_text(online_text, encoding="utf-8")
+        (fake_slice / "cpuset.cpus.effective").write_text(cg_text, encoding="utf-8")
+        res = subprocess.run(
+            [
+                "bash",
+                "-c",
+                'set -euo pipefail; source "$1/tools/runtime/common_env.sh"; '
+                'hc_load_cpu_topology "$1"; printf "%s\\n" "$HC_TOPOLOGY_ACTIVE"',
+                "--",
+                str(repo_root),
+            ],
+            env={
+                **clean_env,
+                "_HC_CPU_ONLINE_FILE": str(fake_online),
+                "_HC_PROC_CGROUP_FILE": str(fake_proc_cg),
+                "_HC_CGROUP_ROOT_DIR": str(fake_cg_root),
+                **(extra_env or {}),
+            },
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return res.stdout.strip()
+
+    # Offline CPUs leaving only 8 online (< default min_cores=12) -> inactive (0), even on >12-core host!
+    assert _probe_active("0-7\n", "0-15\n") == "0"
+    # 16 online CPUs restricted to 4-core cgroup slice (< min_cores=12) -> inactive (0)!
+    assert _probe_active("0-15\n", "0-3\n") == "0"
+    # 16 online CPUs restricted to 12-core cgroup slice 0-7,12-15 that excludes HC_MEDIA_CPUS=8-11 -> inactive (0)!
+    assert _probe_active("0-15\n", "0-7,12-15\n") == "0"
+    # 8-core auto-tuned override (min_cores=8, HC_MEDIA_CPUS=6-7) -> active (1)!
+    assert _probe_active("0-7\n", "0-7\n", {"HC_CPU_TOPOLOGY_FILE": str(ov_8)}) == "1"
+    # Full 12-core host -> active (1)!
+    assert _probe_active("0-11\n", "0-11\n") == "1"
