@@ -1462,3 +1462,131 @@ def test_round7_cgroup_enough_cores_common_env_support_disable_4core_autotune_cr
     mcap_writer_worker._lower_recording_priority()
     assert nice_calls == [0]
     assert cur_nice_box[0] == 5
+
+
+def test_round8_v23_cpu_off_run_generic_controller_and_control_worker_off_affinity(
+    tmp_path: Path, monkeypatch
+):
+    import builtins
+    from unittest.mock import mock_open
+    from middleware.core.control import control_worker
+
+    repo_root = Path(__file__).resolve().parents[1]
+    isolated_home = tmp_path / "home_r8"
+    isolated_home.mkdir()
+
+    # 1. P2-1a: 4-core auto_tune_hardware --write-local writes HC_V23_CPU="off", HC_CONTROL_CPU="off".
+    # Loading it via common_env.sh and executing run_generic_controller.sh against a stub V23_CPP_BIN
+    # (without MOTION_CPP_BIN) MUST skip `taskset -c off` and launch cleanly with exit code 0!
+    sys_4c = tmp_path / "sys_4c_r8"
+    sys_4c.mkdir()
+    (sys_4c / "online").write_text("0-3\n", encoding="utf-8")
+    for cid in range(4):
+        _write_sysfs_cpu(sys_4c, cid, core_id=cid, siblings=f"{cid}", max_freq_khz=3_000_000)
+    topo_4 = ath.detect_cpu_topology(sys_4c)
+    plan_4 = ath.plan_resource_allocation(topo_4, has_ethercat=False)
+    ov_4 = ath.write_local_override(
+        ath.render_topology_env_text(plan_4, topo_4),
+        None,
+        repo_root=tmp_path / "repo_4c_r8",
+    )
+
+    # Create a temporary copy of run_generic_controller.sh with a dummy executable V23_CPP_BIN
+    # and missing MOTION_CPP_BIN to exercise lines 78-83 (`V23_CPU="$(_resolve_v23_cpu)"` -> `exec ...`).
+    fake_proj = tmp_path / "fake_proj"
+    (fake_proj / "tools" / "runtime").mkdir(parents=True)
+    (fake_proj / "adapters" / "v23" / "cpp" / "build").mkdir(parents=True)
+    for rel in ("tools/runtime/common_env.sh", "tools/runtime/motion_paths.sh", "run_generic_controller.sh"):
+        dst = fake_proj / rel
+        dst.write_text((repo_root / rel).read_text(encoding="utf-8"), encoding="utf-8")
+        dst.chmod(0o755)
+    dummy_v23 = fake_proj / "adapters" / "v23" / "cpp" / "build" / "controller_v2_3_ros2_cpp"
+    dummy_v23.write_text("#!/usr/bin/env bash\nprintf 'LAUNCHED_OK:%s\\n' \"$1\"\n", encoding="utf-8")
+    dummy_v23.chmod(0o755)
+    dummy_cfg = tmp_path / "controller_v23.yml"
+    dummy_cfg.write_text("robot: x1\n", encoding="utf-8")
+
+    base_sh_env = {
+        **{k: v for k, v in os.environ.items() if not k.startswith("HC_")},
+        "HOME": str(isolated_home),
+        "HC_CPU_TOPOLOGY_FILE": str(ov_4),
+        "HC_MOTION_CPP_BIN": str(tmp_path / "no_motion_bin"),
+        "HC_CONTROLLER_CONFIG": str(dummy_cfg),
+        "HC_ROBOT_CONFIG_ROOT": str(repo_root / "adapters" / "robots"),
+        "HC_ROBOT_NAME": "x1",
+    }
+    for token in ("off", "OFF", "none", "false", "", "auto", "bad_spec"):
+        run_res = subprocess.run(
+            [
+                "bash",
+                "-c",
+                'set -euo pipefail; source "$1/tools/runtime/common_env.sh"; '
+                'hc_load_cpu_topology "$1"; exec "$2/run_generic_controller.sh" --run',
+                "--",
+                str(repo_root),
+                str(fake_proj),
+            ],
+            env={**base_sh_env, "HC_V23_CPU": token},
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert f"LAUNCHED_OK:{dummy_cfg}" in run_res.stdout, (token, run_res.stdout, run_res.stderr)
+
+    # Also test loading ov_4 directly with NO env override on HC_V23_CPU (uses ov_4's HC_V23_CPU="off"):
+    ov_run_res = subprocess.run(
+        [
+            "bash",
+            "-c",
+            'set -euo pipefail; source "$1/tools/runtime/common_env.sh"; '
+            'hc_load_cpu_topology "$1"; exec "$2/run_generic_controller.sh" --run',
+            "--",
+            str(repo_root),
+            str(fake_proj),
+        ],
+        env=base_sh_env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert f"LAUNCHED_OK:{dummy_cfg}" in ov_run_res.stdout
+
+    # 2. P2-1b: run_control_worker() with HC_CONTROL_CPU="off" (or "none"/"false"/"") on a 4-core host
+    # MUST NOT call os.sched_setaffinity to strip CPU 3 from the child's affinity mask!
+    set_aff_calls: list[set[int]] = []
+    host_ran = [0]
+
+    class _StubHost:
+        def __init__(self, *_a, **_kw):
+            pass
+
+        def run(self):
+            host_ran[0] += 1
+
+    monkeypatch.setattr(control_worker, "ControlWorkerHost", _StubHost)
+    monkeypatch.setattr(control_worker.os, "sched_getaffinity", lambda _pid: {0, 1, 2, 3}, raising=False)
+    monkeypatch.setattr(
+        control_worker.os,
+        "sched_setaffinity",
+        lambda _pid, mask: set_aff_calls.append(set(mask)),
+        raising=False,
+    )
+    monkeypatch.setattr("tools.runtime.process_policy._detect_online_cpus", lambda: {0, 1, 2, 3})
+    monkeypatch.setattr("tools.runtime.process_policy._detect_cgroup_cpuset", lambda: {0, 1, 2, 3})
+    real_open = builtins.open
+    monkeypatch.setattr(
+        builtins,
+        "open",
+        lambda p, *a, **kw: (
+            mock_open(read_data="0-3\n")()
+            if p == "/sys/devices/system/cpu/online"
+            else (mock_open(read_data="\n")() if p == "/sys/devices/system/cpu/isolated" else real_open(p, *a, **kw))
+        ),
+    )
+    monkeypatch.setenv("HC_CPU_TOPOLOGY_FILE", str(ov_4))
+    for disabled_val in ("off", "OFF", "none", "false", ""):
+        set_aff_calls.clear()
+        monkeypatch.setenv("HC_CONTROL_CPU", disabled_val)
+        control_worker.run_control_worker({}, {}, None, parent_liveness_cls=object)
+        assert set_aff_calls == [], f"unexpected sched_setaffinity({set_aff_calls}) for HC_CONTROL_CPU={disabled_val!r}"
+    assert host_ran[0] == 5

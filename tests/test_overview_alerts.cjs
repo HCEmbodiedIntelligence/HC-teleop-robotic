@@ -2003,6 +2003,12 @@ test('round7: resetSafetyTuningDefaults dirty flag, configAction busy lock, came
     timers.fireAll();
     await settle();
     assert.equal(center.size(), 1, 'out-of-order retired session poll must not clear active session cards');
+    // Stale /api/status syncBlockers carrying retired sess-1 must also be ignored without flashing old blockers!
+    center.syncBlockers({
+      session_id: 'sess-1',
+      items: [{code: 'stale_blocker', severity: 'blocked', subsystem: 'ros', title: '旧会话阻塞', detail: 'stale'}],
+    });
+    assert.equal(center.size(), 1);
 
     // Newest-to-oldest close on two distinct log cards in same subsystem keeps max entryId=12!
     center.clear();

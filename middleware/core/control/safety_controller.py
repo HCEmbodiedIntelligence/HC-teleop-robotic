@@ -381,12 +381,14 @@ class SafetyController:
         if isolated and expected_fence is None:
             expected_fence = runtime.ros.authorization_fence()
         stop_topic = runtime.config["safety"].get("stop_topic", "/control/emergency_stop")
+        completed_async_fault_recovery = False
         if (
             runtime.ros is not None
             and getattr(runtime.ros, "ownership", None)
             and runtime.ros.ownership.active
         ):
             pending_recovery = False
+            min_snapshot_mono_ns = 0
             resume_iv_fn = getattr(runtime.ros, "resume_safety_during_intervention", None)
             try:
                 if callable(resume_iv_fn):
@@ -402,6 +404,7 @@ class SafetyController:
                 if isinstance(result, dict):
                     resumed_fence = result.get("authorization_fence")
                     pending_recovery = bool(result.get("pending_recovery"))
+                    min_snapshot_mono_ns = int(result.get("snapshot_monotonic_ns") or 0)
             except (ValueError, RuntimeError) as exc:
                 runtime._log("warning", str(exc))
                 return False
@@ -417,6 +420,10 @@ class SafetyController:
                         return False
                     if isolated:
                         st = runtime.ros.status() or {}
+                        snap_mono_ns = int(st.get("snapshot_monotonic_ns") or 0)
+                        if min_snapshot_mono_ns > 0 and snap_mono_ns < min_snapshot_mono_ns:
+                            time.sleep(0.01)
+                            continue
                         own_dict = st.get("ownership") if isinstance(st.get("ownership"), dict) else {}
                         cur_state = str(own_dict.get("state") or "").upper()
                         still_pending = bool(st.get("recovery_pending", False))
@@ -425,6 +432,7 @@ class SafetyController:
                         still_pending = bool(getattr(runtime.ros, "_recovery", None))
                     if cur_state and cur_state not in {"FAULT", "ESTOP"}:
                         recovered_ok = True
+                        completed_async_fault_recovery = True
                         break
                     if not still_pending and cur_state in {"FAULT", "ESTOP"}:
                         runtime._log(
@@ -487,11 +495,30 @@ class SafetyController:
             # 较慢的 RPC 响应不得覆盖在其传输期间新到达的急停原因与 UI 事件。
             check_fence = resumed_fence if resumed_fence is not None else expected_fence
             with safety_lock:
-                if (
-                    safety_generation != runtime._safety_event_generation
-                    or check_fence is None
-                    or tuple(check_fence) != tuple(runtime.ros.authorization_fence())
-                ):
+                if safety_generation != runtime._safety_event_generation or check_fence is None:
+                    return False
+                base_fence = tuple(check_fence)
+                live_fence = tuple(runtime.ros.authorization_fence())
+                if completed_async_fault_recovery:
+                    # OwnershipRosWiring.tick() -> ownership.recover(control_ready=True)
+                    # calls _revoke_locked() on ESTOP/FAULT -> HOLD, advancing core_epoch
+                    # by +1 while keeping (boot_id, parent_generation) unchanged.
+                    fence_valid = (
+                        len(base_fence) == 3
+                        and len(live_fence) == 3
+                        and live_fence[0] == base_fence[0]
+                        and live_fence[1] == base_fence[1]
+                        and live_fence[1] >= 0
+                        and live_fence[2] in {base_fence[2], base_fence[2] + 1}
+                    )
+                    if fence_valid:
+                        post_own = (runtime.ros.status() or {}).get("ownership") or {}
+                        post_state = str(post_own.get("state") or "").upper()
+                        if post_state in {"FAULT", "ESTOP"}:
+                            fence_valid = False
+                else:
+                    fence_valid = live_fence == base_fence
+                if not fence_valid:
                     return False
                 notify_resumed()
         elif safety_lock is not None:

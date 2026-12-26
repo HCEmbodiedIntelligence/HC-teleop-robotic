@@ -426,6 +426,8 @@ class CoreProcessClient:
                     updates = {}
                     if "ownership" in reply:
                         updates["ownership"] = reply["ownership"]
+                    if "recovery_pending" in reply:
+                        updates["recovery_pending"] = bool(reply["recovery_pending"])
                     if "authorization_fence" in reply:
                         updates["authorization_fence"] = reply["authorization_fence"]
                     if "snapshot_monotonic_ns" in reply:

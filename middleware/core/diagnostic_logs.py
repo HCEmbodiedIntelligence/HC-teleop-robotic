@@ -359,7 +359,7 @@ def _extract_log_epoch(text):
             time_part = local[2].replace(',', '.')
             if '.' in time_part:
                 hms, frac = time_part.split('.', 1)
-                time_part = f'{hms}.{frac[:6]}'
+                time_part = f"{hms}.{frac[:6].ljust(6, '0')}"
             tz_part = local[3] or ''
             if tz_part == 'Z':
                 tz_part = '+00:00'

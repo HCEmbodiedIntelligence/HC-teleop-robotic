@@ -119,6 +119,21 @@ hc_find_cpu_topology_file() {
   return 1
 }
 
+_hc_normalize_single_cpu_spec() {
+  local raw="${1-}"
+  local trimmed="${raw//[[:space:]]/}"
+  local lower="${trimmed,,}"
+  if [[ -z "${lower}" ]]; then
+    printf '%s' ""
+  elif [[ "${lower}" == "off" || "${lower}" == "none" || "${lower}" == "false" ]]; then
+    printf '%s' "off"
+  elif [[ "${lower}" == "auto" ]]; then
+    printf '%s' "auto"
+  else
+    printf '%s' "${trimmed}"
+  fi
+}
+
 _hc_normalize_pool_spec() {
   local raw="${1:-}"
   local fallback="${2:-}"
@@ -254,8 +269,20 @@ hc_load_cpu_topology() {
     def_rt_excl="${HC_STD_RT_EXCLUSIVE_CPUS:-1-3}"
   fi
 
-  [[ "${_ov_v23_cpu}" != "__UNSET__" ]] && HC_V23_CPU="${_ov_v23_cpu}" || HC_V23_CPU="${HC_V23_CPU:-2}"
-  [[ "${_ov_ctrl_cpu}" != "__UNSET__" ]] && HC_CONTROL_CPU="${_ov_ctrl_cpu}" || HC_CONTROL_CPU="${HC_CONTROL_CPU:-3}"
+  if [[ "${_ov_v23_cpu}" != "__UNSET__" ]]; then
+    HC_V23_CPU="${_ov_v23_cpu}"
+  elif [[ -z "${HC_V23_CPU+x}" ]]; then
+    HC_V23_CPU="2"
+  fi
+  HC_V23_CPU="$(_hc_normalize_single_cpu_spec "${HC_V23_CPU}")"
+
+  if [[ "${_ov_ctrl_cpu}" != "__UNSET__" ]]; then
+    HC_CONTROL_CPU="${_ov_ctrl_cpu}"
+  elif [[ -z "${HC_CONTROL_CPU+x}" ]]; then
+    HC_CONTROL_CPU="3"
+  fi
+  HC_CONTROL_CPU="$(_hc_normalize_single_cpu_spec "${HC_CONTROL_CPU}")"
+
   [[ "${_ov_marvin_cpu}" != "__UNSET__" ]] && HC_MARVIN_RT_CPU="${_ov_marvin_cpu}" || HC_MARVIN_RT_CPU="${def_marvin}"
   [[ "${_ov_rt_excl}" != "__UNSET__" ]] && HC_RT_EXCLUSIVE_CPUS="${_ov_rt_excl}" || HC_RT_EXCLUSIVE_CPUS="${def_rt_excl}"
 

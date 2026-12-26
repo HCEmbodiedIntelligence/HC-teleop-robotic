@@ -782,6 +782,7 @@ class ControlWorkerHost:
                 flush = getattr(self.bridge, "_actor_flush_commands", None)
                 if flush is not None:
                     flush()
+                min_snap_mono_ns = time.monotonic_ns()
                 self.update_snapshot(True)
                 out = dict(raw) if isinstance(raw, dict) else {}
                 out.setdefault(
@@ -795,6 +796,7 @@ class ControlWorkerHost:
                 out.update(
                     authorization_fence=self.fence(),
                     ownership=self.owner.snapshot(),
+                    snapshot_monotonic_ns=min_snap_mono_ns,
                 )
                 return out
 
@@ -942,6 +944,7 @@ class ControlWorkerHost:
                     if not request["id"]:
                         continue
                     response["ownership"] = self.owner.snapshot()
+                    response["recovery_pending"] = bool(getattr(self.bridge, "_recovery", None))
                     response["authorization_fence"] = self.fence()
                     response["snapshot_monotonic_ns"] = time.monotonic_ns()
                     try:
@@ -1132,32 +1135,61 @@ def run_control_worker(
     """运行隔离控制子进程宿主循环。"""
     os.environ.setdefault("RMW_FASTRTPS_PUBLICATION_MODE", "ASYNCHRONOUS")
     if hasattr(os, "sched_setaffinity"):
-        try:
-            with open("/sys/devices/system/cpu/online", encoding="utf-8") as f:
-                online = _parse_cpu_list(f.read())
-            with open("/sys/devices/system/cpu/isolated", encoding="utf-8") as f:
-                isolated = _parse_cpu_list(f.read())
-            topo, min_cores, assignable = _load_topology_and_assignable(online)
-            ctrl_choice = os.environ.get("HC_CONTROL_CPU", "").strip().lower()
-            target_cpu = int(topo.control_cpu) if topo is not None else 3
-            if ctrl_choice and ctrl_choice not in {"auto", "off", "none", "false"}:
-                try:
-                    target_cpu = int(ctrl_choice)
-                except ValueError:
-                    pass
-            support = _resolve_support_cpus(
-                online,
-                isolated,
-                os.sched_getaffinity(0),
-                target_cpu,
-                topo=topo,
-                min_cores=min_cores,
-                assignable=assignable,
-            )
-            if support:
-                os.sched_setaffinity(0, support)
-        except OSError:
-            pass
+        raw_ctrl_choice = os.environ.get("HC_CONTROL_CPU", "auto")
+        ctrl_choice = raw_ctrl_choice.strip().lower()
+        if ctrl_choice not in {"off", "none", "false", ""}:
+            try:
+                with open("/sys/devices/system/cpu/online", encoding="utf-8") as f:
+                    online = _parse_cpu_list(f.read())
+                with open("/sys/devices/system/cpu/isolated", encoding="utf-8") as f:
+                    isolated = _parse_cpu_list(f.read())
+                topo, min_cores, assignable = _load_topology_and_assignable(online)
+                if assignable:
+                    orig_aff = os.sched_getaffinity(0) if hasattr(os, "sched_getaffinity") else set(assignable)
+                    effective_auto = ctrl_choice == "auto" or (
+                        _is_auto_exported_topology_var("HC_CONTROL_CPU", raw_ctrl_choice)
+                        and len(assignable) < min_cores
+                    )
+                    target_cpu: int | None = None
+                    if effective_auto:
+                        isolated_online = isolated & assignable
+                        if 3 in isolated_online:
+                            target_cpu = 3
+                        elif isolated_online:
+                            target_cpu = max(isolated_online)
+                        elif (
+                            len(assignable) >= min_cores
+                            and topo is not None
+                            and int(topo.control_cpu) in assignable
+                        ):
+                            target_cpu = int(topo.control_cpu)
+                        else:
+                            avail_orig = orig_aff & assignable
+                            if len(avail_orig) >= 4:
+                                target_cpu = max(avail_orig)
+                    else:
+                        try:
+                            cand = int(ctrl_choice)
+                            if cand in assignable and (
+                                cand in orig_aff or cand in isolated or len(assignable) >= min_cores
+                            ):
+                                target_cpu = cand
+                        except ValueError:
+                            target_cpu = None
+                    if target_cpu is not None:
+                        support = _resolve_support_cpus(
+                            online,
+                            isolated,
+                            orig_aff,
+                            target_cpu,
+                            topo=topo,
+                            min_cores=min_cores,
+                            assignable=assignable,
+                        )
+                        if support:
+                            os.sched_setaffinity(0, support)
+            except OSError:
+                pass
     ControlWorkerHost(
         config,
         channels,

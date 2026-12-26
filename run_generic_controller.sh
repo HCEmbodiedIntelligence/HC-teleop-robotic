@@ -29,8 +29,14 @@ hc_source_ros_humble "${PROJECT_ROOT}" 0
 
 _resolve_v23_cpu() {
   local cpu="${HC_V23_CPU-auto}"
-  if [[ "${cpu}" == auto ]]; then
+  local lower="${cpu//[[:space:]]/}"
+  lower="${lower,,}"
+  if [[ -z "${lower}" || "${lower}" == "auto" || "${lower}" == "off" || "${lower}" == "none" || "${lower}" == "false" ]]; then
     cpu=""
+  elif ! _hc_parse_cpu_spec "${lower}" >/dev/null 2>&1; then
+    cpu=""
+  else
+    cpu="${lower}"
   fi
   if [[ -z "${HC_V23_CPU+x}" && -r /sys/devices/system/cpu/isolated ]]; then
     local isolated_cpus

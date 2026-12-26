@@ -267,3 +267,146 @@ def test_dead_core_stops_and_marks_capture_incomplete_without_auto_recovery(loop
         capture.close()
         client.stop()
         recorder.shutdown()
+
+
+def test_isolated_intervention_estop_and_fault_safety_resume_unlatches_parent_and_child(loopback):
+    import json
+    from types import SimpleNamespace
+    from std_msgs.msg import String
+    from middleware.core.control.control_proxies import IsolatedRosBridge
+    from middleware.core.control.safety_controller import SafetyController
+
+    estop_msgs = []
+    hw_enable_msgs = []
+    estop_sub = loopback.node.create_subscription(
+        Bool, '/control/emergency_stop', lambda m: estop_msgs.append(bool(m.data)), 20
+    )
+    hw_sub = loopback.node.create_subscription(
+        Bool, '/control/hardware/enabled', lambda m: hw_enable_msgs.append(bool(m.data)), 20
+    )
+    ack_pub = loopback.node.create_publisher(String, '/status/control/ack', 100)
+
+    stop_heartbeats = threading.Event()
+
+    def publish_peer_heartbeats():
+        while not stop_heartbeats.is_set():
+            now_ns = time.time_ns()
+            for participant, instance in (
+                ('solver', 'sim-solver-1'),
+                ('motion', 'sim-motion-1'),
+                ('teleop', 'sim-teleop-1'),
+            ):
+                ack_pub.publish(
+                    String(
+                        data=json.dumps(
+                            {'participant': participant, 'instance': instance, 'stamp_ns': now_ns}
+                        )
+                    )
+                )
+            time.sleep(0.05)
+
+    hb_thread = threading.Thread(target=publish_peer_heartbeats, name='peer-hb', daemon=True)
+    hb_thread.start()
+
+    emitted = []
+    proxy = IsolatedRosBridge(config(), lambda ev, outs: emitted.append((ev, outs)))
+    runtime = SimpleNamespace(
+        _stopping=False,
+        _safety_reason='middleware startup',
+        _safety_event_lock=threading.RLock(),
+        _safety_event_generation=1,
+        _operator_button_claim=None,
+        _vr_release_receipt=None,
+        control_runtime=None,
+        player=None,
+        recorder=None,
+        config={'safety': {'stop_topic': '/control/emergency_stop'}, 'ros': {'command_mux': {'source': 'vr'}}},
+        ros=proxy,
+        vr=None,
+        emit=lambda ev, outs: emitted.append((ev, outs)),
+        _log=lambda *_a, **_kw: None,
+    )
+    runtime._on_safety_event = lambda reason, force=False, cause_event_id=None: SafetyController.trigger_stop(
+        runtime, reason, force=force, cause_event_id=cause_event_id
+    )
+    runtime._on_safety_resume = lambda reason, *, expected_fence=None, origin='dashboard': SafetyController.resume(
+        runtime, reason, expected_fence=expected_fence, origin=origin
+    )
+
+    try:
+        proxy.start()
+        wait_until(lambda: proxy.control_ready())
+        wait_until(
+            lambda: {'solver', 'teleop'} <= set((proxy.status().get('ownership') or {}).get('peers') or {})
+        )
+
+        # Enable intervention session -> enters HOLD while startup _safety_reason is still latched.
+        own0 = proxy.ownership.snapshot()
+        res_en = proxy.apply_intervention(
+            'enable',
+            {'request_id': 'r2-en-1', 'session_id': own0['session_id'], 'expected_epoch': own0['epoch']},
+            expected_fence=proxy.authorization_fence(),
+        )
+        assert res_en['ownership']['state'] == 'HOLD'
+        wait_until(lambda: (proxy.status().get('ownership') or {}).get('state') == 'HOLD')
+
+        # 1. HOLD resume: clears _safety_reason and publishes /control/emergency_stop=False & /control/hardware/enabled=True.
+        estop_msgs.clear()
+        hw_enable_msgs.clear()
+        assert runtime._on_safety_resume(
+            'dashboard safety resume in HOLD', expected_fence=proxy.authorization_fence()
+        ) is True
+        assert runtime._safety_reason == ''
+        wait_until(lambda: False in estop_msgs and True in hw_enable_msgs)
+
+        # 2. Trigger real E-Stop during active intervention -> child enters ESTOP, parent latches _safety_reason.
+        runtime._on_safety_event('dashboard emergency stop', force=True)
+        assert runtime._safety_reason == 'dashboard emergency stop'
+        wait_until(lambda: (proxy.status().get('ownership') or {}).get('state') == 'ESTOP')
+        wait_until(lambda: bool(estop_msgs) and estop_msgs[-1] is True)
+
+        estop_fence = proxy.authorization_fence()
+        estop_msgs.clear()
+        hw_enable_msgs.clear()
+
+        # Single-click SafetyController.resume from ESTOP in real IsolatedRosBridge MUST succeed on attempt 1!
+        assert runtime._on_safety_resume(
+            'dashboard safety resume from ESTOP', expected_fence=estop_fence
+        ) is True
+        assert runtime._safety_reason == ''
+        assert (proxy.status().get('ownership') or {}).get('state') == 'HOLD'
+        post_fence = proxy.authorization_fence()
+        assert post_fence[:2] == estop_fence[:2]
+        assert post_fence[2] == estop_fence[2] + 1
+        wait_until(lambda: False in estop_msgs and True in hw_enable_msgs)
+
+        # 3. Real FAULT state in child -> SafetyController.resume also succeeds on attempt 1!
+        proxy._client.call('owner.fault', 'simulated feedback glitch')
+        runtime._safety_reason = 'simulated feedback glitch'
+        wait_until(lambda: (proxy.status().get('ownership') or {}).get('state') == 'FAULT')
+        fault_fence = proxy.authorization_fence()
+        estop_msgs.clear()
+        assert runtime._on_safety_resume(
+            'dashboard safety resume from FAULT', expected_fence=fault_fence
+        ) is True
+        assert runtime._safety_reason == ''
+        assert (proxy.status().get('ownership') or {}).get('state') == 'HOLD'
+        wait_until(lambda: False in estop_msgs)
+
+        # 4. Concurrent safety stop revoking parent_generation MUST reject stale expected_fence!
+        proxy._client.call('owner.fault', 'fault before concurrent stop')
+        runtime._safety_reason = 'fault before concurrent stop'
+        wait_until(lambda: (proxy.status().get('ownership') or {}).get('state') == 'FAULT')
+        stale_fault_fence = proxy.authorization_fence()
+        runtime._on_safety_event('concurrent stop revokes fence', force=True)
+        assert runtime._on_safety_resume(
+            'stale resume must fail', expected_fence=stale_fault_fence
+        ) is False
+        assert runtime._safety_reason == 'concurrent stop revokes fence'
+    finally:
+        stop_heartbeats.set()
+        hb_thread.join(timeout=1.0)
+        proxy.stop()
+        loopback.node.destroy_subscription(estop_sub)
+        loopback.node.destroy_subscription(hw_sub)
+        loopback.node.destroy_publisher(ack_pub)

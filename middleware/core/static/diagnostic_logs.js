@@ -1287,6 +1287,7 @@
 
     function syncBlockers(blockers) {
       if (blockers && typeof blockers.session_id === 'string' && blockers.session_id.trim()) {
+        if (isRetiredSession(blockers.session_id)) return;
         setSessionId(blockers.session_id);
       }
       const cleared = (currentSessionId && doc) ? loadClearedState(doc, currentSessionId) : null;

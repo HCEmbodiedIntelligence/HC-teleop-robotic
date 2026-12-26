@@ -1924,14 +1924,57 @@ def test_round7_intervention_safety_resume_source_ipc_splitbrain_restart_and_log
     assert SafetyController.resume(rt_iso, "dashboard safety resume", origin="dashboard") is False
     assert rt_iso._safety_reason == "physical estop pressed"
 
-    # Recovery transitions to HOLD with matching fence -> accepted, _safety_reason cleared!
+    # Stale pre-RPC snapshot (snapshot_monotonic_ns < RPC min_snapshot_monotonic_ns with recovery_pending=False
+    # and state="ESTOP") MUST be ignored rather than triggering iteration-0 early abort, AND core_epoch + 1
+    # from ownership.recover() MUST pass fence verification (while core_epoch + 2 is rejected)!
+    poll_count = [0]
+
+    def _lagging_status():
+        poll_count[0] += 1
+        if poll_count[0] <= 2:
+            # Stale pre-RPC cache snapshot before control-ipc-reader consumed post-RPC snapshot
+            return {
+                "state": "running",
+                "snapshot_monotonic_ns": 100,
+                "recovery_pending": False,
+                "ownership": {"state": "ESTOP", "dagger_enabled": True},
+            }
+        return {
+            "state": "running",
+            "snapshot_monotonic_ns": 250,
+            "recovery_pending": False,
+            "ownership": {"state": "HOLD", "dagger_enabled": True},
+        }
+
+    fake_iso_ros.status = _lagging_status
+    # First test core_epoch + 2 (unexpected extra revocation after recover) -> rejected!
     fence_now[0] = ("boot-1", 5, 9)
-    fake_iso_ros.resume_safety_during_intervention = lambda _topic, expected_fence=None: {
-        "authorization_fence": expected_fence,
-        "pending_recovery": True,
-        "state": "ESTOP",
-    }
+    fake_iso_ros.resume_safety_during_intervention = lambda _topic, expected_fence=None: (
+        fence_now.__setitem__(0, ("boot-1", 5, 11))
+        or {
+            "authorization_fence": expected_fence,
+            "pending_recovery": True,
+            "state": "ESTOP",
+            "snapshot_monotonic_ns": 200,
+        }
+    )
+    assert SafetyController.resume(rt_iso, "dashboard safety resume", origin="dashboard") is False
+    assert rt_iso._safety_reason == "physical estop pressed"
+
+    # Now test real ownership.recover() behavior: stale snapshot ignored + core_epoch advances by +1 -> accepted!
+    poll_count[0] = 0
+    fence_now[0] = ("boot-1", 5, 9)
+    fake_iso_ros.resume_safety_during_intervention = lambda _topic, expected_fence=None: (
+        fence_now.__setitem__(0, ("boot-1", 5, 10))
+        or {
+            "authorization_fence": expected_fence,
+            "pending_recovery": True,
+            "state": "ESTOP",
+            "snapshot_monotonic_ns": 200,
+        }
+    )
     assert SafetyController.resume(rt_iso, "dashboard safety resume", origin="dashboard") is True
+    assert poll_count[0] >= 3
     assert rt_iso._safety_reason == ""
 
     # 3. P1-2 & P2-3: POST /api/teleop/source does NOT return 500 or split-brain when
