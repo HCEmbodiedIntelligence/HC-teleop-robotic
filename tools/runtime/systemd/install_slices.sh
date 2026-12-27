@@ -83,7 +83,15 @@ if [[ "${MODE}" == "apply" ]]; then
     systemctl daemon-reload
     echo "Reloaded systemd daemon."
     if [[ "${FENCE_SYSTEM}" -eq 1 ]]; then
-      SAFE_CPUS="$("${PYTHON_BIN}" -c "from pathlib import Path; from tools.runtime.cpu_topology import format_cpu_set, load_cpu_topology; t=load_cpu_topology(Path('${PROJECT_ROOT}')); print(format_cpu_set(t.safe_system_cpus))")"
+      SAFE_CPUS="$("${PYTHON_BIN}" - "${PROJECT_ROOT}" <<'PY'
+import sys
+from pathlib import Path
+from tools.runtime.cpu_topology import format_cpu_set, load_cpu_topology
+
+topo = load_cpu_topology(Path(sys.argv[1]), prefer_mode_specific=True)
+print(format_cpu_set(topo.safe_system_cpus))
+PY
+)"
       if [[ -n "${SAFE_CPUS}" ]]; then
         systemctl set-property --runtime user.slice system.slice "AllowedCPUs=${SAFE_CPUS}"
         echo "Applied runtime AllowedCPUs=${SAFE_CPUS} to user.slice and system.slice."

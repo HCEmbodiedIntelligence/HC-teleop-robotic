@@ -633,22 +633,18 @@ def test_audit_regressions_cpu_escape_autotune_and_metrics(tmp_path: Path, monke
     assert 9 not in art_x1l.transcode_pool_cpus
     assert art_x1l.transcode_pool_cpus == frozenset({8, 10, 11})
 
-    # Unmocked real apply_process_role test when host has >= 2 cores.
+    # Unmocked real apply_process_role test: never mutates user-space CPU affinity (systemd slice only).
     monkeypatch.undo()
     real_aff = os.sched_getaffinity(0) if hasattr(os, "sched_getaffinity") else set()
     if len(real_aff) >= 2:
-        try:
-            max_c = max(real_aff)
-            min_c = min(real_aff)
-            os.sched_setaffinity(0, {max_c})
-            monkeypatch.setenv("HC_DATASET_CPUS", str(min_c))
-            monkeypatch.setattr("tools.runtime.cpu_topology.find_topology_env_file", lambda _r=None: None)
-            applied = apply_process_role("dataset_projection", apply_nice=False)
-            assert applied.applied_affinity is True
-            assert applied.cpus == frozenset({min_c})
-            assert os.sched_getaffinity(0) == {min_c}
-        finally:
-            os.sched_setaffinity(0, real_aff)
+        min_c = min(real_aff)
+        monkeypatch.setenv("HC_DATASET_CPUS", str(min_c))
+        monkeypatch.setattr("tools.runtime.cpu_topology.find_topology_env_file", lambda _r=None: None)
+        applied = apply_process_role("dataset_projection", apply_nice=False)
+        assert applied.applied_affinity is False
+        assert applied.slice_unit == "hc-support.slice"
+        assert applied.cpus == frozenset({min_c})
+        assert os.sched_getaffinity(0) == real_aff
 
     # P2-1: video_bundle resolve_encode_thread_count receives transcode pool width, not 1-core affinity.
     monkeypatch.setattr(os, "sched_getaffinity", lambda _pid: {11}, raising=False)
@@ -1145,30 +1141,20 @@ def test_round6_8core_autotune_control_worker_escapes_media_cpus_and_common_env_
 
     monkeypatch.setattr(builtins, "open", _fake_open_8c)
 
-    # Works both with explicit HC_CONTROL_CPU exported and with default "auto" reading topology file!
+    # Systemd-slice-only isolation: control_worker never pins via sched_setaffinity,
+    # while render_systemd_slice_units renders clean non-overlapping slices for the 8-core plan.
+    from tools.runtime.process_policy import render_systemd_slice_units
+
     for mode_val in (str(expected_ctrl_cpu), "auto"):
         set_calls.clear()
         monkeypatch.setenv("HC_CONTROL_CPU", mode_val)
-        orig, non_iso, target = control_worker._pin_control_actor_cpu()
-        assert orig == media_pool_8
-        assert target == expected_ctrl_cpu
-        assert non_iso == expected_support
+        assert control_worker._pin_control_actor_cpu() == (None, None, None)
+        assert set_calls == []
 
-    # When restricted inside a 4-core cgroup sub-slice (0-3) on a 12-core host, a target outside
-    # the cgroup (e.g. HC_CONTROL_CPU=5) is safely rejected instead of violating cgroup bounds.
-    monkeypatch.setattr("tools.runtime.process_policy._detect_online_cpus", lambda: set(range(12)))
-    monkeypatch.setattr("tools.runtime.process_policy._detect_cgroup_cpuset", lambda: {0, 1, 2, 3})
-
-    def _fake_open_12c(path, *a, **kw):
-        if path == "/sys/devices/system/cpu/online":
-            return mock_open(read_data="0-11\n")()
-        if path == "/sys/devices/system/cpu/isolated":
-            return mock_open(read_data="\n")()
-        return real_open(path, *a, **kw)
-
-    monkeypatch.setattr(builtins, "open", _fake_open_12c)
-    monkeypatch.setenv("HC_CONTROL_CPU", "5")
-    assert control_worker._pin_control_actor_cpu() == (None, None, None)
+    slices_8 = render_systemd_slice_units(repo_root=repo_8)
+    assert f"AllowedCPUs={plan_8['env']['HC_STD_RT_EXCLUSIVE_CPUS']}" in slices_8["hc-rt.slice"]
+    assert f"AllowedCPUs={plan_8['env']['HC_STD_SUPPORT_CPUS']}" in slices_8["hc-support.slice"]
+    assert f"AllowedCPUs={plan_8['env']['HC_MEDIA_CPUS']}" in slices_8["hc-media.slice"]
 
     # 2. P1-7b: tools/runtime/common_env.sh filters /sys/devices/system/cpu/online intersected
     # with cgroup cpuset instead of blind `nproc --all`.
@@ -2284,7 +2270,9 @@ def test_blind_review2_topology_autotune_metrics_camera_and_controller(tmp_path:
     assert "tempfile.gettempdir" in bench_src
 
     # 2. [P1-11] run_generic_controller.sh in MOTION_CPP_BIN branch MUST export HC_V23_CPU=off,
-    # HC_V23_RTPRIO=0, HC_SUPPORT_CPUS=off when HC_TOPOLOGY_ACTIVE=0!
+    # HC_V23_RTPRIO=0 (outside hc-rt.slice), and pass the inherited Cpus_allowed_list in
+    # HC_SUPPORT_CPUS (so rt_thread_utils.hpp preserves the systemd slice mask instead of
+    # falling back to hardcoded {4, 5}).
     fake_proj = tmp_path / "proj_p11"
     (fake_proj / "tools" / "runtime").mkdir(parents=True)
     (fake_proj / "middleware").mkdir(parents=True)
@@ -2318,7 +2306,15 @@ def test_blind_review2_topology_autotune_metrics_camera_and_controller(tmp_path:
         text=True,
         check=True,
     )
-    assert "V23=off RT=0 SUP=off TOPO=0" in res_p11.stdout, res_p11.stdout
+    inherited_sup = "off"
+    try:
+        for line in Path("/proc/self/status").read_text(encoding="utf-8").splitlines():
+            if line.startswith("Cpus_allowed_list:"):
+                inherited_sup = line.split(":", 1)[1].strip() or "off"
+                break
+    except OSError:
+        pass
+    assert f"V23=off RT=0 SUP={inherited_sup} TOPO=0" in res_p11.stdout, res_p11.stdout
 
     # 3. [P1-12] Split HC_MEDIA_CPUS=8-9 + HC_RECORDING_CPUS=10-11 keeps SCHED_IDLE transcode pool working;
     # mcap_writer_worker auto mode uses topo.recording_cpus and never intrudes on RT cores 1..4;
@@ -2445,7 +2441,9 @@ def test_blind_review2_topology_autotune_metrics_camera_and_controller(tmp_path:
     assert st_cam["webrtc_rtt_ms"] is None
     assert st_cam["webrtc_source_age_ms"] is None
     assert st_cam["webrtc_encode_ms"] == 0.0
-    assert "apply_dataset_affinity(" in inspect.getsource(rre._raw_recording_process)
+    raw_rec_src = inspect.getsource(rre._raw_recording_process)
+    assert "apply_process_role(" in raw_rec_src
+    assert "apply_affinity=False" in raw_rec_src
 
 
 def test_step1_systemd_slices_and_slice_managed_affinity(monkeypatch):
@@ -2476,14 +2474,27 @@ def test_step1_systemd_slices_and_slice_managed_affinity(monkeypatch):
     assert "hc-rt.slice" in dry.stdout
     assert "hc-background.slice" in dry.stdout
 
-    # When HC_SYSTEMD_SLICE_MANAGED=1, apply_process_role skips sched_setaffinity
-    # and never raises nice on background roles whose current nice is already >= target.
+    # Systemd-slice-only isolation: apply_process_role NEVER calls sched_setaffinity
+    # (even without HC_SYSTEMD_SLICE_MANAGED), maps every role to a slice, and still
+    # guards nice elevation on background roles whose current nice is already >= target.
     setaff_calls = []
     setprio_calls = []
-    monkeypatch.setenv("HC_SYSTEMD_SLICE_MANAGED", "1")
+    monkeypatch.delenv("HC_SYSTEMD_SLICE_MANAGED", raising=False)
     monkeypatch.setattr(os, "sched_setaffinity", lambda pid, cpus: setaff_calls.append((pid, set(cpus))))
     monkeypatch.setattr(os, "getpriority", lambda _which, _who: 15)
     monkeypatch.setattr(os, "setpriority", lambda which, who, val: setprio_calls.append((which, who, val)))
+    for role in process_policy.PROCESS_ROLES:
+        pol_r = process_policy.apply_process_role(
+            role,
+            online_cpus=set(range(12)),
+            allowed_cpus=set(range(12)),
+            repo_root=repo_root,
+        )
+        assert pol_r.applied_affinity is False
+        assert pol_r.slice_unit in set(units)
+    assert setaff_calls == []
+
+    setprio_calls.clear()
     pol = process_policy.apply_process_role(
         "artifact_worker",
         online_cpus=set(range(12)),
@@ -2491,6 +2502,15 @@ def test_step1_systemd_slices_and_slice_managed_affinity(monkeypatch):
         repo_root=repo_root,
     )
     assert pol.applied_affinity is False
-    assert setaff_calls == []
+    assert pol.slice_unit == "hc-background.slice"
     assert pol.applied_nice is False
     assert setprio_calls == []
+
+    # current_systemd_slice parses /proc/self/cgroup cleanly.
+    cg_file = Path(repo_root / "runtime") / ".pytest_tmp_cgroup_slice"
+    cg_file.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        cg_file.write_text("0::/hc-rt.slice/hc-control.service\n", encoding="utf-8")
+        assert process_policy.current_systemd_slice(cg_file) == "hc-rt.slice"
+    finally:
+        cg_file.unlink(missing_ok=True)

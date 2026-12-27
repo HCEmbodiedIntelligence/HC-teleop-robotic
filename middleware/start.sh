@@ -74,25 +74,21 @@ log "mode=${HC_RUNTIME_MODE} ROS_DOMAIN_ID=${ROS_DOMAIN_ID} hardware_domain=${HC
 log "配置: ${CONFIG_PATH}"
 log "中间件日志目录: ${LOG_DIR}"
 
-MEDIA_TASKSET=()
 hc_load_cpu_topology "${PROJECT_ROOT}"
-if [[ "${HC_TOPOLOGY_ACTIVE:-0}" == "1" ]]; then
-  [[ "${HC_MEDIA_CPUS}" != "off" ]] && MEDIA_TASKSET=(taskset -c "${HC_MEDIA_CPUS}")
-  log "启用 12 核分区绑核 (${HC_CPU_TOPOLOGY_RESOLVED:-builtin}): WebRTC/录制/中间件->CPU ${HC_MEDIA_CPUS}, 控制支撑->CPU ${HC_SUPPORT_CPUS}, 控制主环->CPU ${HC_CONTROL_CPU}"
-fi
+log "CPU 隔离策略: 仅使用 systemd slice（不执行用户态 taskset / sched_setaffinity 绑核）"
 
 if [[ "${START_MONITOR}" == true ]]; then
   MONITOR_SCRIPT="${PROJECT_ROOT}/middleware/session_monitor.py"
   if [[ -f "${MONITOR_SCRIPT}" ]]; then
     log "启动遥操作事件记录器..."
-    setsid "${MEDIA_TASKSET[@]}" /usr/bin/python3 "${PROJECT_ROOT}/tools/runtime/process_supervisor.py" --parent "$$" -- /usr/bin/python3 -u "${MONITOR_SCRIPT}" \
+    setsid /usr/bin/python3 "${PROJECT_ROOT}/tools/runtime/process_supervisor.py" --parent "$$" -- /usr/bin/python3 -u "${MONITOR_SCRIPT}" \
       --log-file "${LOG_DIR}/teleop_operations.log" > "${LOG_DIR}/monitor.log" 2>&1 &
     PIDS+=("$!")
   fi
 fi
 
 log "启动前端、系统配置、ZIP 导入与 MCAP 录制服务..."
-setsid "${MEDIA_TASKSET[@]}" /usr/bin/python3 "${PROJECT_ROOT}/tools/runtime/process_supervisor.py" --parent "$$" -- /usr/bin/python3 -u "${PROJECT_ROOT}/middleware/server.py" \
+setsid /usr/bin/python3 "${PROJECT_ROOT}/tools/runtime/process_supervisor.py" --parent "$$" -- /usr/bin/python3 -u "${PROJECT_ROOT}/middleware/server.py" \
   --config "${CONFIG_PATH}" "${SERVER_ARGS[@]}" > >(tee "${LOG_DIR}/middleware.log") 2>&1 &
 SERVER_PID="$!"
 PIDS+=("${SERVER_PID}")

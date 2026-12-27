@@ -31,6 +31,42 @@ PROCESS_ROLES: frozenset[str] = frozenset(
 )
 
 
+ROLE_TO_SLICE: dict[str, str] = {
+    "control_rt": "hc-rt.slice",
+    "solver_rt": "hc-rt.slice",
+    "control_support": "hc-support.slice",
+    "dataset_projection": "hc-support.slice",
+    "qos_observer": "hc-support.slice",
+    "recording_reader_shared": "hc-media.slice",
+    "recording_reader_media": "hc-media.slice",
+    "recording_writer": "hc-media.slice",
+    "artifact_worker": "hc-background.slice",
+}
+
+
+def resolve_role_slice(role: str) -> str:
+    """Return the declarative systemd slice unit owning CPU isolation for `role`."""
+    if role not in ROLE_TO_SLICE:
+        raise ValueError(f"Unknown process role: {role!r}; expected one of {sorted(PROCESS_ROLES)}")
+    return ROLE_TO_SLICE[role]
+
+
+def current_systemd_slice(proc_cgroup_path: Path = Path("/proc/self/cgroup")) -> str:
+    """Detect the active `*.slice` unit for the current process from /proc/self/cgroup."""
+    try:
+        lines = Path(proc_cgroup_path).read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return ""
+    for line in lines:
+        parts = line.split(":", 2)
+        if len(parts) != 3:
+            continue
+        for seg in reversed(parts[2].strip().split("/")):
+            if seg.endswith(".slice"):
+                return seg
+    return ""
+
+
 @dataclass(frozen=True)
 class RolePolicy:
     role: str
@@ -42,6 +78,7 @@ class RolePolicy:
     degraded: bool = False
     disabled: bool = False
     source_file: str = "<builtin>"
+    slice_unit: str = ""
 
 
 def _read_cpu_file(path: str) -> set[int]:
@@ -150,7 +187,42 @@ def resolve_role_policy(
     isolated_cpus: set[int] | None = None,
     repo_root: Path | None = None,
 ) -> RolePolicy:
-    """Resolve CPU affinity and nice priority for a named runtime role."""
+    """Resolve declarative CPU policy, systemd slice, and nice priority for a named runtime role."""
+    policy = _resolve_role_policy_impl(
+        role,
+        topology=topology,
+        online_cpus=online_cpus,
+        allowed_cpus=allowed_cpus,
+        cpuset_cpus=cpuset_cpus,
+        isolated_cpus=isolated_cpus,
+        repo_root=repo_root,
+    )
+    if policy.slice_unit:
+        return policy
+    return RolePolicy(
+        role=policy.role,
+        cpus=policy.cpus,
+        nice=policy.nice,
+        transcode_pool_cpus=policy.transcode_pool_cpus,
+        applied_affinity=policy.applied_affinity,
+        applied_nice=policy.applied_nice,
+        degraded=policy.degraded,
+        disabled=policy.disabled,
+        source_file=policy.source_file,
+        slice_unit=resolve_role_slice(role),
+    )
+
+
+def _resolve_role_policy_impl(
+    role: str,
+    *,
+    topology: CpuTopology | None = None,
+    online_cpus: set[int] | None = None,
+    allowed_cpus: set[int] | None = None,
+    cpuset_cpus: set[int] | None = None,
+    isolated_cpus: set[int] | None = None,
+    repo_root: Path | None = None,
+) -> RolePolicy:
     if role not in PROCESS_ROLES:
         raise ValueError(f"Unknown process role: {role!r}; expected one of {sorted(PROCESS_ROLES)}")
 
@@ -531,33 +603,26 @@ def render_systemd_slice_units(
 def apply_process_role(
     role: str,
     *,
-    apply_affinity: bool = True,
+    apply_affinity: bool = False,
     apply_nice: bool = True,
     online_cpus: set[int] | None = None,
     allowed_cpus: set[int] | None = None,
     repo_root: Path | None = None,
 ) -> RolePolicy:
-    """Apply resolved CPU affinity and nice priority best-effort to the current process/thread."""
+    """Apply nice scheduling priority only; CPU isolation is enforced solely by systemd slices.
+
+    User-space `os.sched_setaffinity` pinning is intentionally disabled so kernel
+    cgroup v2 slices (`hc-rt.slice`, `hc-support.slice`, `hc-media.slice`,
+    `hc-background.slice`) are the single source of truth for CPU isolation.
+    """
+    _ = apply_affinity  # CPU affinity is managed strictly by systemd slices.
     policy = resolve_role_policy(
         role,
         online_cpus=online_cpus,
         allowed_cpus=allowed_cpus,
         repo_root=repo_root,
     )
-    did_affinity = False
     did_nice = False
-    degraded = policy.degraded
-    slice_managed = os.environ.get("HC_SYSTEMD_SLICE_MANAGED", "").strip().lower() in {
-        "1",
-        "true",
-        "yes",
-    }
-    if apply_affinity and not slice_managed and policy.cpus and hasattr(os, "sched_setaffinity"):
-        try:
-            os.sched_setaffinity(0, set(policy.cpus))
-            did_affinity = True
-        except OSError:
-            degraded = True
     if apply_nice and policy.nice is not None and hasattr(os, "setpriority") and hasattr(os, "PRIO_PROCESS"):
         try:
             target_nice = int(policy.nice)
@@ -576,9 +641,10 @@ def apply_process_role(
         cpus=policy.cpus,
         nice=policy.nice,
         transcode_pool_cpus=policy.transcode_pool_cpus,
-        applied_affinity=did_affinity,
+        applied_affinity=False,
         applied_nice=did_nice,
-        degraded=degraded,
+        degraded=policy.degraded,
         disabled=policy.disabled,
         source_file=policy.source_file,
+        slice_unit=resolve_role_slice(role),
     )

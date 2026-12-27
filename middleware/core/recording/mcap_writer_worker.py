@@ -179,17 +179,8 @@ def _resolve_recording_cpu_affinity(
 
 
 def _apply_recording_cpu_affinity() -> set[int] | None:
-    """Best-effort CPU pinning away from CPU 0 and control/isolated cores."""
-    if not hasattr(os, "sched_setaffinity"):
-        return None
-    target = _resolve_recording_cpu_affinity()
-    if not target:
-        return None
-    try:
-        os.sched_setaffinity(0, target)
-        return target
-    except OSError:
-        return None
+    """CPU isolation is enforced solely by systemd slices (`hc-media.slice`); no-op."""
+    return None
 
 
 def _resolve_recording_nice(nice_delta: int | None = None) -> int:
