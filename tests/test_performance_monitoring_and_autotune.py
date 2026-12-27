@@ -581,7 +581,7 @@ def test_step1_systemd_slices_and_slice_managed_affinity(monkeypatch):
     from tools.runtime import process_policy
 
     repo_root = Path(__file__).resolve().parents[1]
-    units = process_policy.render_systemd_slice_units(repo_root=repo_root)
+    units = process_policy.render_systemd_slice_units(repo_root=repo_root, online_cpus=set(range(12)))
     assert set(units) == {
         "hc-rt.slice",
         "hc-support.slice",
@@ -589,10 +589,12 @@ def test_step1_systemd_slices_and_slice_managed_affinity(monkeypatch):
         "hc-background.slice",
     }
     assert "AllowedCPUs=" in units["hc-rt.slice"]
+    assert "AllowedCPUs=4-7" in units["hc-support.slice"]
     assert "CPUWeight=20" in units["hc-background.slice"]
     assert "IOWeight=20" in units["hc-background.slice"]
     for name in units:
         assert (repo_root / "tools/runtime/systemd" / name).is_file()
+    assert "AllowedCPUs=4-7" in (repo_root / "tools/runtime/systemd/hc-support.slice").read_text(encoding="utf-8")
 
     dry = subprocess.run(
         ["bash", str(repo_root / "tools/runtime/systemd/install_slices.sh"), "--dry-run"],
@@ -688,6 +690,7 @@ def test_systemd_slice_placement_mover_install_fence_and_rtprio_activation(tmp_p
         "PATH": f"{stub_dir}:/usr/bin:/bin",
         "HOME": str(tmp_path),
         "HC_INSTALL_ROOT": str(install_root),
+        "HC_INSTALL_ONLINE_CPUS": "0-11",
         "HC_INSTALL_SYSTEMCTL_BIN": str(stub_systemctl),
         "HC_INSTALL_VISUDO_BIN": str(stub_visudo),
     }
@@ -701,6 +704,7 @@ def test_systemd_slice_placement_mover_install_fence_and_rtprio_activation(tmp_p
     assert "Installed" in res_inst.stdout
     for sl in ("hc-rt.slice", "hc-support.slice", "hc-media.slice", "hc-background.slice"):
         assert (install_root / "etc/systemd/system" / sl).is_file()
+    assert "AllowedCPUs=4-7" in (install_root / "etc/systemd/system/hc-support.slice").read_text(encoding="utf-8")
     installed_helper = install_root / "usr/local/libexec/hc-move-to-slice"
     assert installed_helper.is_file() and os.access(installed_helper, os.X_OK)
     sudoers_text = (install_root / "etc/sudoers.d/hc-teleop-slices").read_text(encoding="utf-8")
@@ -889,3 +893,113 @@ def test_systemd_slice_placement_mover_install_fence_and_rtprio_activation(tmp_p
     assert "--slice hc-support.slice" in adapters_sh
     assert "--slice hc-media.slice" in middleware_sh
     assert "--slice hc-background.slice" in middleware_sh
+
+    # 7. CPU 7 coverage (std 4-7 / X1L 5-7) and online-CPU / min_cores safety validation.
+    from tools.runtime.cpu_topology import load_cpu_topology
+
+    topo_std = load_cpu_topology(repo_root, has_ethercat_master=False, prefer_mode_specific=True)
+    plan_std = process_policy.plan_systemd_slices(topology=topo_std, online_cpus=set(range(12)))
+    assert plan_std.enough_cores is True and plan_std.fence_safe is True
+    assert plan_std.slice_cpus["hc-support.slice"] == frozenset({4, 5, 6, 7})
+    all_assigned = set().union(*plan_std.slice_cpus.values(), plan_std.safe_system_cpus)
+    assert all_assigned == set(range(12))
+
+    topo_x1l = load_cpu_topology(repo_root, has_ethercat_master=True, prefer_mode_specific=True)
+    plan_x1l = process_policy.plan_systemd_slices(topology=topo_x1l, online_cpus=set(range(12)))
+    assert plan_x1l.slice_cpus["hc-rt.slice"] == frozenset({1, 2, 3, 4})
+    assert plan_x1l.slice_cpus["hc-support.slice"] == frozenset({5, 6, 7})
+    assert "AllowedCPUs=5-7" in plan_x1l.units["hc-support.slice"]
+
+    # On an 8-core machine (0-7) with min_cores=12, AllowedCPUs= is omitted (never nonexistent 8-11),
+    # and install_slices.sh refuses --apply and --apply --fence-system BEFORE writing files or calling systemctl.
+    plan_8c = process_policy.plan_systemd_slices(topology=topo_std, online_cpus=set(range(8)))
+    assert plan_8c.enough_cores is False and plan_8c.fence_safe is False
+    for unit_text in plan_8c.units.values():
+        assert "AllowedCPUs=" not in unit_text
+
+    small_root = tmp_path / "sysroot_8c"
+    small_log = tmp_path / "systemctl_8c.log"
+    stub_sc_8c = stub_dir / "systemctl_8c"
+    stub_sc_8c.write_text(f'#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> "{small_log}"\n', encoding="utf-8")
+    stub_sc_8c.chmod(0o755)
+    env_8c = {
+        "PATH": f"{stub_dir}:/usr/bin:/bin",
+        "HOME": str(tmp_path),
+        "HC_INSTALL_ROOT": str(small_root),
+        "HC_INSTALL_ONLINE_CPUS": "0-7",
+        "HC_INSTALL_SYSTEMCTL_BIN": str(stub_sc_8c),
+        "HC_INSTALL_VISUDO_BIN": str(stub_visudo),
+    }
+    fail_8c = subprocess.run(
+        ["bash", str(install_script), "--apply", "--fence-system"],
+        env=env_8c,
+        capture_output=True,
+        text=True,
+    )
+    assert fail_8c.returncode != 0
+    assert "HC_TOPOLOGY_MIN_CORES=12" in fail_8c.stderr
+    assert not (small_root / "etc/systemd/system").exists()
+    assert not small_log.exists()
+
+    # Even if HC_TOPOLOGY_MIN_CORES=8 is forced without fixing media=8-11 / safe_system=0,8-11,
+    # empty slice pools and single-core safe_system collapse are rejected before touching systemd.
+    fail_empty = subprocess.run(
+        ["bash", str(install_script), "--apply", "--fence-system"],
+        env={**env_8c, "HC_TOPOLOGY_MIN_CORES": "8"},
+        capture_output=True,
+        text=True,
+    )
+    assert fail_empty.returncode != 0
+    assert "hc-media.slice" in fail_empty.stderr
+    assert not (small_root / "etc/systemd/system").exists()
+
+    # Partially offline CPUs on a >=12-core host are clipped to online CPUs cleanly;
+    # if HC_SAFE_SYSTEM_CPUS shrinks to a single core (CPU 0), --fence-system refuses.
+    fail_single_fence = subprocess.run(
+        ["bash", str(install_script), "--apply", "--fence-system"],
+        env={**env_8c, "HC_INSTALL_ONLINE_CPUS": "0-11", "HC_SAFE_SYSTEM_CPUS": "0,12-15"},
+        capture_output=True,
+        text=True,
+    )
+    assert fail_single_fence.returncode != 0
+    assert "single core" in fail_single_fence.stderr
+    assert not small_log.exists()
+
+    ok_clipped = subprocess.run(
+        ["bash", str(install_script), "--apply", "--fence-system", "--no-allow-user"],
+        env={
+            **env_8c,
+            "HC_INSTALL_ONLINE_CPUS": "0-11",
+            "HC_MEDIA_CPUS": "8-15",
+            "HC_RECORDING_CPUS": "8-15",
+            "HC_SAFE_SYSTEM_CPUS": "0,8-15",
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "AllowedCPUs=8-11" in (small_root / "etc/systemd/system/hc-media.slice").read_text(encoding="utf-8")
+    sc_8c_lines = small_log.read_text(encoding="utf-8").splitlines()
+    assert "set-property --runtime user.slice AllowedCPUs=0,8-11" in sc_8c_lines
+    assert "set-property --runtime system.slice AllowedCPUs=0,8-11" in sc_8c_lines
+
+    # --allow-degraded installs unpinned slices (no AllowedCPUs=) on <12-core host,
+    # while still refusing --fence-system.
+    deg_root = tmp_path / "sysroot_deg"
+    ok_deg = subprocess.run(
+        ["bash", str(install_script), "--apply", "--allow-degraded", "--no-allow-user"],
+        env={**env_8c, "HC_INSTALL_ROOT": str(deg_root)},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "Wrote" in ok_deg.stdout
+    for sl in ("hc-rt.slice", "hc-support.slice", "hc-media.slice", "hc-background.slice"):
+        assert "AllowedCPUs=" not in (deg_root / "etc/systemd/system" / sl).read_text(encoding="utf-8")
+    fail_deg_fence = subprocess.run(
+        ["bash", str(install_script), "--apply", "--allow-degraded", "--fence-system", "--no-allow-user"],
+        env={**env_8c, "HC_INSTALL_ROOT": str(deg_root)},
+        capture_output=True,
+        text=True,
+    )
+    assert fail_deg_fence.returncode != 0

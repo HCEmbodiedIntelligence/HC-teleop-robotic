@@ -669,17 +669,114 @@ def _resolve_role_policy_impl(
     )
 
 
-def render_systemd_slice_units(
+@dataclass(frozen=True)
+class SystemdSlicePlan:
+    online_cpus: frozenset[int]
+    min_cores: int
+    enough_cores: bool
+    slice_cpus: dict[str, frozenset[int]]
+    safe_system_cpus: frozenset[int]
+    dropped_cpus: dict[str, frozenset[int]]
+    empty_slices: tuple[str, ...]
+    fence_safe: bool
+    fence_reason: str
+    warnings: tuple[str, ...]
+    units: dict[str, str]
+
+
+def plan_systemd_slices(
     *,
     topology: CpuTopology | None = None,
+    online_cpus: set[int] | None = None,
     repo_root: Path | None = None,
-) -> dict[str, str]:
-    """Render declarative Linux systemd cgroup v2 slice units from CpuTopology."""
+) -> SystemdSlicePlan:
+    """Validate and clip systemd slice CPU sets against host online CPUs and `min_cores`.
+
+    - `hc-support.slice` covers `support_cpus | dataset_cpus` (e.g. 4-7 std / 5-7 X1L)
+      so `dataset_projection` (CPU 7) is never orphaned or squeezed onto support-only cores.
+    - When `len(online_cpus) < topo.min_cores`, CPU partitioning degrades cleanly and
+      `AllowedCPUs=` is omitted rather than writing nonexistent CPUs (e.g. 8-11 on an
+      8-core machine) or fencing `user.slice`/`system.slice` down to CPU 0 alone.
+    """
     topo = topology if topology is not None else load_cpu_topology(repo_root, prefer_mode_specific=True)
-    rt_cpus = format_cpu_set(set(topo.rt_exclusive_cpus))
-    support_cpus = format_cpu_set(set(topo.support_cpus))
-    media_cpus = format_cpu_set(set(topo.media_cpus))
-    bg_cpus = format_cpu_set(set(topo.recording_cpus) or set(topo.media_cpus))
+    online = set(online_cpus) if online_cpus is not None else _detect_online_cpus()
+    enough_cores = len(online) >= topo.min_cores
+
+    raw_slices: dict[str, set[int]] = {
+        "hc-rt.slice": set(topo.rt_exclusive_cpus),
+        "hc-support.slice": set(topo.support_cpus) | set(topo.dataset_cpus),
+        "hc-media.slice": set(topo.media_cpus),
+        "hc-background.slice": set(topo.recording_cpus) or set(topo.media_cpus),
+    }
+    raw_safe_sys = set(topo.safe_system_cpus)
+
+    dropped: dict[str, frozenset[int]] = {}
+    clipped_slices: dict[str, frozenset[int]] = {}
+    empty_slices: list[str] = []
+    warnings: list[str] = []
+
+    if not enough_cores:
+        warnings.append(
+            f"online CPUs {format_cpu_set(online) or '<none>'} ({len(online)} cores) "
+            f"< HC_TOPOLOGY_MIN_CORES={topo.min_cores}; omitting AllowedCPUs= (shared scheduling)"
+        )
+
+    for name, target in raw_slices.items():
+        eff = target & online
+        missing = target - online
+        if missing:
+            dropped[name] = frozenset(missing)
+            warnings.append(
+                f"{name}: configured CPUs {format_cpu_set(missing)} are offline/absent "
+                f"(online={format_cpu_set(online) or '<none>'})"
+            )
+        if enough_cores:
+            clipped_slices[name] = frozenset(eff)
+            if target and not eff:
+                empty_slices.append(name)
+        else:
+            clipped_slices[name] = frozenset()
+
+    safe_sys_eff = raw_safe_sys & online
+    safe_sys_missing = raw_safe_sys - online
+    if safe_sys_missing:
+        dropped["safe_system"] = frozenset(safe_sys_missing)
+        warnings.append(
+            f"HC_SAFE_SYSTEM_CPUS: configured CPUs {format_cpu_set(safe_sys_missing)} are offline/absent "
+            f"(online={format_cpu_set(online) or '<none>'})"
+        )
+
+    fence_safe = True
+    fence_reason = ""
+    if not enough_cores:
+        fence_safe = False
+        fence_reason = (
+            f"online CPUs ({len(online)}: {format_cpu_set(online) or '<none>'}) "
+            f"< HC_TOPOLOGY_MIN_CORES={topo.min_cores}"
+        )
+    elif empty_slices:
+        fence_safe = False
+        fence_reason = f"slice(s) have no online CPUs after clipping: {', '.join(empty_slices)}"
+    elif not safe_sys_eff:
+        fence_safe = False
+        fence_reason = (
+            f"HC_SAFE_SYSTEM_CPUS={format_cpu_set(raw_safe_sys) or '<empty>'} has no online CPUs "
+            f"(online={format_cpu_set(online) or '<none>'})"
+        )
+    elif len(online) >= 2 and len(safe_sys_eff) < 2:
+        fence_safe = False
+        fence_reason = (
+            f"HC_SAFE_SYSTEM_CPUS={format_cpu_set(raw_safe_sys)} shrinks to only {len(safe_sys_eff)} "
+            f"online CPU ({format_cpu_set(safe_sys_eff)}) on online={format_cpu_set(online)}; "
+            "refusing to squeeze user.slice/system.slice onto a single core"
+        )
+
+    degraded_comment = (
+        f"# Degraded: online CPUs ({len(online)}: {format_cpu_set(online) or '<none>'}) "
+        f"< HC_TOPOLOGY_MIN_CORES={topo.min_cores}; AllowedCPUs omitted"
+        if not enough_cores
+        else ""
+    )
 
     def _slice_body(desc: str, allowed_cpus: str, extra: str = "") -> str:
         lines = [
@@ -689,7 +786,9 @@ def render_systemd_slice_units(
             "",
             "[Slice]",
         ]
-        if allowed_cpus:
+        if degraded_comment:
+            lines.append(degraded_comment)
+        elif allowed_cpus:
             lines.append(f"AllowedCPUs={allowed_cpus}")
         if extra:
             lines.extend(extra.splitlines())
@@ -702,25 +801,53 @@ def render_systemd_slice_units(
         )
         return "\n".join(lines) + "\n"
 
-    return {
+    units = {
         "hc-rt.slice": _slice_body(
             "HC Teleop Real-Time Control & Solver Slice (100 Hz / 1 kHz)",
-            rt_cpus,
+            format_cpu_set(set(clipped_slices["hc-rt.slice"])),
         ),
         "hc-support.slice": _slice_body(
-            "HC Teleop Control Support & FastDDS Helper Slice",
-            support_cpus,
+            "HC Teleop Control Support, Dataset FK & FastDDS Helper Slice",
+            format_cpu_set(set(clipped_slices["hc-support.slice"])),
         ),
         "hc-media.slice": _slice_body(
             "HC Teleop Camera, WebRTC, Recording & Dashboard Slice",
-            media_cpus,
+            format_cpu_set(set(clipped_slices["hc-media.slice"])),
         ),
         "hc-background.slice": _slice_body(
             "HC Teleop Background Transcode & Upload Worker Slice",
-            bg_cpus,
+            format_cpu_set(set(clipped_slices["hc-background.slice"])),
             extra="CPUWeight=20\nIOWeight=20",
         ),
     }
+
+    return SystemdSlicePlan(
+        online_cpus=frozenset(online),
+        min_cores=topo.min_cores,
+        enough_cores=enough_cores,
+        slice_cpus=clipped_slices,
+        safe_system_cpus=frozenset(safe_sys_eff) if enough_cores else frozenset(),
+        dropped_cpus=dropped,
+        empty_slices=tuple(empty_slices),
+        fence_safe=fence_safe,
+        fence_reason=fence_reason,
+        warnings=tuple(warnings),
+        units=units,
+    )
+
+
+def render_systemd_slice_units(
+    *,
+    topology: CpuTopology | None = None,
+    online_cpus: set[int] | None = None,
+    repo_root: Path | None = None,
+) -> dict[str, str]:
+    """Render declarative Linux systemd cgroup v2 slice units validated against online CPUs."""
+    return plan_systemd_slices(
+        topology=topology,
+        online_cpus=online_cpus,
+        repo_root=repo_root,
+    ).units
 
 
 def apply_process_role(
