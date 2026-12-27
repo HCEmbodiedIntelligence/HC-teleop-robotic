@@ -21,6 +21,7 @@ class VrPoseHandler:
         self.last_replay_status_sent_at = 0.0
         self.last_denied_notice_sent_at = 0.0
         self._suppress_intervention_a_until_release = False
+        self._suppress_a_this_frame = False
 
     def _send_denied_notice(
         self,
@@ -80,6 +81,7 @@ class VrPoseHandler:
         denied_reason: str | None = None,
     ) -> None:
         # 右手柄 A 键 (bit 0) 上升沿，或裸手 UDP 会话首帧虚拟 A：非人工介入模式下解除软急停 / 恢复遥操作。
+        self._suppress_a_this_frame = False
         a_held = bool(right_held & 1)
         if not a_held:
             self._suppress_intervention_a_until_release = False
@@ -96,13 +98,22 @@ class VrPoseHandler:
         )
         safety_latched = bool(getattr(self._runtime, "_safety_reason", ""))
         is_hand_mode = str(input_mode or "").strip().lower() == "hand"
+        if is_hand_mode and intervention_active and (a_down or a_held):
+            # 裸手模式首帧会合成虚拟 A (pressed_mask=1, held_mask=0)；在 DAgger/模型介入期间必须剥离，
+            # 绝不能泄漏到 /vrdata 被下游解析成 resume_requested=True 而跳过人工确认从 HOLD 切进 AUTO。
+            self._suppress_a_this_frame = True
+            if a_held:
+                self._suppress_intervention_a_until_release = True
+            return
         if a_down and (
             not intervention_active
             or (safety_latched and not is_hand_mode)
         ):
             if intervention_active and safety_latched:
                 # 防止同一帧 /vrdata 的 A 键同时被下游解析为 resume_requested=True 而一步跨越 HOLD 直接进入 AUTO。
-                self._suppress_intervention_a_until_release = True
+                self._suppress_a_this_frame = True
+                if a_held:
+                    self._suppress_intervention_a_until_release = True
             reason = (
                 "VR hand tracking session started"
                 if is_hand_mode
@@ -170,7 +181,9 @@ class VrPoseHandler:
         if ros is None or not self._runtime.config["vr"].get("publish_to_ros", True):
             return
         frame = pose_dict if pose_dict is not None else packet.as_dict()
-        if self._suppress_intervention_a_until_release and isinstance(frame, dict):
+        suppress_a = self._suppress_a_this_frame or self._suppress_intervention_a_until_release
+        self._suppress_a_this_frame = False
+        if suppress_a and isinstance(frame, dict):
             inputs = frame.get("inputs")
             right_in = inputs.get("right") if isinstance(inputs, dict) else None
             if isinstance(right_in, dict):

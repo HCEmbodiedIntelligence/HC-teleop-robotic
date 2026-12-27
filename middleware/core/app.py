@@ -84,12 +84,10 @@ from .uploads.upload_integration import (
 )
 
 
-def control_bridge_class(ros_config: dict[str, Any]):
-    if isolated_control_process_enabled(ros_config):
-        from .control.control_process import IsolatedRosBridge
+def control_bridge_class(_ros_config: dict[str, Any] | None = None):
+    from .control.control_process import IsolatedRosBridge
 
-        return IsolatedRosBridge
-    return RosBridge
+    return IsolatedRosBridge
 
 
 def local_ip() -> str:
@@ -331,6 +329,7 @@ class MiddlewareRuntime:
             camera_topics=list(self._cameras_by_topic),
         )
         self.ros._diagnostics_status_provider = self.diagnostics_status
+        self.ros._external_estop_hook = lambda reason: self._on_safety_event(reason, force=True)
         self.recorder.configure_corrections(self.config["ros"])
         base_recorder.takeovers = TakeoverLog(self.ros.ownership.ros_clock)
         self.ros.ownership.manual_changed = base_recorder.takeovers.manual_changed
@@ -1523,18 +1522,29 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
         runtime.broadcaster.begin_handshake(ws)
         jog_base_moving = False
         jog_last_base_mono = 0.0
+        jog_ws_closed = False
+        jog_base_lock = asyncio.Lock()
         jog_watchdog_task: asyncio.Task[None] | None = None
 
         async def _jog_watchdog() -> None:
             nonlocal jog_base_moving
             try:
-                while True:
+                while not jog_ws_closed:
                     await asyncio.sleep(0.08)
                     if jog_base_moving and (time.monotonic() - jog_last_base_mono) > 0.28:
-                        jog_base_moving = False
-                        submit_fn = getattr(runtime.ros, "submit_jog_command", None) if runtime.ros else None
-                        if callable(submit_fn):
-                            await asyncio.to_thread(submit_fn, {"op": "base_stop"})
+                        async with jog_base_lock:
+                            if not jog_base_moving or (time.monotonic() - jog_last_base_mono) <= 0.28:
+                                continue
+                            submit_fn = getattr(runtime.ros, "submit_jog_command", None) if runtime.ros else None
+                            if not callable(submit_fn):
+                                jog_base_moving = False
+                                continue
+                            try:
+                                stopped = bool(await asyncio.to_thread(submit_fn, {"op": "base_stop"}))
+                                if stopped:
+                                    jog_base_moving = False
+                            except Exception as exc:
+                                runtime._log("warning", f"jog base deadman stop failed, will retry: {exc}")
             except asyncio.CancelledError:
                 return
 
@@ -1594,42 +1604,52 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
                                 if want_ack:
                                     await _ws_reply({"kind": "jog_ack", "accepted": True})
                             else:
-                                prev_jog_base_moving = jog_base_moving
-                                is_nz = False
-                                if op == "base":
-                                    raw_d = payload.get("data")
-                                    try:
-                                        is_nz = (
-                                            isinstance(raw_d, (list, tuple))
-                                            and len(raw_d) == 3
-                                            and all(math.isfinite(float(x)) for x in raw_d)
-                                            and any(abs(float(x)) > 1e-6 for x in raw_d)
-                                        )
-                                    except (TypeError, ValueError):
-                                        is_nz = False
-                                    if is_nz:
-                                        jog_base_moving = True
-                                        jog_last_base_mono = time.monotonic()
                                 submit_fn = (
                                     getattr(runtime.ros, "submit_jog_command", None)
                                     if runtime.ros
                                     else None
                                 )
-                                accepted = (
-                                    bool(await asyncio.to_thread(submit_fn, payload))
-                                    if callable(submit_fn)
-                                    else False
-                                )
-                                if op == "base":
-                                    if accepted:
-                                        jog_base_moving = bool(is_nz)
-                                        if jog_base_moving:
-                                            jog_last_base_mono = time.monotonic()
-                                    else:
-                                        jog_base_moving = prev_jog_base_moving
-                                elif op == "base_stop":
-                                    if accepted:
-                                        jog_base_moving = False
+                                if op in ("base", "base_stop"):
+                                    async with jog_base_lock:
+                                        if jog_ws_closed:
+                                            accepted = False
+                                        else:
+                                            prev_jog_base_moving = jog_base_moving
+                                            is_nz = False
+                                            if op == "base":
+                                                raw_d = payload.get("data")
+                                                try:
+                                                    is_nz = (
+                                                        isinstance(raw_d, (list, tuple))
+                                                        and len(raw_d) == 3
+                                                        and all(math.isfinite(float(x)) for x in raw_d)
+                                                        and any(abs(float(x)) > 1e-6 for x in raw_d)
+                                                    )
+                                                except (TypeError, ValueError):
+                                                    is_nz = False
+                                                if is_nz:
+                                                    jog_base_moving = True
+                                                    jog_last_base_mono = time.monotonic()
+                                            accepted = (
+                                                bool(await asyncio.to_thread(submit_fn, payload))
+                                                if callable(submit_fn)
+                                                else False
+                                            )
+                                            if op == "base":
+                                                if accepted:
+                                                    jog_base_moving = bool(is_nz)
+                                                    if jog_base_moving:
+                                                        jog_last_base_mono = time.monotonic()
+                                                else:
+                                                    jog_base_moving = prev_jog_base_moving
+                                            elif op == "base_stop" and accepted:
+                                                jog_base_moving = False
+                                else:
+                                    accepted = (
+                                        bool(await asyncio.to_thread(submit_fn, payload))
+                                        if callable(submit_fn)
+                                        else False
+                                    )
                                 if want_ack:
                                     await _ws_reply({"kind": "jog_ack", "accepted": accepted})
                         elif data.get("kind") == "ros_publish":
@@ -1697,26 +1717,29 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
                 elif message.type == WSMsgType.ERROR:
                     break
         finally:
+            jog_ws_closed = True
             if jog_watchdog_task is not None:
                 jog_watchdog_task.cancel()
                 try:
                     await jog_watchdog_task
                 except asyncio.CancelledError:
                     pass
-            if jog_base_moving:
-                jog_base_moving = False
-                submit_fn = getattr(runtime.ros, "submit_jog_command", None) if runtime.ros else None
-                if callable(submit_fn):
-                    try:
-                        await asyncio.to_thread(submit_fn, {"op": "base_stop"})
-                    except Exception:
-                        pass
+            async with jog_base_lock:
+                if jog_base_moving:
+                    jog_base_moving = False
+                    submit_fn = getattr(runtime.ros, "submit_jog_command", None) if runtime.ros else None
+                    if callable(submit_fn):
+                        try:
+                            await asyncio.to_thread(submit_fn, {"op": "base_stop"})
+                        except Exception:
+                            pass
             runtime.broadcaster.discard(ws)
             simulation.set_viewer(ws, False)
         return ws
 
     viewer_sender: asyncio.Task | None = None
     status_pusher: asyncio.Task | None = None
+    shutdown_done = False
 
     async def _stream_status_updates() -> None:
         while True:
@@ -1747,7 +1770,8 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
             managed_owner = None
 
     async def startup(_app: web.Application) -> None:
-        nonlocal platform_gateway, platform_local, viewer_sender, managed_owner
+        nonlocal platform_gateway, platform_local, viewer_sender, status_pusher, managed_owner, shutdown_done
+        shutdown_done = False
         await asyncio.to_thread(diagnostics.start)
         logging.getLogger().addHandler(diagnostic_handler)
         logging.getLogger(__name__).propagate = True
@@ -1809,6 +1833,12 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
             # aiohttp does not complete normal startup/cleanup if a startup
             # signal raises. Do not leave a handler/worker attached to a failed
             # application (or duplicate them on the next launch).
+            for _bg_task in (status_pusher, viewer_sender):
+                if _bg_task is not None:
+                    _bg_task.cancel()
+                    await asyncio.gather(_bg_task, return_exceptions=True)
+            status_pusher = None
+            viewer_sender = None
             await stop_gateway()
             if runtime_started:
                 await runtime.stop()
@@ -1820,7 +1850,10 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
             raise
 
     async def shutdown(_app: web.Application) -> None:
-        nonlocal viewer_sender, status_pusher
+        nonlocal viewer_sender, status_pusher, shutdown_done
+        if shutdown_done:
+            return
+        shutdown_done = True
         # Keep cameras and the interlock available until the gateway releases its lease.
         await stop_gateway()
         if status_pusher is not None:
@@ -1853,9 +1886,13 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
     async def get_hardware_manifest(_request: web.Request) -> web.Response:
         return web.json_response(await asyncio.to_thread(runtime._build_hardware_manifest))
 
+    async def health(_request: web.Request) -> web.Response:
+        # Public liveness probe only; never expose unauthenticated runtime status, paths, or logs.
+        return web.json_response({"ok": True, "status": "ok"})
+
     app.router.add_get("/api/status", get_status)
     app.router.add_get("/api/hardware/manifest", get_hardware_manifest)
-    app.router.add_get("/health", get_status)
+    app.router.add_get("/health", health)
     app.router.add_get("/api/auth/status", auth_status)
     app.router.add_post("/api/auth/login", auth_login)
     app.router.add_post("/api/auth/logout", auth_logout)

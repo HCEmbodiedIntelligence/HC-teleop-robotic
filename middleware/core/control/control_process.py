@@ -423,21 +423,22 @@ class CoreProcessClient:
                 reply = self.channels["replies"].get(timeout=0.01)
                 self._cache_snapshot(reply.get("snapshot"))
                 with self._lock:
-                    updates = {}
-                    if "ownership" in reply:
-                        updates["ownership"] = reply["ownership"]
-                    if "recovery_pending" in reply:
-                        updates["recovery_pending"] = bool(reply["recovery_pending"])
-                    if "authorization_fence" in reply:
-                        updates["authorization_fence"] = reply["authorization_fence"]
-                    if "snapshot_monotonic_ns" in reply:
-                        updates["snapshot_monotonic_ns"] = reply[
-                            "snapshot_monotonic_ns"
-                        ]
-                    elif "snapshot_monotonic_ns" not in self._cache:
-                        updates["snapshot_monotonic_ns"] = 0
-                    if updates:
-                        self._cache = {**self._cache, **updates}
+                    cur_mono = int(self._cache.get("snapshot_monotonic_ns") or 0)
+                    reply_mono = int(reply.get("snapshot_monotonic_ns") or 0)
+                    if reply_mono >= cur_mono:
+                        updates = {}
+                        if "ownership" in reply:
+                            updates["ownership"] = reply["ownership"]
+                        if "recovery_pending" in reply:
+                            updates["recovery_pending"] = bool(reply["recovery_pending"])
+                        if "authorization_fence" in reply:
+                            updates["authorization_fence"] = reply["authorization_fence"]
+                        if "snapshot_monotonic_ns" in reply:
+                            updates["snapshot_monotonic_ns"] = reply_mono
+                        elif "snapshot_monotonic_ns" not in self._cache:
+                            updates["snapshot_monotonic_ns"] = 0
+                        if updates:
+                            self._cache = {**self._cache, **updates}
                 with self._pending_lock:
                     pending = self._pending.get(reply["id"])
                     if pending is not None:

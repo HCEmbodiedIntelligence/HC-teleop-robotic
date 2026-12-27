@@ -477,6 +477,10 @@ class RosBridge:
                 with self._lock:
                     if not _verify_auto_session_locked():
                         return False
+                    return self._enqueue(
+                        "jog_publish",
+                        ("/control/arms/drag", "std_msgs/msg/String", {"data": cmd_json}),
+                    )
             return self._enqueue(
                 "jog_publish",
                 ("/control/arms/drag", "std_msgs/msg/String", {"data": cmd_json}),
@@ -495,6 +499,10 @@ class RosBridge:
                 with self._lock:
                     if not _verify_auto_session_locked():
                         return False
+                    return self._enqueue(
+                        "jog_publish",
+                        ("/action/base/command", "std_msgs/msg/Float64MultiArray", {"data": vels}),
+                    )
             return self._enqueue(
                 "jog_publish",
                 ("/action/base/command", "std_msgs/msg/Float64MultiArray", {"data": vels}),
@@ -523,16 +531,16 @@ class RosBridge:
             side = str(payload.get("side") or "").strip()
             if op == "hand" and side not in ("left", "right"):
                 return False
+            from sensor_msgs.msg import JointState
+
             with self._lock:
                 if not _verify_auto_session_locked():
                     return False
-            from sensor_msgs.msg import JointState
-
-            stamp_ns = int(self._boundary.clock_now_ns())
-            msg = JointState(name=clean_names, position=clean_pos)
-            msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(stamp_ns, 1_000_000_000)
-            msg.header.frame_id = "waist_jog_panel"
-            self._boundary.program(msg, "arms" if op == "joints" else side)
+                stamp_ns = int(self._boundary.clock_now_ns())
+                msg = JointState(name=clean_names, position=clean_pos)
+                msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(stamp_ns, 1_000_000_000)
+                msg.header.frame_id = "waist_jog_panel"
+                self._boundary.program(msg, "arms" if op == "joints" else side)
             return True
         return False
 

@@ -173,7 +173,17 @@ class OwnershipRosWiring:
         self.permit_pub.publish(
             Header(stamp=self.node.get_clock().now().to_msg(), frame_id=key)
         )
-        if phase == "revoke" and bridge.ownership.state in {"OFF", "FAULT", "ESTOP"}:
+        recovery = getattr(bridge, "_recovery", None)
+        recovering = bool(
+            recovery
+            and bridge.ownership.token == recovery[0]
+            and not bridge._actor_output_blocked()
+        )
+        if (
+            phase == "revoke"
+            and bridge.ownership.state in {"OFF", "FAULT", "ESTOP"}
+            and not recovering
+        ):
             bridge._publish_hardware_enable_locked(self.node, self.publishers, False)
 
     def tick(self) -> None:

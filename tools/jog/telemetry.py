@@ -247,6 +247,9 @@ def ws_telemetry_worker(session_info: JogSession, ros_node, bg_stop: threading.E
                                             await sender_task
                                     if callable(set_conn):
                                         set_conn(False)
+                                    clear_pending = getattr(ros_node, "clear_pending_motion_commands", None)
+                                    if callable(clear_pending):
+                                        clear_pending()
                         break
                     except Exception:
                         continue

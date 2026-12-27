@@ -45,6 +45,21 @@ _in_hc_rt_slice() {
   [[ -r "${cg_file}" ]] && grep -qE '(^|/)hc-rt\.slice(/|$)' "${cg_file}" 2>/dev/null
 }
 
+_hc_rt_slice_is_isolated() {
+  _in_hc_rt_slice || return 1
+  [[ "${HC_TOPOLOGY_ACTIVE:-0}" == "1" ]] || return 1
+  local online_file="${_HC_CPU_ONLINE_FILE:-/sys/devices/system/cpu/online}"
+  local status_file="${_HC_PROC_STATUS_FILE:-/proc/self/status}"
+  local allowed_list online_list
+  allowed_list="$(awk '/^Cpus_allowed_list:/{print $2; exit}' "${status_file}" 2>/dev/null || true)"
+  online_list="$(cat "${online_file}" 2>/dev/null | tr -d '[:space:]' || true)"
+  if [[ -n "${allowed_list}" && -n "${online_list}" && "${allowed_list}" == "${online_list}" ]]; then
+    # Unpinned / --allow-degraded hc-rt.slice spans all host CPUs -> refuse SCHED_FIFO on shared cores.
+    return 1
+  fi
+  return 0
+}
+
 if [[ "${USE_V23_CPP}" != "0" && ( -x "${MOTION_CPP_BIN}" || -x "${V23_CPP_BIN}" ) ]]; then
   if [[ -x "${MOTION_CPP_BIN}" ]]; then
     hc_source_motion_setup "${MOTION_INSTALL}"
@@ -69,7 +84,7 @@ if [[ "${USE_V23_CPP}" != "0" && ( -x "${MOTION_CPP_BIN}" || -x "${V23_CPP_BIN}"
     export HC_V23_CPU="off"
     _inherited_cpus="$(awk '/^Cpus_allowed_list:/{print $2; exit}' /proc/self/status 2>/dev/null || true)"
     export HC_SUPPORT_CPUS="${_inherited_cpus:-off}"
-    if ! _in_hc_rt_slice && ( [[ -z "${_HC_CALLER_V23_RTPRIO_SET}" ]] || hc_is_auto_exported_topology_var "HC_V23_RTPRIO" "${HC_V23_RTPRIO:-}" ); then
+    if ! _hc_rt_slice_is_isolated && ( [[ -z "${_HC_CALLER_V23_RTPRIO_SET}" ]] || hc_is_auto_exported_topology_var "HC_V23_RTPRIO" "${HC_V23_RTPRIO:-}" ); then
       export HC_V23_RTPRIO="0"
     fi
     exec "${CONTROLLER_COMMAND[@]}"

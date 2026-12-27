@@ -316,15 +316,18 @@ function setPersistedConfig(value, { preserveTopicRenames = false } = {}) {
 }
 
 const _openSafeDialogs = new Set();
+let _safeDialogZSeq = 9600;
 
 function _syncSafeDialogBackdrop() {
   if (typeof document === 'undefined' || !document.body) return;
   for (const dlg of [..._openSafeDialogs]) {
     if (!dlg || (!dlg.open && !dlg.hasAttribute?.('open')) || dlg.isConnected === false) {
       _openSafeDialogs.delete(dlg);
+      if (dlg?.style) dlg.style.zIndex = '';
     }
   }
   const hasOpen = _openSafeDialogs.size > 0;
+  if (!hasOpen) _safeDialogZSeq = 9600;
   document.body.classList?.toggle?.('hc-dialog-open', hasOpen);
   let backdrop = document.getElementById?.('hcDialogBackdrop');
   if (hasOpen) {
@@ -385,7 +388,12 @@ function openSafeDialog(dialog) {
     dialog.setAttribute?.('open', '');
     try { dialog.open = true; } catch (_) {}
   }
+  _openSafeDialogs.delete(dialog);
   _openSafeDialogs.add(dialog);
+  _safeDialogZSeq = Math.min(9850, _safeDialogZSeq + 1);
+  if (dialog.style) {
+    dialog.style.zIndex = String(_safeDialogZSeq);
+  }
   _syncSafeDialogBackdrop();
   return true;
 }
@@ -394,6 +402,9 @@ function closeSafeDialog(dialog) {
   if (!dialog) return;
   _openSafeDialogs.delete(dialog);
   dialog.classList?.remove?.('hc-modal-dialog');
+  if (dialog.style) {
+    dialog.style.zIndex = '';
+  }
   try {
     if (typeof dialog.close === 'function') {
       if (dialog.open) dialog.close();
@@ -800,6 +811,7 @@ let blockerResumeInFlight = false;
 let latestReplayWaiting = false;
 let latestSafetyGeneration = null;
 let latestSafetySessionId = '';
+const retiredSafetySessions = new Set();
 let activeSafetyResumeAbort = null;
 let clientSafetyStopSeq = 0;
 let statusMutationSeq = 0;
@@ -1082,7 +1094,18 @@ async function executeBlockerAction(actionId) {
     }
   }
   if (isControlBusy()) return;
-  if (actionId === 'resume_safety' && safetyStatusReceivedAt > 0 && Date.now() - safetyStatusReceivedAt > 3000) {
+  if (
+    actionId === 'resume_safety'
+    && (
+      safetyOutputEnabled !== false
+      || safetyStatusReceivedAt <= 0
+      || Date.now() - safetyStatusReceivedAt > 3000
+    )
+  ) {
+    if (safetyOutputEnabled === true && safetyStatusReceivedAt > 0 && Date.now() - safetyStatusReceivedAt <= 3000) {
+      toast('当前控制输出已开启，无需重复解除急停');
+      return;
+    }
     renderSafetyButton({});
     try {
       const fresh = await fetchStatusSnapshot({ timeoutMs: 4000 });
@@ -1494,7 +1517,7 @@ function renderSafetyButton(ros, replayWaiting = false) {
   const effectiveEnabled=typeof enabled==='boolean'?(enabled||handover):null;
   safetyOutputEnabled=ros?.state==='running'&&typeof effectiveEnabled==='boolean'?effectiveEnabled:null;
   safetyOutputEnabledSig.value=safetyOutputEnabled;
-  safetyStatusReceivedAt=Date.now();
+  safetyStatusReceivedAt=safetyOutputEnabled!==null?Date.now():0;
   syncSafetyButtonDisabled();
   button.title='状态来自中间件命令输出开关，不代表实体硬件急停按钮状态';
 }
@@ -1815,7 +1838,18 @@ function renderStatus(data) {
   const incomingSessionId = typeof data?.active_blockers?.session_id === 'string'
     ? data.active_blockers.session_id
     : '';
+  if (incomingSessionId && retiredSafetySessions.has(incomingSessionId)) {
+    // Drop late out-of-order /api/status responses from an older retired middleware session.
+    return;
+  }
   if (incomingSessionId && incomingSessionId !== latestSafetySessionId) {
+    if (latestSafetySessionId) {
+      retiredSafetySessions.add(latestSafetySessionId);
+      if (retiredSafetySessions.size > 32) {
+        const oldest = retiredSafetySessions.values().next().value;
+        if (oldest) retiredSafetySessions.delete(oldest);
+      }
+    }
     latestSafetySessionId = incomingSessionId;
     latestSafetyGeneration = typeof data?.safety_generation === 'number' ? data.safety_generation : null;
     setSafetyGeneration(latestSafetyGeneration);

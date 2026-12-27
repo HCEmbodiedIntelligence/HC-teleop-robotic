@@ -606,7 +606,12 @@ test('renderGlobalBlockers preserves identical DOM nodes across 1s ticks and sha
     assert.equal(btnBefore, btnAfter);
     assert.equal(rowBefore, rowAfter);
 
-    // Triggering blocker action acquires shared lock and prevents concurrent intervention action.
+    // Without a fresh safetyOutputEnabled === false snapshot, resume_safety must refresh status instead of blindly resuming.
+    await telemetry.executeBlockerAction('resume_safety');
+    assert.equal(calls.filter(c => c.url === '/api/safety/resume').length, 0);
+
+    // Seed fresh safetyOutputEnabled === false, then verify shared lock blocks concurrent mutations.
+    telemetry.renderSafetyButton({state: 'running', command_mux: {output_enabled: false}});
     const pendingResume = telemetry.executeBlockerAction('resume_safety');
     assert.equal(btnAfter.disabled, true);
     await telemetry.executeBlockerAction('reset_inference');

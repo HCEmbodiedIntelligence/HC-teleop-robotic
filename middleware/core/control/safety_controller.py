@@ -618,18 +618,32 @@ class SafetyController:
         if getattr(runtime, "_stopping", False) or runtime.ros is None:
             return
         isolated = getattr(runtime.ros, "isolated_control_process", False) is True
-        fence = runtime.ros.authorization_fence() if isolated else None
+        safety_lock = getattr(runtime, "_safety_event_lock", None)
+        if safety_lock is not None:
+            with safety_lock:
+                safety_generation = int(getattr(runtime, "_safety_event_generation", 0))
+                fence = runtime.ros.authorization_fence() if isolated else None
+        else:
+            safety_generation = int(getattr(runtime, "_safety_event_generation", 0))
+            fence = runtime.ros.authorization_fence() if isolated else None
         executor = getattr(runtime, "_control_commands", None)
         slots = getattr(runtime, "_control_command_slots", None)
         if executor is None:
             if not isolated:
-                runtime._on_safety_resume(reason, origin=origin)
+                runtime._on_safety_resume(
+                    reason,
+                    expected_safety_generation=safety_generation,
+                    origin=origin,
+                )
             return
         if slots is not None and not slots.acquire(blocking=False):
             runtime._log("warning", "control command queue is full; press A again to resume")
             return
         try:
-            kwargs: dict[str, Any] = {"origin": origin}
+            kwargs: dict[str, Any] = {
+                "origin": origin,
+                "expected_safety_generation": safety_generation,
+            }
             if isolated:
                 kwargs["expected_fence"] = fence
             future = executor.submit(runtime._on_safety_resume, reason, **kwargs)

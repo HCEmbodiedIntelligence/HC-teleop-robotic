@@ -210,14 +210,14 @@ def _elevate_control_rtprio() -> bool:
     if choice in {"off", "none", "false", "", "0"}:
         return False
     try:
-        from tools.runtime.process_policy import current_systemd_slice
+        from tools.runtime.process_policy import hc_rt_slice_is_isolated
 
-        active_slice = current_systemd_slice()
-        if active_slice != "hc-rt.slice":
+        isolated_rt, reason = hc_rt_slice_is_isolated()
+        if not isolated_rt:
             logging.getLogger(__name__).warning(
-                "[control-rt] process is in slice %r instead of 'hc-rt.slice'; skipping SCHED_FIFO "
-                "(run `sudo ./tools/runtime/systemd/install_slices.sh --apply --fence-system --allow-user $USER`)",
-                active_slice or "<none>",
+                "[control-rt] skipping SCHED_FIFO (%s); "
+                "run `sudo ./tools/runtime/systemd/install_slices.sh --apply --fence-system --allow-user $USER`",
+                reason,
             )
             return False
     except Exception:

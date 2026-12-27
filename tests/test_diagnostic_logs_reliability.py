@@ -409,10 +409,10 @@ def test_journald_query_returns_newest_entries_and_isolates_poll_error():
     assert [e['message'].split()[0] for e in res['entries']] == ['seq-7', 'seq-8', 'seq-9']
     assert res['cursor'] == 's=rev;i=9'
 
-    # 2. Substring filter `q` expands fetch_limit to 500 and returns the newest `lines` matches chronologically.
+    # 2. Substring filter `q` expands fetch_limit to 4000 and returns the newest `lines` matches chronologically.
     qres = src.query(scope='hc', since='15m', lines=2, q='needle')
     assert '--reverse' in seen_cmds[-1]
-    assert '--lines=500' in seen_cmds[-1]
+    assert '--lines=4000' in seen_cmds[-1]
     assert [e['message'].split()[0] for e in qres['entries']] == ['seq-5', 'seq-7']
     assert qres['cursor'] == 's=rev;i=9'
 
@@ -643,7 +643,7 @@ def test_journald_query_preserves_systemd_cat_errors_and_filters_debug_on_info(m
     # 1. priority=error must fetch PRIORITY=0..6 and return systemd-cat [ERROR]/Traceback lines.
     err_res = src.query(scope='hc', priority='error', since='15m', lines=20)
     assert '--priority=0..6' in seen_cmds[-1]
-    assert '--lines=500' in seen_cmds[-1]
+    assert '--lines=4000' in seen_cmds[-1]
     assert [e['level'] for e in err_res['entries']] == ['error', 'error']
     assert 'Traceback' in err_res['entries'][0]['message']
     assert 'solver failed to converge' in err_res['entries'][1]['message']
@@ -954,5 +954,99 @@ def test_transient_hc_scope_and_hc_teleop_service_dedup_and_no_double_echo(tmp_p
         assert '[journald:hc-middleware]' not in term_buf.getvalue()
         assert '[journald:hc-hc-middleware' not in term_buf.getvalue()
         assert term_buf.getvalue().count('VR pose socket timeout on port 5005') == 2
+    finally:
+        service.close()
+
+
+def test_journald_user_unit_traceback_dedup_and_info_flood_fallback(tmp_path):
+    import sys
+    from middleware.core.diagnostic_logs import JournaldLogSource
+
+    # 1. Units-only match args and scope='unit' include --user-unit alongside -u.
+    match_args = JournaldLogSource._build_match_args(['hc-teleop.service'], [])
+    assert '-u' in match_args and '--user-unit' in match_args
+    seen_cmds: list[list[str]] = []
+    now_us = int(time.time() * 1_000_000)
+
+    def flood_runner(cmd):
+        seen_cmds.append(list(cmd))
+        if '--priority=0..6' in cmd:
+            # Simulate 4000 routine INFO lines drowning out older native errors.
+            rows = [
+                {
+                    '__CURSOR': f's=flood;i={i}',
+                    '__REALTIME_TIMESTAMP': str(now_us - i * 100),
+                    'PRIORITY': '6',
+                    'SYSLOG_IDENTIFIER': 'hc-middleware',
+                    'MESSAGE': f'[INFO] heartbeat {i}',
+                }
+                for i in range(4000)
+            ]
+            return SimpleNamespace(returncode=0, stdout='\n'.join(json.dumps(r) for r in rows))
+        # Native priority fallback (0..3) returns the buried error.
+        rows = [
+            {
+                '__CURSOR': 's=flood;i=99999',
+                '__REALTIME_TIMESTAMP': str(now_us - 5_000_000),
+                'PRIORITY': '3',
+                'SYSLOG_IDENTIFIER': 'hc-middleware',
+                'MESSAGE': 'critical driver fault buried behind info flood',
+            }
+        ]
+        return SimpleNamespace(returncode=0, stdout='\n'.join(json.dumps(r) for r in rows))
+
+    src = JournaldLogSource(units=['hc-teleop.service'], identifiers=['hc-middleware'], runner=flood_runner)
+    unit_res = src.query(scope='unit', unit='hc-teleop.service', priority='error', lines=10)
+    assert any('-u' in c and '--user-unit' in c and 'hc-teleop.service' in c for c in seen_cmds)
+    assert any('--priority=0..3' in c for c in seen_cmds)
+    assert any('buried behind info flood' in e['message'] for e in unit_res['entries'])
+
+    # 2. Recording an in-process exception must NOT suppress a DIFFERENT journald traceback
+    # simply because both contain "Traceback (most recent call last):".
+    folder = tmp_path / 'runtime/teleop_logs/session_tb/middleware'
+    folder.mkdir(parents=True)
+    batches: list[SimpleNamespace] = []
+    service = DiagnosticLogs(
+        tmp_path,
+        folder,
+        poll_interval=.02,
+        journald_identifiers=['hc-middleware'],
+        journald_runner=lambda _c: batches.pop(0) if batches else SimpleNamespace(returncode=0, stdout=''),
+    ).start()
+    try:
+        handler = DiagnosticLogHandler(service)
+        try:
+            raise RuntimeError('first failure socket closed')
+        except RuntimeError:
+            ei = sys.exc_info()
+        handler.handle(logging.LogRecord('middleware.core.app', logging.ERROR, __file__, 1, 'op A failed', (), ei))
+        wait_for(service, lambda r: len(r['entries']) >= 1)
+
+        batches.append(
+            SimpleNamespace(
+                returncode=0,
+                stdout='\n'.join([
+                    # Same traceback echoed -> should be deduped.
+                    json.dumps({
+                        '__CURSOR': 's=tb;i=1',
+                        '__REALTIME_TIMESTAMP': str(now_us),
+                        'PRIORITY': '3',
+                        'SYSLOG_IDENTIFIER': 'hc-middleware',
+                        'MESSAGE': 'Traceback (most recent call last):\n  File "a.py", line 1\nRuntimeError: first failure socket closed',
+                    }),
+                    # Different traceback -> MUST NOT be deduped!
+                    json.dumps({
+                        '__CURSOR': 's=tb;i=2',
+                        '__REALTIME_TIMESTAMP': str(now_us + 1000),
+                        'PRIORITY': '3',
+                        'SYSLOG_IDENTIFIER': 'hc-middleware',
+                        'MESSAGE': 'Traceback (most recent call last):\n  File "b.py", line 2\nValueError: unrelated crash in worker',
+                    }),
+                ]),
+            )
+        )
+        res = wait_for(service, lambda r: any('unrelated crash in worker' in e['message'] for e in r['entries']))
+        mw_j = [e['message'] for e in res['entries'] if e['source'] == 'journald:hc-middleware']
+        assert len(mw_j) == 1 and 'unrelated crash in worker' in mw_j[0]
     finally:
         service.close()

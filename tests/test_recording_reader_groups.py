@@ -50,7 +50,7 @@ def test_reader_mode_uses_same_environment_resolution_as_control_bridge(monkeypa
     receiver = RosRecordingExecutor(config, SimpleNamespace())
     assert [worker['name'] for worker in receiver._workers] == expected
     assert receiver._isolated_readers is (expected != ['all'])
-    assert receiver.status()['priority'] == ('normal' if profile in {'x1', 'x1l'} and override == '1' else 'low')
+    assert receiver.status()['priority'] == ('normal' if profile in {'x1', 'x1l'} else 'low')
 
 
 @pytest.mark.parametrize('profile_key', ['legacy_control_profile', 'robot_api_profile'])
@@ -59,9 +59,12 @@ def test_mixed_profile_readers_split_without_changing_priority_or_single_topic_c
     config = {profile_key: '/profiles/' + profile, 'subscriptions': [SMALL, COLOR]}
     reader = RosRecordingExecutor(config, SimpleNamespace())
     assert [worker['name'] for worker in reader._workers] == ['small', 'images']
-    assert reader.status()['priority'] == 'low'
-    for items in ([SMALL], [COLOR, DEPTH], []):
-        assert recording_reader_groups(config, items) == [('all', items)]
+    is_x1_legacy = profile_key == 'legacy_control_profile' and profile in {'x1', 'x1l'}
+    is_x1_only = profile_key == 'legacy_control_profile' and profile == 'x1'
+    assert reader.status()['priority'] == ('normal' if is_x1_legacy else 'low')
+    assert recording_reader_groups(config, [SMALL]) == [('small' if is_x1_only else 'all', [SMALL])]
+    assert recording_reader_groups(config, [COLOR, DEPTH]) == [('images' if is_x1_only else 'all', [COLOR, DEPTH])]
+    assert recording_reader_groups(config, []) == [('small' if is_x1_only else 'all', [])]
 
 
 class FakeProcess:

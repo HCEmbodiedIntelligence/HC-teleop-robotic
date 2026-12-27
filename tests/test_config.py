@@ -9,19 +9,18 @@ from middleware.core.config import ConfigError, ConfigStore, validate_config, is
 
 
 class ConfigTests(unittest.TestCase):
-    def test_isolated_control_is_explicit_and_environment_does_not_persist(self):
+    def test_isolated_control_is_permanently_enforced(self):
         config = validate_config({})
-        self.assertIs(config['ros']['isolated_control_process'], False)
+        self.assertIs(config['ros']['isolated_control_process'], True)
+        coerced = validate_config({'ros': {'isolated_control_process': False}})
+        self.assertIs(coerced['ros']['isolated_control_process'], True)
         with patch.dict('os.environ', {}, clear=True):
-            self.assertFalse(isolated_control_process_enabled(config['ros']))
-        with patch.dict('os.environ', {'HC_ISOLATED_CONTROL_PROCESS': '1'}):
             self.assertTrue(isolated_control_process_enabled(config['ros']))
-            self.assertIs(config['ros']['isolated_control_process'], False)
+            self.assertTrue(isolated_control_process_enabled({'isolated_control_process': False}))
+        with patch.dict('os.environ', {'HC_ISOLATED_CONTROL_PROCESS': '0'}):
+            self.assertTrue(isolated_control_process_enabled(config['ros']))
         with patch.dict('os.environ', {'HC_ISOLATED_CONTROL_PROCESS': 'false'}):
-            self.assertFalse(isolated_control_process_enabled({'isolated_control_process': True}))
-        with patch.dict('os.environ', {'HC_ISOLATED_CONTROL_PROCESS': 'maybe'}):
-            with self.assertRaisesRegex(ConfigError, 'HC_ISOLATED_CONTROL_PROCESS'):
-                isolated_control_process_enabled(config['ros'])
+            self.assertTrue(isolated_control_process_enabled({'isolated_control_process': False}))
 
     def test_isolated_control_flag_requires_boolean(self):
         for value in (1, 'true', None, []):
@@ -248,6 +247,35 @@ class ConfigTests(unittest.TestCase):
                     }
                 }
             )
+
+    def test_nan_and_infinity_are_rejected_for_numeric_watchdogs_and_rates(self):
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            with self.assertRaisesRegex(ConfigError, "pose_timeout_ms"):
+                validate_config({"vr": {"pose_timeout_ms": bad}})
+            with self.assertRaisesRegex(ConfigError, "web_pose_hz"):
+                validate_config({"vr": {"web_pose_hz": bad}})
+            with self.assertRaisesRegex(ConfigError, "startup_timeout_sec"):
+                validate_config({"simulation": {"startup_timeout_sec": bad}})
+            with self.assertRaisesRegex(ConfigError, "max_hz"):
+                validate_config(
+                    {
+                        "ros": {
+                            "subscriptions": [
+                                {"topic": "/t", "type": "std_msgs/msg/String", "max_hz": bad}
+                            ]
+                        }
+                    }
+                )
+            with self.assertRaisesRegex(ConfigError, "event_max_hz"):
+                validate_config(
+                    {
+                        "ros": {
+                            "subscriptions": [
+                                {"topic": "/t", "type": "std_msgs/msg/String", "event_max_hz": bad}
+                            ]
+                        }
+                    }
+                )
 
 
 if __name__ == "__main__":

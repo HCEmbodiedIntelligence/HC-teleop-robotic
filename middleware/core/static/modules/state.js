@@ -194,15 +194,18 @@ export function setPersistedConfig(value, { preserveTopicRenames = false } = {})
 }
 
 const _openSafeDialogs = new Set();
+let _safeDialogZSeq = 9600;
 
 function _syncSafeDialogBackdrop() {
   if (typeof document === 'undefined' || !document.body) return;
   for (const dlg of [..._openSafeDialogs]) {
     if (!dlg || (!dlg.open && !dlg.hasAttribute?.('open')) || dlg.isConnected === false) {
       _openSafeDialogs.delete(dlg);
+      if (dlg?.style) dlg.style.zIndex = '';
     }
   }
   const hasOpen = _openSafeDialogs.size > 0;
+  if (!hasOpen) _safeDialogZSeq = 9600;
   document.body.classList?.toggle?.('hc-dialog-open', hasOpen);
   let backdrop = document.getElementById?.('hcDialogBackdrop');
   if (hasOpen) {
@@ -263,7 +266,12 @@ export function openSafeDialog(dialog) {
     dialog.setAttribute?.('open', '');
     try { dialog.open = true; } catch (_) {}
   }
+  _openSafeDialogs.delete(dialog);
   _openSafeDialogs.add(dialog);
+  _safeDialogZSeq = Math.min(9850, _safeDialogZSeq + 1);
+  if (dialog.style) {
+    dialog.style.zIndex = String(_safeDialogZSeq);
+  }
   _syncSafeDialogBackdrop();
   return true;
 }
@@ -272,6 +280,9 @@ export function closeSafeDialog(dialog) {
   if (!dialog) return;
   _openSafeDialogs.delete(dialog);
   dialog.classList?.remove?.('hc-modal-dialog');
+  if (dialog.style) {
+    dialog.style.zIndex = '';
+  }
   try {
     if (typeof dialog.close === 'function') {
       if (dialog.open) dialog.close();

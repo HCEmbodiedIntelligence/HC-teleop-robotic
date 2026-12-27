@@ -413,3 +413,69 @@ def test_recording_executor_refresh_status_preserves_multi_pair_graph_qos_mismat
     by_pub = {item["publisher_node"]: item for item in merged}
     assert set(by_pub) == {"/cam_a", "/cam_b"}
     assert by_pub["/cam_a"]["count"] == 2
+
+
+def test_raw_recording_process_early_startup_failure_has_no_unbound_local_error():
+    statuses: queue.Queue = queue.Queue()
+    stop = threading.Event()
+    accepting = threading.Event()
+    reset = threading.Event()
+    ready = threading.Event()
+
+    class _FakeNode:
+        def destroy_node(self):
+            pass
+
+    def _boom_executor(*_a, **_kw):
+        raise RuntimeError("simulated early executor init failure")
+
+    modules = {
+        "rclpy": SimpleNamespace(init=lambda **kw: None, create_node=lambda *a, **kw: _FakeNode()),
+        "rclpy.context": SimpleNamespace(Context=lambda: SimpleNamespace(try_shutdown=lambda: None)),
+        "rclpy.executors": SimpleNamespace(SingleThreadedExecutor=object),
+        "rclpy.qos": SimpleNamespace(qos_profile_sensor_data=object()),
+        "rosidl_runtime_py.utilities": SimpleNamespace(get_message=lambda _t: bytes),
+        "middleware.core.control.ros_executor": SimpleNamespace(create_single_threaded_executor=_boom_executor),
+        "middleware.core.control.qos_event_observer": SimpleNamespace(QosEventObserver=object),
+        "middleware.core.control.ros_qos": SimpleNamespace(recording_subscription_qos=lambda _i: object()),
+    }
+    with patch.dict(sys.modules, modules), patch.object(recording_module, "_lower_recording_priority"):
+        recording_module._raw_recording_process(
+            {}, [], None, accepting, None, stop, reset, ready, statuses, None
+        )
+    snapshots = []
+    while not statuses.empty():
+        snapshots.append(statuses.get_nowait())
+    assert snapshots
+    assert snapshots[-1]["state"] == "error"
+    assert "simulated early executor init failure" in (snapshots[-1]["error"] or "")
+
+
+def test_recording_executor_refresh_status_is_thread_safe():
+    recorder = SimpleNamespace(is_recording=lambda: False)
+    executor = RosRecordingExecutor({"enabled": True, "subscriptions": []}, recorder)
+    q1: queue.Queue = queue.Queue()
+    alive_proc = SimpleNamespace(is_alive=lambda: True, exitcode=None)
+    executor._workers = [
+        {"name": "all", "process": alive_proc, "status_queue": q1, "status": {"state": "ready", "received": 0}}
+    ]
+    errors: list[Exception] = []
+
+    def _producer():
+        for i in range(1, 201):
+            q1.put({"state": "recording", "active": True, "received": i, "topic_health": {f"/t{i % 4}": {"hz": 30}}})
+
+    def _poller():
+        try:
+            for _ in range(100):
+                executor.status()
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_producer), *(threading.Thread(target=_poller) for _ in range(4))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5.0)
+    assert errors == []
+    assert executor.status()["received"] == 200

@@ -543,13 +543,42 @@ _hc_topology_cpus_satisfy_min_cores() {
     fi
   fi
 
+  local proc_cg="${_HC_PROC_CGROUP_FILE:-/proc/self/cgroup}"
+  local in_hc_or_fenced_slice=0
+  if [[ -r "${proc_cg}" ]] && grep -qE '(^|/)(hc-rt|hc-support|hc-media|hc-background)\.slice(/|$)' "${proc_cg}" 2>/dev/null; then
+    in_hc_or_fenced_slice=1
+  fi
+
   raw_cg="$(_hc_read_cgroup_cpuset_spec 2>/dev/null || true)"
-  if [[ -n "${raw_cg}" ]]; then
+  if [[ -n "${raw_cg}" && "${in_hc_or_fenced_slice}" -eq 0 ]]; then
     if parsed="$(_hc_parse_cpu_spec "${raw_cg}" 2>/dev/null)" && [[ -n "${parsed}" ]]; then
       has_cgroup=1
       while IFS= read -r cpu; do
         [[ -n "${cpu}" ]] && cgroup_set["${cpu}"]=1
       done <<< "${parsed}"
+    fi
+    # When install_slices.sh --fence-system fenced user.slice/system.slice to
+    # HC_SAFE_SYSTEM_CPUS, do not treat that intentional OS fence as a small container.
+    if (( has_cgroup && has_online )) && [[ -n "${HC_SAFE_SYSTEM_CPUS:-}" ]] \
+      && [[ -r "${proc_cg}" ]] && grep -qE '(^|/)(user|system)\.slice(/|$)' "${proc_cg}" 2>/dev/null; then
+      local -A _safe_set=()
+      local _safe_parsed _s_cpu _same=1
+      if _safe_parsed="$(_hc_parse_cpu_spec "${HC_SAFE_SYSTEM_CPUS}" 2>/dev/null)" && [[ -n "${_safe_parsed}" ]]; then
+        while IFS= read -r _s_cpu; do
+          [[ -n "${_s_cpu}" && -n "${online_set[${_s_cpu}]:-}" ]] && _safe_set["${_s_cpu}"]=1
+        done <<< "${_safe_parsed}"
+        if (( ${#_safe_set[@]} > 0 && ${#_safe_set[@]} == ${#cgroup_set[@]} )); then
+          for _s_cpu in "${!_safe_set[@]}"; do
+            if [[ -z "${cgroup_set[${_s_cpu}]:-}" ]]; then
+              _same=0; break
+            fi
+          done
+          if (( _same == 1 )); then
+            in_hc_or_fenced_slice=1
+            has_cgroup=0
+          fi
+        fi
+      fi
     fi
   fi
 

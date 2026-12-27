@@ -131,6 +131,23 @@ def evaluate_active_blockers(
             }
         )
 
+    # 1.5 Isolated control worker / ROS bridge crashed
+    if str(ros_status.get("state") or "").lower() == "error":
+        ros_err = str(ros_status.get("error") or "控制子进程异常退出，请重启控制核心或中间件")
+        items.append(
+            {
+                "code": "ros_control_error",
+                "severity": "blocked",
+                "title": "控制核心进程异常",
+                "detail": ros_err,
+                "subsystem": "control",
+                "actions": [
+                    {"id": "restart_control", "label": "重启控制进程", "primary": True},
+                    {"id": "open_logs", "label": "查看日志"},
+                ],
+            }
+        )
+
     # 2. Profile vs live hardware mismatch
     mismatch = manifest.get("profile_mismatch")
     if isinstance(mismatch, dict) and mismatch.get("message"):

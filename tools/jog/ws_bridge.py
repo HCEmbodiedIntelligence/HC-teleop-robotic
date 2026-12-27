@@ -41,8 +41,20 @@ class WaistJogWsBridge:
         self._event_cmds: deque[dict[str, Any]] = deque(maxlen=64)
         self._wakeup_cb: Callable[[], None] | None = None
 
+    def clear_pending_motion_commands(self) -> None:
+        """Purge queued motion/drag targets on WS disconnect so reconnect never replays stale commands."""
+        with self._out_lock:
+            self._latest_cmds.clear()
+            self._latest_order.clear()
+            self._event_cmds = deque(
+                (cmd for cmd in self._event_cmds if str(cmd.get("op") or "") in {"estop", "base_stop"}),
+                maxlen=64,
+            )
+
     def set_ws_wakeup(self, cb: Callable[[], None] | None) -> None:
         has_pending = False
+        if cb is None:
+            self.clear_pending_motion_commands()
         with self._out_lock:
             self._wakeup_cb = cb
             has_pending = bool(self._event_cmds or self._latest_cmds)
@@ -55,6 +67,8 @@ class WaistJogWsBridge:
     def set_ws_connected(self, connected: bool) -> None:
         with self.lock:
             self.ws_connected = bool(connected)
+        if not connected:
+            self.clear_pending_motion_commands()
 
     def set_remote_ws_control_supported(self, supported: bool) -> None:
         with self.lock:
@@ -65,6 +79,9 @@ class WaistJogWsBridge:
             return bool(self.ws_connected and self.remote_supports_ws_control)
 
     def _enqueue_latest(self, channel: str, cmd: dict[str, Any]) -> None:
+        with self.lock:
+            if not self.ws_connected:
+                return
         cb: Callable[[], None] | None
         with self._out_lock:
             self._latest_cmds[channel] = cmd
@@ -78,6 +95,11 @@ class WaistJogWsBridge:
                 pass
 
     def _enqueue_event(self, cmd: dict[str, Any], *, urgent: bool = False) -> None:
+        op = str(cmd.get("op") or "")
+        if op not in {"estop", "base_stop"}:
+            with self.lock:
+                if not self.ws_connected:
+                    return
         cb: Callable[[], None] | None
         with self._out_lock:
             if urgent:

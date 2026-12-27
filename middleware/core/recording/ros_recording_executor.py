@@ -531,6 +531,7 @@ def _raw_recording_process(
         )
 
     fatal_error: str | None = None
+    deferred_destroy_subscriptions: list[Any] = []
     try:
         import rclpy
         from rclpy.context import Context
@@ -560,8 +561,6 @@ def _raw_recording_process(
         executor.add_node(node)
         qos_observer = QosEventObserver([node])
         qos_observer.start()
-
-        deferred_destroy_subscriptions: list[Any] = []
 
         def _destroy_subscription_handle(target_sub: Any, obs: Any = None) -> None:
             _salvage_subscription_waitables(node, target_sub, obs)
@@ -999,6 +998,7 @@ class RosRecordingExecutor:
                 status_queue=self._status_queue if index == 0 else self._mp.Queue(maxsize=4)))
         self._gate = RateGate()
         self._lock = threading.Lock()
+        self._refresh_lock = threading.Lock()
         self._status: dict[str, Any] = {
             "state": "disabled" if not config.get("enabled", True) else "starting",
             "domain_id": self.domain_id,
@@ -1029,19 +1029,22 @@ class RosRecordingExecutor:
                 worker_config = {**self.config,
                     'node_name': self.config.get('node_name', 'hc_teleop_middleware')+'_'+worker['name'],
                     '_normal_recording_priority': self._normal_priority, '_recording_reader_group': worker['name']}
-            worker['process'] = self._mp.Process(
+            proc = self._mp.Process(
                 target=_raw_recording_process,
                 args=(worker_config, worker['subscriptions'], event_queue, accepting_event,
                     dropped_counter, self._stop_event, worker['reset'], worker['ready'],
                     worker['status_queue'], resources, self._capture_window),
                 name='ros-cdr-recorder-'+worker['name'] if self._isolated_readers else 'ros-cdr-recorder',
                 daemon=True)
-            worker['process'].start()
-            if self._process is None:
-                self._process = worker['process']  # Existing primary-reader diagnostics.
+            proc.start()
+            with self._refresh_lock:
+                worker['process'] = proc
+                if self._process is None:
+                    self._process = proc  # Existing primary-reader diagnostics.
 
     def stop(self) -> None:
-        processes = [worker['process'] for worker in self._workers if worker['process'] is not None]
+        with self._refresh_lock:
+            processes = [worker['process'] for worker in self._workers if worker['process'] is not None]
         if not processes:
             return
         self._stop_event.set()
@@ -1055,76 +1058,78 @@ class RosRecordingExecutor:
                 self._status.update(state='draining', active=False)
             if self.recorder.status().get('error'):
                 raise RuntimeError('writer failed while ROS input was draining; source is incomplete')
-        self._process = None
-        for worker in self._workers:
-            worker['process'] = None
+        with self._refresh_lock:
+            self._process = None
+            for worker in self._workers:
+                worker['process'] = None
         with self._lock:
             self._status.update(state="stopped", active=False)
 
     def _refresh_status(self) -> None:
-        for worker in self._workers:
-            while True:
-                try:
-                    worker['status'] = worker['status_queue'].get_nowait()
-                except queue.Empty:
-                    break
-            process = worker['process']
-            if process is not None and not process.is_alive() and worker['status'].get('state') not in {'error', 'stopped'}:
-                if self._stop_event.is_set() and process.exitcode == 0:
-                    worker['status'].update(state='stopped', active=False)
-                else:
-                    worker['status'].update(state='error', error=(
-                        f"{worker['name']} recording process exited with code {process.exitcode}"))
-        states = [worker['status'] for worker in self._workers if worker['status']]
-        if not states:
-            return
-        if len(self._workers) == 1:
-            combined = dict(states[0])
-        else:
-            combined = dict(states[0])
-            for key in ('received', 'recorded', 'throttled', 'rejected', 'serialization_errors',
-                        'preroll_recorded', 'outside_capture_window', 'invalid_header_fallbacks',
-                        'active_subscriptions', 'idle_monitor_subscriptions', 'capture_subscriptions',
-                        'preroll_buffered_messages', 'preroll_budget_evicted_bytes'):
-                combined[key] = sum(state.get(key, 0) for state in states)
-            combined['topic_health'] = {topic: health for state in states for topic, health in state.get('topic_health', {}).items()}
-            combined['subscriptions'] = [item['topic'] for item in self.subscriptions]
-            errors = [state['error'] for state in states if state.get('error')]
-            combined['error'] = '; '.join(errors) or None
-            if errors:
-                combined['state'] = 'error'
-            elif all(state.get('state') == 'stopped' for state in states):
-                combined['state'] = 'stopped'
-            elif any(state.get('active') for state in states):
-                combined['state'] = 'recording'
-            elif len(states) != len(self._workers):
-                combined['state'] = 'starting'
-            elif all(state.get('state') == 'ready' for state in states):
-                combined['state'] = 'ready'
+        with self._refresh_lock:
+            for worker in self._workers:
+                while True:
+                    try:
+                        worker['status'] = worker['status_queue'].get_nowait()
+                    except queue.Empty:
+                        break
+                process = worker['process']
+                if process is not None and not process.is_alive() and worker['status'].get('state') not in {'error', 'stopped'}:
+                    if self._stop_event.is_set() and process.exitcode == 0:
+                        worker['status'].update(state='stopped', active=False)
+                    else:
+                        worker['status'].update(state='error', error=(
+                            f"{worker['name']} recording process exited with code {process.exitcode}"))
+            states = [dict(worker['status']) for worker in self._workers if worker['status']]
+            if not states:
+                return
+            if len(self._workers) == 1:
+                combined = dict(states[0])
             else:
-                combined['state'] = 'monitoring'
-            combined['active'] = any(state.get('active') for state in states)
-            combined['warm_qos_override'] = (dict(reliability='BEST_EFFORT',
-                topics=[topic for state in states for topic in (state.get('warm_qos_override') or {}).get('topics', [])],
-                scope='ordinary warm sensors excluding reliable Servo events and logical grip samples')
-                if any(state.get('warm_qos_override') is not None for state in states) else None)
-            from ..control.qos_graph_inspector import qos_mismatch_key
+                combined = dict(states[0])
+                for key in ('received', 'recorded', 'throttled', 'rejected', 'serialization_errors',
+                            'preroll_recorded', 'outside_capture_window', 'invalid_header_fallbacks',
+                            'active_subscriptions', 'idle_monitor_subscriptions', 'capture_subscriptions',
+                            'preroll_buffered_messages', 'preroll_budget_evicted_bytes'):
+                    combined[key] = sum(state.get(key, 0) for state in states)
+                combined['topic_health'] = {topic: health for state in states for topic, health in state.get('topic_health', {}).items()}
+                combined['subscriptions'] = [item['topic'] for item in self.subscriptions]
+                errors = [state['error'] for state in states if state.get('error')]
+                combined['error'] = '; '.join(errors) or None
+                if errors:
+                    combined['state'] = 'error'
+                elif all(state.get('state') == 'stopped' for state in states):
+                    combined['state'] = 'stopped'
+                elif any(state.get('active') for state in states):
+                    combined['state'] = 'recording'
+                elif len(states) != len(self._workers):
+                    combined['state'] = 'starting'
+                elif all(state.get('state') == 'ready' for state in states):
+                    combined['state'] = 'ready'
+                else:
+                    combined['state'] = 'monitoring'
+                combined['active'] = any(state.get('active') for state in states)
+                combined['warm_qos_override'] = (dict(reliability='BEST_EFFORT',
+                    topics=[topic for state in states for topic in (state.get('warm_qos_override') or {}).get('topics', [])],
+                    scope='ordinary warm sensors excluding reliable Servo events and logical grip samples')
+                    if any(state.get('warm_qos_override') is not None for state in states) else None)
+                from ..control.qos_graph_inspector import qos_mismatch_key
 
-            dedup_qos: dict[tuple[str, ...], dict[str, Any]] = {}
-            for state in states:
-                for item in (state.get('qos_mismatches') or ()):
-                    if not isinstance(item, dict):
-                        continue
-                    qkey = qos_mismatch_key(item)
-                    prev = dedup_qos.get(qkey)
-                    if prev is None or int(item.get('count') or item.get('total_count') or 0) >= int(
-                        prev.get('count') or prev.get('total_count') or 0
-                    ):
-                        dedup_qos[qkey] = dict(item)
-            combined['qos_mismatches'] = list(dedup_qos.values())
-        combined['readers'] = [{**worker['status'], 'group': worker['name']} for worker in self._workers]
-        with self._lock:
-            self._status.update(combined)
+                dedup_qos: dict[tuple[str, ...], dict[str, Any]] = {}
+                for state in states:
+                    for item in (state.get('qos_mismatches') or ()):
+                        if not isinstance(item, dict):
+                            continue
+                        qkey = qos_mismatch_key(item)
+                        prev = dedup_qos.get(qkey)
+                        if prev is None or int(item.get('count') or item.get('total_count') or 0) >= int(
+                            prev.get('count') or prev.get('total_count') or 0
+                        ):
+                            dedup_qos[qkey] = dict(item)
+                combined['qos_mismatches'] = list(dedup_qos.values())
+            combined['readers'] = [{**worker['status'], 'group': worker['name']} for worker in self._workers]
+            with self._lock:
+                self._status.update(combined)
 
     def status(self) -> dict[str, Any]:
         self._refresh_status()

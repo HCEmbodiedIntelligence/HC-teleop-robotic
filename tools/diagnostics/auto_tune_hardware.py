@@ -379,26 +379,46 @@ def plan_resource_allocation(
     std_marvin, v23_cpu, ctrl_cpu = std_picks[0], std_picks[1], std_picks[2]
 
     # Keep v23_cpu and ctrl_cpu consistent across STD and X1L modes when possible, while
-    # ensuring X1L always gets 4 distinct physical cores when >= 4 non-system physical cores exist.
+    # ensuring STD gets 3 distinct cores and X1L gets 4 distinct physical cores when available
+    # (even on Intel Turbo Boost CPUs where preferred cores reorder rt_sorted ahead of CPU 1).
     x1l_non_ecat_picks = [int(c["cpu_id"]) for c in non_ecat_rt[:3]]
     if ecat_cpu in {std_marvin, v23_cpu, ctrl_cpu} and len(x1l_non_ecat_picks) >= 3:
         if v23_cpu == ecat_cpu or ctrl_cpu == ecat_cpu:
             kept = [cid for cid in (v23_cpu, ctrl_cpu) if cid != ecat_cpu]
-            fill = [cid for cid in x1l_non_ecat_picks if cid not in kept]
+            preferred_fill = [cid for cid in x1l_non_ecat_picks if cid not in kept and cid != std_marvin]
+            fallback_fill = [cid for cid in x1l_non_ecat_picks if cid not in kept and cid not in preferred_fill]
+            fill = preferred_fill + fallback_fill
             if v23_cpu == ecat_cpu and fill:
                 v23_cpu = fill.pop(0)
             if ctrl_cpu == ecat_cpu and fill:
                 ctrl_cpu = fill.pop(0)
-            x1l_marvin = fill[0] if fill else x1l_non_ecat_picks[0]
+            if std_marvin in {v23_cpu, ctrl_cpu}:
+                std_repl = [int(c["cpu_id"]) for c in rt_sorted if int(c["cpu_id"]) not in {v23_cpu, ctrl_cpu}]
+                if std_repl:
+                    std_marvin = std_repl[0]
+            x1l_rem = [cid for cid in x1l_non_ecat_picks if cid not in {v23_cpu, ctrl_cpu}]
+            x1l_marvin = x1l_rem[0] if x1l_rem else x1l_non_ecat_picks[0]
         else:
             fill = [cid for cid in x1l_non_ecat_picks if cid not in {v23_cpu, ctrl_cpu}]
             x1l_marvin = fill[0] if fill else std_marvin
     else:
-        x1l_pool = [int(c["cpu_id"]) for c in non_ecat_rt if int(c["cpu_id"]) not in {v23_cpu, ctrl_cpu}]
+        x1l_pool = [
+            int(c["cpu_id"])
+            for c in non_ecat_rt
+            if int(c["cpu_id"]) not in {v23_cpu, ctrl_cpu, std_marvin}
+        ] + [
+            int(c["cpu_id"])
+            for c in non_ecat_rt
+            if int(c["cpu_id"]) == std_marvin and std_marvin not in {v23_cpu, ctrl_cpu}
+        ]
         if v23_cpu == ecat_cpu and x1l_pool:
             v23_cpu = x1l_pool.pop(0)
         if ctrl_cpu == ecat_cpu and x1l_pool:
             ctrl_cpu = x1l_pool.pop(0)
+        if std_marvin in {v23_cpu, ctrl_cpu}:
+            std_repl = [int(c["cpu_id"]) for c in rt_sorted if int(c["cpu_id"]) not in {v23_cpu, ctrl_cpu}]
+            if std_repl:
+                std_marvin = std_repl[0]
         x1l_marvin = x1l_pool[0] if x1l_pool else std_marvin
 
     if x1l_marvin in {ecat_cpu, v23_cpu, ctrl_cpu}:
@@ -744,9 +764,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    from tools.runtime.process_policy import _detect_cgroup_cpuset
+    from tools.runtime.process_policy import _detect_cgroup_cpuset, is_hc_slice_or_fenced_cgroup
 
-    topo = detect_cpu_topology(allowed_cpus=_detect_cgroup_cpuset() or None)
+    cg_cpus = _detect_cgroup_cpuset()
+    allowed_probe = None if (not cg_cpus or is_hc_slice_or_fenced_cgroup(cgroup_set=cg_cpus)) else cg_cpus
+    topo = detect_cpu_topology(allowed_cpus=allowed_probe)
     enc = detect_video_encoders(smoke_test=not args.no_encoder_smoke)
     has_ecat = detect_ethercat_master()
     plan = plan_resource_allocation(topo, has_ethercat=has_ecat)
