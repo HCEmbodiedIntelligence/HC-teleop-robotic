@@ -175,3 +175,21 @@ def test_disable_then_start_model_reenables_hardware_output():
     wiring.tick()
     wire.drain(bridge)
     assert len(wire.values()) == count_after_grant
+
+
+def test_passive_telemetry_bridge_never_publishes_hardware_disable_when_mux_disabled():
+    """Parent telemetry bridge in isolated mode must never spam /control/hardware/enabled=False."""
+    bridge = RosBridge(
+        {
+            'enabled': True,
+            '_initial_safety_latched': True,
+            'command_mux': {'enabled': False, 'source': 'vr'},
+        },
+        lambda *a: None,
+    )
+    wire = Wire()
+    with patch('middleware.core.control.ros_bridge.time.monotonic', return_value=200.0):
+        wire.drain(bridge)
+    with patch('middleware.core.control.ros_bridge.time.monotonic', return_value=200.2):
+        wire.drain(bridge)
+    assert wire.values() == []

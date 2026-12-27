@@ -1149,12 +1149,30 @@ class ControlWorkerHost:
                     os.sched_setaffinity(0, setup_cpus)
 
             self.bridge._actor_setup_affinity = _apply_actor_affinity
+        terminal_error = False
         try:
             self.bridge._run()
+            final_status = self.bridge.status()
+            if isinstance(final_status, dict) and final_status.get("state") == "error":
+                terminal_error = True
+                _offer_latest(
+                    self.channels["status"],
+                    dict(
+                        state="error",
+                        error=str(final_status.get("error") or "control bridge failed"),
+                        traceback=final_status.get("traceback"),
+                        snapshot_monotonic_ns=time.monotonic_ns(),
+                    ),
+                )
         except BaseException as exc:
+            terminal_error = True
             _offer_latest(
                 self.channels["status"],
-                dict(state="error", error=type(exc).__name__ + ": " + str(exc)),
+                dict(
+                    state="error",
+                    error=type(exc).__name__ + ": " + str(exc),
+                    snapshot_monotonic_ns=time.monotonic_ns(),
+                ),
             )
         finally:
             if gc_was_enabled and not gc.isenabled():
@@ -1201,7 +1219,18 @@ class ControlWorkerHost:
                         pass
             for name in ("observers", "observer_ros", "status", "replay"):
                 if name in self.channels:
-                    self.channels[name].cancel_join_thread()
+                    if (
+                        name == "status"
+                        and terminal_error
+                        and self.parent_liveness.is_alive()
+                    ):
+                        try:
+                            self.channels["status"].close()
+                            self.channels["status"].join_thread()
+                        except Exception:
+                            self.channels["status"].cancel_join_thread()
+                    else:
+                        self.channels[name].cancel_join_thread()
 
 
 def run_control_worker(

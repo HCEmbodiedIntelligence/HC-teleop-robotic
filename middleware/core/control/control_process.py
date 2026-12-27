@@ -455,7 +455,13 @@ class CoreProcessClient:
                 and self.process is not None
                 and not self.process.is_alive()
             ):
-                self._failed("control process exited; explicit restart required")
+                child_err = self._cache.get("error") if self._cache.get("state") == "error" else ""
+                msg = (
+                    f"control process exited: {child_err}; explicit restart required"
+                    if child_err
+                    else "control process exited; explicit restart required"
+                )
+                self._failed(msg)
             if (
                 not self._closing
                 and self._cache.get("state") == "running"
@@ -485,7 +491,18 @@ class CoreProcessClient:
             if self._closing:
                 continue
             if self.process is not None and not self.process.is_alive():
-                self._failed("control process exited; explicit restart required")
+                while True:
+                    try:
+                        self._cache_snapshot(self.channels["status"].get_nowait())
+                    except queue.Empty:
+                        break
+                child_err = self._cache.get("error") if self._cache.get("state") == "error" else ""
+                msg = (
+                    f"control process exited: {child_err}; explicit restart required"
+                    if child_err
+                    else "control process exited; explicit restart required"
+                )
+                self._failed(msg)
             elif (
                 self._cache.get("state") == "running"
                 and time.monotonic() - self._last_snapshot_received > 1.0

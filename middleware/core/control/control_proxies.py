@@ -233,6 +233,7 @@ class IsolatedRosBridge:
         telemetry_config.pop("legacy_control_profile", None)
         telemetry_config.pop("servo_j_profile", None)
         telemetry_config.pop("robot_api_profile", None)
+        telemetry_config.pop("_initial_safety_latched", None)
         telemetry_config["command_mux"] = {
             **telemetry_config.get("command_mux", {}),
             "enabled": False,
@@ -417,6 +418,17 @@ class IsolatedRosBridge:
     def get_topic_health(self) -> dict[str, Any]:
         return self._telemetry.get_topic_health()
 
+    @property
+    def _diagnostics_status_provider(self) -> Any:
+        telemetry = getattr(self, "_telemetry", None)
+        return getattr(telemetry, "_diagnostics_status_provider", None) if telemetry is not None else None
+
+    @_diagnostics_status_provider.setter
+    def _diagnostics_status_provider(self, value: Any) -> None:
+        telemetry = getattr(self, "_telemetry", None)
+        if telemetry is not None:
+            telemetry._diagnostics_status_provider = value
+
     def authorization_fence(self) -> tuple[Any, int, int]:
         return self._client.authorization_fence()
 
@@ -424,8 +436,9 @@ class IsolatedRosBridge:
         t = str(topic or "").strip()
         if not isinstance(data, dict) or "/msg/" not in str(msg_type):
             return False
-        mux_cfg = self.config.get("command_mux", {}) if isinstance(self.config, dict) else {}
-        stop_topic = str(self.config.get("stop_topic", "/control/emergency_stop"))
+        cfg = getattr(self, "config", None)
+        mux_cfg = cfg.get("command_mux", {}) if isinstance(cfg, dict) else {}
+        stop_topic = str(cfg.get("stop_topic", "/control/emergency_stop")) if isinstance(cfg, dict) else "/control/emergency_stop"
         if t in {
             "/control/joint_cmd",
             str(mux_cfg.get("hardware_enable_topic", "/control/hardware/enabled")),

@@ -78,7 +78,13 @@ export function computed(derive) {
       return cached;
     },
     peek() {
-      return this.value;
+      const prev = activeObserver;
+      activeObserver = null;
+      try {
+        return this.value;
+      } finally {
+        activeObserver = prev;
+      }
     },
   };
 }

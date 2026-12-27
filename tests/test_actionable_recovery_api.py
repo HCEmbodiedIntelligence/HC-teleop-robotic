@@ -3388,3 +3388,84 @@ def test_step3_journald_source_read_journal_protected_and_ros_diagnostics(tmp_pa
     assert by_name["HC/HardwareManifest"]["level"] == LEVEL_ERROR
     assert by_name["HC/Performance"]["level"] == LEVEL_WARN
     assert by_name["HC/Topic/action/joint_states"]["level"] == LEVEL_WARN
+
+
+def test_control_worker_forwards_terminal_bridge_error():
+    import queue as _queue
+    from middleware.core.control.control_worker import ControlWorkerHost
+
+    class _FakeVal:
+        def __init__(self, val):
+            self.value = val
+            self._lock = __import__("threading").Lock()
+
+        def get_lock(self):
+            return self._lock
+
+    class _FakeEvent:
+        def __init__(self):
+            self._set = False
+
+        def is_set(self):
+            return self._set
+
+        def set(self):
+            self._set = True
+
+    class _FakeQueue(_queue.Queue):
+        def cancel_join_thread(self):
+            pass
+
+        def close(self):
+            pass
+
+        def join_thread(self):
+            pass
+
+    class _FailingBridge:
+        def __init__(self, _cfg, _emit):
+            self._output_epoch = 0
+            self._command_output_enabled = False
+            self._estop_latched = False
+            self.ownership = SimpleNamespace(active=False, state="OFF", snapshot=lambda: {"state": "OFF"}, ros_clock=lambda: 0)
+            self._status = {"state": "starting", "error": None}
+
+        def _revoke_locked(self, **_kw):
+            pass
+
+        def status(self):
+            return dict(self._status)
+
+        def _run(self):
+            # Mimic RosBridgeRunner.run() catching an Exception and setting state='error' without re-raising
+            self._status = {"state": "error", "error": "RuntimeError: missing _v23_ik_cpp"}
+
+    status_q = _FakeQueue(maxsize=2)
+    channels = {
+        "boot": "boot-err-test",
+        "parent_pid": 1,
+        "parent_generation": _FakeVal(0),
+        "core_epoch": _FakeVal(-1),
+        "ownership_active": _FakeVal(False),
+        "capture_ready": _FakeVal(False),
+        "capture_ready_at": _FakeVal(0.0),
+        "failure_stop": _FakeEvent(),
+        "observer_ros_enabled": False,
+        "status": status_q,
+        "observers": _FakeQueue(maxsize=4),
+        "observer_ros": _FakeQueue(maxsize=4),
+        "replay": _FakeQueue(maxsize=4),
+        "hooks": _FakeQueue(maxsize=4),
+        "hook_replies": _FakeQueue(maxsize=4),
+    }
+    host = ControlWorkerHost(
+        {"node_name": "test_err_worker"},
+        channels,
+        None,
+        bridge_factory=_FailingBridge,
+        parent_liveness_cls=lambda _pid: SimpleNamespace(is_alive=lambda: True, parent=None),
+    )
+    host.run()
+    posted = status_q.get_nowait()
+    assert posted["state"] == "error"
+    assert "missing _v23_ik_cpp" in posted["error"]
