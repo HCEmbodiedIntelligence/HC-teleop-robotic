@@ -5,6 +5,7 @@ import time
 from typing import Any
 
 from ..diagnostic_logs import _is_routine_safety_stop
+from .qos_graph_inspector import is_graph_qos_mismatch, qos_mismatch_key
 
 
 _GROUP_LABELS = {
@@ -35,14 +36,17 @@ def _collect_qos_mismatches(status_payload: dict[str, Any]) -> list[dict[str, An
     rec_items = rec_exec.get("qos_mismatches") or []
     if isinstance(rec_items, list):
         collected.extend(item for item in rec_items if isinstance(item, dict))
-    seen: set[tuple[str, str, str]] = set()
+    native_topics = {
+        str(item.get("topic") or "")
+        for item in collected
+        if not is_graph_qos_mismatch(item) and item.get("topic")
+    }
+    seen: set[tuple[str, ...]] = set()
     unique: list[dict[str, Any]] = []
     for item in collected:
-        key = (
-            str(item.get("topic") or ""),
-            str(item.get("endpoint_kind") or ""),
-            str(item.get("event_type") or ""),
-        )
+        if is_graph_qos_mismatch(item) and str(item.get("topic") or "") in native_topics:
+            continue
+        key = qos_mismatch_key(item)
         if key in seen:
             continue
         seen.add(key)
@@ -178,8 +182,9 @@ def evaluate_active_blockers(
     # 3. QoS incompatibilities
     qos_mismatches = _collect_qos_mismatches(status_payload)
     if qos_mismatches:
-        topics = [str(m.get("topic") or "<unknown>") for m in qos_mismatches[:4]]
-        more = f" 等 {len(qos_mismatches)} 个话题" if len(qos_mismatches) > 4 else ""
+        unique_topics = list(dict.fromkeys(str(m.get("topic") or "<unknown>") for m in qos_mismatches))
+        topics = unique_topics[:4]
+        more = f" 等 {len(unique_topics)} 个话题" if len(unique_topics) > 4 else ""
         detail = f"话题 {', '.join(topics)}{more} 存在 QoS 协议不兼容，请检查发布者与订阅者可靠性或持久化策略"
         items.append(
             {

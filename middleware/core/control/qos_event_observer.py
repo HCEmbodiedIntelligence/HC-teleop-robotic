@@ -64,6 +64,8 @@ class QosEventObserver:
         self._mismatches = {}
         self._graph_mismatches = {}
         self._last_reported = {}
+        self._owner_identities = []
+        self._owner_topics = {}
         self._last_graph_scan = 0.0
         self._closing = False
         self._started = False
@@ -123,8 +125,21 @@ class QosEventObserver:
             self._group = ReentrantCallbackGroup()
             self._executor = create_single_threaded_executor(SingleThreadedExecutor, context=context)
             self._executor.add_node(self._observer)
+            owner_identities = []
             for owner in self._nodes:
+                try:
+                    owner_name = str(owner.get_name() or '').strip()
+                except Exception:
+                    owner_name = ''
+                ns_fn = getattr(owner, 'get_namespace', None)
+                try:
+                    owner_ns = str(ns_fn() or '/').strip() if callable(ns_fn) else '/'
+                except Exception:
+                    owner_ns = '/'
+                if owner_name:
+                    owner_identities.append((owner_name, owner_ns or '/'))
                 self._attach_owner_handlers(owner)
+            self._owner_identities = owner_identities
             self._thread = threading.Thread(target=self._run,
                 name='qos-event-observer', daemon=True)
             self._update(running=True)
@@ -142,9 +157,12 @@ class QosEventObserver:
         if self._observer is None:
             return 0
         pub_ids = {id(ep) for ep in owner.publishers}
+        owner_topics: set[str] = set()
         for endpoint in (*owner.publishers, *owner.subscriptions):
             kind = 'publisher' if id(endpoint) in pub_ids else 'subscription'
             topic = str(getattr(endpoint, 'topic_name', '') or getattr(endpoint, 'topic', '') or '')
+            if topic and topic not in {'/rosout', '/parameter_events'}:
+                owner_topics.add(topic)
             try:
                 node_name = str(owner.get_name())
             except Exception:
@@ -172,6 +190,8 @@ class QosEventObserver:
                     self._handler_meta[handler] = meta
                     self._observer.add_waitable(handler)
                 attached += 1
+        with self._lock:
+            self._owner_topics[owner] = owner_topics
         self._update(moved=len(self._entries), moved_total=self._state['moved_total'] + attached)
         return attached
 
@@ -248,6 +268,18 @@ class QosEventObserver:
                             )
                         )
                 detached += 1
+            if owner in self._owner_topics:
+                try:
+                    remaining_topics: set[str] = set()
+                    for ep in (*getattr(owner, 'publishers', ()), *getattr(owner, 'subscriptions', ())):
+                        if ep is endpoint:
+                            continue
+                        tname = str(getattr(ep, 'topic_name', '') or getattr(ep, 'topic', '') or '').strip()
+                        if tname and tname not in {'/rosout', '/parameter_events'}:
+                            remaining_topics.add(tname)
+                    self._owner_topics[owner] = remaining_topics
+                except Exception:
+                    pass
             if detached:
                 self._entries = kept
                 with self._exec_lock:
@@ -284,19 +316,54 @@ class QosEventObserver:
         )
 
     def inspect_graph(self):
-        """Non-intrusive ROS 2 Graph API QoS compatibility scan across owned nodes."""
-        from .qos_graph_inspector import inspect_node_qos_mismatches
+        """Non-intrusive ROS 2 Graph API QoS compatibility scan across owned nodes.
 
-        found: dict[tuple[str, str, str], dict] = {}
-        for owner in self._nodes:
-            for item in inspect_node_qos_mismatches(owner):
-                key = (item['topic'], item['endpoint_kind'], item['event_type'])
-                found[key] = item
+        When the dedicated `_observer` node is running, all graph RPCs execute on
+        `_observer` (never touching control `owner` node or endpoint handles cross-thread).
+        When called directly without a started observer, falls back to querying `self._nodes`.
+        """
+        from .qos_graph_inspector import (
+            discover_node_topics_via_graph,
+            inspect_node_qos_mismatches,
+            qos_mismatch_key,
+        )
+
+        with self._lock:
+            cached_topics: set[str] = set()
+            for tset in self._owner_topics.values():
+                cached_topics.update(tset)
+            identities = list(self._owner_identities)
+
+        found: dict[tuple[str, ...], dict] = {}
+        has_observer = False
+        with self._exec_lock:
+            obs = self._observer
+            if obs is not None:
+                has_observer = True
+                if (
+                    callable(getattr(obs, 'get_publishers_info_by_topic', None))
+                    and callable(getattr(obs, 'get_subscriptions_info_by_topic', None))
+                ):
+                    target_topics = set(cached_topics)
+                    for node_name, node_ns in identities:
+                        discovered = discover_node_topics_via_graph(obs, node_name, node_ns)
+                        if discovered:
+                            target_topics.update(discovered)
+                    for item in inspect_node_qos_mismatches(obs, topics=target_topics):
+                        found[qos_mismatch_key(item)] = item
+
+        if not has_observer:
+            for owner in self._nodes:
+                for item in inspect_node_qos_mismatches(owner):
+                    found[qos_mismatch_key(item)] = item
+
         to_report = []
         now_mono = time.monotonic()
         with self._lock:
             native_topics = {rec.get('topic') for rec in self._mismatches.values()}
             changed = set(found) != set(self._graph_mismatches)
+            for stale_key in set(self._graph_mismatches) - set(found):
+                self._last_reported.pop(stale_key, None)
             updated_graph = {}
             for key, item in found.items():
                 prev = self._graph_mismatches.get(key)

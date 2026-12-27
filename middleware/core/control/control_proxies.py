@@ -341,75 +341,7 @@ class IsolatedRosBridge:
             if not local_qos:
                 result["qos_events"] = dict(core_qos)
             else:
-                merged_map: dict[tuple[str, str, str], dict[str, Any]] = {}
-                for src in (local_qos, core_qos):
-                    for item in src.get("mismatches") or ():
-                        if not isinstance(item, dict):
-                            continue
-                        mkey = (
-                            str(item.get("topic") or ""),
-                            str(item.get("endpoint_kind") or ""),
-                            str(item.get("event_type") or ""),
-                        )
-                        cur_count = int(item.get("count") or item.get("total_count") or 0)
-                        prev = merged_map.get(mkey)
-                        if prev is None:
-                            entry = dict(item)
-                            entry["count"] = cur_count
-                            merged_map[mkey] = entry
-                        else:
-                            prev["count"] = int(prev.get("count") or 0) + cur_count
-                            cur_first = item.get("first_seen")
-                            prev_first = prev.get("first_seen")
-                            if isinstance(cur_first, (int, float)) and cur_first > 0 and (
-                                not isinstance(prev_first, (int, float)) or prev_first <= 0 or cur_first < prev_first
-                            ):
-                                prev["first_seen"] = cur_first
-                            cur_last = item.get("last_seen")
-                            prev_last = prev.get("last_seen")
-                            if isinstance(cur_last, (int, float)) and (
-                                not isinstance(prev_last, (int, float)) or cur_last > prev_last
-                            ):
-                                prev["last_seen"] = cur_last
-                            prev_node = str(prev.get("node") or "").strip()
-                            cur_node = str(item.get("node") or "").strip()
-                            if cur_node:
-                                nodes = [n for n in prev_node.split(",") if n]
-                                if cur_node not in nodes:
-                                    nodes.append(cur_node)
-                                prev["node"] = ",".join(nodes)
-                merged_mismatches = list(merged_map.values())
-                mismatch_total = sum(int(m.get("count") or 0) for m in merged_mismatches)
-                merged_error = "; ".join(
-                    dict.fromkeys(
-                        part
-                        for part in (
-                            str(local_qos.get("error") or "").strip(),
-                            str(core_qos.get("error") or "").strip(),
-                        )
-                        if part
-                    )
-                )
-                merged_qos = {
-                    **local_qos,
-                    **core_qos,
-                    "enabled": bool(local_qos.get("enabled") or core_qos.get("enabled")),
-                    "running": bool(local_qos.get("running") or core_qos.get("running")),
-                    "thread_alive": bool(local_qos.get("thread_alive") or core_qos.get("thread_alive")),
-                    "moved": int(local_qos.get("moved") or 0) + int(core_qos.get("moved") or 0),
-                    "moved_total": int(local_qos.get("moved_total") or 0) + int(core_qos.get("moved_total") or 0),
-                    "restored": int(local_qos.get("restored") or 0) + int(core_qos.get("restored") or 0),
-                    "error": merged_error,
-                    "active": bool(core_qos.get("active") or local_qos.get("active") or merged_mismatches),
-                    "mismatches": merged_mismatches,
-                    "mismatch_topics": len(merged_mismatches),
-                    "mismatch_total": mismatch_total,
-                }
-                if "total_events" in core_qos or "total_events" in local_qos:
-                    merged_qos["total_events"] = mismatch_total
-                else:
-                    merged_qos.pop("total_events", None)
-                result["qos_events"] = merged_qos
+                result["qos_events"] = merge_qos_event_snapshots(local_qos, core_qos)
         result["isolated_control_process"] = True
         if core.get("state") != "running":
             result.update(state=core.get("state", "starting"), error=core.get("error"))
@@ -621,4 +553,90 @@ class IsolatedRosBridge:
 
     def flush_recording_events(self, timeout: float = 2.0) -> None:
         return self._client.flush_recording_events(timeout)
+
+
+def merge_qos_event_snapshots(
+    local_qos: dict[str, Any],
+    core_qos: dict[str, Any],
+) -> dict[str, Any]:
+    """Merge parent and isolated-control-child QoS snapshots without double-counting graph scans."""
+    from .qos_graph_inspector import is_graph_qos_mismatch, qos_mismatch_key
+
+    native_topics = {
+        str(item.get("topic") or "")
+        for src in (local_qos, core_qos)
+        for item in (src.get("mismatches") or ())
+        if isinstance(item, dict) and not is_graph_qos_mismatch(item) and item.get("topic")
+    }
+    merged_map: dict[tuple[str, ...], dict[str, Any]] = {}
+    for src in (local_qos, core_qos):
+        for item in src.get("mismatches") or ():
+            if not isinstance(item, dict):
+                continue
+            graph_item = is_graph_qos_mismatch(item)
+            topic = str(item.get("topic") or "")
+            if graph_item and topic in native_topics:
+                continue
+            mkey = qos_mismatch_key(item)
+            cur_count = int(item.get("count") or item.get("total_count") or 0)
+            prev = merged_map.get(mkey)
+            if prev is None:
+                entry = dict(item)
+                entry["count"] = cur_count
+                merged_map[mkey] = entry
+            else:
+                prev_count = int(prev.get("count") or 0)
+                prev["count"] = max(prev_count, cur_count) if graph_item else (prev_count + cur_count)
+                cur_first = item.get("first_seen")
+                prev_first = prev.get("first_seen")
+                if isinstance(cur_first, (int, float)) and cur_first > 0 and (
+                    not isinstance(prev_first, (int, float)) or prev_first <= 0 or cur_first < prev_first
+                ):
+                    prev["first_seen"] = cur_first
+                cur_last = item.get("last_seen")
+                prev_last = prev.get("last_seen")
+                if isinstance(cur_last, (int, float)) and (
+                    not isinstance(prev_last, (int, float)) or cur_last > prev_last
+                ):
+                    prev["last_seen"] = cur_last
+                prev_node = str(prev.get("node") or "").strip()
+                cur_node = str(item.get("node") or "").strip()
+                if cur_node:
+                    nodes = [n for n in prev_node.split(",") if n]
+                    if cur_node not in nodes:
+                        nodes.append(cur_node)
+                    prev["node"] = ",".join(nodes)
+    merged_mismatches = list(merged_map.values())
+    mismatch_total = sum(int(m.get("count") or 0) for m in merged_mismatches)
+    unique_topics = {str(m.get("topic") or "") for m in merged_mismatches if m.get("topic")}
+    merged_error = "; ".join(
+        dict.fromkeys(
+            part
+            for part in (
+                str(local_qos.get("error") or "").strip(),
+                str(core_qos.get("error") or "").strip(),
+            )
+            if part
+        )
+    )
+    merged_qos = {
+        **local_qos,
+        **core_qos,
+        "enabled": bool(local_qos.get("enabled") or core_qos.get("enabled")),
+        "running": bool(local_qos.get("running") or core_qos.get("running")),
+        "thread_alive": bool(local_qos.get("thread_alive") or core_qos.get("thread_alive")),
+        "moved": int(local_qos.get("moved") or 0) + int(core_qos.get("moved") or 0),
+        "moved_total": int(local_qos.get("moved_total") or 0) + int(core_qos.get("moved_total") or 0),
+        "restored": int(local_qos.get("restored") or 0) + int(core_qos.get("restored") or 0),
+        "error": merged_error,
+        "active": bool(core_qos.get("active") or local_qos.get("active") or merged_mismatches),
+        "mismatches": merged_mismatches,
+        "mismatch_topics": len(unique_topics) if unique_topics else len(merged_mismatches),
+        "mismatch_total": mismatch_total,
+    }
+    if "total_events" in core_qos or "total_events" in local_qos:
+        merged_qos["total_events"] = mismatch_total
+    else:
+        merged_qos.pop("total_events", None)
+    return merged_qos
 
