@@ -183,6 +183,7 @@ class MiddlewareRuntime:
         self._control_watch_task = None
         self._manifest_yaml_cache: tuple[Any, list[str], list[str], list[str], list[str]] | None = None
         self._diag_summary_cache: tuple[tuple[int, int], list[dict[str, Any]]] | None = None
+        self._last_status_snapshot: tuple[float, dict[str, Any]] | None = None
         self._perf_sampler = SystemPerformanceSampler()
 
         # 领域协作者（组合替代上帝类）
@@ -329,7 +330,7 @@ class MiddlewareRuntime:
             on_frame=self._handle_camera_ros_message,
             camera_topics=list(self._cameras_by_topic),
         )
-        self.ros._diagnostics_status_provider = self.status
+        self.ros._diagnostics_status_provider = self.diagnostics_status
         self.recorder.configure_corrections(self.config["ros"])
         base_recorder.takeovers = TakeoverLog(self.ros.ownership.ros_clock)
         self.ros.ownership.manual_changed = base_recorder.takeovers.manual_changed
@@ -528,6 +529,7 @@ class MiddlewareRuntime:
         async with self._restart_lock:
             await self.stop()
             self._diag_summary_cache = None
+            self._last_status_snapshot = None
             diagnostics = getattr(self, "diagnostics", None)
             if callable(getattr(diagnostics, "mark_runtime_restart", None)):
                 diagnostics.mark_runtime_restart()
@@ -886,7 +888,17 @@ class MiddlewareRuntime:
             drag_status=live_drag_for_blockers,
             session_id=str(getattr(diagnostics, "current_session_id", "") or ""),
         )
+        self._last_status_snapshot = (time.monotonic(), payload)
         return payload
+
+    def diagnostics_status(self, *, max_age_s: float = 2.0) -> dict[str, Any]:
+        """Return a recent status snapshot for /diagnostics without redundant full status recomputation."""
+        cached = self._last_status_snapshot
+        if self._stopping:
+            return cached[1] if cached is not None else {}
+        if cached is not None and (time.monotonic() - cached[0]) < max_age_s:
+            return cached[1]
+        return self.status()
 
 
 _PUBLIC_PATHS = frozenset(
