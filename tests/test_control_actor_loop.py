@@ -575,52 +575,15 @@ def test_parse_cpu_list_and_pin_control_actor_cpu(monkeypatch):
     assert control_process._parse_cpu_list('1-3, 6, 8-9\n') == {1, 2, 3, 6, 8, 9}
     assert control_process._parse_cpu_list('') == set()
 
-    monkeypatch.setenv('HC_CONTROL_CPU', 'off')
-    assert control_process._pin_control_actor_cpu() == (None, None, None)
-
-    monkeypatch.setenv('HC_CONTROL_CPU', 'invalid')
-    assert control_process._pin_control_actor_cpu() == (None, None, None)
-
-    if hasattr(os, 'sched_getaffinity'):
-        orig = os.sched_getaffinity(0)
-        if orig:
-            cpu = next(iter(orig))
-            set_calls = []
-            monkeypatch.setenv('HC_CONTROL_CPU', str(cpu))
-            monkeypatch.setattr(os, 'sched_setaffinity', lambda pid, mask: set_calls.append((pid, set(mask))))
-            from unittest.mock import mock_open
-            import builtins
-            real_open = builtins.open
-            def fake_open(path, *a, **k):
-                if path == '/sys/devices/system/cpu/online':
-                    return mock_open(read_data=','.join(map(str, sorted(orig))))()
-                if path == '/sys/devices/system/cpu/isolated':
-                    return mock_open(read_data=str(cpu))()
-                return real_open(path, *a, **k)
-            monkeypatch.setattr(builtins, 'open', fake_open)
-            got_orig, non_iso, target_cpu = control_process._pin_control_actor_cpu()
-            assert got_orig == orig
-            assert target_cpu == cpu
-            if len(orig) > 1:
-                assert non_iso is not None
-                assert cpu not in non_iso
-                assert set_calls == [(0, non_iso)]
-
-            set_calls.clear()
-            monkeypatch.setenv('HC_CONTROL_CPU', 'auto')
-            def fake_open_isolated(path, *a, **k):
-                if path == '/sys/devices/system/cpu/online':
-                    return mock_open(read_data='0-11')()
-                if path == '/sys/devices/system/cpu/isolated':
-                    return mock_open(read_data='1-3')()
-                return real_open(path, *a, **k)
-            monkeypatch.setattr(builtins, 'open', fake_open_isolated)
-            monkeypatch.setattr(os, 'sched_getaffinity', lambda pid: {0, 4, 5, 6, 7, 8, 9, 10, 11})
-            got_orig2, non_iso2, target_cpu2 = control_process._pin_control_actor_cpu()
-            assert got_orig2 == {0, 4, 5, 6, 7, 8, 9, 10, 11}
-            assert target_cpu2 == 3
-            assert non_iso2 is not None and 3 not in non_iso2
-            assert set_calls == [(0, non_iso2)]
+    # CPU isolation is delegated exclusively to systemd slices (`hc-rt.slice`):
+    # _pin_control_actor_cpu never calls sched_setaffinity in user space.
+    set_calls = []
+    if hasattr(os, 'sched_setaffinity'):
+        monkeypatch.setattr(os, 'sched_setaffinity', lambda pid, mask: set_calls.append((pid, set(mask))))
+    for val in ('off', 'invalid', '0', 'auto'):
+        monkeypatch.setenv('HC_CONTROL_CPU', val)
+        assert control_process._pin_control_actor_cpu() == (None, None, None)
+    assert set_calls == []
 
 
 def test_actor_checkpoint_separates_hot_path_from_snapshot_and_copies_joint_state():

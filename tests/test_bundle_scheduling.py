@@ -73,7 +73,8 @@ def test_only_stream_thread_sets_idle_policy(media_pool, monkeypatch):
     thread = threading.Thread(target=bg.configure_bundle_encoder, args=(cpus,))
     thread.start()
     thread.join(timeout=2)
-    assert calls == [(thread.ident, (0, 5, 0)), (thread.ident, (0, cpus))]
+    # Only sets SCHED_IDLE on the stream thread; CPU isolation is enforced solely by systemd slices.
+    assert calls == [(thread.ident, (0, 5, 0))]
     assert thread.ident != threading.get_ident()
 
     def denied(*args):
@@ -81,7 +82,7 @@ def test_only_stream_thread_sets_idle_policy(media_pool, monkeypatch):
 
     monkeypatch.setattr(os, "sched_setscheduler", denied)
     bg.configure_bundle_encoder(cpus)
-    assert len(calls) == 2  # With no idle priority, keep the existing mask.
+    assert len(calls) == 1
 
 
 def test_bundle_encode_cpus_and_worker_init_succeed_on_4_core_ci_host(media_pool, monkeypatch, tmp_path):
@@ -115,7 +116,8 @@ def test_bundle_encode_cpus_and_worker_init_succeed_on_4_core_ci_host(media_pool
         process_name="hc-artifact-worker",
         online_path=str(online_12),
     )
-    assert pinned == [frozenset({11})]
+    # Zero user-space sched_setaffinity; systemd hc-background.slice owns CPU isolation.
+    assert pinned == []
     assert bg._artifact_cpus == frozenset({8, 9, 10, 11})
     assert bg._artifact_online_cpus == frozenset(range(12))
     assert bg.bundle_encode_cpus(X1L) == {8, 9, 10, 11}

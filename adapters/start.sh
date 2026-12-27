@@ -137,20 +137,15 @@ _wait_for_solver_startup() {
   kill -0 "${solver_pid}" 2>/dev/null
 }
 
-SUPPORT_TASKSET=()
 hc_load_cpu_topology "${PROJECT_ROOT}"
-if [[ "${HC_TOPOLOGY_ACTIVE:-0}" == "1" ]]; then
-  export RMW_FASTRTPS_PUBLICATION_MODE="${RMW_FASTRTPS_PUBLICATION_MODE:-ASYNCHRONOUS}"
-  [[ "${HC_SUPPORT_CPUS}" != "off" ]] && SUPPORT_TASKSET=(taskset -c "${HC_SUPPORT_CPUS}")
-  log "启用 12 核控制绑核 (${HC_CPU_TOPOLOGY_RESOLVED:-builtin}): C++逆解->CPU ${HC_V23_CPU}, 控制支撑->CPU ${HC_SUPPORT_CPUS}"
-fi
+export RMW_FASTRTPS_PUBLICATION_MODE="${RMW_FASTRTPS_PUBLICATION_MODE:-ASYNCHRONOUS}"
 
 SOLVER_NICE_PREFIX=()
 if nice -n "${HC_V23_NICE:--15}" true >/dev/null 2>&1; then
   SOLVER_NICE_PREFIX=(nice -n "${HC_V23_NICE:--15}")
 fi
 SOLVER_LOG="${LOG_DIR}/${CONTROL_BACKEND}_solver.log"
-setsid "${SUPPORT_TASKSET[@]}" "${SOLVER_NICE_PREFIX[@]}" /usr/bin/python3 "${PROJECT_ROOT}/tools/runtime/process_supervisor.py" --parent "$$" -- "${CONTROLLER_COMMAND[@]}" \
+setsid "${SOLVER_NICE_PREFIX[@]}" /usr/bin/python3 "${PROJECT_ROOT}/tools/runtime/process_supervisor.py" --parent "$$" -- "${CONTROLLER_COMMAND[@]}" \
   >"${SOLVER_LOG}" 2>&1 &
 SOLVER_PID="$!"
 PIDS+=("${SOLVER_PID}")
@@ -163,34 +158,14 @@ if [[ "${CONTROL_BACKEND}" == motion ]]; then
 fi
 
 _resolve_teleop_cpu() {
-  local cpu="${HC_TELEOP_CPU-auto}"
-  case "${cpu,,}" in
-    off|none|false|"")
-      return 0 ;;
-    auto)
-      if [[ "${HC_TOPOLOGY_ACTIVE:-0}" == "1" ]]; then
-        printf '%s' "${HC_SUPPORT_CPUS:-5-6}"
-      fi
-      return 0 ;;
-    1|2|3|4)
-      warn "拒绝将 Python 低频状态机节点绑定到实时独占核 CPU ${cpu}，改用支撑核 ${HC_SUPPORT_CPUS:-5-6}" >&2
-      if [[ "${HC_TOPOLOGY_ACTIVE:-0}" == "1" ]]; then
-        printf '%s' "${HC_SUPPORT_CPUS:-5-6}"
-      fi
-      return 0 ;;
-  esac
-  printf '%s' "${cpu}"
+  # CPU isolation is managed solely by systemd slices; never taskset in user space.
+  return 0
 }
 
 TELEOP_COMMAND=(
   /usr/bin/python3 -u "${PROJECT_ROOT}/adapters/nodes/arm_controller.py"
   --config "${ARM_CONFIG}" --backend "${CONTROL_BACKEND}"
 )
-TELEOP_CPU="$(_resolve_teleop_cpu)"
-if [[ -n "${TELEOP_CPU}" ]]; then
-  log "将 VR 遥操作控制节点绑定到 CPU ${TELEOP_CPU}"
-  TELEOP_COMMAND=(taskset -c "${TELEOP_CPU}" "${TELEOP_COMMAND[@]}")
-fi
 
 log "启动 VR 到标准机器人接口控制节点..."
 setsid /usr/bin/python3 "${PROJECT_ROOT}/tools/runtime/process_supervisor.py" --parent "$$" -- "${TELEOP_COMMAND[@]}" \

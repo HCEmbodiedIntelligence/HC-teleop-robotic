@@ -75,15 +75,12 @@ def bundle_encode_cpus(job: dict) -> frozenset[int]:
 
 
 def configure_bundle_encoder(cpus: frozenset[int]) -> None:
-    """Linux pid 0 targets the calling stream thread, before it starts codec threads."""
+    """Set SCHED_IDLE on the calling transcode thread; CPU isolation stays in systemd slices."""
     if not cpus or not hasattr(os, 'SCHED_IDLE'):
         return
     try:
-        # Never widen the mask unless the lower scheduling class is in effect.
         os.sched_setscheduler(0, os.SCHED_IDLE, os.sched_param(0))
-        os.sched_setaffinity(0, cpus)
     except (AttributeError, OSError, ValueError):
-        # The original low-priority single-core worker remains a valid fallback.
         return
 
 

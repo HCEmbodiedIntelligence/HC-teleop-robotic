@@ -239,7 +239,7 @@ def test_p0_4_snapshot_avoids_deepcopy_and_isolates_cache(monkeypatch):
 def test_d1_cpu_pinning_multicore_fallback_and_nice(monkeypatch):
     from middleware.core.control import control_worker
 
-    if hasattr(builtins, "open") and hasattr(control_worker.os, "sched_getaffinity"):
+    if hasattr(control_worker.os, "sched_setaffinity"):
         monkeypatch.setenv("HC_CONTROL_CPU", "auto")
         set_calls = []
         monkeypatch.setattr(
@@ -247,26 +247,10 @@ def test_d1_cpu_pinning_multicore_fallback_and_nice(monkeypatch):
             "sched_setaffinity",
             lambda pid, mask: set_calls.append((pid, set(mask))),
         )
-        monkeypatch.setattr(
-            control_worker.os,
-            "sched_getaffinity",
-            lambda _pid: set(range(8)),
-        )
-        real_open = builtins.open
-
-        def fake_open(path, *a, **kw):
-            if path == "/sys/devices/system/cpu/online":
-                return mock_open(read_data="0-7")()
-            if path == "/sys/devices/system/cpu/isolated":
-                return mock_open(read_data="")()
-            return real_open(path, *a, **kw)
-
-        monkeypatch.setattr(builtins, "open", fake_open)
-        orig, non_iso, target_cpu = control_worker._pin_control_actor_cpu()
-        assert orig == set(range(8))
-        assert target_cpu == 7
-        assert non_iso == set(range(7))
-        assert set_calls == [(0, set(range(7)))]
+        # CPU isolation is delegated exclusively to systemd slices (`hc-rt.slice`):
+        # _pin_control_actor_cpu never calls sched_setaffinity in user space.
+        assert control_worker._pin_control_actor_cpu() == (None, None, None)
+        assert set_calls == []
 
     # _elevate_control_priority handles unprivileged PermissionError cleanly.
     monkeypatch.setenv("HC_CONTROL_NICE", "-10")
