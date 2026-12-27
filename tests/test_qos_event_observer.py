@@ -696,3 +696,230 @@ def test_qos_graph_inspector_deduplicates_against_native_dds_mismatch():
     obs.inspect_graph()
     assert len(reported) == reported_before
     assert obs.status()["mismatch_total"] == 1
+
+
+def test_inspect_graph_uses_observer_node_without_touching_owner_and_preserves_multi_pair(fake):
+    """When running, inspect_graph queries self._observer (never owner) and preserves multiple pairs per topic."""
+
+    class _FakeQos:
+        def __init__(self, rel, dur="VOLATILE"):
+            self.reliability = SimpleNamespace(name=rel)
+            self.durability = SimpleNamespace(name=dur)
+            self.liveliness = SimpleNamespace(name="AUTOMATIC")
+
+    owner_graph_calls = []
+
+    def _forbidden_owner_query(topic):
+        owner_graph_calls.append(topic)
+        raise AssertionError(f"owner graph API must not be called cross-thread for {topic}")
+
+    fake.endpoint.topic_name = "/cam/color"
+    fake.owner.get_publishers_info_by_topic = _forbidden_owner_query
+    fake.owner.get_subscriptions_info_by_topic = _forbidden_owner_query
+
+    observer_queries = []
+
+    def _obs_pubs(topic):
+        observer_queries.append(("pub", topic))
+        if topic == "/cam/color":
+            return [SimpleNamespace(node_name="cam_pub", qos_profile=_FakeQos("BEST_EFFORT"))]
+        if topic == "/late/topic":
+            return [SimpleNamespace(node_name="late_pub", qos_profile=_FakeQos("RELIABLE", "VOLATILE"))]
+        return []
+
+    def _obs_subs(topic):
+        observer_queries.append(("sub", topic))
+        if topic == "/cam/color":
+            return [
+                SimpleNamespace(node_name="sub_a", qos_profile=_FakeQos("RELIABLE")),
+                SimpleNamespace(node_name="sub_b", qos_profile=_FakeQos("RELIABLE")),
+            ]
+        if topic == "/late/topic":
+            return [SimpleNamespace(node_name="late_sub", qos_profile=_FakeQos("RELIABLE", "TRANSIENT_LOCAL"))]
+        return []
+
+    fake.observer.get_publishers_info_by_topic = _obs_pubs
+    fake.observer.get_subscriptions_info_by_topic = _obs_subs
+    fake.observer.get_publisher_names_and_types_by_node = lambda name, ns: [("/late/topic", ["std_msgs/msg/String"])]
+    fake.observer.get_subscriber_names_and_types_by_node = lambda name, ns: []
+
+    reported = []
+    obs = module.QosEventObserver([fake.owner], enabled=True, on_mismatch=reported.append)
+    assert obs.start()
+    try:
+        results = obs.inspect_graph()
+        assert owner_graph_calls == []
+        assert any(t == "/cam/color" for _, t in observer_queries)
+        assert any(t == "/late/topic" for _, t in observer_queries)
+        cam_pairs = sorted(
+            (m["publisher_node"], m["subscriber_node"])
+            for m in obs.status()["mismatches"]
+            if m["topic"] == "/cam/color"
+        )
+        assert cam_pairs == [("cam_pub", "sub_a"), ("cam_pub", "sub_b")]
+        late_items = [m for m in obs.status()["mismatches"] if m["topic"] == "/late/topic"]
+        assert len(late_items) == 1
+        assert obs.status()["mismatch_total"] == 3
+        assert len(results) == 3
+    finally:
+        obs.close()
+
+
+def test_cross_process_qos_merge_and_active_blockers_dedup_graph_pairs():
+    """IsolatedRosBridge cross-process merge deduplicates native vs graph and avoids summing duplicate graph pairs."""
+    from middleware.core.control.active_blockers import _collect_qos_mismatches
+    from middleware.core.control.control_proxies import merge_qos_event_snapshots
+
+    pair_a = {
+        "topic": "/cam/color",
+        "endpoint_kind": "graph_pair",
+        "event_type": "GRAPH_INCOMPATIBLE_QOS",
+        "node": "cam_pub->sub_a",
+        "publisher_node": "cam_pub",
+        "subscriber_node": "sub_a",
+        "reason": "RELIABILITY(BEST_EFFORT->RELIABLE)",
+        "count": 1,
+        "first_seen": 100.0,
+        "last_seen": 101.0,
+    }
+    pair_b = {
+        "topic": "/cam/color",
+        "endpoint_kind": "graph_pair",
+        "event_type": "GRAPH_INCOMPATIBLE_QOS",
+        "node": "cam_pub->sub_b",
+        "publisher_node": "cam_pub",
+        "subscriber_node": "sub_b",
+        "reason": "RELIABILITY(BEST_EFFORT->RELIABLE)",
+        "count": 1,
+        "first_seen": 100.5,
+        "last_seen": 102.0,
+    }
+    graph_on_native_topic = {
+        "topic": "/action/joint_states",
+        "endpoint_kind": "graph_pair",
+        "event_type": "GRAPH_INCOMPATIBLE_QOS",
+        "node": "pub->sub",
+        "publisher_node": "pub",
+        "subscriber_node": "sub",
+        "reason": "RELIABILITY(BEST_EFFORT->RELIABLE)",
+        "count": 1,
+        "first_seen": 100.0,
+        "last_seen": 100.0,
+    }
+    native_on_joint = {
+        "topic": "/action/joint_states",
+        "endpoint_kind": "subscription",
+        "event_type": "RCL_SUBSCRIPTION_REQUESTED_INCOMPATIBLE_QOS",
+        "node": "control_node",
+        "count": 2,
+        "first_seen": 99.0,
+        "last_seen": 103.0,
+    }
+
+    local_qos = {
+        "enabled": True,
+        "running": True,
+        "thread_alive": True,
+        "moved": 1,
+        "moved_total": 1,
+        "restored": 0,
+        "mismatches": [dict(pair_a), dict(pair_b), dict(graph_on_native_topic)],
+    }
+    core_qos = {
+        "enabled": True,
+        "running": True,
+        "thread_alive": True,
+        "moved": 2,
+        "moved_total": 2,
+        "restored": 0,
+        "mismatches": [
+            {**pair_a, "first_seen": 98.0, "last_seen": 104.0},
+            dict(native_on_joint),
+        ],
+    }
+
+    merged = merge_qos_event_snapshots(local_qos, core_qos)
+    by_topic = {}
+    for m in merged["mismatches"]:
+        by_topic.setdefault(m["topic"], []).append(m)
+
+    # 1. Both distinct graph pairs on /cam/color survive; duplicate pair_a across parent+child keeps count=1 (max).
+    assert len(by_topic["/cam/color"]) == 2
+    pair_a_merged = next(m for m in by_topic["/cam/color"] if m["subscriber_node"] == "sub_a")
+    assert pair_a_merged["count"] == 1
+    assert pair_a_merged["first_seen"] == 98.0
+    assert pair_a_merged["last_seen"] == 104.0
+    assert pair_a_merged["node"] == "cam_pub->sub_a"
+
+    # 2. Native DDS mismatch in child suppresses parent's GRAPH_INCOMPATIBLE_QOS on /action/joint_states.
+    assert len(by_topic["/action/joint_states"]) == 1
+    assert by_topic["/action/joint_states"][0]["endpoint_kind"] == "subscription"
+    assert merged["mismatch_topics"] == 2
+    assert merged["mismatch_total"] == 4  # 1 (pair_a) + 1 (pair_b) + 2 (native)
+
+    # 3. active_blockers preserves both distinct graph pairs and suppresses graph duplicate when native exists.
+    collected = _collect_qos_mismatches(
+        {
+            "ros": {"qos_events": local_qos, "control_actor": {"qos_events": core_qos}},
+        }
+    )
+    assert len(collected) == 3
+    assert sum(1 for m in collected if m["topic"] == "/cam/color") == 2
+    assert [m["endpoint_kind"] for m in collected if m["topic"] == "/action/joint_states"] == ["subscription"]
+
+
+def test_real_rclpy_observer_inspect_graph_discovers_late_multi_pair_via_observer_node():
+    """Real rclpy QosEventObserver discovers late-created endpoints & multiple pairs purely via self._observer."""
+    import os
+    import rclpy
+    from rclpy.node import Node
+    from rclpy.qos import QoSProfile, ReliabilityPolicy
+    from std_msgs.msg import String
+
+    domain_id = int(os.environ.get("ROS_DOMAIN_ID", "231"))
+    ctx = rclpy.Context()
+    ctx.init(args=[], domain_id=domain_id)
+    owner = peer_a = peer_b = None
+    obs = None
+    try:
+        owner = Node("hc_qos_late_owner", context=ctx, enable_rosout=False, start_parameter_services=False)
+        peer_a = Node("hc_qos_late_sub_a", context=ctx, enable_rosout=False, start_parameter_services=False)
+        peer_b = Node("hc_qos_late_sub_b", context=ctx, enable_rosout=False, start_parameter_services=False)
+        obs = module.QosEventObserver([owner], enabled=True)
+        assert obs.start() is True
+
+        # Ensure inspect_graph never touches owner's graph API cross-thread.
+        def _forbid(*_args, **_kwargs):
+            raise AssertionError("owner graph API must not be called while observer node is active")
+
+        owner.get_publishers_info_by_topic = _forbid
+        owner.get_subscriptions_info_by_topic = _forbid
+
+        topic = f"/hc_test_qos_late_{os.getpid()}"
+        # Late-created publisher AFTER obs.start() + two distinct incompatible subscribers on the same topic.
+        owner.create_publisher(String, topic, QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT))
+        peer_a.create_subscription(String, topic, lambda _m: None, QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE))
+        peer_b.create_subscription(String, topic, lambda _m: None, QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE))
+
+        deadline = time.monotonic() + 3.0
+        matched = []
+        while time.monotonic() < deadline:
+            obs.inspect_graph()
+            matched = [m for m in obs.status()["mismatches"] if m.get("topic") == topic]
+            if len(matched) >= 2:
+                break
+            time.sleep(0.05)
+
+        sub_nodes = sorted(m.get("subscriber_node") for m in matched)
+        assert sub_nodes == ["hc_qos_late_sub_a", "hc_qos_late_sub_b"], matched
+    finally:
+        if obs is not None:
+            obs.close()
+        for n in (peer_b, peer_a, owner):
+            if n is not None:
+                try:
+                    n.destroy_node()
+                except Exception:
+                    pass
+        if ctx.ok():
+            ctx.shutdown()

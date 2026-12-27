@@ -1,10 +1,12 @@
 """Standard ROS 2 Graph API QoS compatibility inspector (zero private rclpy mutation).
 
-Inspects offered vs requested QoS profiles via `node.get_publishers_info_by_topic()` and
-`node.get_subscriptions_info_by_topic()` at low frequency (e.g. 0.5-1 Hz). This provides
-deterministic DDS QoS incompatibility detection without touching internal `rclpy`
-waitables or callback-group entity sets, and also works when `HC_QOS_EVENT_OBSERVER=0`
-or for late-created endpoints.
+Inspects offered vs requested QoS profiles via `get_publishers_info_by_topic()` and
+`get_subscriptions_info_by_topic()` at low frequency (e.g. 0.5-1 Hz). When
+`QosEventObserver` is enabled, periodic scanning runs on its dedicated observer node
+without touching control owner handles and automatically covers late-created endpoints.
+When `HC_QOS_EVENT_OBSERVER=0`, `QosEventObserver.start()` acts as a full kill-switch
+(creating no observer node or background thread), while callers can still invoke
+`inspect_node_qos_mismatches(node)` or `observer.inspect_graph()` directly on demand.
 """
 from __future__ import annotations
 
@@ -104,26 +106,103 @@ def inspect_topic_qos_compatibility(
     return findings
 
 
+_INTERNAL_TOPICS = frozenset({"/rosout", "/parameter_events"})
+
+
+def is_graph_qos_mismatch(item: dict[str, Any]) -> bool:
+    return (
+        str(item.get("event_type") or "") == "GRAPH_INCOMPATIBLE_QOS"
+        or str(item.get("endpoint_kind") or "") == "graph_pair"
+    )
+
+
+def qos_mismatch_key(item: dict[str, Any]) -> tuple[str, ...]:
+    """Canonical deduplication key for native DDS and Graph API QoS mismatches."""
+    topic = str(item.get("topic") or "")
+    endpoint_kind = str(item.get("endpoint_kind") or "")
+    event_type = str(item.get("event_type") or "")
+    if is_graph_qos_mismatch(item):
+        return (
+            topic,
+            endpoint_kind,
+            event_type,
+            str(item.get("publisher_node") or ""),
+            str(item.get("subscriber_node") or ""),
+            str(item.get("reason") or ""),
+        )
+    return (topic, endpoint_kind, event_type)
+
+
+def discover_node_topics_via_graph(
+    query_node: Any,
+    node_name: str,
+    node_namespace: str = "/",
+) -> set[str] | None:
+    """Discover a target node's topics via `query_node`'s ROS Graph API without touching the target node."""
+    if query_node is None or not node_name:
+        return None
+    get_pubs = getattr(query_node, "get_publisher_names_and_types_by_node", None)
+    get_subs = getattr(query_node, "get_subscriber_names_and_types_by_node", None)
+    if not callable(get_pubs) and not callable(get_subs):
+        return None
+    topics: set[str] = set()
+    succeeded = False
+    ns = str(node_namespace or "/").strip() or "/"
+    for fn in (get_pubs, get_subs):
+        if not callable(fn):
+            continue
+        try:
+            entries = fn(node_name, ns) or ()
+            succeeded = True
+        except Exception:
+            continue
+        for entry in entries:
+            tname = str(entry[0] if isinstance(entry, (tuple, list)) and entry else entry or "").strip()
+            if tname and tname not in _INTERNAL_TOPICS:
+                topics.add(tname)
+    return topics if succeeded else None
+
+
 def inspect_node_qos_mismatches(
     node: Any,
     topics: list[str] | tuple[str, ...] | set[str] | None = None,
+    *,
+    query_node: Any | None = None,
 ) -> list[dict[str, Any]]:
-    """Query standard ROS 2 graph API on `node` for QoS incompatibilities across topics."""
-    if node is None:
+    """Query standard ROS 2 graph API for QoS incompatibilities across topics.
+
+    When `query_node` is supplied, all graph RPCs execute on `query_node` rather than
+    acquiring `node`'s handle. When `topics` is also supplied, `node.publishers` and
+    `node.subscriptions` are never touched at all.
+    """
+    graph_node = query_node if query_node is not None else node
+    if graph_node is None:
         return []
-    get_pubs = getattr(node, "get_publishers_info_by_topic", None)
-    get_subs = getattr(node, "get_subscriptions_info_by_topic", None)
+    get_pubs = getattr(graph_node, "get_publishers_info_by_topic", None)
+    get_subs = getattr(graph_node, "get_subscriptions_info_by_topic", None)
     if not callable(get_pubs) or not callable(get_subs):
         return []
     if topics is None:
+        if node is None:
+            return []
         topic_set: set[str] = set()
-        for ep in (*getattr(node, "publishers", ()), *getattr(node, "subscriptions", ())):
-            tname = str(getattr(ep, "topic_name", "") or getattr(ep, "topic", "") or "").strip()
-            if tname and tname not in {"/rosout", "/parameter_events"}:
-                topic_set.add(tname)
+        for attr in ("publishers", "subscriptions"):
+            try:
+                endpoints = tuple(getattr(node, attr, ()) or ())
+            except Exception:
+                endpoints = ()
+            for ep in endpoints:
+                try:
+                    tname = str(getattr(ep, "topic_name", "") or getattr(ep, "topic", "") or "").strip()
+                except Exception:
+                    continue
+                if tname and tname not in _INTERNAL_TOPICS:
+                    topic_set.add(tname)
         target_topics = sorted(topic_set)
     else:
-        target_topics = sorted({str(t).strip() for t in topics if str(t).strip()})
+        target_topics = sorted(
+            {str(t).strip() for t in topics if str(t).strip() and str(t).strip() not in _INTERNAL_TOPICS}
+        )
 
     now_wall = time.time()
     all_findings: list[dict[str, Any]] = []
