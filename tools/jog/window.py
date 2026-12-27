@@ -339,6 +339,7 @@ class WaistJogWindow(JogPanelLayout):
         self._call_http_action("login", "中间件登录成功")
 
     def _request_resume(self) -> None:
+        observed_gen = getattr(self.session.http_client, "observed_safety_generation", None)
         answer = QtWidgets.QMessageBox.question(
             self,
             "确认解除安全锁",
@@ -348,12 +349,23 @@ class WaistJogWindow(JogPanelLayout):
             QtWidgets.QMessageBox.No,
         )
         if answer == QtWidgets.QMessageBox.Yes:
+            current_gen = getattr(self.session.http_client, "observed_safety_generation", None)
+            if observed_gen is not None and current_gen is not None and current_gen != observed_gen:
+                self._set_message("弹窗确认期间发生了新的急停事件，已取消解除，请重新确认现场安全", error=True)
+                return
             self._call_http_action(
                 "resume",
                 "安全锁已解除！请等待上方变为「硬件输出: 已允许 ✓」后，点击「② 开启面板控制 (AUTO)」。",
+                observed_safety_generation=observed_gen,
             )
 
-    def _call_http_action(self, action: str, ok_text: str) -> None:
+    def _call_http_action(
+        self,
+        action: str,
+        ok_text: str,
+        *,
+        observed_safety_generation: int | None = None,
+    ) -> None:
         if self._pending_action is not None:
             self._set_message("上一请求尚未结束，仍可随时急停", error=True)
             return
@@ -368,7 +380,11 @@ class WaistJogWindow(JogPanelLayout):
         if action == "disable" and self.session.drag_tracker.any_drag_enabled():
             self.ros_node.publish_drag_command(ArmDragStateTracker.build_command_json(both=False))
         token = self.edit_pass.text() if action == "login" else ""
-        observed_gen = getattr(self.session.http_client, "observed_safety_generation", None)
+        observed_gen = (
+            observed_safety_generation
+            if observed_safety_generation is not None
+            else getattr(self.session.http_client, "observed_safety_generation", None)
+        )
         self._pending_action = cancelled = threading.Event()
 
         def work():
