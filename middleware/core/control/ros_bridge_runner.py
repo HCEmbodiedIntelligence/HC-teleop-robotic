@@ -99,6 +99,8 @@ class RosBridgeRunner:
         self.hand_executor: Any = None
         self.hand_executor_thread: threading.Thread | None = None
         self.executor_thread: threading.Thread | None = None
+        self.diagnostics_thread: threading.Thread | None = None
+        self._diagnostics_stop = threading.Event()
         self.context: Any = None
         self.robot_api_boundary: Any = None
         self.dataset_process: Any = None
@@ -685,6 +687,22 @@ class RosBridgeRunner:
             if not bridge._actor_targets:
                 bridge._actor_checkpoint(allow_snapshot=True)
 
+    def _diagnostics_publish_loop(self, diag_pub: Any) -> None:
+        from .ros_diagnostics_publisher import publish_diagnostic_array
+
+        bridge = self.bridge
+        while not self._diagnostics_stop.is_set() and not bridge._stop.is_set():
+            try:
+                provider = getattr(bridge, "_diagnostics_status_provider", None)
+                payload = provider() if callable(provider) else bridge.status()
+                if self._diagnostics_stop.is_set() or bridge._stop.is_set():
+                    break
+                publish_diagnostic_array(self.telemetry_node, diag_pub, payload)
+            except Exception:
+                pass
+            if self._diagnostics_stop.wait(2.0):
+                break
+
     def _spin_normal_loop(self, get_message: Any, set_message_fields: Any) -> None:
         from .qos_event_observer import QosEventObserver
 
@@ -739,38 +757,45 @@ class RosBridgeRunner:
             target=self.executor.spin, name="ros-bridge-executor", daemon=True
         )
         self.executor_thread.start()
+        if diag_pub is not None:
+            self._diagnostics_stop.clear()
+            self.diagnostics_thread = threading.Thread(
+                target=self._diagnostics_publish_loop,
+                args=(diag_pub,),
+                name="ros-diagnostics-publisher",
+                daemon=True,
+            )
+            self.diagnostics_thread.start()
 
         last_discovery = 0.0
         last_discovered: list[dict[str, Any]] | None = None
-        while not bridge._stop.is_set():
-            bridge._drain_commands(
-                self.node, self.publishers, get_message, set_message_fields, wait=0.01
-            )
-            bridge._tick_replay_alignment(self.node, self.publishers, get_message)
-            now = time.monotonic()
-            if now - last_discovery >= 2.0:
-                if self.dataset_process is not None:
-                    self.dataset_process.check()
-                discovered = [
-                    {"topic": name, "types": types}
-                    for name, types in self.node.get_topic_names_and_types()
-                ]
-                if discovered != last_discovered:
-                    bridge._set_status(discovered_topics=discovered)
-                    last_discovered = discovered
-                if diag_pub is not None:
-                    try:
-                        from .ros_diagnostics_publisher import publish_diagnostic_array
-
-                        provider = getattr(bridge, "_diagnostics_status_provider", None)
-                        payload = provider() if callable(provider) else bridge.status()
-                        publish_diagnostic_array(self.telemetry_node, diag_pub, payload)
-                    except Exception:
-                        pass
-                last_discovery = now
+        try:
+            while not bridge._stop.is_set():
+                bridge._drain_commands(
+                    self.node, self.publishers, get_message, set_message_fields, wait=0.01
+                )
+                bridge._tick_replay_alignment(self.node, self.publishers, get_message)
+                now = time.monotonic()
+                if now - last_discovery >= 2.0:
+                    if self.dataset_process is not None:
+                        self.dataset_process.check()
+                    discovered = [
+                        {"topic": name, "types": types}
+                        for name, types in self.node.get_topic_names_and_types()
+                    ]
+                    if discovered != last_discovered:
+                        bridge._set_status(discovered_topics=discovered)
+                        last_discovered = discovered
+                    last_discovery = now
+        finally:
+            self._diagnostics_stop.set()
 
     def _teardown(self) -> None:
         bridge = self.bridge
+        self._diagnostics_stop.set()
+        if self.diagnostics_thread is not None:
+            self.diagnostics_thread.join(timeout=5.0)
+            self.diagnostics_thread = None
         obs_still_alive = False
         if bridge._control_actor_mode:
             with bridge._lock:

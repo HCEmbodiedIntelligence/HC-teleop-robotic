@@ -62,6 +62,9 @@ def build_diagnostic_entries(status_payload: dict[str, Any]) -> list[dict[str, A
         else:
             level = LEVEL_OK
             msg = f"profile={manifest.get('active_profile_id') or 'unknown'}"
+        joint_names = manifest.get("joint_names")
+        if not isinstance(joint_names, (list, tuple)):
+            joint_names = manifest.get("observed_joints") or ()
         entries.append(
             {
                 "name": "HC/HardwareManifest",
@@ -70,8 +73,8 @@ def build_diagnostic_entries(status_payload: dict[str, Any]) -> list[dict[str, A
                 "message": msg,
                 "values": {
                     "active_profile_id": str(manifest.get("active_profile_id") or ""),
-                    "arm_mode": str(manifest.get("arm_mode") or ""),
-                    "observed_joint_count": str(len(manifest.get("observed_joints") or ())),
+                    "robot_model": str(manifest.get("robot_model") or ""),
+                    "observed_joint_count": str(len(joint_names)),
                     "readonly_groups": ",".join(readonly),
                 },
             }

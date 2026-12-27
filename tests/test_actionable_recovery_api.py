@@ -952,10 +952,18 @@ def test_step3_journald_source_read_journal_protected_and_ros_diagnostics(tmp_pa
     assert 1 in recovered_ids and 2 in recovered_ids, "Historical errors/warnings must survive max_entries ring wrap"
     assert 44 in recovered_ids
 
-    # 4. ROS /diagnostics pure-Python entry builder
+    # 4. ROS /diagnostics pure-Python entry builder (verified against real infer_manifest_from_observations keys)
+    from middleware.core.robot.hardware_manifest import infer_manifest_from_observations
+
+    real_manifest = infer_manifest_from_observations(
+        active_profile_id="x1",
+        expected_arm_joints=["arm_l1", "arm_r1"],
+        expected_waist_joints=["leg_1", "leg_2", "zhi"],
+        observed_joint_names=["leg_1", "leg_2", "zhi", "arm_l1", "arm_r1"],
+    )
     entries = build_diagnostic_entries({
         "active_blockers": {"state": "ready", "headline": "系统就绪", "items": []},
-        "hardware_manifest": {"profile_mismatch": {"message": "left arm missing"}, "controllable_groups": {}},
+        "hardware_manifest": real_manifest,
         "ros": {
             "state": "running",
             "domain_id": 14,
@@ -966,9 +974,81 @@ def test_step3_journald_source_read_journal_protected_and_ros_diagnostics(tmp_pa
     })
     by_name = {e["name"]: e for e in entries}
     assert by_name["HC/ActiveBlockers"]["level"] == LEVEL_OK
-    assert by_name["HC/HardwareManifest"]["level"] == LEVEL_ERROR
+    assert by_name["HC/HardwareManifest"]["level"] == LEVEL_OK
+    assert by_name["HC/HardwareManifest"]["values"]["robot_model"] == "x1"
+    assert by_name["HC/HardwareManifest"]["values"]["observed_joint_count"] == "5"
+    assert "arm_mode" not in by_name["HC/HardwareManifest"]["values"]
     assert by_name["HC/Performance"]["level"] == LEVEL_WARN
     assert by_name["HC/Topic/action/joint_states"]["level"] == LEVEL_WARN
+
+    mismatch_entries = build_diagnostic_entries({
+        "hardware_manifest": {"profile_mismatch": {"message": "left arm missing"}, "controllable_groups": {}},
+    })
+    assert mismatch_entries[0]["level"] == LEVEL_ERROR
+
+    # 4b. MiddlewareRuntime.diagnostics_status() reuses fresh status snapshot without recomputing
+    rt = MiddlewareRuntime(validate_config({"ros": {"enabled": False}, "vr": {"enabled": False}}), tmp_path)
+    status_calls = [0]
+    orig_status = rt.status
+
+    def _counting_status():
+        status_calls[0] += 1
+        return orig_status()
+
+    rt.status = _counting_status  # type: ignore[method-assign]
+    snap1 = rt.diagnostics_status(max_age_s=2.0)
+    assert status_calls[0] == 1 and snap1["status"] == "ok"
+    snap2 = rt.diagnostics_status(max_age_s=2.0)
+    assert status_calls[0] == 1 and snap2 is snap1
+    # Stale snapshot triggers a fresh status() call
+    rt._last_status_snapshot = (rt._last_status_snapshot[0] - 5.0, snap1)
+    rt.diagnostics_status(max_age_s=2.0)
+    assert status_calls[0] == 2
+
+    # 4c. RosBridgeRunner runs /diagnostics publishing on a dedicated thread, never on _spin_normal_loop
+    import threading as _threading
+    from middleware.core.control import ros_diagnostics_publisher as _rdp
+    from middleware.core.control.ros_bridge_runner import RosBridgeRunner
+
+    provider_threads: list[str] = []
+    published_ev = _threading.Event()
+    orig_pub_fn = _rdp.publish_diagnostic_array
+
+    def _fake_publish(_node, _pub, _payload):
+        published_ev.set()
+        return 1
+
+    _rdp.publish_diagnostic_array = _fake_publish  # type: ignore[assignment]
+    try:
+        stop_ev = _threading.Event()
+        fake_bridge = SimpleNamespace(
+            _stop=stop_ev,
+            _control_actor_mode=False,
+            _qos_event_observer=None,
+            config={"publish_ros_diagnostics": True},
+            _diagnostics_status_provider=lambda: (
+                provider_threads.append(_threading.current_thread().name) or {"status": "ok"}
+            ),
+            status=lambda: {"status": "ok"},
+        )
+        runner = RosBridgeRunner(fake_bridge)
+        runner.telemetry_node = SimpleNamespace()
+        runner._diagnostics_stop.clear()
+        runner.diagnostics_thread = _threading.Thread(
+            target=runner._diagnostics_publish_loop,
+            args=(object(),),
+            name="ros-diagnostics-publisher",
+            daemon=True,
+        )
+        runner.diagnostics_thread.start()
+        assert published_ev.wait(timeout=2.0)
+        assert provider_threads and all(name == "ros-diagnostics-publisher" for name in provider_threads)
+        stop_ev.set()
+        runner._diagnostics_stop.set()
+        runner.diagnostics_thread.join(timeout=2.0)
+        assert not runner.diagnostics_thread.is_alive()
+    finally:
+        _rdp.publish_diagnostic_array = orig_pub_fn  # type: ignore[assignment]
 
     # 5. JournaldLogSource filters [HC-DIAG ERROR]/[HC-DIAG WARNING] (including ANSI-colored echoes)
     echo_resp = SimpleNamespace(
