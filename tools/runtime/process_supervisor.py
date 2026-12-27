@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import signal
 import subprocess
+import sys
 import time
 
 
@@ -21,11 +22,31 @@ def group_members(group):
     return members
 
 
+def _enter_target_slice(slice_unit, tag):
+    if not slice_unit:
+        return False
+    repo_root = str(Path(__file__).resolve().parents[2])
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    try:
+        from tools.runtime.process_policy import enter_systemd_slice
+
+        return enter_systemd_slice(slice_unit, tag=tag or 'supervised')
+    except Exception:
+        return False
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--parent', type=int, required=True)
     parser.add_argument('--grace', type=float, default=3.0)
     parser.add_argument('--pass-fd', type=int)
+    parser.add_argument(
+        '--slice',
+        choices=('hc-rt.slice', 'hc-support.slice', 'hc-media.slice', 'hc-background.slice'),
+        default='',
+    )
+    parser.add_argument('--slice-tag', default='')
     parser.add_argument('command', nargs=argparse.REMAINDER)
     args = parser.parse_args()
     command = args.command[1:] if args.command[:1] == ['--'] else args.command
@@ -43,6 +64,11 @@ def main():
         signal.signal(sig, stop)
     if os.getppid() != args.parent:
         return 1
+    if args.slice:
+        # Enter the target systemd cgroup v2 slice BEFORE spawning `child` so
+        # the child (and all threads it creates) inherit the slice from instruction 0.
+        tag = args.slice_tag or Path(command[0]).name
+        _enter_target_slice(args.slice, tag)
     if args.pass_fd is None:
         child = subprocess.Popen(command)
     else:

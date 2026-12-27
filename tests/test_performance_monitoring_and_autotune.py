@@ -2512,3 +2512,249 @@ def test_step1_systemd_slices_and_slice_managed_affinity(monkeypatch):
         assert process_policy.current_systemd_slice(cg_file) == "hc-rt.slice"
     finally:
         cg_file.unlink(missing_ok=True)
+
+
+def test_systemd_slice_placement_mover_install_fence_and_rtprio_activation(tmp_path: Path, monkeypatch):
+    import subprocess
+    import threading
+    from types import SimpleNamespace
+    from middleware.core.control import control_worker
+    from tools.runtime import process_policy
+
+    repo_root = Path(__file__).resolve().parents[1]
+    install_script = repo_root / "tools/runtime/systemd/install_slices.sh"
+    mover_script = repo_root / "tools/runtime/systemd/hc-move-to-slice"
+    assert install_script.is_file() and mover_script.is_file()
+
+    # 1. install_slices.sh --apply --fence-system --allow-user must call `systemctl set-property`
+    # with ONE unit per invocation (never `user.slice system.slice` together) and install helper/sudoers/limits.
+    install_root = tmp_path / "sysroot"
+    stub_dir = tmp_path / "stubs"
+    stub_dir.mkdir()
+    systemctl_log = tmp_path / "systemctl.log"
+    stub_systemctl = stub_dir / "systemctl"
+    stub_systemctl.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        f'printf "%s\\n" "$*" >> "{systemctl_log}"\n'
+        'if [[ "${1:-}" == "set-property" ]]; then\n'
+        '  shift\n'
+        '  while [[ "${1:-}" == --* ]]; do shift; done\n'
+        '  unit="${1:-}"; shift || true\n'
+        '  [[ -n "${unit}" && $# -ge 1 ]] || { echo "missing unit or property" >&2; exit 2; }\n'
+        '  for assign in "$@"; do\n'
+        '    [[ "${assign}" == *=* ]] || { echo "Invalid assignment: ${assign}" >&2; exit 1; }\n'
+        '  done\n'
+        'fi\n',
+        encoding="utf-8",
+    )
+    stub_systemctl.chmod(0o755)
+    stub_visudo = stub_dir / "visudo"
+    stub_visudo.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    stub_visudo.chmod(0o755)
+
+    env_inst = {
+        "PATH": f"{stub_dir}:/usr/bin:/bin",
+        "HOME": str(tmp_path),
+        "HC_INSTALL_ROOT": str(install_root),
+        "HC_INSTALL_SYSTEMCTL_BIN": str(stub_systemctl),
+        "HC_INSTALL_VISUDO_BIN": str(stub_visudo),
+    }
+    res_inst = subprocess.run(
+        ["bash", str(install_script), "--apply", "--fence-system", "--allow-user", "testop"],
+        env=env_inst,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "Installed" in res_inst.stdout
+    for sl in ("hc-rt.slice", "hc-support.slice", "hc-media.slice", "hc-background.slice"):
+        assert (install_root / "etc/systemd/system" / sl).is_file()
+    installed_helper = install_root / "usr/local/libexec/hc-move-to-slice"
+    assert installed_helper.is_file() and os.access(installed_helper, os.X_OK)
+    sudoers_text = (install_root / "etc/sudoers.d/hc-teleop-slices").read_text(encoding="utf-8")
+    assert "testop ALL=(root) NOPASSWD: /usr/local/libexec/hc-move-to-slice" in sudoers_text
+    assert "env_reset" in sudoers_text
+    limits_text = (install_root / "etc/security/limits.d/99-hc-teleop-rt.conf").read_text(encoding="utf-8")
+    assert "testop - rtprio 80" in limits_text and "testop - nice -20" in limits_text
+
+    sc_lines = systemctl_log.read_text(encoding="utf-8").splitlines()
+    assert "daemon-reload" in sc_lines
+    assert any(line.startswith("start hc-rt.slice ") for line in sc_lines)
+    sp_lines = [line for line in sc_lines if line.startswith("set-property --runtime ")]
+    assert any(line.startswith("set-property --runtime user.slice AllowedCPUs=") for line in sp_lines)
+    assert any(line.startswith("set-property --runtime system.slice AllowedCPUs=") for line in sp_lines)
+
+    # 2. hc-move-to-slice enforces slice allowlist, UID ownership, no-op fast path, and busctl StartTransientUnit.
+    fake_proc = tmp_path / "fake_proc"
+    pid_dir = fake_proc / "4242"
+    pid_dir.mkdir(parents=True)
+    cg_path = pid_dir / "cgroup"
+    cg_path.write_text("0::/user.slice/user-1000.slice/session.scope\n", encoding="utf-8")
+    busctl_log = tmp_path / "busctl.log"
+    stub_busctl = stub_dir / "busctl"
+    stub_busctl.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        f'printf "%s\\n" "$*" >> "{busctl_log}"\n'
+        f'printf "0::/hc-rt.slice/hc-solver-4242.scope\\n" > "{cg_path}"\n',
+        encoding="utf-8",
+    )
+    stub_busctl.chmod(0o755)
+    stub_sc_cat = stub_dir / "systemctl_cat"
+    stub_sc_cat.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    stub_sc_cat.chmod(0o755)
+
+    my_uid = str(os.getuid())
+    base_mover_env = {
+        "PATH": "/usr/sbin:/usr/bin:/sbin:/bin",
+        "HC_MOVE_PROC_ROOT": str(fake_proc),
+        "HC_MOVE_BUSCTL_BIN": str(stub_busctl),
+        "HC_MOVE_SYSTEMCTL_BIN": str(stub_sc_cat),
+        "HC_MOVE_TEST_SUDO_UID": my_uid,
+    }
+    # Disallowed slice rejected
+    bad_slice = subprocess.run([str(mover_script), "system.slice", "4242"], env=base_mover_env, capture_output=True)
+    assert bad_slice.returncode == 2
+    # Cross-UID move rejected
+    bad_uid = subprocess.run(
+        [str(mover_script), "hc-rt.slice", "4242"],
+        env={**base_mover_env, "HC_MOVE_TEST_SUDO_UID": str(os.getuid() + 9999)},
+        capture_output=True,
+    )
+    assert bad_uid.returncode == 1
+    # Valid move invokes busctl StartTransientUnit with exact slice & PIDs signature
+    ok_move = subprocess.run(
+        [str(mover_script), "hc-rt.slice", "4242", "Control_RT"],
+        env=base_mover_env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert ok_move.returncode == 0
+    bus_call = busctl_log.read_text(encoding="utf-8").strip()
+    assert "StartTransientUnit ssa(sv)a(sa(sv)) hc-control_rt-4242-" in bus_call
+    assert "Slice s hc-rt.slice PIDs au 1 4242 CollectMode s inactive-or-failed 0" in bus_call
+    # Second call when already in hc-rt.slice is an instant no-op (no second busctl call)
+    subprocess.run([str(mover_script), "hc-rt.slice", "4242", "Control_RT"], env=base_mover_env, check=True)
+    assert len(busctl_log.read_text(encoding="utf-8").splitlines()) == 1
+
+    # 3. process_policy.enter_systemd_slice & apply_process_role: main thread migrates, thread-only/aux threads never do.
+    seen_cmds: list[list[str]] = []
+    cg_other = tmp_path / "cg_other"
+    cg_other.write_text("0::/hc-media.slice/hc-middleware.scope\n", encoding="utf-8")
+    assert process_policy.enter_systemd_slice(
+        "hc-rt.slice",
+        pid=4242,
+        tag="control_rt",
+        helper_path="/usr/local/libexec/hc-move-to-slice",
+        proc_cgroup_path=cg_other,
+        runner=lambda cmd: (seen_cmds.append(list(cmd)) or SimpleNamespace(returncode=0, stderr="")),
+    ) is True
+    assert len(seen_cmds) == 1
+    assert seen_cmds[0][-3:] == ["hc-rt.slice", "4242", "control_rt"]
+
+    slice_calls: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        process_policy,
+        "enter_systemd_slice",
+        lambda sl, *, tag="proc", **_kw: (slice_calls.append((sl, tag)) or True),
+    )
+    pol_ctrl = process_policy.apply_process_role(
+        "control_rt", apply_nice=False, online_cpus=set(range(12)), allowed_cpus=set(range(12))
+    )
+    assert pol_ctrl.applied_slice is True and pol_ctrl.slice_unit == "hc-rt.slice"
+    assert slice_calls == [("hc-rt.slice", "control_rt")]
+
+    # Thread-only role `qos_observer` and secondary threads MUST NEVER migrate the process slice.
+    slice_calls.clear()
+    pol_qos = process_policy.apply_process_role(
+        "qos_observer", apply_nice=False, online_cpus=set(range(12)), allowed_cpus=set(range(12))
+    )
+    assert pol_qos.applied_slice is False and slice_calls == []
+    thread_results: list[bool] = []
+    t = threading.Thread(
+        target=lambda: thread_results.append(
+            process_policy.apply_process_role(
+                "artifact_worker", apply_nice=False, online_cpus=set(range(12)), allowed_cpus=set(range(12))
+            ).applied_slice
+        )
+    )
+    t.start()
+    t.join(timeout=2.0)
+    assert thread_results == [False] and slice_calls == []
+
+    # 4. control_worker.run_control_worker enters hc-rt.slice BEFORE ControlWorkerHost.run() & SCHED_FIFO activates inside hc-rt.slice.
+    order: list[str] = []
+    monkeypatch.setattr(
+        process_policy,
+        "apply_process_role",
+        lambda role, **kw: (order.append(f"slice:{role}:{kw.get('apply_slice')}") or SimpleNamespace(applied_slice=True)),
+    )
+
+    class _DummyHost:
+        def __init__(self, *_a, **_kw):
+            order.append("host_init")
+
+        def run(self):
+            order.append("host_run")
+
+    monkeypatch.setattr(control_worker, "ControlWorkerHost", _DummyHost)
+    control_worker.run_control_worker({}, {}, None, parent_liveness_cls=lambda _p: None)
+    assert order == ["slice:control_rt:True", "host_init", "host_run"]
+
+    fifo_calls: list[tuple[int, int, int]] = []
+    monkeypatch.setenv("HC_CONTROL_RTPRIO", "40")
+    monkeypatch.setattr(process_policy, "current_systemd_slice", lambda *_a, **_kw: "hc-rt.slice")
+    monkeypatch.setattr(
+        os,
+        "sched_setscheduler",
+        lambda pid, pol, param: fifo_calls.append((pid, pol, param.sched_priority)),
+        raising=False,
+    )
+    assert control_worker._elevate_control_rtprio() is True
+    assert fifo_calls == [(0, os.SCHED_FIFO, 40)]
+
+    # 5. run_generic_controller.sh preserves HC_V23_RTPRIO=42 when inside hc-rt.slice (and zeroes it outside).
+    fake_proj = tmp_path / "proj_rt_slice"
+    (fake_proj / "tools/runtime").mkdir(parents=True)
+    (fake_proj / "middleware").mkdir(parents=True)
+    (fake_proj / "install_motion/humanoid_motion_server/lib/humanoid_motion_server").mkdir(parents=True)
+    (fake_proj / "adapters/robots/x1").mkdir(parents=True)
+    for rel in ("tools/runtime/common_env.sh", "tools/runtime/motion_paths.sh", "run_generic_controller.sh"):
+        dst = fake_proj / rel
+        dst.write_bytes((repo_root / rel).read_bytes())
+        dst.chmod(0o755)
+    (fake_proj / "adapters/robots/x1/controller_v23.yml").write_text("joints: []\n", encoding="utf-8")
+    stub_solver = fake_proj / "install_motion/humanoid_motion_server/lib/humanoid_motion_server/humanoid_motion_control_node"
+    stub_solver.write_text(
+        '#!/usr/bin/env bash\nprintf "V23=%s RT=%s\\n" "${HC_V23_CPU:-}" "${HC_V23_RTPRIO:-}"\n',
+        encoding="utf-8",
+    )
+    stub_solver.chmod(0o755)
+    cg_in_rt = tmp_path / "cg_in_rt"
+    cg_in_rt.write_text("0::/hc-rt.slice/hc-v23-solver-123.scope\n", encoding="utf-8")
+    res_in_rt = subprocess.run(
+        [str(fake_proj / "run_generic_controller.sh"), "--run"],
+        env={
+            "PATH": "/usr/bin:/bin",
+            "HOME": str(tmp_path),
+            "HC_ROBOT_CONFIG_ROOT": str(fake_proj / "adapters/robots"),
+            "HC_ROBOT_NAME": "x1",
+            "HC_MOTION_CPP_BIN": str(stub_solver),
+            "HC_CONTROLLER_CONFIG": str(fake_proj / "adapters/robots/x1/controller_v23.yml"),
+            "_HC_PROC_CGROUP_FILE": str(cg_in_rt),
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "V23=off RT=42" in res_in_rt.stdout, res_in_rt.stdout
+
+    # 6. Launchers wire --slice flags into process_supervisor.py.
+    adapters_sh = (repo_root / "adapters/start.sh").read_text(encoding="utf-8")
+    middleware_sh = (repo_root / "middleware/start.sh").read_text(encoding="utf-8")
+    assert "--slice hc-rt.slice" in adapters_sh
+    assert "--slice hc-support.slice" in adapters_sh
+    assert "--slice hc-media.slice" in middleware_sh
+    assert "--slice hc-background.slice" in middleware_sh

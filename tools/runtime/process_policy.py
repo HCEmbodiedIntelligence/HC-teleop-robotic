@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 import os
 from pathlib import Path
-from typing import Any
+import re
+import shutil
+import subprocess
+import threading
+from typing import Any, Callable
 
 from tools.runtime.cpu_topology import (
     CpuTopology,
@@ -43,6 +48,23 @@ ROLE_TO_SLICE: dict[str, str] = {
     "artifact_worker": "hc-background.slice",
 }
 
+ALLOWED_SLICES: frozenset[str] = frozenset(ROLE_TO_SLICE.values())
+# Thread-only roles run inside another process (e.g. control_worker or server.py)
+# and must NEVER migrate the owning PID's cgroup slice.
+THREAD_ONLY_ROLES: frozenset[str] = frozenset({"qos_observer"})
+DEFAULT_SLICE_HELPER = "/usr/local/libexec/hc-move-to-slice"
+_SLICE_WARNED: set[tuple[str, str]] = set()
+_SLICE_WARN_LOCK = threading.Lock()
+
+
+def _warn_slice_once(slice_unit: str, reason: str, message: str) -> None:
+    key = (slice_unit, reason)
+    with _SLICE_WARN_LOCK:
+        if key in _SLICE_WARNED:
+            return
+        _SLICE_WARNED.add(key)
+    logging.getLogger(__name__).warning("%s", message)
+
 
 def resolve_role_slice(role: str) -> str:
     """Return the declarative systemd slice unit owning CPU isolation for `role`."""
@@ -67,6 +89,106 @@ def current_systemd_slice(proc_cgroup_path: Path = Path("/proc/self/cgroup")) ->
     return ""
 
 
+def enter_systemd_slice(
+    slice_unit: str,
+    *,
+    pid: int | None = None,
+    tag: str = "proc",
+    helper_path: str | None = None,
+    proc_cgroup_path: Path | None = None,
+    runner: Callable[..., Any] | None = None,
+) -> bool:
+    """Move `pid` (default: current process) into one of the 4 allowlisted `hc-*.slice` units.
+
+    Uses the installed locked-down helper `/usr/local/libexec/hc-move-to-slice`
+    (directly as root, or via non-interactive `sudo -n` when configured by
+    `sudo ./tools/runtime/systemd/install_slices.sh --apply --allow-user $USER`).
+    Never prompts for passwords and never falls back to user-space `sched_setaffinity`.
+    """
+    if slice_unit not in ALLOWED_SLICES:
+        raise ValueError(f"Disallowed systemd slice: {slice_unit!r}; expected one of {sorted(ALLOWED_SLICES)}")
+    target_pid = os.getpid() if pid is None else int(pid)
+    if target_pid <= 0:
+        raise ValueError(f"Invalid target pid: {target_pid}")
+    cg_path = Path(proc_cgroup_path) if proc_cgroup_path is not None else Path(f"/proc/{target_pid}/cgroup")
+    if current_systemd_slice(cg_path) == slice_unit:
+        return True
+    if os.name != "posix":
+        return False
+    if os.environ.get("HC_SYSTEMD_SLICE_ENTER", "1").strip().lower() in {"0", "false", "off", "no"}:
+        return False
+    is_root = hasattr(os, "geteuid") and os.geteuid() == 0
+    env_helper = "" if is_root else os.environ.get("HC_SYSTEMD_SLICE_HELPER", "").strip()
+    if os.environ.get("PYTEST_CURRENT_TEST") and runner is None and helper_path is None and not env_helper:
+        return False
+
+    resolved_helper = helper_path or env_helper
+    if not resolved_helper:
+        if os.path.isfile(DEFAULT_SLICE_HELPER) and os.access(DEFAULT_SLICE_HELPER, os.X_OK):
+            resolved_helper = DEFAULT_SLICE_HELPER
+        elif is_root:
+            repo_helper = Path(__file__).resolve().parent / "systemd" / "hc-move-to-slice"
+            if repo_helper.is_file() and os.access(repo_helper, os.X_OK):
+                resolved_helper = str(repo_helper)
+    if not resolved_helper or (runner is None and not (os.path.isfile(resolved_helper) and os.access(resolved_helper, os.X_OK))):
+        _warn_slice_once(
+            slice_unit,
+            "helper_missing",
+            f"[systemd-slice] {slice_unit} helper not installed ({DEFAULT_SLICE_HELPER}); "
+            "run `sudo ./tools/runtime/systemd/install_slices.sh --apply --fence-system --allow-user $USER` "
+            "to enable kernel CPU isolation and SCHED_FIFO",
+        )
+        return False
+
+    safe_tag = re.sub(r"[^a-z0-9_-]+", "-", str(tag or "proc").lower()).strip("-")[:24] or "proc"
+    if is_root:
+        cmd = [str(resolved_helper), slice_unit, str(target_pid), safe_tag]
+    else:
+        sudo_bin = shutil.which("sudo")
+        if not sudo_bin and runner is None:
+            _warn_slice_once(
+                slice_unit,
+                "sudo_missing",
+                f"[systemd-slice] sudo unavailable; cannot move pid {target_pid} into {slice_unit}",
+            )
+            return False
+        cmd = [sudo_bin or "sudo", "-n", str(resolved_helper), slice_unit, str(target_pid), safe_tag]
+
+    try:
+        if runner is not None:
+            proc = runner(cmd)
+        else:
+            proc = subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+                check=False,
+            )
+    except (OSError, subprocess.SubprocessError) as exc:
+        _warn_slice_once(
+            slice_unit,
+            "exec_error",
+            f"[systemd-slice] failed to invoke {resolved_helper} for {slice_unit}: {exc}",
+        )
+        return False
+
+    if getattr(proc, "returncode", 1) != 0:
+        err_msg = str(getattr(proc, "stderr", "") or "").strip().splitlines()
+        detail = err_msg[0][:200] if err_msg else f"rc={getattr(proc, 'returncode', 1)}"
+        _warn_slice_once(
+            slice_unit,
+            "move_failed",
+            f"[systemd-slice] could not enter {slice_unit} ({detail}); "
+            "run `sudo ./tools/runtime/systemd/install_slices.sh --apply --fence-system --allow-user $USER`",
+        )
+        return False
+    if runner is not None:
+        return True
+    return current_systemd_slice(cg_path) == slice_unit
+
+
 @dataclass(frozen=True)
 class RolePolicy:
     role: str
@@ -79,6 +201,7 @@ class RolePolicy:
     disabled: bool = False
     source_file: str = "<builtin>"
     slice_unit: str = ""
+    applied_slice: bool = False
 
 
 def _read_cpu_file(path: str) -> set[int]:
@@ -605,17 +728,26 @@ def apply_process_role(
     *,
     apply_affinity: bool = False,
     apply_nice: bool = True,
+    apply_slice: bool = True,
     online_cpus: set[int] | None = None,
     allowed_cpus: set[int] | None = None,
     repo_root: Path | None = None,
 ) -> RolePolicy:
-    """Apply nice scheduling priority only; CPU isolation is enforced solely by systemd slices.
+    """Enter the role's systemd slice (main thread only) and apply nice priority.
 
     User-space `os.sched_setaffinity` pinning is intentionally disabled so kernel
     cgroup v2 slices (`hc-rt.slice`, `hc-support.slice`, `hc-media.slice`,
     `hc-background.slice`) are the single source of truth for CPU isolation.
     """
     _ = apply_affinity  # CPU affinity is managed strictly by systemd slices.
+    target_slice = resolve_role_slice(role)
+    did_slice = False
+    if (
+        apply_slice
+        and role not in THREAD_ONLY_ROLES
+        and threading.current_thread() is threading.main_thread()
+    ):
+        did_slice = enter_systemd_slice(target_slice, tag=role)
     policy = resolve_role_policy(
         role,
         online_cpus=online_cpus,
@@ -646,5 +778,6 @@ def apply_process_role(
         degraded=policy.degraded,
         disabled=policy.disabled,
         source_file=policy.source_file,
-        slice_unit=resolve_role_slice(role),
+        slice_unit=target_slice,
+        applied_slice=did_slice,
     )

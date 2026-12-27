@@ -6,7 +6,7 @@
 # Usage:
 #   ./tools/runtime/systemd/install_slices.sh --dry-run
 #   ./tools/runtime/systemd/install_slices.sh --render-dir /tmp/hc-slices
-#   sudo ./tools/runtime/systemd/install_slices.sh --apply [--fence-system]
+#   sudo ./tools/runtime/systemd/install_slices.sh --apply [--fence-system] [--allow-user USER | --no-allow-user]
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -19,6 +19,17 @@ fi
 MODE="dry-run"
 RENDER_DIR=""
 FENCE_SYSTEM=0
+ALLOW_USER=""
+NO_ALLOW_USER=0
+if [[ "${EUID}" -eq 0 ]]; then
+  SYSTEMCTL_BIN="systemctl"
+  VISUDO_BIN="visudo"
+  INSTALL_ROOT=""
+else
+  SYSTEMCTL_BIN="${HC_INSTALL_SYSTEMCTL_BIN:-systemctl}"
+  VISUDO_BIN="${HC_INSTALL_VISUDO_BIN:-visudo}"
+  INSTALL_ROOT="${HC_INSTALL_ROOT:-}"
+fi
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -31,8 +42,13 @@ while [[ $# -gt 0 ]]; do
       MODE="apply"; shift ;;
     --fence-system)
       FENCE_SYSTEM=1; shift ;;
+    --allow-user)
+      [[ $# -ge 2 ]] || { echo "ERROR: --allow-user requires a username" >&2; exit 2; }
+      ALLOW_USER="$2"; NO_ALLOW_USER=0; shift 2 ;;
+    --no-allow-user)
+      NO_ALLOW_USER=1; ALLOW_USER=""; shift ;;
     -h|--help)
-      sed -n '2,12p' "${BASH_SOURCE[0]}"
+      sed -n '2,10p' "${BASH_SOURCE[0]}"
       exit 0 ;;
     *)
       echo "Unknown option: $1" >&2
@@ -57,8 +73,8 @@ PY
   exit 0
 fi
 
-TARGET_DIR="${RENDER_DIR:-/etc/systemd/system}"
-if [[ "${MODE}" == "apply" && "${EUID}" -ne 0 ]]; then
+TARGET_DIR="${RENDER_DIR:-${INSTALL_ROOT}/etc/systemd/system}"
+if [[ "${MODE}" == "apply" && -z "${INSTALL_ROOT}" && "${EUID}" -ne 0 ]]; then
   echo "ERROR: --apply requires root privileges (use sudo or --render-dir)" >&2
   exit 1
 fi
@@ -79,9 +95,74 @@ for name, body in sorted(units.items()):
 PY
 
 if [[ "${MODE}" == "apply" ]]; then
-  if command -v systemctl >/dev/null 2>&1; then
-    systemctl daemon-reload
+  # Install locked-down PID-to-slice mover helper so runtime launchers and spawned
+  # Python workers (control-actor, solver, recorder, artifact worker) can enter
+  # hc-*.slice cleanly without running as root.
+  HELPER_SRC="${SCRIPT_DIR}/hc-move-to-slice"
+  HELPER_DST="${INSTALL_ROOT}/usr/local/libexec/hc-move-to-slice"
+  if [[ -f "${HELPER_SRC}" ]]; then
+    mkdir -p "$(dirname -- "${HELPER_DST}")"
+    install -m 0755 "${HELPER_SRC}" "${HELPER_DST}"
+    if [[ -z "${INSTALL_ROOT}" ]]; then
+      chown root:root "${HELPER_DST}"
+    fi
+    echo "Installed ${HELPER_DST}"
+  fi
+
+  if [[ "${NO_ALLOW_USER}" -eq 0 && -z "${ALLOW_USER}" && -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
+    ALLOW_USER="${SUDO_USER}"
+  fi
+  if [[ -n "${ALLOW_USER}" ]]; then
+    if [[ ! "${ALLOW_USER}" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; then
+      echo "ERROR: invalid username for --allow-user: ${ALLOW_USER}" >&2
+      exit 2
+    fi
+    if [[ -z "${INSTALL_ROOT}" ]] && ! id -u "${ALLOW_USER}" >/dev/null 2>&1; then
+      echo "ERROR: user does not exist: ${ALLOW_USER}" >&2
+      exit 2
+    fi
+    SUDOERS_DIR="${INSTALL_ROOT}/etc/sudoers.d"
+    SUDOERS_DST="${SUDOERS_DIR}/hc-teleop-slices"
+    mkdir -p "${SUDOERS_DIR}"
+    SUDOERS_TMP="$(mktemp "${SUDOERS_DIR}/.hc-teleop-slices.XXXXXX")"
+    cat > "${SUDOERS_TMP}" <<EOF
+# Managed by HC-teleop-robotic tools/runtime/systemd/install_slices.sh
+# Allows ${ALLOW_USER} to move only their own PIDs into hc-*.slice via locked-down helper.
+Defaults!/usr/local/libexec/hc-move-to-slice env_reset, secure_path="/usr/sbin:/usr/bin:/sbin:/bin"
+${ALLOW_USER} ALL=(root) NOPASSWD: /usr/local/libexec/hc-move-to-slice
+EOF
+    chmod 0440 "${SUDOERS_TMP}"
+    if command -v "${VISUDO_BIN}" >/dev/null 2>&1; then
+      if ! "${VISUDO_BIN}" -cf "${SUDOERS_TMP}" >/dev/null 2>&1; then
+        rm -f -- "${SUDOERS_TMP}"
+        echo "ERROR: visudo validation failed for ${SUDOERS_DST}" >&2
+        exit 1
+      fi
+    fi
+    if [[ -z "${INSTALL_ROOT}" ]]; then
+      chown root:root "${SUDOERS_TMP}"
+    fi
+    mv -f -- "${SUDOERS_TMP}" "${SUDOERS_DST}"
+    echo "Installed ${SUDOERS_DST} (user=${ALLOW_USER})"
+
+    LIMITS_DIR="${INSTALL_ROOT}/etc/security/limits.d"
+    LIMITS_DST="${LIMITS_DIR}/99-hc-teleop-rt.conf"
+    mkdir -p "${LIMITS_DIR}"
+    cat > "${LIMITS_DST}" <<EOF
+# Managed by HC-teleop-robotic tools/runtime/systemd/install_slices.sh
+# Allow SCHED_FIFO (up to 80) and negative nice inside hc-rt.slice without running as root.
+${ALLOW_USER} - rtprio 80
+${ALLOW_USER} - nice -20
+EOF
+    chmod 0644 "${LIMITS_DST}"
+    echo "Installed ${LIMITS_DST} (rtprio=80, nice=-20 for ${ALLOW_USER}; re-login if ulimit -r is 0)"
+  fi
+
+  if command -v "${SYSTEMCTL_BIN}" >/dev/null 2>&1; then
+    "${SYSTEMCTL_BIN}" daemon-reload
     echo "Reloaded systemd daemon."
+    "${SYSTEMCTL_BIN}" start hc-rt.slice hc-support.slice hc-media.slice hc-background.slice
+    echo "Activated hc-rt.slice, hc-support.slice, hc-media.slice, hc-background.slice."
     if [[ "${FENCE_SYSTEM}" -eq 1 ]]; then
       SAFE_CPUS="$("${PYTHON_BIN}" - "${PROJECT_ROOT}" <<'PY'
 import sys
@@ -93,11 +174,13 @@ print(format_cpu_set(topo.safe_system_cpus))
 PY
 )"
       if [[ -n "${SAFE_CPUS}" ]]; then
-        systemctl set-property --runtime user.slice system.slice "AllowedCPUs=${SAFE_CPUS}"
-        echo "Applied runtime AllowedCPUs=${SAFE_CPUS} to user.slice and system.slice."
+        for _fenced_unit in user.slice system.slice; do
+          "${SYSTEMCTL_BIN}" set-property --runtime "${_fenced_unit}" "AllowedCPUs=${SAFE_CPUS}"
+          echo "Applied runtime AllowedCPUs=${SAFE_CPUS} to ${_fenced_unit}."
+        done
       fi
     fi
   else
-    echo "WARNING: systemctl not found; slice files written to ${TARGET_DIR} only." >&2
+    echo "WARNING: ${SYSTEMCTL_BIN} not found; slice files written to ${TARGET_DIR} only." >&2
   fi
 fi

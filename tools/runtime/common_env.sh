@@ -602,3 +602,38 @@ hc_stdout_is_journal_stream() {
   exec {_fd}>&-
   [[ -n "${_fd1_id}" && "${_fd1_id}" == "${JOURNAL_STREAM}" ]]
 }
+
+hc_enter_systemd_slice() {
+  # Move `pid` (default: current shell `$$`) into one of the 4 allowlisted HC
+  # systemd cgroup v2 slices via `/usr/local/libexec/hc-move-to-slice`.
+  local slice="$1"
+  local pid="${2:-$$}"
+  local tag="${3:-proc}"
+  case "${slice}" in
+    hc-rt.slice|hc-support.slice|hc-media.slice|hc-background.slice) ;;
+    *) return 2 ;;
+  esac
+  [[ "${HC_SYSTEMD_SLICE_ENTER:-1}" != "0" ]] || return 1
+  local cgroup_file="${_HC_PROC_CGROUP_FILE:-/proc/${pid}/cgroup}"
+  local slice_re="(^|/)${slice//./\\.}(/|$)"
+  if [[ -r "${cgroup_file}" ]] && grep -qE "${slice_re}" "${cgroup_file}" 2>/dev/null; then
+    return 0
+  fi
+
+  local helper=""
+  if [[ "${EUID}" -eq 0 ]]; then
+    if [[ -x /usr/local/libexec/hc-move-to-slice ]]; then
+      helper="/usr/local/libexec/hc-move-to-slice"
+    elif [[ -n "${PROJECT_ROOT:-}" && -x "${PROJECT_ROOT}/tools/runtime/systemd/hc-move-to-slice" ]]; then
+      helper="${PROJECT_ROOT}/tools/runtime/systemd/hc-move-to-slice"
+    fi
+    [[ -n "${helper}" ]] || return 1
+    "${helper}" "${slice}" "${pid}" "${tag}" </dev/null >/dev/null 2>&1 || return 1
+  else
+    helper="${HC_SYSTEMD_SLICE_HELPER:-/usr/local/libexec/hc-move-to-slice}"
+    [[ -x "${helper}" ]] || return 1
+    command -v sudo >/dev/null 2>&1 || return 1
+    sudo -n "${helper}" "${slice}" "${pid}" "${tag}" </dev/null >/dev/null 2>&1 || return 1
+  fi
+  [[ -r "${cgroup_file}" ]] && grep -qE "${slice_re}" "${cgroup_file}" 2>/dev/null
+}
