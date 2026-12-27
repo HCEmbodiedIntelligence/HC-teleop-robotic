@@ -1292,6 +1292,7 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
         os.environ.get("HC_MIDDLEWARE_LOG_DIR"),
         journald_units=journald_units,
         journald_identifiers=journald_identifiers,
+        journald_passthrough=(not journald_disabled),
     )
     runtime.diagnostics = diagnostics
     diagnostic_handler = DiagnosticLogHandler(diagnostics)
@@ -1308,7 +1309,6 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
     if initial_security["auth_enabled"] and not initial_security["auth_token"]:
         msg = f"[auth] LAN session token (use to log in): {ephemeral_auth_token}"
         print(msg, flush=True)
-        logging.getLogger(__name__).info(msg)
 
     def get_security_config() -> dict[str, Any]:
         return resolve_server_security(store.value)

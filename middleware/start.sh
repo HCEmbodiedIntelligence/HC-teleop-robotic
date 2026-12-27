@@ -108,7 +108,7 @@ if [[ "${_HC_JOURNAL_MODE}" == "systemd" ]]; then
     --config "${CONFIG_PATH}" "${SERVER_ARGS[@]}" &
 elif [[ "${_HC_JOURNAL_MODE}" == "pipe" ]]; then
   setsid /usr/bin/python3 "${PROJECT_ROOT}/tools/runtime/process_supervisor.py" --parent "$$" --slice hc-media.slice --slice-tag hc-middleware -- /usr/bin/python3 -u "${PROJECT_ROOT}/middleware/server.py" \
-    --config "${CONFIG_PATH}" "${SERVER_ARGS[@]}" > >(tee --output-error=warn >(systemd-cat -t hc-middleware) /dev/null 2>/dev/null) 2>&1 &
+    --config "${CONFIG_PATH}" "${SERVER_ARGS[@]}" > >(tee --output-error=warn >(sed -u -E 's/(\[auth\] LAN session token[^:]*:[[:space:]]*).*/\1[REDACTED]/' | systemd-cat -t hc-middleware) /dev/null 2>/dev/null) 2>&1 &
 else
   setsid /usr/bin/python3 "${PROJECT_ROOT}/tools/runtime/process_supervisor.py" --parent "$$" --slice hc-media.slice --slice-tag hc-middleware -- /usr/bin/python3 -u "${PROJECT_ROOT}/middleware/server.py" \
     --config "${CONFIG_PATH}" "${SERVER_ARGS[@]}" > >(tee --output-error=warn "${LOG_DIR}/middleware.log" /dev/null 2>/dev/null) 2>&1 &

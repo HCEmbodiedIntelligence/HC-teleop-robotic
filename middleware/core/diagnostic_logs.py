@@ -33,7 +33,7 @@ from aiohttp import web
 
 _SECRET = re.compile(r'(?:^|[_-])(token|password|passwd|secret|authorization|credential|api[_-]?key)(?:$|[_-])', re.I)
 _TEXT_SECRET = re.compile(r'''(?ix)
- (?<![\w-])(?P<prefix>["']?[\w-]*(?:token|password|passwd|secret|authorization|api[_-]?key)["']?\s*[:=]\s*)
+ (?<![\w-])(?P<prefix>["']?[\w-]*(?:token|password|passwd|secret|authorization|api[_-]?key)["']?(?:\s*\([^)\n]{1,64}\))?\s*[:=]\s*)
  (?:"[^"\n]*"|'[^'\n]*'|(?:Bearer|Basic)\s+[^\s,;}]+|[^\s,;}]+)
  ''')
 _CLI_SECRET = re.compile(r'(?i)(--[\w-]*(?:token|password|secret|api-key)\s+)(\S+)')
@@ -640,6 +640,8 @@ class JournaldLogSource:
         max_lines: int = 128,
         min_level: str | None = None,
         runner: Callable[..., Any] | None = None,
+        passthrough_enabled: bool | None = None,
+        allow_system_scopes: bool | None = None,
     ) -> None:
         if units is None:
             env_units = os.environ.get('HC_DIAGNOSTIC_JOURNALD_UNITS', '').strip()
@@ -670,23 +672,37 @@ class JournaldLogSource:
         self.min_level = norm_min if norm_min in _LEVELS else 'warning'
         self._min_rank = _LEVELS[self.min_level]
         self._runner = runner
+        if passthrough_enabled is None:
+            env_enabled = os.environ.get('HC_DIAGNOSTIC_JOURNALD', '1').strip().lower()
+            passthrough_enabled = env_enabled not in {'0', 'false', 'off', 'no'}
+        self._passthrough_enabled = bool(passthrough_enabled)
+        if allow_system_scopes is None:
+            env_allow_sys = os.environ.get('HC_DIAGNOSTIC_JOURNALD_ALLOW_SYSTEM', '').strip().lower()
+            allow_system_scopes = env_allow_sys in {'1', 'true', 'on', 'yes'}
+        self._allow_system_scopes = bool(allow_system_scopes)
         self._cursor: str | None = None
         self._journalctl_available = (runner is not None) or (shutil.which('journalctl') is not None)
-        self._available = bool(self.units or self.identifiers) and self._journalctl_available
+        self._available = self._passthrough_enabled and bool(self.units or self.identifiers) and self._journalctl_available
         self._ingested_count = 0
         self._last_error = ''
 
     @property
     def enabled(self) -> bool:
-        return self._available and bool(self.units or self.identifiers)
+        return self._passthrough_enabled and self._available and bool(self.units or self.identifiers)
 
     @property
     def journalctl_available(self) -> bool:
         return self._journalctl_available
 
+    @property
+    def allow_system_scopes(self) -> bool:
+        return self._allow_system_scopes
+
     def status(self) -> dict[str, Any]:
         return {
             'enabled': self.enabled,
+            'passthrough_enabled': self._passthrough_enabled,
+            'allow_system_scopes': self._allow_system_scopes,
             'journalctl_available': self._journalctl_available,
             'units': list(self.units),
             'identifiers': list(self.identifiers),
@@ -915,7 +931,8 @@ class JournaldLogSource:
         configured_units = list(self.units) if self.units else list(DEFAULT_JOURNALD_UNITS)
         configured_idents = list(self.identifiers) if self.identifiers else list(DEFAULT_JOURNALD_IDENTIFIERS)
         base_meta = {
-            'available': self._journalctl_available,
+            'available': self._passthrough_enabled and self._journalctl_available,
+            'allow_system_scopes': self._allow_system_scopes,
             'error': '',
             'scope': scope_norm,
             'unit': unit_norm,
@@ -926,6 +943,20 @@ class JournaldLogSource:
             'cursor': cursor_norm,
             'entries': [],
         }
+        if not self._passthrough_enabled:
+            base_meta['error'] = 'systemd journald 透传已禁用（HC_DIAGNOSTIC_JOURNALD=0）'
+            return base_meta
+        if not self._allow_system_scopes:
+            if scope_norm in {'system', 'kernel'}:
+                raise PermissionError(
+                    'system/kernel journal scopes are disabled by default; '
+                    'set HC_DIAGNOSTIC_JOURNALD_ALLOW_SYSTEM=1 to enable'
+                )
+            if scope_norm == 'unit' and unit_norm not in (set(configured_units) | set(configured_idents)):
+                raise PermissionError(
+                    'requested unit is outside configured HC journal allowlist; '
+                    'set HC_DIAGNOSTIC_JOURNALD_ALLOW_SYSTEM=1 to inspect arbitrary units'
+                )
         if not self._journalctl_available:
             base_meta['error'] = 'journalctl 不可用（当前环境未安装或未启用 systemd-journald）'
             return base_meta
@@ -1035,7 +1066,8 @@ class DiagnosticLogs:
                  terminal_stream=None, journald_units=None,
                  journald_identifiers=None, journald_min_level=None,
                  journald_grace_seconds=None, journald_runner=None,
-                 journald_write=None):
+                 journald_write=None, journald_passthrough=None,
+                 journald_allow_system=None):
         self.project = Path(project_root).resolve()
         self.max_entries = max(10, min(int(max_entries), 10000))
         self.max_bytes = max(512, min(int(max_bytes), 20 * 1024 * 1024))
@@ -1095,6 +1127,8 @@ class DiagnosticLogs:
             since_grace_seconds=journald_grace_seconds,
             min_level=journald_min_level,
             runner=journald_runner,
+            passthrough_enabled=journald_passthrough,
+            allow_system_scopes=journald_allow_system,
         )
         self._journald_writer = JournaldWriter(enabled=journald_write)
 
@@ -1727,6 +1761,8 @@ def register_log_routes(app, service):
                 q=values.get('q', ''),
             )
             return web.json_response(result)
+        except PermissionError as exc:
+            raise web.HTTPForbidden(text=str(exc))
         except (ValueError, TypeError):
             raise web.HTTPBadRequest(text='invalid journal query')
 
@@ -1749,6 +1785,8 @@ def register_log_routes(app, service):
                 content_type='application/x-ndjson',
                 headers={'Content-Disposition': f'attachment; filename="journal-{safe_scope}.jsonl"'},
             )
+        except PermissionError as exc:
+            raise web.HTTPForbidden(text=str(exc))
         except (ValueError, TypeError):
             raise web.HTTPBadRequest(text='invalid journal export query')
 

@@ -389,10 +389,13 @@ test('system journal tab queries /api/logs/journal directly, populates units, es
     assert.ok(rows[1].textContent.includes('<script>alert(1)</script>'));
     // Export link points to journal export endpoint.
     assert.match(root.querySelector('.diagnostic-log-download').getAttribute('href'), /^\/api\/logs\/journal\/export\?/);
-    // Configured units & identifiers added to scope dropdown.
+    // Configured units & identifiers added to scope dropdown; system/kernel stay hidden unless server opts in.
     const scopeOpts = Array.from(root.querySelector('[aria-label="系统日志范围"]').options).map(o => o.value);
+    assert.ok(scopeOpts.includes('hc'));
     assert.ok(scopeOpts.includes('unit:hc-teleop.service'));
     assert.ok(scopeOpts.includes('unit:hc-v23-solver'));
+    assert.equal(scopeOpts.includes('system'), false);
+    assert.equal(scopeOpts.includes('kernel'), false);
 
     // Switching back to structured logs hides journal toolbar and fetches /api/logs again.
     root.querySelector('.diagnostic-log-tab[data-level="all"]').click();
