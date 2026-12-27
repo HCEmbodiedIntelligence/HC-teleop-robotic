@@ -586,3 +586,183 @@ def test_journald_security_redacts_lan_token_gates_system_scopes_and_honors_disa
     assert len(sys_res['entries']) == 1
     assert 'SuperSecretLanToken987' not in sys_res['entries'][0]['message']
     assert opt_in_src.query(scope='unit', unit='sshd.service', since='15m', lines=10)['available'] is True
+
+
+def test_journald_query_preserves_systemd_cat_errors_and_filters_debug_on_info(monkeypatch):
+    from middleware.core.diagnostic_logs import JournaldLogSource
+
+    monkeypatch.delenv('HC_DIAGNOSTIC_JOURNALD', raising=False)
+    monkeypatch.setenv('HC_DIAGNOSTIC_JOURNALD_ALLOW_SYSTEM', '1')
+    now_us = int(time.time() * 1_000_000)
+    seen_cmds: list[list[str]] = []
+
+    def fake_runner(cmd):
+        seen_cmds.append(list(cmd))
+        # Reverse order (newest -> oldest) matching journalctl --reverse.
+        rows = [
+            {
+                '__CURSOR': 's=lvl;i=5',
+                '__REALTIME_TIMESTAMP': str(now_us + 5000),
+                'PRIORITY': '6',
+                'SYSLOG_IDENTIFIER': 'hc-control',
+                'MESSAGE': '[ERROR] solver failed to converge',
+            },
+            {
+                '__CURSOR': 's=lvl;i=4',
+                '__REALTIME_TIMESTAMP': str(now_us + 4000),
+                'PRIORITY': '6',
+                'SYSLOG_IDENTIFIER': 'hc-middleware',
+                'MESSAGE': 'Traceback (most recent call last):',
+            },
+            {
+                '__CURSOR': 's=lvl;i=3',
+                '__REALTIME_TIMESTAMP': str(now_us + 3000),
+                'PRIORITY': '6',
+                'SYSLOG_IDENTIFIER': 'hc-control',
+                'MESSAGE': '[WARN] tracking lag detected',
+            },
+            {
+                '__CURSOR': 's=lvl;i=2',
+                '__REALTIME_TIMESTAMP': str(now_us + 2000),
+                'PRIORITY': '6',
+                'SYSLOG_IDENTIFIER': 'hc-control',
+                'MESSAGE': '[INFO] routine heartbeat',
+            },
+            {
+                '__CURSOR': 's=lvl;i=1',
+                '__REALTIME_TIMESTAMP': str(now_us + 1000),
+                'PRIORITY': '6',
+                'SYSLOG_IDENTIFIER': 'hc-control',
+                'MESSAGE': '[DEBUG] verbose trace',
+            },
+        ]
+        return SimpleNamespace(returncode=0, stdout='\n'.join(json.dumps(r) for r in rows))
+
+    src = JournaldLogSource(identifiers=['hc-control', 'hc-middleware'], runner=fake_runner)
+
+    # 1. priority=error must fetch PRIORITY=0..6 and return systemd-cat [ERROR]/Traceback lines.
+    err_res = src.query(scope='hc', priority='error', since='15m', lines=20)
+    assert '--priority=0..6' in seen_cmds[-1]
+    assert '--lines=500' in seen_cmds[-1]
+    assert [e['level'] for e in err_res['entries']] == ['error', 'error']
+    assert 'Traceback' in err_res['entries'][0]['message']
+    assert 'solver failed to converge' in err_res['entries'][1]['message']
+
+    # 2. priority=warning returns warnings + errors, dropping info and debug.
+    warn_res = src.query(scope='hc', priority='warning', since='15m', lines=20)
+    assert [e['level'] for e in warn_res['entries']] == ['warning', 'error', 'error']
+
+    # 3. priority=info drops [DEBUG] lines even though their syslog PRIORITY is 6.
+    info_res = src.query(scope='hc', priority='info', since='15m', lines=20)
+    assert all(e['level'] != 'debug' for e in info_res['entries'])
+    assert len(info_res['entries']) == 4
+
+    # 4. scope=kernel still uses native syslog priority range directly.
+    src.query(scope='kernel', priority='error', since='15m', lines=20)
+    assert '--priority=0..3' in seen_cmds[-1]
+    assert '--lines=20' in seen_cmds[-1]
+
+
+def test_inproc_python_warnings_are_not_reingested_from_middleware_journald(tmp_path):
+    folder = tmp_path / 'runtime/teleop_logs/session_dedup/middleware'
+    folder.mkdir(parents=True)
+    now_us = str(int(time.time() * 1_000_000))
+    batches: list[SimpleNamespace] = []
+
+    def fake_runner(_cmd):
+        return batches.pop(0) if batches else SimpleNamespace(returncode=0, stdout='')
+
+    service = DiagnosticLogs(
+        tmp_path,
+        folder,
+        poll_interval=.02,
+        journald_identifiers=['hc-middleware', 'hc-control'],
+        journald_runner=fake_runner,
+    ).start()
+    try:
+        handler = DiagnosticLogHandler(service)
+        try:
+            raise RuntimeError('camera stream socket reset')
+        except RuntimeError:
+            exc_info = (RuntimeError, RuntimeError('camera stream socket reset'), None)
+        handler.handle(
+            logging.LogRecord(
+                'middleware.core.app',
+                logging.WARNING,
+                __file__,
+                10,
+                'Platform connection component could not load: upload_client',
+                (),
+                None,
+            )
+        )
+        handler.handle(
+            logging.LogRecord(
+                'middleware.core.app',
+                logging.ERROR,
+                __file__,
+                20,
+                'Failed to report an accepted ServoJ command',
+                (),
+                exc_info,
+            )
+        )
+        wait_for(service, lambda r: len(r['entries']) >= 2)
+
+        # Now systemd-cat -t hc-middleware echoes those same warnings/errors via stderr,
+        # alongside a genuine uncaptured middleware stderr error and a control process warning.
+        batches.append(
+            SimpleNamespace(
+                returncode=0,
+                stdout='\n'.join([
+                    json.dumps({
+                        '__CURSOR': 's=dup;i=1',
+                        '__REALTIME_TIMESTAMP': now_us,
+                        'PRIORITY': '6',
+                        'SYSLOG_IDENTIFIER': 'hc-middleware',
+                        'MESSAGE': 'WARNING:middleware.core.app:Platform connection component could not load: upload_client',
+                    }),
+                    json.dumps({
+                        '__CURSOR': 's=dup;i=2',
+                        '__REALTIME_TIMESTAMP': now_us,
+                        'PRIORITY': '6',
+                        'SYSLOG_IDENTIFIER': 'hc-middleware',
+                        'MESSAGE': 'ERROR:middleware.core.app:Failed to report an accepted ServoJ command',
+                    }),
+                    json.dumps({
+                        '__CURSOR': 's=dup;i=3',
+                        '__REALTIME_TIMESTAMP': now_us,
+                        'PRIORITY': '6',
+                        'SYSLOG_IDENTIFIER': 'hc-middleware',
+                        'MESSAGE': 'RuntimeError: camera stream socket reset',
+                    }),
+                    json.dumps({
+                        '__CURSOR': 's=dup;i=4',
+                        '__REALTIME_TIMESTAMP': now_us,
+                        'PRIORITY': '6',
+                        'SYSLOG_IDENTIFIER': 'hc-middleware',
+                        'MESSAGE': '[ERROR] uncaptured native FastDDS transport error',
+                    }),
+                    json.dumps({
+                        '__CURSOR': 's=dup;i=5',
+                        '__REALTIME_TIMESTAMP': now_us,
+                        'PRIORITY': '6',
+                        'SYSLOG_IDENTIFIER': 'hc-control',
+                        'MESSAGE': '[WARN] Platform connection component could not load: upload_client',
+                    }),
+                ]),
+            )
+        )
+        result = wait_for(
+            service,
+            lambda r: any('uncaptured native FastDDS' in e['message'] for e in r['entries'])
+            and any(e['source'] == 'journald:hc-control' for e in r['entries']),
+        )
+        mw_journald_msgs = [
+            e['message'] for e in result['entries'] if e['source'] == 'journald:hc-middleware'
+        ]
+        assert mw_journald_msgs == ['[ERROR] uncaptured native FastDDS transport error']
+        # Total entries: 2 in-process + 1 uncaptured hc-middleware + 1 separate hc-control.
+        assert len(result['entries']) == 4
+    finally:
+        service.close()

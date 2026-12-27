@@ -43,3 +43,33 @@ def test_actual_log_burst_does_not_poll_journald_per_event(tmp_path, monkeypatch
         service.close()
     # This is a cadence invariant, independent of the test machine's speed.
     assert all(b-a >= service.poll_interval*.95 for a, b in zip(calls, calls[1:]))
+
+
+def test_default_journald_poll_cadence_is_decoupled_from_fast_queue_interval(tmp_path, monkeypatch):
+    monkeypatch.delenv('HC_DIAGNOSTIC_JOURNALD_POLL_INTERVAL', raising=False)
+    service = DiagnosticLogs(tmp_path)
+    assert service.poll_interval == 0.25
+    assert service.journald_poll_interval >= 2.0
+    assert service.journald_status()['poll_interval'] == service.journald_poll_interval
+
+    # Fast unit-test poll_interval (<0.25) keeps tests responsive unless overridden.
+    fast = DiagnosticLogs(tmp_path, poll_interval=0.02)
+    assert fast.journald_poll_interval == 0.02
+
+    # Environment variable overrides default journald poll interval.
+    monkeypatch.setenv('HC_DIAGNOSTIC_JOURNALD_POLL_INTERVAL', '3.0')
+    env_svc = DiagnosticLogs(tmp_path)
+    assert env_svc.journald_poll_interval == 3.0
+
+    # Explicit journald_poll_interval parameter wins over env and governs worker cadence.
+    custom = DiagnosticLogs(tmp_path, poll_interval=0.02, journald_poll_interval=0.16)
+    assert custom.journald_poll_interval == 0.16
+    poll_times = []
+    monkeypatch.setattr(custom, '_poll_journald', lambda: poll_times.append(time.monotonic()))
+    custom.start()
+    try:
+        time.sleep(0.26)
+    finally:
+        custom.close()
+    assert 1 <= len(poll_times) <= 3
+    assert all(b - a >= 0.14 for a, b in zip(poll_times, poll_times[1:]))

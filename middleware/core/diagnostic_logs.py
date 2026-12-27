@@ -86,6 +86,22 @@ _UNBRACKETED_EXC_RE = re.compile(
     r')'
 )
 _TERMINAL_DEDUP_SECONDS = 3.0
+_DEFAULT_JOURNALD_POLL_INTERVAL = 2.0
+_INPROC_JOURNALD_DEDUP_SECONDS = 6.0
+_MIDDLEWARE_JOURNALD_SOURCES = frozenset({
+    'journald:hc-middleware',
+    'journald:hc-middleware.service',
+})
+_DEDUP_PREFIX_RE = re.compile(
+    r'^(?:'
+    r'(?:\[?\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?\]?|\[\d{9,}\.\d+\])\s*'
+    r'|(?:\[(?:DEBUG|INFO|WARN(?:ING)?|ERR(?:OR)?|FATAL|CRITICAL)\])\s*'
+    r'|(?:\[[A-Za-z0-9_./-]+\]:?)\s*'
+    r'|(?:-\s+[A-Za-z0-9_./-]+\s+-\s*)'
+    r'|(?:(?:DEBUG|INFO|WARN(?:ING)?|ERR(?:OR)?|FATAL|CRITICAL)(?:\s*-\s*|(?::[A-Za-z0-9_./-]+)?:))\s*'
+    r')+',
+    re.I,
+)
 _ROSOUT_LEVELS = {10: 'debug', 20: 'info', 30: 'warning', 40: 'error', 50: 'critical'}
 _LOCAL_ROSOUT_PREFIXES = (
     'hc_teleop_middleware',
@@ -226,6 +242,14 @@ def _infer_text_level(text: str) -> str:
     if 'Traceback (most recent call last)' in text:
         level = 'error'
     return level
+
+
+def _normalize_dedup_line(line: str) -> str:
+    clean = _ANSI.sub('', str(line or '')).strip()
+    if not clean:
+        return ''
+    stripped = _DEDUP_PREFIX_RE.sub('', clean).strip()
+    return ' '.join((stripped or clean).lower().split())[:240]
 
 
 def _classify_journal_unit(unit_or_ident: str) -> tuple[str, str]:
@@ -683,8 +707,13 @@ class JournaldLogSource:
         self._cursor: str | None = None
         self._journalctl_available = (runner is not None) or (shutil.which('journalctl') is not None)
         self._available = self._passthrough_enabled and bool(self.units or self.identifiers) and self._journalctl_available
+        self._has_backlog = False
         self._ingested_count = 0
         self._last_error = ''
+
+    @property
+    def has_backlog(self) -> bool:
+        return self._has_backlog
 
     @property
     def enabled(self) -> bool:
@@ -780,6 +809,8 @@ class JournaldLogSource:
                 if _LEVELS.get(text_level, 20) > _LEVELS.get(sys_level, 20)
                 else sys_level
             )
+        elif prio >= 7:
+            level = text_level if _LEVELS.get(text_level, 20) > _LEVELS['info'] else 'debug'
         else:
             level = text_level
         if _LEVELS.get(level, 20) < min_rank:
@@ -842,6 +873,7 @@ class JournaldLogSource:
         return cursor, record
 
     def poll(self) -> list[dict[str, Any]]:
+        self._has_backlog = False
         if not self.enabled:
             return []
         prio_range = '0..7' if self._min_rank <= _LEVELS['debug'] else '0..6'
@@ -872,6 +904,7 @@ class JournaldLogSource:
         self._last_error = ''
         stdout = getattr(proc, 'stdout', '') or ''
         records: list[dict[str, Any]] = []
+        raw_records = 0
         for raw_line in stdout.splitlines():
             line = raw_line.strip()
             if not line:
@@ -882,6 +915,7 @@ class JournaldLogSource:
                 continue
             if not isinstance(obj, dict):
                 continue
+            raw_records += 1
             cursor, record = self._parse_json_record(
                 obj,
                 skip_emitted=True,
@@ -892,6 +926,7 @@ class JournaldLogSource:
                 self._cursor = cursor
             if record is not None:
                 records.append(record)
+        self._has_backlog = raw_records >= self.max_lines
         self._ingested_count += len(records)
         return records
 
@@ -962,13 +997,24 @@ class JournaldLogSource:
             return base_meta
 
         reverse_fetch = not bool(cursor_norm)
-        fetch_limit = max(limit, 500) if (reverse_fetch and q_norm) else limit
+        # systemd-cat pipes stdout/stderr errors/warnings at PRIORITY=6 (info),
+        # so non-kernel queries fetch PRIORITY 0..6 (or 0..7 for all/debug) and
+        # apply inferred severity filtering via min_rank in _parse_json_record().
+        if scope_norm == 'kernel':
+            prio_arg = _JOURNAL_PRIORITY_MAP[prio_norm]
+        else:
+            prio_arg = '0..7' if prio_norm in {'all', 'debug'} else '0..6'
+        min_rank = 0 if prio_norm == 'all' else _LEVELS[prio_norm]
+        needs_post_filter = bool(q_norm) or (
+            scope_norm != 'kernel' and prio_norm not in {'all', 'debug'}
+        )
+        fetch_limit = max(limit, 500) if needs_post_filter else limit
         cmd = [
             'journalctl',
             '--no-pager',
             '--quiet',
             '--output=json',
-            f'--priority={_JOURNAL_PRIORITY_MAP[prio_norm]}',
+            f'--priority={prio_arg}',
             f'--lines={fetch_limit}',
         ]
         if reverse_fetch:
@@ -1018,7 +1064,7 @@ class JournaldLogSource:
                 obj,
                 skip_emitted=False,
                 strip_echo=True,
-                min_rank=0,
+                min_rank=min_rank,
             )
             if cursor:
                 if reverse_fetch:
@@ -1062,7 +1108,8 @@ class JournaldLogSource:
 class DiagnosticLogs:
     def __init__(self, project_root, log_dir=None, *, queue_size=1024,
                  max_entries=2000, max_bytes=5 * 1024 * 1024, backups=4,
-                 poll_interval=.25, terminal_echo=None,
+                 poll_interval=.25, journald_poll_interval=None,
+                 terminal_echo=None,
                  terminal_stream=None, journald_units=None,
                  journald_identifiers=None, journald_min_level=None,
                  journald_grace_seconds=None, journald_runner=None,
@@ -1073,6 +1120,19 @@ class DiagnosticLogs:
         self.max_bytes = max(512, min(int(max_bytes), 20 * 1024 * 1024))
         self.backups = max(1, min(int(backups), 8))
         self.poll_interval = max(.02, float(poll_interval))
+        if journald_poll_interval is not None:
+            self.journald_poll_interval = max(.02, float(journald_poll_interval))
+        else:
+            env_jpoll = os.environ.get('HC_DIAGNOSTIC_JOURNALD_POLL_INTERVAL', '').strip()
+            if env_jpoll:
+                try:
+                    self.journald_poll_interval = max(.02, float(env_jpoll))
+                except ValueError:
+                    self.journald_poll_interval = max(self.poll_interval, _DEFAULT_JOURNALD_POLL_INTERVAL)
+            elif self.poll_interval < .25:
+                self.journald_poll_interval = self.poll_interval
+            else:
+                self.journald_poll_interval = max(self.poll_interval, _DEFAULT_JOURNALD_POLL_INTERVAL)
         if terminal_echo is None:
             env_echo = os.environ.get('HC_DIAGNOSTIC_TERMINAL_ECHO', '').strip().lower()
             if env_echo in {'0', 'false', 'off', 'no'}:
@@ -1084,6 +1144,7 @@ class DiagnosticLogs:
         self.terminal_echo = bool(terminal_echo)
         self._terminal_stream = terminal_stream
         self._terminal_recent: dict[tuple[str, str, str], float] = {}
+        self._inproc_recent: dict[str, float] = {}
         if log_dir is None:
             label = datetime.now().strftime('session_%Y%m%d_%H%M%S') + '_' + os.urandom(3).hex()
             log_dir = self.project / 'runtime/middleware_logs' / label
@@ -1139,6 +1200,7 @@ class DiagnosticLogs:
     def journald_status(self) -> dict[str, Any]:
         status = self._journald.status()
         status['writer_enabled'] = self._journald_writer.enabled
+        status['poll_interval'] = self.journald_poll_interval
         return status
 
     def _record_protected(self, entry):
@@ -1404,12 +1466,74 @@ class DiagnosticLogs:
         except Exception:
             pass
 
+    def _prune_inproc_recent(self, now: float) -> None:
+        cutoff = now - _INPROC_JOURNALD_DEDUP_SECONDS
+        self._inproc_recent = {
+            key: ts for key, ts in self._inproc_recent.items() if ts >= cutoff
+        }
+        if len(self._inproc_recent) >= 256:
+            # Keep only the newest half when flooded with unique messages.
+            newest = sorted(self._inproc_recent.items(), key=lambda item: item[1])[-128:]
+            self._inproc_recent = dict(newest)
+
+    def _record_inproc_fingerprint(self, entry: dict[str, Any]) -> None:
+        source = str(entry.get('source') or '')
+        if source.startswith('journald:'):
+            return
+        rank = _LEVELS.get(str(entry.get('level') or 'info').lower(), 20)
+        if rank < min(_LEVELS['warning'], self._journald._min_rank):
+            return
+        msg = str(entry.get('message') or '').strip()
+        if not msg:
+            return
+        now = time.monotonic()
+        if len(self._inproc_recent) >= 256:
+            self._prune_inproc_recent(now)
+        lines = [ln.strip() for ln in msg.splitlines() if ln.strip()]
+        if not lines:
+            return
+        first_norm = _normalize_dedup_line(lines[0])
+        if first_norm:
+            self._inproc_recent[first_norm] = now
+        if len(lines) > 1:
+            for extra in lines[1:]:
+                if _LEVELS.get(_infer_text_level(extra), 20) >= _LEVELS['warning']:
+                    extra_norm = _normalize_dedup_line(extra)
+                    if extra_norm:
+                        self._inproc_recent[extra_norm] = now
+
+    def _is_inproc_journald_duplicate(self, entry: dict[str, Any]) -> bool:
+        source = str(entry.get('source') or '')
+        if source not in _MIDDLEWARE_JOURNALD_SOURCES or not self._inproc_recent:
+            return False
+        now = time.monotonic()
+        cutoff = now - _INPROC_JOURNALD_DEDUP_SECONDS
+        lines = [ln.strip() for ln in str(entry.get('message') or '').splitlines() if ln.strip()]
+        if not lines:
+            return False
+        norm_first = _normalize_dedup_line(lines[0])
+        if not norm_first:
+            return False
+        expired = []
+        matched = False
+        for fp, ts in self._inproc_recent.items():
+            if ts < cutoff:
+                expired.append(fp)
+                continue
+            if norm_first == fp or (len(fp) >= 16 and fp in norm_first):
+                matched = True
+                break
+        for fp in expired:
+            self._inproc_recent.pop(fp, None)
+        return matched
+
     def _append(self, entry, *, persist=True):
         if entry is None or entry.get('event_key') in self._seen:
             return
         entry = _clean(entry)
         entry['id'] = self._next_id
         self._next_id += 1
+        self._record_inproc_fingerprint(entry)
         with self._lock:
             self._entries.append(entry)
             self._record_protected(entry)
@@ -1459,7 +1583,10 @@ class DiagnosticLogs:
             return
         for j_ev in self._journald.poll():
             try:
-                self._append(self._normalize(j_ev))
+                entry = self._normalize(j_ev)
+                if entry is not None and self._is_inproc_journald_duplicate(entry):
+                    continue
+                self._append(entry)
             except Exception as exc:
                 self._processing_failed(exc, 'journald log processing failed')
 
@@ -1496,11 +1623,15 @@ class DiagnosticLogs:
                     self._processing_failed(exc, 'log gap processing failed')
             now = time.monotonic()
             if not self._stop.is_set() and now >= next_poll:
-                next_poll = now + self.poll_interval
                 try:
                     self._poll_journald()
                 except Exception as exc:
                     self._processing_failed(exc, 'journald log collection failed')
+                next_poll = time.monotonic() + (
+                    self.poll_interval
+                    if self._journald.has_backlog
+                    else self.journald_poll_interval
+                )
 
     @staticmethod
     def _causes(entries, session):
