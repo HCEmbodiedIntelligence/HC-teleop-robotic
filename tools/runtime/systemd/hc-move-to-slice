@@ -1,0 +1,127 @@
+#!/bin/bash
+# Locked-down helper for placing an existing process into one of the four
+# HC Teleop systemd cgroup v2 slices (`hc-rt.slice`, `hc-support.slice`,
+# `hc-media.slice`, `hc-background.slice`) via native systemd StartTransientUnit.
+#
+# Installed by `sudo ./tools/runtime/systemd/install_slices.sh --apply` to
+# `/usr/local/libexec/hc-move-to-slice` (0755, root:root).
+#
+# Usage:
+#   hc-move-to-slice <slice> <pid> [tag]
+#
+# Security invariants:
+#   - Never executes any user-supplied command.
+#   - Only accepts the 4 allowlisted `hc-*.slice` units.
+#   - When running as root (`EUID == 0`) or under sudo (`SUDO_UID`), ignores all
+#     test override env vars and uses fixed system paths only.
+#   - When invoked via sudo by a non-root user (`SUDO_UID`), verifies that
+#     `/proc/<pid>` is owned by `SUDO_UID` so callers may only move their own PIDs.
+set -euo pipefail
+export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
+
+if [[ $# -lt 2 || $# -gt 3 ]]; then
+  echo "usage: $0 <hc-rt.slice|hc-support.slice|hc-media.slice|hc-background.slice> <pid> [tag]" >&2
+  exit 2
+fi
+
+SLICE="$1"
+PID="$2"
+RAW_TAG="${3:-proc}"
+
+case "${SLICE}" in
+  hc-rt.slice|hc-support.slice|hc-media.slice|hc-background.slice) ;;
+  *)
+    echo "ERROR: disallowed slice unit: ${SLICE}" >&2
+    exit 2
+    ;;
+esac
+
+if [[ ! "${PID}" =~ ^[1-9][0-9]{0,9}$ ]]; then
+  echo "ERROR: invalid pid: ${PID}" >&2
+  exit 2
+fi
+
+# Test overrides are strictly disabled whenever running as root or under sudo.
+if [[ "${EUID}" -eq 0 || -n "${SUDO_UID:-}" ]]; then
+  PROC_ROOT="/proc"
+  SYSTEMCTL_BIN="systemctl"
+  BUSCTL_BIN="busctl"
+  CALLER_UID="${SUDO_UID:-}"
+else
+  PROC_ROOT="${HC_MOVE_PROC_ROOT:-/proc}"
+  SYSTEMCTL_BIN="${HC_MOVE_SYSTEMCTL_BIN:-systemctl}"
+  BUSCTL_BIN="${HC_MOVE_BUSCTL_BIN:-busctl}"
+  CALLER_UID="${HC_MOVE_TEST_SUDO_UID:-}"
+fi
+
+PROC_DIR="${PROC_ROOT}/${PID}"
+if [[ ! -d "${PROC_DIR}" ]]; then
+  echo "ERROR: process ${PID} does not exist" >&2
+  exit 1
+fi
+
+if [[ -n "${CALLER_UID}" && "${CALLER_UID}" != "0" ]]; then
+  if [[ ! "${CALLER_UID}" =~ ^[0-9]+$ ]]; then
+    echo "ERROR: invalid caller uid" >&2
+    exit 2
+  fi
+  PROC_UID="$(stat -c '%u' "${PROC_DIR}" 2>/dev/null || true)"
+  if [[ "${PROC_UID}" != "${CALLER_UID}" ]]; then
+    echo "ERROR: refusing to move pid ${PID} (uid=${PROC_UID:-unknown}) for caller uid=${CALLER_UID}" >&2
+    exit 1
+  fi
+fi
+
+# Sanitize tag strictly to systemd unit-safe lowercase ASCII.
+TAG="$(printf '%s' "${RAW_TAG,,}" | tr -cs 'a-z0-9_-' '-' | sed 's/^-*//; s/-*$//' | cut -c1-24)"
+[[ -n "${TAG}" ]] || TAG="proc"
+
+SLICE_REGEX="(^|/)${SLICE//./\\.}(/|$)"
+if [[ -r "${PROC_DIR}/cgroup" ]] && grep -qE "${SLICE_REGEX}" "${PROC_DIR}/cgroup" 2>/dev/null; then
+  exit 0
+fi
+
+if ! command -v "${BUSCTL_BIN}" >/dev/null 2>&1; then
+  echo "ERROR: busctl not found" >&2
+  exit 1
+fi
+
+if command -v "${SYSTEMCTL_BIN}" >/dev/null 2>&1; then
+  if ! "${SYSTEMCTL_BIN}" cat "${SLICE}" >/dev/null 2>&1; then
+    echo "ERROR: slice unit ${SLICE} is not installed (run sudo ./tools/runtime/systemd/install_slices.sh --apply)" >&2
+    exit 1
+  fi
+fi
+
+NONCE="${EPOCHREALTIME:-$$}"
+NONCE="${NONCE//[^0-9]/}"
+UNIT_NAME="hc-${TAG}-${PID}-${NONCE}-${RANDOM}.scope"
+
+"${BUSCTL_BIN}" call \
+  org.freedesktop.systemd1 \
+  /org/freedesktop/systemd1 \
+  org.freedesktop.systemd1.Manager \
+  StartTransientUnit \
+  "ssa(sv)a(sa(sv))" \
+  "${UNIT_NAME}" \
+  "fail" \
+  3 \
+    "Slice" s "${SLICE}" \
+    "PIDs" au 1 "${PID}" \
+    "CollectMode" s "inactive-or-failed" \
+  0 >/dev/null
+
+# Wait briefly for PID 1 to complete the asynchronous cgroup move so callers
+# immediately observe the target slice in /proc/<pid>/cgroup and Cpus_allowed_list.
+for _ in $(seq 1 100); do
+  if [[ ! -r "${PROC_DIR}/cgroup" ]]; then
+    exit 1
+  fi
+  if grep -qE "${SLICE_REGEX}" "${PROC_DIR}/cgroup" 2>/dev/null; then
+    exit 0
+  fi
+  sleep 0.01
+done
+
+echo "ERROR: timed out waiting for pid ${PID} to enter ${SLICE}" >&2
+exit 1

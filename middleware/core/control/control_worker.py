@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import ctypes
 import gc
+import logging
 import math
 import os
 import queue
@@ -211,7 +212,13 @@ def _elevate_control_rtprio() -> bool:
     try:
         from tools.runtime.process_policy import current_systemd_slice
 
-        if current_systemd_slice() != "hc-rt.slice":
+        active_slice = current_systemd_slice()
+        if active_slice != "hc-rt.slice":
+            logging.getLogger(__name__).warning(
+                "[control-rt] process is in slice %r instead of 'hc-rt.slice'; skipping SCHED_FIFO "
+                "(run `sudo ./tools/runtime/systemd/install_slices.sh --apply --fence-system --allow-user $USER`)",
+                active_slice or "<none>",
+            )
             return False
     except Exception:
         return False
@@ -1124,8 +1131,16 @@ def run_control_worker(
     *,
     parent_liveness_cls: Any,
 ) -> None:
-    """运行隔离控制子进程宿主循环（CPU 隔离完全由 systemd slice 托管）。"""
+    """运行隔离控制子进程宿主循环（CPU 隔离完全由 systemd `hc-rt.slice` 托管）。"""
     os.environ.setdefault("RMW_FASTRTPS_PUBLICATION_MODE", "ASYNCHRONOUS")
+    try:
+        from tools.runtime.process_policy import apply_process_role
+
+        # Migrate the spawned control child out of server.py's `hc-media.slice`
+        # into `hc-rt.slice` BEFORE ROS/FastDDS threads spawn or SCHED_FIFO runs.
+        apply_process_role("control_rt", apply_nice=False, apply_slice=True)
+    except Exception:
+        pass
     ControlWorkerHost(
         config,
         channels,

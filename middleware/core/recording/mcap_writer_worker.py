@@ -179,7 +179,13 @@ def _resolve_recording_cpu_affinity(
 
 
 def _apply_recording_cpu_affinity() -> set[int] | None:
-    """CPU isolation is enforced solely by systemd slices (`hc-media.slice`); no-op."""
+    """Enter `hc-media.slice` via systemd cgroup v2; never call user-space sched_setaffinity."""
+    try:
+        from tools.runtime.process_policy import apply_process_role
+
+        apply_process_role("recording_writer", apply_nice=False, apply_slice=True)
+    except Exception:
+        pass
     return None
 
 

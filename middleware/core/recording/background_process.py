@@ -143,23 +143,42 @@ def _init_artifact_worker_scheduling(
             _detect_cgroup_cpuset,
             _detect_online_cpus,
             apply_process_role,
+            current_systemd_slice,
         )
 
         with open(online_path, encoding='utf-8') as f:
-            online = parse_cpu_list(f.read())
-        if online_path == '/sys/devices/system/cpu/online':
+            host_online = parse_cpu_list(f.read())
+
+        # Enter hc-background.slice FIRST so os.sched_getaffinity(0) and
+        # current_systemd_slice() reflect the worker's actual target slice
+        # (not server.py's inherited hc-media.slice).
+        policy = apply_process_role('artifact_worker', online_cpus=set(host_online))
+        if not policy.applied_nice:
+            _ensure_min_nice(10)
+
+        active_slice = current_systemd_slice()
+        in_hc_slice = online_path == '/sys/devices/system/cpu/online' and (
+            policy.applied_slice or active_slice in {'hc-background.slice', 'hc-media.slice'}
+        )
+        online = set(host_online)
+        if online_path == '/sys/devices/system/cpu/online' and not in_hc_slice:
+            # Outside our own HC slices (e.g. a small Docker container cpuset),
+            # honor the container's cgroup ceiling when checking min_cores.
             cg = _detect_cgroup_cpuset()
             real_online = _detect_online_cpus()
             if cg and (not real_online or (cg & real_online) != real_online):
                 online = online & cg
+
         topo = load_cpu_topology(prefer_mode_specific=True)
         proc_name = mp.current_process().name if process_name is None else process_name
-        # Save the inherited mask before pinning the reader. Never grant
-        # encoders CPUs excluded by taskset or the launcher's cpuset.
-        # When the launcher starts middleware inside HC_MEDIA_CPUS / HC_SUPPORT_CPUS
-        # while HC_RECORDING_CPUS is configured as a separate pool, include the
-        # bounded recording pool so SCHED_IDLE transcode encoders can use it.
-        if proc_name == 'hc-artifact-worker' and len(online) >= topo.min_cores and hasattr(os, 'sched_getaffinity'):
+        # When running inside hc-background.slice (or hc-media.slice on a host
+        # with >= min_cores online CPUs), never let the 4-core slice cpuset
+        # defeat the min_cores check and silently disable SCHED_IDLE transcoding.
+        enough_cores = (
+            (online_path == '/sys/devices/system/cpu/online' and (policy.applied_slice or active_slice == 'hc-background.slice'))
+            or len(online) >= topo.min_cores
+        )
+        if proc_name == 'hc-artifact-worker' and enough_cores and hasattr(os, 'sched_getaffinity'):
             inherited = frozenset(os.sched_getaffinity(0)) & online
             launcher_media = frozenset(topo.media_cpus) & online
             launcher_support = frozenset(topo.support_cpus) & online
@@ -176,9 +195,6 @@ def _init_artifact_worker_scheduling(
         else:
             _artifact_cpus = frozenset()
             _artifact_online_cpus = frozenset()
-        policy = apply_process_role('artifact_worker', online_cpus=set(online))
-        if not policy.applied_nice:
-            _ensure_min_nice(10)
     except (OSError, ValueError):
         _ensure_min_nice(10)
 

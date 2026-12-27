@@ -89,13 +89,13 @@ if [[ "${START_MONITOR}" == true ]]; then
   if [[ -f "${MONITOR_SCRIPT}" ]]; then
     log "启动遥操作事件记录器..."
     if [[ "${_HC_JOURNAL_MODE}" == "systemd" ]]; then
-      setsid /usr/bin/python3 "${PROJECT_ROOT}/tools/runtime/process_supervisor.py" --parent "$$" -- /usr/bin/python3 -u "${MONITOR_SCRIPT}" \
+      setsid /usr/bin/python3 "${PROJECT_ROOT}/tools/runtime/process_supervisor.py" --parent "$$" --slice hc-background.slice --slice-tag hc-session-mon -- /usr/bin/python3 -u "${MONITOR_SCRIPT}" \
         --log-file "${LOG_DIR}/teleop_operations.log" &
     elif [[ "${_HC_JOURNAL_MODE}" == "pipe" ]]; then
-      setsid /usr/bin/python3 "${PROJECT_ROOT}/tools/runtime/process_supervisor.py" --parent "$$" -- /usr/bin/python3 -u "${MONITOR_SCRIPT}" \
+      setsid /usr/bin/python3 "${PROJECT_ROOT}/tools/runtime/process_supervisor.py" --parent "$$" --slice hc-background.slice --slice-tag hc-session-mon -- /usr/bin/python3 -u "${MONITOR_SCRIPT}" \
         --log-file "${LOG_DIR}/teleop_operations.log" > >(tee --output-error=warn >(systemd-cat -t hc-session-monitor) >/dev/null 2>/dev/null) 2>&1 &
     else
-      setsid /usr/bin/python3 "${PROJECT_ROOT}/tools/runtime/process_supervisor.py" --parent "$$" -- /usr/bin/python3 -u "${MONITOR_SCRIPT}" \
+      setsid /usr/bin/python3 "${PROJECT_ROOT}/tools/runtime/process_supervisor.py" --parent "$$" --slice hc-background.slice --slice-tag hc-session-mon -- /usr/bin/python3 -u "${MONITOR_SCRIPT}" \
         --log-file "${LOG_DIR}/teleop_operations.log" > "${LOG_DIR}/monitor.log" 2>&1 &
     fi
     PIDS+=("$!")
@@ -104,13 +104,13 @@ fi
 
 log "启动前端、系统配置、ZIP 导入与 MCAP 录制服务 (journal=${_HC_JOURNAL_MODE})..."
 if [[ "${_HC_JOURNAL_MODE}" == "systemd" ]]; then
-  setsid /usr/bin/python3 "${PROJECT_ROOT}/tools/runtime/process_supervisor.py" --parent "$$" -- /usr/bin/python3 -u "${PROJECT_ROOT}/middleware/server.py" \
+  setsid /usr/bin/python3 "${PROJECT_ROOT}/tools/runtime/process_supervisor.py" --parent "$$" --slice hc-media.slice --slice-tag hc-middleware -- /usr/bin/python3 -u "${PROJECT_ROOT}/middleware/server.py" \
     --config "${CONFIG_PATH}" "${SERVER_ARGS[@]}" &
 elif [[ "${_HC_JOURNAL_MODE}" == "pipe" ]]; then
-  setsid /usr/bin/python3 "${PROJECT_ROOT}/tools/runtime/process_supervisor.py" --parent "$$" -- /usr/bin/python3 -u "${PROJECT_ROOT}/middleware/server.py" \
+  setsid /usr/bin/python3 "${PROJECT_ROOT}/tools/runtime/process_supervisor.py" --parent "$$" --slice hc-media.slice --slice-tag hc-middleware -- /usr/bin/python3 -u "${PROJECT_ROOT}/middleware/server.py" \
     --config "${CONFIG_PATH}" "${SERVER_ARGS[@]}" > >(tee --output-error=warn >(systemd-cat -t hc-middleware) /dev/null 2>/dev/null) 2>&1 &
 else
-  setsid /usr/bin/python3 "${PROJECT_ROOT}/tools/runtime/process_supervisor.py" --parent "$$" -- /usr/bin/python3 -u "${PROJECT_ROOT}/middleware/server.py" \
+  setsid /usr/bin/python3 "${PROJECT_ROOT}/tools/runtime/process_supervisor.py" --parent "$$" --slice hc-media.slice --slice-tag hc-middleware -- /usr/bin/python3 -u "${PROJECT_ROOT}/middleware/server.py" \
     --config "${CONFIG_PATH}" "${SERVER_ARGS[@]}" > >(tee --output-error=warn "${LOG_DIR}/middleware.log" /dev/null 2>/dev/null) 2>&1 &
 fi
 SERVER_PID="$!"

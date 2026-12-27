@@ -255,6 +255,12 @@ def _apply_camera_worker_priority() -> int | None:
 def _camera_worker(connection, config: dict[str, Any], domain_id: int):
     """Spawn entrypoint; inherit no live ROS contexts or locks from the parent."""
     import os
+    try:
+        from tools.runtime.process_policy import enter_systemd_slice
+
+        enter_systemd_slice("hc-media.slice", tag="camera")
+    except Exception:
+        pass
     _apply_camera_worker_priority()
     from .camera import CameraService
     camera = CameraService(config, domain_id)

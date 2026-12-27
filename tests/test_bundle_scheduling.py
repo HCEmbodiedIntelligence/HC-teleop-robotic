@@ -135,3 +135,69 @@ def test_bundle_encode_cpus_and_worker_init_succeed_on_4_core_ci_host(media_pool
     assert bg._artifact_cpus == frozenset()
     assert bg._artifact_online_cpus == frozenset()
     assert bg.bundle_encode_cpus(X1L) == frozenset()
+
+
+def test_artifact_worker_enters_hc_background_slice_first_and_keeps_sched_idle(media_pool, monkeypatch):
+    import builtins
+    from types import SimpleNamespace
+    from unittest.mock import mock_open
+
+    real_open = builtins.open
+    call_order: list[str] = []
+    slice_state = {"name": "hc-media.slice", "affinity": {8, 9}}
+
+    def fake_apply_role(role, **_kw):
+        call_order.append(f"apply:{role}")
+        assert role == "artifact_worker"
+        # Simulate migrating from hc-media.slice (8-9) into hc-background.slice (8-11)
+        slice_state["name"] = "hc-background.slice"
+        slice_state["affinity"] = {8, 9, 10, 11}
+        return SimpleNamespace(applied_affinity=False, applied_nice=True, applied_slice=True, slice_unit="hc-background.slice")
+
+    def fake_getaffinity(_pid):
+        call_order.append("getaffinity")
+        return set(slice_state["affinity"])
+
+    monkeypatch.setattr(
+        builtins,
+        "open",
+        lambda p, *a, **kw: mock_open(read_data="0-11\n")() if str(p) == "/sys/devices/system/cpu/online" else real_open(p, *a, **kw),
+    )
+    monkeypatch.setattr("tools.runtime.process_policy.apply_process_role", fake_apply_role)
+    monkeypatch.setattr("tools.runtime.process_policy.current_systemd_slice", lambda *_a, **_kw: slice_state["name"])
+    monkeypatch.setattr("tools.runtime.process_policy._detect_online_cpus", lambda: set(range(12)))
+    # 4-core slice cgroup cpuset (len == 4 < min_cores=12) MUST NOT disable SCHED_IDLE!
+    monkeypatch.setattr("tools.runtime.process_policy._detect_cgroup_cpuset", lambda: {8, 9, 10, 11})
+    monkeypatch.setattr(os, "sched_getaffinity", fake_getaffinity, raising=False)
+
+    bg._init_artifact_worker_scheduling(
+        process_name="hc-artifact-worker",
+        online_path="/sys/devices/system/cpu/online",
+    )
+    assert call_order == ["apply:artifact_worker", "getaffinity"]
+    assert bg._artifact_cpus == frozenset({8, 9, 10, 11})
+    assert bg._artifact_online_cpus == frozenset(range(12))
+    assert bg.bundle_encode_cpus(X1L) == {8, 9, 10, 11}
+
+    # Verify configure_bundle_encoder actually applies SCHED_IDLE using that pool
+    idle_calls = []
+    monkeypatch.setattr(os, "SCHED_IDLE", 5, raising=False)
+    monkeypatch.setattr(os, "sched_param", lambda n: n, raising=False)
+    monkeypatch.setattr(os, "sched_setscheduler", lambda pid, pol, p: idle_calls.append((pid, pol, p)), raising=False)
+    bg.configure_bundle_encoder(bg.bundle_encode_cpus(X1L))
+    assert idle_calls == [(0, 5, 0)]
+
+    # Also verify fallback when worker stays in 4-core hc-media.slice on a 12-core host
+    call_order.clear()
+    slice_state["name"] = "hc-media.slice"
+    slice_state["affinity"] = {8, 9, 10, 11}
+    monkeypatch.setattr(
+        "tools.runtime.process_policy.apply_process_role",
+        lambda role, **_kw: SimpleNamespace(applied_affinity=False, applied_nice=True, applied_slice=False, slice_unit="hc-background.slice"),
+    )
+    bg._init_artifact_worker_scheduling(
+        process_name="hc-artifact-worker",
+        online_path="/sys/devices/system/cpu/online",
+    )
+    assert bg._artifact_cpus == frozenset({8, 9, 10, 11})
+    assert bg.bundle_encode_cpus(X1L) == {8, 9, 10, 11}

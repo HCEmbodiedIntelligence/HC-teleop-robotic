@@ -41,7 +41,8 @@ _resolve_v23_cpu() {
 }
 
 _in_hc_rt_slice() {
-  [[ -r /proc/self/cgroup ]] && grep -q 'hc-rt\.slice' /proc/self/cgroup 2>/dev/null
+  local cg_file="${_HC_PROC_CGROUP_FILE:-/proc/self/cgroup}"
+  [[ -r "${cg_file}" ]] && grep -qE '(^|/)hc-rt\.slice(/|$)' "${cg_file}" 2>/dev/null
 }
 
 if [[ "${USE_V23_CPP}" != "0" && ( -x "${MOTION_CPP_BIN}" || -x "${V23_CPP_BIN}" ) ]]; then
@@ -58,6 +59,9 @@ if [[ "${USE_V23_CPP}" != "0" && ( -x "${MOTION_CPP_BIN}" || -x "${V23_CPP_BIN}"
     exit 0
   fi
   if [[ -x "${MOTION_CPP_BIN}" ]]; then
+    # Enter `hc-rt.slice` BEFORE reading Cpus_allowed_list or checking _in_hc_rt_slice
+    # so standalone launches also receive kernel CPU isolation and SCHED_FIFO.
+    hc_enter_systemd_slice "hc-rt.slice" "$$" "hc-v23-solver" || true
     # Disable user-space thread pinning inside humanoid_motion_control_node so
     # kernel systemd slices (`hc-rt.slice`) remain the single source of CPU isolation.
     # Pass the exact inherited Cpus_allowed_list to HC_SUPPORT_CPUS so rt_thread_utils.hpp
@@ -70,6 +74,7 @@ if [[ "${USE_V23_CPP}" != "0" && ( -x "${MOTION_CPP_BIN}" || -x "${V23_CPP_BIN}"
     fi
     exec "${CONTROLLER_COMMAND[@]}"
   fi
+  hc_enter_systemd_slice "hc-rt.slice" "$$" "hc-v23-solver" || true
   exec "${CONTROLLER_COMMAND[@]}"
 fi
 
@@ -123,5 +128,6 @@ CONTROLLER_COMMAND=(
   "${CONFIG_V23}"
 )
 
-# CPU isolation is enforced solely by systemd slices (`hc-rt.slice`); never taskset here.
+# Enter `hc-rt.slice` via systemd cgroup v2; never taskset in user space.
+hc_enter_systemd_slice "hc-rt.slice" "$$" "hc-v23-solver" || true
 exec "${CONTROLLER_COMMAND[@]}"
