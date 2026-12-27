@@ -609,6 +609,7 @@
     let viewMode = 'logs';
     let journalState = {
       available: true,
+      allowSystemScopes: false,
       error: '',
       entries: [],
       cursor: '',
@@ -713,8 +714,6 @@
     const journalScope = element('select'); journalScope.setAttribute('aria-label', '系统日志范围');
     [
       ['hc', 'HC 服务栈 (默认)'],
-      ['kernel', 'Linux 内核 / 驱动 (-k)'],
-      ['system', '本机全部系统日志'],
     ].forEach(([value, name]) => {
       const option = element('option', '', name); option.value = value; journalScope.append(option);
     });
@@ -773,7 +772,32 @@
       }
       return params;
     }
-    function syncJournalUnitOptions(units, identifiers) {
+    function syncJournalUnitOptions(units, identifiers, allowSystemScopes = null) {
+      if (typeof allowSystemScopes === 'boolean') {
+        journalState.allowSystemScopes = allowSystemScopes;
+      }
+      const allowSys = Boolean(journalState.allowSystemScopes);
+      const sysDefs = [
+        ['kernel', 'Linux 内核 / 驱动 (-k)'],
+        ['system', '本机全部系统日志'],
+      ];
+      if (allowSys) {
+        const knownNow = new Set(Array.from(journalScope.options).map(o => o.value));
+        const insertBefore = journalScope.options.length > 1 ? journalScope.options[1] : null;
+        sysDefs.forEach(([val, label]) => {
+          if (knownNow.has(val)) return;
+          const opt = element('option', '', label);
+          opt.value = val;
+          journalScope.insertBefore(opt, insertBefore);
+        });
+      } else {
+        Array.from(journalScope.options).forEach(opt => {
+          if (opt.value === 'kernel' || opt.value === 'system') opt.remove();
+        });
+        if (journalScope.value === 'kernel' || journalScope.value === 'system') {
+          journalScope.value = 'hc';
+        }
+      }
       const known = new Set(Array.from(journalScope.options).map(o => o.value));
       const allTargets = [...(Array.isArray(units) ? units : []), ...(Array.isArray(identifiers) ? identifiers : [])];
       allTargets.forEach(name => {
@@ -1049,7 +1073,9 @@
       empty.hidden = rows.length !== 0;
       if (rows.length === 0) {
         empty.textContent = journalState.available
-          ? '当前筛选条件下没有匹配的 systemd journal 记录（可切换时间窗口或将范围切换为「本机全部系统日志」）。'
+          ? (journalState.allowSystemScopes
+            ? '当前筛选条件下没有匹配的 systemd journal 记录（可切换时间窗口或将范围切换为「本机全部系统日志」）。'
+            : '当前筛选条件下没有匹配的 systemd journal 记录（可切换时间窗口、优先级或指定 HC 服务源）。')
           : '当前环境不可用 systemd-journald，请使用上方结构化日志视图。';
       }
       const scopeOption = journalScope.options[journalScope.selectedIndex];
@@ -1138,7 +1164,11 @@
           journalState.configuredIdentifiers = Array.isArray(result.configured_identifiers) ? result.configured_identifiers : [];
           journalState.entries = Array.isArray(result.entries) ? result.entries.slice(-MAX_ENTRIES) : [];
           journalState.loaded = true;
-          syncJournalUnitOptions(journalState.configuredUnits, journalState.configuredIdentifiers);
+          syncJournalUnitOptions(
+            journalState.configuredUnits,
+            journalState.configuredIdentifiers,
+            typeof result.allow_system_scopes === 'boolean' ? result.allow_system_scopes : null
+          );
           renderJournal();
           return;
         }
@@ -1146,7 +1176,11 @@
           const result = await getJSON('/api/logs/sessions', controller.signal);
           if (generation !== model.generation || disposed) return;
           if (result.journald) {
-            syncJournalUnitOptions(result.journald.units, result.journald.identifiers);
+            syncJournalUnitOptions(
+              result.journald.units,
+              result.journald.identifiers,
+              typeof result.journald.allow_system_scopes === 'boolean' ? result.journald.allow_system_scopes : null
+            );
           }
           const saved = session.value;
           const nextCurrent = String(result.current_session_id || '').trim();

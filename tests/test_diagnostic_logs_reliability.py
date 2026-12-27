@@ -33,6 +33,7 @@ def wait_for(service, predicate, timeout=3):
     ('Authorization: Basic dXNlcjpwYXNz', 'dXNlcjpwYXNz'),
     ('--control-token not-for-log', 'not-for-log'),
     ('https://username:not-for-log@example.com/path', 'not-for-log'),
+    ('[auth] LAN session token (use to log in): AbCdEf123456_SECRET_TOKEN', 'AbCdEf123456_SECRET_TOKEN'),
 ])
 def test_secrets_are_redacted_without_formatting_errors(text, secret):
     clean = _text(text)
@@ -331,6 +332,14 @@ def test_api_rejects_path_queries_symlink_source_and_unsafe_journal_args(tmp_pat
             await get('/api/logs/journal?after_cursor=;rm%20-rf')
         with pytest.raises(web.HTTPBadRequest):
             await get('/api/logs/journal?since=99y')
+        with pytest.raises(web.HTTPForbidden):
+            await get('/api/logs/journal?scope=system')
+        with pytest.raises(web.HTTPForbidden):
+            await get('/api/logs/journal?scope=kernel')
+        with pytest.raises(web.HTTPForbidden):
+            await get('/api/logs/journal?scope=unit&unit=sshd.service')
+        with pytest.raises(web.HTTPForbidden):
+            await get('/api/logs/journal/export?scope=system')
 
         response = await get('/api/logs?session=' + service._session_id(root))
         assert response.status == 200
@@ -416,9 +425,15 @@ def test_journald_query_returns_newest_entries_and_isolates_poll_error():
 
     # 4. Failing ad-hoc query() must NOT pollute background poll() status()['last_error'].
     assert src.status()['last_error'] == ''
-    err_res = src.query(scope='unit', unit='boom.service', since='15m', lines=10)
+    src_with_boom = JournaldLogSource(
+        units=['boom.service'],
+        identifiers=['hc-middleware'],
+        since_epoch=time.time() - 60,
+        runner=fake_runner,
+    )
+    err_res = src_with_boom.query(scope='unit', unit='boom.service', since='15m', lines=10)
     assert 'simulated journalctl failure' in err_res['error']
-    assert src.status()['last_error'] == ''
+    assert src_with_boom.status()['last_error'] == ''
 
     # 5. Live host journalctl verification: writing 6 entries and requesting lines=2 returns the NEWEST 2.
     if os.path.exists('/run/systemd/journal/socket') and shutil.which('journalctl'):
@@ -514,3 +529,60 @@ def test_journal_stream_detection_and_sigpipe_resilient_launchers(tmp_path):
     assert 'tee --output-error=warn' in middleware_sh
     assert '| systemd-cat' not in adapters_sh
     assert '"JOURNAL_STREAM"' in ctrl_rt
+
+
+def test_journald_security_redacts_lan_token_gates_system_scopes_and_honors_disable(tmp_path, monkeypatch):
+    from middleware.core.diagnostic_logs import JournaldLogSource
+
+    now_us = str(int(time.time() * 1_000_000))
+    invoked: list[list[str]] = []
+
+    def fake_runner(cmd):
+        invoked.append(list(cmd))
+        return SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps({
+                '__CURSOR': 's=tok1;i=1',
+                '__REALTIME_TIMESTAMP': now_us,
+                'PRIORITY': '6',
+                'SYSLOG_IDENTIFIER': 'hc-middleware',
+                'MESSAGE': '[auth] LAN session token (use to log in): SuperSecretLanToken987',
+            }),
+        )
+
+    # 1. HC_DIAGNOSTIC_JOURNALD=0 disables both poll() and query() without invoking journalctl.
+    monkeypatch.setenv('HC_DIAGNOSTIC_JOURNALD', '0')
+    disabled_src = JournaldLogSource(identifiers=['hc-middleware'], runner=fake_runner)
+    assert disabled_src.enabled is False
+    assert disabled_src.poll() == []
+    disabled_res = disabled_src.query(scope='hc', since='15m', lines=10)
+    assert disabled_res['available'] is False
+    assert 'HC_DIAGNOSTIC_JOURNALD=0' in disabled_res['error']
+    assert invoked == []
+
+    # 2. Default mode redacts ephemeral LAN session token in query() and blocks system/kernel/arbitrary units.
+    monkeypatch.delenv('HC_DIAGNOSTIC_JOURNALD', raising=False)
+    monkeypatch.delenv('HC_DIAGNOSTIC_JOURNALD_ALLOW_SYSTEM', raising=False)
+    default_src = JournaldLogSource(identifiers=['hc-middleware'], runner=fake_runner)
+    hc_res = default_src.query(scope='hc', since='15m', lines=10)
+    assert hc_res['available'] is True
+    assert hc_res['allow_system_scopes'] is False
+    assert len(hc_res['entries']) == 1
+    assert 'SuperSecretLanToken987' not in hc_res['entries'][0]['message']
+    assert '[REDACTED]' in hc_res['entries'][0]['message']
+    for bad_kwargs in (
+        {'scope': 'system'},
+        {'scope': 'kernel'},
+        {'scope': 'unit', 'unit': 'sshd.service'},
+    ):
+        with pytest.raises(PermissionError):
+            default_src.query(**bad_kwargs)
+
+    # 3. Opt-in HC_DIAGNOSTIC_JOURNALD_ALLOW_SYSTEM=1 allows system/kernel/arbitrary unit queries.
+    monkeypatch.setenv('HC_DIAGNOSTIC_JOURNALD_ALLOW_SYSTEM', '1')
+    opt_in_src = JournaldLogSource(identifiers=['hc-middleware'], runner=fake_runner)
+    sys_res = opt_in_src.query(scope='system', since='15m', lines=10)
+    assert sys_res['allow_system_scopes'] is True
+    assert len(sys_res['entries']) == 1
+    assert 'SuperSecretLanToken987' not in sys_res['entries'][0]['message']
+    assert opt_in_src.query(scope='unit', unit='sshd.service', since='15m', lines=10)['available'] is True
