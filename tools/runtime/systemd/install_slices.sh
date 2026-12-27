@@ -6,7 +6,7 @@
 # Usage:
 #   ./tools/runtime/systemd/install_slices.sh --dry-run
 #   ./tools/runtime/systemd/install_slices.sh --render-dir /tmp/hc-slices
-#   sudo ./tools/runtime/systemd/install_slices.sh --apply [--fence-system] [--allow-user USER | --no-allow-user]
+#   sudo ./tools/runtime/systemd/install_slices.sh --apply [--fence-system] [--allow-degraded] [--allow-user USER | --no-allow-user]
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -19,16 +19,19 @@ fi
 MODE="dry-run"
 RENDER_DIR=""
 FENCE_SYSTEM=0
+ALLOW_DEGRADED=0
 ALLOW_USER=""
 NO_ALLOW_USER=0
 if [[ "${EUID}" -eq 0 ]]; then
   SYSTEMCTL_BIN="systemctl"
   VISUDO_BIN="visudo"
   INSTALL_ROOT=""
+  ONLINE_CPUS_OVERRIDE=""
 else
   SYSTEMCTL_BIN="${HC_INSTALL_SYSTEMCTL_BIN:-systemctl}"
   VISUDO_BIN="${HC_INSTALL_VISUDO_BIN:-visudo}"
   INSTALL_ROOT="${HC_INSTALL_ROOT:-}"
+  ONLINE_CPUS_OVERRIDE="${HC_INSTALL_ONLINE_CPUS:-}"
 fi
 
 while [[ $# -gt 0 ]]; do
@@ -42,6 +45,8 @@ while [[ $# -gt 0 ]]; do
       MODE="apply"; shift ;;
     --fence-system)
       FENCE_SYSTEM=1; shift ;;
+    --allow-degraded)
+      ALLOW_DEGRADED=1; shift ;;
     --allow-user)
       [[ $# -ge 2 ]] || { echo "ERROR: --allow-user requires a username" >&2; exit 2; }
       ALLOW_USER="$2"; NO_ALLOW_USER=0; shift 2 ;;
@@ -59,13 +64,17 @@ done
 export PYTHONPATH="${PROJECT_ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
 
 if [[ "${MODE}" == "dry-run" ]]; then
-  "${PYTHON_BIN}" - "${PROJECT_ROOT}" <<'PY'
+  "${PYTHON_BIN}" - "${PROJECT_ROOT}" "${ONLINE_CPUS_OVERRIDE}" <<'PY'
 import sys
 from pathlib import Path
-from tools.runtime.process_policy import render_systemd_slice_units
+from tools.runtime.cpu_topology import parse_cpu_list
+from tools.runtime.process_policy import plan_systemd_slices
 
-units = render_systemd_slice_units(repo_root=Path(sys.argv[1]))
-for name, body in sorted(units.items()):
+online = parse_cpu_list(sys.argv[2]) if sys.argv[2].strip() else None
+plan = plan_systemd_slices(repo_root=Path(sys.argv[1]), online_cpus=online)
+for warn in plan.warnings:
+    print(f"WARNING: {warn}", file=sys.stderr)
+for name, body in sorted(plan.units.items()):
     print(f"=== {name} ===")
     print(body.rstrip())
     print()
@@ -79,15 +88,74 @@ if [[ "${MODE}" == "apply" && -z "${INSTALL_ROOT}" && "${EUID}" -ne 0 ]]; then
   exit 1
 fi
 
-mkdir -p "${TARGET_DIR}"
-"${PYTHON_BIN}" - "${PROJECT_ROOT}" "${TARGET_DIR}" <<'PY'
+# Validate host online CPUs against min_cores and slice pools BEFORE touching
+# /etc/systemd/system/ or calling systemctl (prevents nonexistent AllowedCPUs
+# or fencing user.slice/system.slice down to a single CPU on <12-core hosts).
+SAFE_CPUS="$("${PYTHON_BIN}" - "${PROJECT_ROOT}" "${MODE}" "${FENCE_SYSTEM}" "${ALLOW_DEGRADED}" "${ONLINE_CPUS_OVERRIDE}" <<'PY'
 import sys
 from pathlib import Path
+from tools.runtime.cpu_topology import format_cpu_set, parse_cpu_list
+from tools.runtime.process_policy import plan_systemd_slices
+
+repo_root = Path(sys.argv[1])
+mode = sys.argv[2]
+fence_system = sys.argv[3] == "1"
+allow_degraded = sys.argv[4] == "1"
+online = parse_cpu_list(sys.argv[5]) if sys.argv[5].strip() else None
+plan = plan_systemd_slices(repo_root=repo_root, online_cpus=online)
+
+for warn in plan.warnings:
+    print(f"WARNING: {warn}", file=sys.stderr)
+
+if mode == "apply":
+    if not plan.enough_cores:
+        if fence_system:
+            print(
+                f"ERROR: refusing --apply --fence-system: {plan.fence_reason}. "
+                "Run `python3 tools/diagnostics/auto_tune_hardware.py --write-local` on >=8-core hosts "
+                "or omit --fence-system and pass --allow-degraded for unpinned slices.",
+                file=sys.stderr,
+            )
+            raise SystemExit(1)
+        if not allow_degraded:
+            print(
+                f"ERROR: refusing --apply: online CPUs ({len(plan.online_cpus)}: "
+                f"{format_cpu_set(set(plan.online_cpus)) or '<none>'}) < HC_TOPOLOGY_MIN_CORES={plan.min_cores}. "
+                "Run `python3 tools/diagnostics/auto_tune_hardware.py --write-local` first, "
+                "or pass --allow-degraded to install unpinned slices (CPUWeight/IOWeight only).",
+                file=sys.stderr,
+            )
+            raise SystemExit(1)
+    if plan.empty_slices:
+        print(
+            f"ERROR: refusing --apply: slice(s) have no online CPUs after clipping to "
+            f"{format_cpu_set(set(plan.online_cpus)) or '<none>'}: {', '.join(plan.empty_slices)}. "
+            "Update cpu_topology.local.env (or run auto_tune_hardware.py --write-local) before applying.",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+    if fence_system and not plan.fence_safe:
+        print(
+            f"ERROR: refusing --apply --fence-system: {plan.fence_reason}.",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+
+print(format_cpu_set(set(plan.safe_system_cpus)))
+PY
+)"
+
+mkdir -p "${TARGET_DIR}"
+"${PYTHON_BIN}" - "${PROJECT_ROOT}" "${TARGET_DIR}" "${ONLINE_CPUS_OVERRIDE}" <<'PY'
+import sys
+from pathlib import Path
+from tools.runtime.cpu_topology import parse_cpu_list
 from tools.runtime.process_policy import render_systemd_slice_units
 
 repo_root = Path(sys.argv[1])
 target_dir = Path(sys.argv[2])
-units = render_systemd_slice_units(repo_root=repo_root)
+online = parse_cpu_list(sys.argv[3]) if sys.argv[3].strip() else None
+units = render_systemd_slice_units(repo_root=repo_root, online_cpus=online)
 for name, body in sorted(units.items()):
     dest = target_dir / name
     dest.write_text(body, encoding="utf-8")
@@ -163,22 +231,11 @@ EOF
     echo "Reloaded systemd daemon."
     "${SYSTEMCTL_BIN}" start hc-rt.slice hc-support.slice hc-media.slice hc-background.slice
     echo "Activated hc-rt.slice, hc-support.slice, hc-media.slice, hc-background.slice."
-    if [[ "${FENCE_SYSTEM}" -eq 1 ]]; then
-      SAFE_CPUS="$("${PYTHON_BIN}" - "${PROJECT_ROOT}" <<'PY'
-import sys
-from pathlib import Path
-from tools.runtime.cpu_topology import format_cpu_set, load_cpu_topology
-
-topo = load_cpu_topology(Path(sys.argv[1]), prefer_mode_specific=True)
-print(format_cpu_set(topo.safe_system_cpus))
-PY
-)"
-      if [[ -n "${SAFE_CPUS}" ]]; then
-        for _fenced_unit in user.slice system.slice; do
-          "${SYSTEMCTL_BIN}" set-property --runtime "${_fenced_unit}" "AllowedCPUs=${SAFE_CPUS}"
-          echo "Applied runtime AllowedCPUs=${SAFE_CPUS} to ${_fenced_unit}."
-        done
-      fi
+    if [[ "${FENCE_SYSTEM}" -eq 1 && -n "${SAFE_CPUS}" ]]; then
+      for _fenced_unit in user.slice system.slice; do
+        "${SYSTEMCTL_BIN}" set-property --runtime "${_fenced_unit}" "AllowedCPUs=${SAFE_CPUS}"
+        echo "Applied runtime AllowedCPUs=${SAFE_CPUS} to ${_fenced_unit}."
+      done
     fi
   else
     echo "WARNING: ${SYSTEMCTL_BIN} not found; slice files written to ${TARGET_DIR} only." >&2

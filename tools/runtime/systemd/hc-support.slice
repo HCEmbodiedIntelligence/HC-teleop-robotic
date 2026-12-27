@@ -1,9 +1,9 @@
 [Unit]
-Description=HC Teleop Control Support & FastDDS Helper Slice
+Description=HC Teleop Control Support, Dataset FK & FastDDS Helper Slice
 Before=slices.target
 
 [Slice]
-AllowedCPUs=4-6
+AllowedCPUs=4-7
 CPUAccounting=yes
 MemoryAccounting=yes
 TasksAccounting=yes
