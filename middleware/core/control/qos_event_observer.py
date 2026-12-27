@@ -332,9 +332,15 @@ class QosEventObserver:
             cached_topics: set[str] = set()
             for tset in self._owner_topics.values():
                 cached_topics.update(tset)
+            for rec in self._mismatches.values():
+                tname = str(rec.get('topic') or '').strip()
+                if tname:
+                    cached_topics.add(tname)
             identities = list(self._owner_identities)
 
         found: dict[tuple[str, ...], dict] = {}
+        scanned_topics: set[str] = set()
+        graph_scanned = False
         has_observer = False
         with self._exec_lock:
             obs = self._observer
@@ -349,19 +355,45 @@ class QosEventObserver:
                         discovered = discover_node_topics_via_graph(obs, node_name, node_ns)
                         if discovered:
                             target_topics.update(discovered)
+                    scanned_topics = set(target_topics)
+                    graph_scanned = True
                     for item in inspect_node_qos_mismatches(obs, topics=target_topics):
                         found[qos_mismatch_key(item)] = item
 
         if not has_observer:
             for owner in self._nodes:
+                if (
+                    callable(getattr(owner, 'get_publishers_info_by_topic', None))
+                    and callable(getattr(owner, 'get_subscriptions_info_by_topic', None))
+                ):
+                    graph_scanned = True
+                    for ep in (*getattr(owner, 'publishers', ()), *getattr(owner, 'subscriptions', ())):
+                        tname = str(getattr(ep, 'topic_name', '') or getattr(ep, 'topic', '') or '').strip()
+                        if tname and tname not in {'/rosout', '/parameter_events'}:
+                            scanned_topics.add(tname)
                 for item in inspect_node_qos_mismatches(owner):
                     found[qos_mismatch_key(item)] = item
 
         to_report = []
         now_mono = time.monotonic()
+        now_wall = time.time()
+        found_topics = {str(item.get('topic') or '') for item in found.values()}
         with self._lock:
+            native_pruned = False
+            if graph_scanned:
+                for nkey, nrec in list(self._mismatches.items()):
+                    ntopic = str(nrec.get('topic') or '')
+                    if (
+                        ntopic
+                        and ntopic in scanned_topics
+                        and ntopic not in found_topics
+                        and (now_wall - float(nrec.get('last_seen') or 0.0)) >= 2.5
+                    ):
+                        self._mismatches.pop(nkey, None)
+                        self._last_reported.pop(nkey, None)
+                        native_pruned = True
             native_topics = {rec.get('topic') for rec in self._mismatches.values()}
-            changed = set(found) != set(self._graph_mismatches)
+            changed = native_pruned or (set(found) != set(self._graph_mismatches))
             for stale_key in set(self._graph_mismatches) - set(found):
                 self._last_reported.pop(stale_key, None)
             updated_graph = {}

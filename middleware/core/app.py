@@ -84,12 +84,10 @@ from .uploads.upload_integration import (
 )
 
 
-def control_bridge_class(ros_config: dict[str, Any]):
-    if isolated_control_process_enabled(ros_config):
-        from .control.control_process import IsolatedRosBridge
+def control_bridge_class(_ros_config: dict[str, Any] | None = None):
+    from .control.control_process import IsolatedRosBridge
 
-        return IsolatedRosBridge
-    return RosBridge
+    return IsolatedRosBridge
 
 
 def local_ip() -> str:
@@ -331,6 +329,7 @@ class MiddlewareRuntime:
             camera_topics=list(self._cameras_by_topic),
         )
         self.ros._diagnostics_status_provider = self.diagnostics_status
+        self.ros._external_estop_hook = lambda reason: self._on_safety_event(reason, force=True)
         self.recorder.configure_corrections(self.config["ros"])
         base_recorder.takeovers = TakeoverLog(self.ros.ownership.ros_clock)
         self.ros.ownership.manual_changed = base_recorder.takeovers.manual_changed

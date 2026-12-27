@@ -258,6 +258,7 @@ class IsolatedRosBridge:
             status=lambda: self._client.snapshot().get("legacy_control", {})
         )
         self._publication_capture = None
+        self._external_estop_hook: Any = None
 
     def _fallback_stop(self, reason: str) -> None:
         # 仅做负向急停，任何降级路径都绝不重新开启输出。
@@ -383,7 +384,14 @@ class IsolatedRosBridge:
             return False
         if t == stop_topic or t == "/control/emergency_stop" or t.endswith("/emergency_stop"):
             if data.get("data") is True:
-                return self.emergency_stop(t, "explicit emergency stop publication")
+                reason = "explicit emergency stop publication"
+                hook = getattr(self, "_external_estop_hook", None)
+                if callable(hook):
+                    hook(reason)
+                    if t != stop_topic:
+                        return self.emergency_stop(t, reason)
+                    return True
+                return self.emergency_stop(t, reason)
             return False
         if t.startswith(_CONTROL_PREFIXES) or t == "/io_teleop/joint_cmd":
             try:

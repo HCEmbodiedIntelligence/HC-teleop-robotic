@@ -62,17 +62,15 @@ def runtime_for(tmp_path, state='running'):
     return runtime
 
 
-def test_bridge_selection_is_opt_in_and_environment_is_reversible(monkeypatch):
-    monkeypatch.delenv('HC_ISOLATED_CONTROL_PROCESS', raising=False)
-    assert control_bridge_class({}) is RosBridge
+def test_bridge_selection_always_uses_isolated_control_process(monkeypatch):
     facade = type('IsolatedRosBridge', (), {})
     monkeypatch.setitem(sys.modules, 'middleware.core.control.control_process',
                         SimpleNamespace(IsolatedRosBridge=facade))
-    assert control_bridge_class({'isolated_control_process': True}) is facade
-    monkeypatch.setenv('HC_ISOLATED_CONTROL_PROCESS', '1')
+    monkeypatch.delenv('HC_ISOLATED_CONTROL_PROCESS', raising=False)
     assert control_bridge_class({}) is facade
+    assert control_bridge_class({'isolated_control_process': False}) is facade
     monkeypatch.setenv('HC_ISOLATED_CONTROL_PROCESS', '0')
-    assert control_bridge_class({'isolated_control_process': True}) is RosBridge
+    assert control_bridge_class({'isolated_control_process': False}) is facade
 
 
 def test_remote_capture_is_installed_on_base_writer_without_transferring_recorder(tmp_path):
