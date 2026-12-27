@@ -869,71 +869,68 @@ def test_audit_regressions_logs_manifest_config_profiles_and_proxy(tmp_path: Pat
     from unittest.mock import Mock
     from middleware.core.config import ConfigError, ConfigStore, resolve_safety_tuning_defaults, validate_config
     from middleware.core.control.control_proxies import IsolatedRosBridge
-    from middleware.core.diagnostic_logs import DiagnosticLogs
+    from middleware.core.diagnostic_logs import (
+        DiagnosticLogs,
+        _filter_journal_message,
+        _infer_text_level,
+    )
     from middleware.core.robot.hardware_manifest import infer_manifest_from_observations
     from middleware.core.robot.robot_profiles import RobotProfileError, RobotProfileManager
 
-    # P1-2 + P2-8 + P3-7b: dormant external log wake-up, Traceback preservation, preexisting clear,
-    # severity regex precision, separated protected errors/warnings, and non-truncating export.
+    # P1-2 + P2-8 + P3-7b: journald message filtering, severity precision,
+    # separated protected errors/warnings, and non-truncating export (zero disk file tailing).
     project = tmp_path / "proj"
     mw_dir = project / "runtime/middleware_logs/session_20261225_000000/middleware"
-    ext_root = tmp_path / "ext"
-    ext_sess = ext_root / "session_20261225_000000"
     mw_dir.mkdir(parents=True)
-    ext_sess.mkdir(parents=True)
-    dormant_log = ext_sess / "dormant.log"
-    dormant_log.write_text("[INFO] old dormant line\n", encoding="utf-8")
-    old_ts = time.time() - 600.0
-    os.utime(dormant_log, (old_ts, old_ts))
+    now_us = str(int(time.time() * 1_000_000))
+    j_batches = [
+        SimpleNamespace(
+            returncode=0,
+            stdout="\n".join([
+                json.dumps({
+                    "__CURSOR": "s=a1;i=1",
+                    "__REALTIME_TIMESTAMP": now_us,
+                    "PRIORITY": "6",
+                    "_SYSTEMD_UNIT": "hc-x1.service",
+                    "MESSAGE": "[ERROR] fresh wake-up failure",
+                }),
+                json.dumps({
+                    "__CURSOR": "s=a1;i=2",
+                    "__REALTIME_TIMESTAMP": now_us,
+                    "PRIORITY": "6",
+                    "_SYSTEMD_UNIT": "hc-x1.service",
+                    "MESSAGE": "Traceback (most recent call last):\n  File \"real.py\", line 9\nRuntimeError: boom",
+                }),
+                json.dumps({
+                    "__CURSOR": "s=a1;i=3",
+                    "__REALTIME_TIMESTAMP": now_us,
+                    "PRIORITY": "6",
+                    "_SYSTEMD_UNIT": "hc-x1.service",
+                    "MESSAGE": "WARN: live untimestamped warning",
+                }),
+            ]),
+        )
+    ]
 
     svc = DiagnosticLogs(
         project,
         mw_dir,
         max_entries=20,
         poll_interval=0.02,
-        external_roots=[("hardware", ext_root)],
+        journald_units=["hc-x1.service"],
+        journald_runner=lambda _cmd: j_batches.pop(0) if j_batches else SimpleNamespace(returncode=0, stdout=""),
     )
-    # Initial tail registers dormant log at EOF with align_line=False.
-    svc._tail()
-    state = svc._tails[dormant_log]
-    assert state["align_line"] is False
-    # Append brand-new error line when dormant log wakes up — must NOT be discarded.
-    with dormant_log.open("a", encoding="utf-8") as fh:
-        fh.write("[ERROR] fresh wake-up failure\n")
-    svc._tail()
-    svc._tail()  # second EOF read flushes pending single-line entry
+    assert not hasattr(svc, "_tail")
+    svc._poll_journald()
     snap = svc.snapshot(level="error")
     assert any("fresh wake-up failure" in e["message"] for e in snap["entries"])
-
-    # Seek alignment preserves a brand-new Traceback (most recent call last) line.
-    tb_log = ext_sess / "tb.log"
-    tb_log.write_text(("  File \"orphan.py\", line 1\n" * 3000) + "Traceback (most recent call last):\n  File \"real.py\", line 9\nRuntimeError: boom\n", encoding="utf-8")
-    fresh_ts = time.time() + 1.0
-    os.utime(tb_log, (fresh_ts, fresh_ts))
-    svc._next_catalog = 0.0
-    svc._tail()
-    svc._tail()
-    snap_tb = svc.snapshot(level="error")
-    assert any("real.py" in e["message"] for e in snap_tb["entries"])
-    assert not any("orphan.py" in e["message"] for e in snap_tb["entries"])
-
-    # Active external log clears preexisting flag at EOF even with pending lines.
-    active_log = ext_sess / "active.log"
-    active_log.write_text("[INFO] startup note\n", encoding="utf-8")
-    os.utime(active_log, (time.time() - 10.0, time.time() - 10.0))
-    svc._next_catalog = 0.0
-    svc._tail()
-    assert svc._tails[active_log]["preexisting"] is False
-    with active_log.open("a", encoding="utf-8") as fh:
-        fh.write("WARN: live untimestamped warning\n")
-    svc._tail()
-    svc._tail()
+    assert any("real.py" in e["message"] for e in snap["entries"])
     assert any("live untimestamped warning" in e["message"] for e in svc.snapshot(level="warning")["entries"])
 
     # Severity regex precision & line-scoped noise/HC-DIAG filtering.
     def _lvl(line: str) -> str:
-        out = svc._raw_entry(line, "t.log", 1, f"k:{line}")
-        return out[0]["level"] if out else "filtered"
+        filtered = _filter_journal_message(line)
+        return _infer_text_level(filtered) if filtered else "filtered"
 
     assert _lvl("[ERROR: bad state] failed") == "error"
     assert _lvl("WARN: slow frame") == "warning"
@@ -1140,7 +1137,11 @@ def test_round2_audit_config_lock_manifest_precedence_logs_and_api_errors(tmp_pa
     from middleware.core.config import ConfigStore, validate_config
     from middleware.core.control.ros_bridge import RosBridge
     from middleware.core.control.safety_controller import SafetyController
-    from middleware.core.diagnostic_logs import DiagnosticLogs
+    from middleware.core.diagnostic_logs import (
+        DiagnosticLogs,
+        _filter_journal_message,
+        _infer_text_level,
+    )
     from middleware.core.robot.hardware_manifest import infer_manifest_from_observations
 
     # 1. P1-3: Multi-threaded ConfigStore.update preserves every concurrent mutation without lost updates.
@@ -1228,42 +1229,17 @@ def test_round2_audit_config_lock_manifest_precedence_logs_and_api_errors(tmp_pa
     assert mf_expired["controllable_groups"] == {}
 
     # 4. P2-7, P2-8, P3-11, P3-15: ANSI [HC-DIAG ...] filtering, mid-body [INFO] exception priority,
-    # partial line preexisting retention, and runtime.status() running _causes() before _summary().
+    # and runtime.status() running _causes() before _summary().
     project = tmp_path / "diag_proj"
     mw_dir = project / "runtime/middleware_logs/session_20261225_010000/middleware"
-    ext_root = tmp_path / "diag_ext"
-    ext_sess = ext_root / "session_20261225_010000"
     mw_dir.mkdir(parents=True)
-    ext_sess.mkdir(parents=True)
-    partial_log = ext_sess / "partial.log"
-    partial_log.write_text("ERROR: historical unterminated fault", encoding="utf-8")
-    now_s = time.time()
-    import os
-    os.utime(partial_log, (now_s - 5.0, now_s - 5.0))
 
-    diag = DiagnosticLogs(
-        project,
-        mw_dir,
-        poll_interval=0.02,
-        external_roots=[("hardware", ext_root)],
-    )
+    diag = DiagnosticLogs(project, mw_dir, poll_interval=0.02)
     try:
-        diag._tail()
-        assert diag._tails[partial_log]["partial"] != ""
-        assert diag._tails[partial_log]["preexisting"] is True
-        with partial_log.open("a", encoding="utf-8") as fh:
-            fh.write(" finished\n")
-        diag._tail()
-        assert not diag._tails[partial_log]["partial"]
-        assert diag._tails[partial_log]["preexisting"] is False
-
-        assert diag._raw_entry("\033[1;31m[HC-DIAG ERROR] echoed terminal line\033[0m", "t.log", 1, "k1") == []
-        mid_info = diag._raw_entry("RuntimeError: motor fault after [INFO] handshake", "t.log", 2, "k2")
-        assert mid_info and mid_info[0]["level"] == "error"
-        ts_debug_exc = diag._raw_entry("2026-12-25 12:00:00 ValueError: bad shape in [DEBUG] mode", "t.log", 3, "k3")
-        assert ts_debug_exc and ts_debug_exc[0]["level"] == "error"
-        prefix_debug = diag._raw_entry("[DEBUG] caught expected ValueError: retry", "t.log", 4, "k4")
-        assert prefix_debug and prefix_debug[0]["level"] == "debug"
+        assert _filter_journal_message("\033[1;31m[HC-DIAG ERROR] echoed terminal line\033[0m") == ""
+        assert _infer_text_level("RuntimeError: motor fault after [INFO] handshake") == "error"
+        assert _infer_text_level("2026-12-25 12:00:00 ValueError: bad shape in [DEBUG] mode") == "error"
+        assert _infer_text_level("[DEBUG] caught expected ValueError: retry") == "debug"
     finally:
         diag.close()
 
@@ -1517,23 +1493,14 @@ def test_round3_locale_safe_git_probe_defaults_isolation_and_multitag_log_levels
     assert safe_defaults["defaults"]["safety.enabled"] is True
     assert safe_defaults["defaults"]["ros.intervention.max_arm_velocity_rad_s"] != pytest.approx(9.5)
 
-    # 3. P3-5: DiagnosticLogs._raw_entry scans ALL bracketed/unbracketed severity tags via finditer
-    # so an earlier [WARN] never masks a subsequent [ERROR] or [FATAL] on the same line or continuation block.
-    mw_log_dir = tmp_path / "diag_r3" / "runtime/middleware_logs/session_20261226_000000/middleware"
-    mw_log_dir.mkdir(parents=True)
-    diag = DiagnosticLogs(tmp_path / "diag_r3", mw_log_dir, poll_interval=0.05)
-    try:
-        def _lvl(msg: str) -> str:
-            res = diag._raw_entry(msg, "driver.log", 1, f"k:{msg}")
-            assert res
-            return res[0]["level"]
+    # 3. P3-5: _infer_text_level scans ALL bracketed/unbracketed severity tags via finditer
+    # so an earlier [WARN] never masks a subsequent [ERROR] or [FATAL] on the same line or multiline journald record.
+    from middleware.core.diagnostic_logs import _infer_text_level
 
-        assert _lvl("[WARN] bus retry after [ERROR] servo bus fault") == "error"
-        assert _lvl(" [WARN] driver check:\n  [ERROR] servo fault code 7") == "error"
-        assert _lvl("[driver WARN] degraded; [servo FATAL] emergency latch") == "critical"
-        assert _lvl("WARN: slow cycle\nRuntimeError: control loop aborted") == "error"
-    finally:
-        diag.close()
+    assert _infer_text_level("[WARN] bus retry after [ERROR] servo bus fault") == "error"
+    assert _infer_text_level(" [WARN] driver check:\n  [ERROR] servo fault code 7") == "error"
+    assert _infer_text_level("[driver WARN] degraded; [servo FATAL] emergency latch") == "critical"
+    assert _infer_text_level("WARN: slow cycle\nRuntimeError: control loop aborted") == "error"
 
 
 def test_round4_set_control_source_serializes_with_put_config_and_restart(tmp_path: Path):
@@ -2068,46 +2035,55 @@ def test_round7_intervention_safety_resume_source_ipc_splitbrain_restart_and_log
 
     asyncio.run(exercise_source_and_restart())
 
-    # 4. P2-4: Active external HC_X1 log updated AFTER DiagnosticLogs.__init__ does NOT ingest
-    # pre-startup un-timestamped tracebacks or stale comma-ms errors, while keeping recent
-    # comma-ms errors and new un-timestamped errors appended after the initial scan!
-    ext_base = tmp_path / "ext_x1_logs"
-    ext_sess = ext_base / "session_20261226_150000"
-    ext_sess.mkdir(parents=True)
-    ext_file = ext_sess / "marvin_driver.log"
-    stale_dt = "2020-01-01 00:00:00,123"
-    ext_file.write_text(
-        "Traceback (most recent call last):\n"
-        "  File \"driver.py\", line 10, in <module>\n"
-        "RuntimeError: pre-startup historical crash without timestamp\n"
-        f"{stale_dt} ERROR stale python logging error from years ago\n",
-        encoding="utf-8",
-    )
+    # 4. P2-4: JournaldLogSource defaults to zero-grace session boundary (--since=@started_at),
+    # structurally skips HC_DIAG_EMITTED=1 self-echoes on poll, and JournaldWriter frames multiline messages.
+    from middleware.core.diagnostic_logs import JournaldWriter
+    seen_jcmds: list[list[str]] = []
+    now_us = str(int(time.time() * 1_000_000))
+    j_resps = [
+        SimpleNamespace(
+            returncode=0,
+            stdout="\n".join([
+                json.dumps({
+                    "__CURSOR": "s=r7;i=1",
+                    "__REALTIME_TIMESTAMP": now_us,
+                    "PRIORITY": "3",
+                    "SYSLOG_IDENTIFIER": "hc-middleware",
+                    "HC_DIAG_EMITTED": "1",
+                    "MESSAGE": "self-emitted error must be skipped on poll",
+                }),
+                json.dumps({
+                    "__CURSOR": "s=r7;i=2",
+                    "__REALTIME_TIMESTAMP": now_us,
+                    "PRIORITY": "6",
+                    "_SYSTEMD_UNIT": "hc-x1.service",
+                    "MESSAGE": "RuntimeError: live post-startup driver fault",
+                }),
+            ]),
+        )
+    ]
+
+    def _r7_runner(cmd):
+        seen_jcmds.append(list(cmd))
+        return j_resps.pop(0) if j_resps else SimpleNamespace(returncode=0, stdout="")
+
     diag = DiagnosticLogs(
         tmp_path,
         log_dir=tmp_path / "mw_logs" / "session_test",
-        external_roots=[("hardware", ext_base)],
+        journald_units=["hc-x1.service"],
+        journald_identifiers=["hc-middleware"],
+        journald_runner=_r7_runner,
         terminal_echo=False,
     )
-    # Simulate external process still actively flushing right AFTER DiagnosticLogs.__init__!
-    recent_dt = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(diag._started_at - 5.0)) + ",456"
-    with ext_file.open("a", encoding="utf-8") as fh:
-        fh.write(f"{recent_dt} ERROR recent comma-ms driver error within grace window\n")
-    os.utime(ext_file, (diag._started_at + 1.0, diag._started_at + 1.0))
-
-    diag._tail()
-    first_scan_msgs = [e["message"] for e in diag._entries]
-    assert not any("pre-startup historical crash" in m for m in first_scan_msgs)
-    assert not any("stale python logging error" in m for m in first_scan_msgs)
-    assert any("recent comma-ms driver error" in m for m in first_scan_msgs)
-
-    # Now append a brand-new un-timestamped error AFTER the initial scan -> MUST be ingested!
-    with ext_file.open("a", encoding="utf-8") as fh:
-        fh.write("RuntimeError: live post-startup driver fault\n")
-    diag._tail()
-    diag._tail()
-    second_scan_msgs = [e["message"] for e in diag._entries]
-    assert any("live post-startup driver fault" in m for m in second_scan_msgs)
+    diag._poll_journald()
+    msgs = [e["message"] for e in diag._entries]
+    assert not any("self-emitted error" in m for m in msgs)
+    assert any("live post-startup driver fault" in m for m in msgs)
+    assert any(a == f"--since=@{int(diag._started_at)}" for a in seen_jcmds[0])
+    assert "+" in seen_jcmds[0]
+    encoded_ml = JournaldWriter.encode_fields({"MESSAGE": "line1\nline2", "PRIORITY": "3"})
+    assert b"MESSAGE\n" in encoded_ml and b"PRIORITY=3\n" in encoded_ml
+    diag.close()
 
 
 def test_round9_safety_disabled_manual_estop_intervention_gate_and_stale_generation(tmp_path: Path):
@@ -3049,10 +3025,44 @@ def test_blind_review2_safety_gating_manifest_logs_profiles_uploads_and_ws(tmp_p
 
     asyncio.run(run_http_checks())
 
-    # 9. [P1-7 & P2-7] DiagnosticLogs unique per-boot session_id, snapshot floor_id, [err: 0], linear regex, Traceback boundary!
+    # 9. [P1-7 & P2-7] DiagnosticLogs unique per-boot session_id, snapshot floor_id, [err: 0], linear regex, Traceback!
+    from middleware.core.diagnostic_logs import _infer_text_level
     fixed_logs = tmp_path / "fixed_logs"
     fixed_logs.mkdir()
-    d1 = DiagnosticLogs(tmp_path, str(fixed_logs))
+    now_us = str(int(time.time() * 1_000_000))
+    tb_batches = [
+        SimpleNamespace(
+            returncode=0,
+            stdout="\n".join([
+                json.dumps({
+                    "__CURSOR": "s=br2;i=1",
+                    "__REALTIME_TIMESTAMP": now_us,
+                    "PRIORITY": "6",
+                    "SYSLOG_IDENTIFIER": "hc-middleware",
+                    "MESSAGE": "2026-12-26 10:00:00 [INFO] normal startup message",
+                }),
+                json.dumps({
+                    "__CURSOR": "s=br2;i=2",
+                    "__REALTIME_TIMESTAMP": now_us,
+                    "PRIORITY": "6",
+                    "SYSLOG_IDENTIFIER": "hc-middleware",
+                    "MESSAGE": (
+                        "Traceback (most recent call last):\n"
+                        '  File "x.py", line 10, in run\n'
+                        "    boom()\n"
+                        "RuntimeError: fatal boom"
+                    ),
+                }),
+            ]),
+        )
+    ]
+    d1 = DiagnosticLogs(
+        tmp_path,
+        str(fixed_logs),
+        journald_identifiers=["hc-middleware"],
+        journald_min_level="info",
+        journald_runner=lambda _cmd: tb_batches.pop(0) if tb_batches else SimpleNamespace(returncode=0, stdout=""),
+    )
     d2 = DiagnosticLogs(tmp_path, str(fixed_logs))
     try:
         assert d1.current_session_id != d2.current_session_id
@@ -3061,31 +3071,18 @@ def test_blind_review2_safety_gating_manifest_logs_profiles_uploads_and_ws(tmp_p
         snap = d1.snapshot()
         assert all(int(row.get("recent_errors") or 0) == 0 for row in snap["summary"])
         # [INFO] ... [err: 0] must NOT be classified as error!
-        e_ok = d1._raw_entry("[INFO] [driver]: arm status ok [err: 0]", "driver.log", 1)
-        assert e_ok[0]["level"] == "info"
-        e_ok2 = d1._raw_entry("[INFO] [driver]: arm status ok [error: none]", "driver.log", 2)
-        assert e_ok2[0]["level"] == "info"
-        e_bad = d1._raw_entry("[ERROR] [driver]: servo fault [err: 5]", "driver.log", 3)
-        assert e_bad[0]["level"] == "error"
+        assert _infer_text_level("[INFO] [driver]: arm status ok [err: 0]") == "info"
+        assert _infer_text_level("[INFO] [driver]: arm status ok [error: none]") == "info"
+        assert _infer_text_level("[ERROR] [driver]: servo fault [err: 5]") == "error"
         # Long bracket line must not trigger quadratic regex backtracking!
         t0 = time.monotonic()
         long_line = "[" + ("A" * 8000) + " !not-bracket"
-        d1._raw_entry(long_line, "driver.log", 4)
+        _infer_text_level(long_line)
         assert (time.monotonic() - t0) < 0.2
-        # Standalone Traceback flushes preceding [INFO] and keeps trailing Exception attached!
-        tb_file = fixed_logs / "middleware.log"
-        tb_file.write_text(
-            "2026-12-26 10:00:00 [INFO] normal startup message\n"
-            "Traceback (most recent call last):\n"
-            '  File "x.py", line 10, in run\n'
-            "    boom()\n"
-            "RuntimeError: fatal boom\n",
-            encoding="utf-8",
-        )
-        d1._tail()
-        d1._tail()  # flush pending buffer after EOF
+        # Journald multiline Traceback stays intact as one error entry separate from preceding INFO!
+        d1._poll_journald()
         with d1._lock:
-            tb_entries = [e for e in d1._entries if e.get("file") == "middleware.log"]
+            tb_entries = [e for e in d1._entries if e.get("source") == "journald:hc-middleware"]
         assert len(tb_entries) >= 2
         assert any(e["level"] == "info" and "Traceback" not in e["message"] for e in tb_entries)
         assert any(
@@ -3388,6 +3385,70 @@ def test_step3_journald_source_read_journal_protected_and_ros_diagnostics(tmp_pa
     assert by_name["HC/HardwareManifest"]["level"] == LEVEL_ERROR
     assert by_name["HC/Performance"]["level"] == LEVEL_WARN
     assert by_name["HC/Topic/action/joint_states"]["level"] == LEVEL_WARN
+
+    # 5. JournaldLogSource filters [HC-DIAG ERROR]/[HC-DIAG WARNING] (including ANSI-colored echoes)
+    echo_resp = SimpleNamespace(
+        returncode=0,
+        stdout="\n".join([
+            _json.dumps({
+                "__CURSOR": "s=cur4;i=1",
+                "__REALTIME_TIMESTAMP": str(int(_time.time() * 1_000_000)),
+                "PRIORITY": "3",
+                "_SYSTEMD_UNIT": "hc-teleop.service",
+                "MESSAGE": "\x1b[1;31m[HC-DIAG ERROR] [journald:hc-teleop.service] self echo\x1b[0m",
+            }),
+            _json.dumps({
+                "__CURSOR": "s=cur4;i=2",
+                "__REALTIME_TIMESTAMP": str(int(_time.time() * 1_000_000)),
+                "PRIORITY": "4",
+                "_SYSTEMD_UNIT": "hc-teleop.service",
+                "MESSAGE": "[HC-DIAG WARNING] [control] warning echo",
+            }),
+            _json.dumps({
+                "__CURSOR": "s=cur4;i=3",
+                "__REALTIME_TIMESTAMP": str(int(_time.time() * 1_000_000)),
+                "PRIORITY": "3",
+                "_SYSTEMD_UNIT": "hc-teleop.service",
+                "MESSAGE": "real kernel hardware fault",
+            }),
+        ]),
+    )
+    echo_src = JournaldLogSource(["hc-teleop.service"], since_epoch=_time.time(), runner=lambda _cmd: echo_resp)
+    echo_batch = echo_src.poll()
+    assert len(echo_batch) == 1
+    assert echo_batch[0]["payload"]["message"] == "real kernel hardware fault"
+
+    # 5b. Live Linux journald roundtrip when host /run/systemd/journal/socket + journalctl are readable
+    import os as _os
+    import shutil as _shutil
+    from middleware.core.diagnostic_logs import JournaldWriter
+    if _os.path.exists("/run/systemd/journal/socket") and _shutil.which("journalctl"):
+        probe_tag = f"hc-pytest-{int(_time.time() * 1000)}"
+        probe_t0 = _time.time() - 2.0
+        writer = JournaldWriter(enabled=True, identifier=probe_tag)
+        try:
+            assert writer.write(
+                {"level": "warning", "source": "ros_bridge", "subsystem": "control", "kind": "log",
+                 "message": f"live journald roundtrip {probe_tag}"},
+                session_id="testsession",
+            ) is True
+            live_src = JournaldLogSource(identifiers=[probe_tag], since_epoch=probe_t0)
+            deadline = _time.monotonic() + 2.0
+            found = []
+            while _time.monotonic() < deadline and not found:
+                q_res = live_src.query(scope="unit", unit=probe_tag, priority="all", since="15m", lines=10)
+                if q_res.get("error"):
+                    break
+                found = [e for e in q_res.get("entries", []) if probe_tag in e.get("message", "")]
+                if not found:
+                    _time.sleep(0.05)
+            if found:
+                assert found[0]["subsystem"] == "control"
+                assert found[0]["level"] == "warning"
+                # poll() must structurally skip HC_DIAG_EMITTED=1 records from JournaldWriter
+                assert live_src.poll() == []
+        finally:
+            writer.close()
 
 
 def test_control_worker_forwards_terminal_bridge_error():

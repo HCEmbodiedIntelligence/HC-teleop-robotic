@@ -39,9 +39,34 @@ def _wait_for(service: DiagnosticLogs, predicate, timeout: float = 5.0):
 def test_diagnostic_logs_severity_parser_noise_filter_and_protected_alerts(tmp_path):
     project = tmp_path / "project"
     session = project / "runtime/teleop_logs/session_20261223_170000"
-    (session / "control").mkdir(parents=True)
     (session / "middleware").mkdir(parents=True)
     buf = io.StringIO()
+    now_us = str(int(time.time() * 1_000_000))
+    lines = [
+        "",
+        "   ",
+        "NvMMLiteOpen : Block : BlockType = 4",
+        "NvMMLiteBlockCreate : Block : BlockType = 277",
+        "NVMEDIA: Need to set EMC bandwidth : 126000",
+        "NvVideo: bBlitMode is set to TRUE",
+        "===== NvVideo: NVENC =====",
+        "[RTPS_QOS_CHECK Error] Incompatible QoS on /observation/joint_states",
+        "[HC-Middleware ERR] failed to bind discovery port",
+        "[HC-Adapters WARN] retrying bridge parameter query",
+        "RuntimeError: boom during startup",
+        "[HC-DIAG ERROR] [dds/qos] echoed line",
+    ]
+    j_stdout = "\n".join(
+        json.dumps({
+            "__CURSOR": f"s=step1;i={idx}",
+            "__REALTIME_TIMESTAMP": now_us,
+            "PRIORITY": "6",
+            "SYSLOG_IDENTIFIER": "hc-control",
+            "MESSAGE": text,
+        })
+        for idx, text in enumerate(lines, 1)
+    )
+    batches = [SimpleNamespace(returncode=0, stdout=j_stdout)]
     svc = DiagnosticLogs(
         project,
         session / "middleware",
@@ -49,25 +74,10 @@ def test_diagnostic_logs_severity_parser_noise_filter_and_protected_alerts(tmp_p
         poll_interval=0.02,
         terminal_echo=True,
         terminal_stream=buf,
+        journald_identifiers=["hc-control"],
+        journald_runner=lambda _cmd: batches.pop(0) if batches else SimpleNamespace(returncode=0, stdout=""),
     ).start()
     try:
-        log_file = session / "control/dds_test.log"
-        lines = [
-            "",
-            "   ",
-            "NvMMLiteOpen : Block : BlockType = 4",
-            "NvMMLiteBlockCreate : Block : BlockType = 277",
-            "NVMEDIA: Need to set EMC bandwidth : 126000",
-            "NvVideo: bBlitMode is set to TRUE",
-            "===== NvVideo: NVENC =====",
-            "[RTPS_QOS_CHECK Error] Incompatible QoS on /observation/joint_states",
-            "[HC-Middleware ERR] failed to bind discovery port",
-            "[HC-Adapters WARN] retrying bridge parameter query",
-            "RuntimeError: boom during startup",
-            "[HC-DIAG ERROR] [dds/qos] echoed line",
-        ]
-        log_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
-
         res = _wait_for(
             svc,
             lambda r: any("Incompatible QoS" in e["message"] for e in r["entries"])
@@ -115,7 +125,7 @@ def test_diagnostic_logs_severity_parser_noise_filter_and_protected_alerts(tmp_p
         )
         _wait_for(svc, lambda r: any("QoS mismatch on /action/joint_states" in e["message"] for e in r["entries"]))
         echo_text = buf.getvalue()
-        assert "[HC-DIAG ERROR] [control/dds_test] [RTPS_QOS_CHECK Error]" in echo_text
+        assert "[HC-DIAG ERROR] [journald:hc-control] [RTPS_QOS_CHECK Error]" in echo_text
         assert "[HC-DIAG ERROR] [dds/qos] QoS mismatch on /action/joint_states" in echo_text
         assert echo_text.count("QoS mismatch on /action/joint_states") == 1
         assert "middleware startup" not in echo_text
@@ -123,41 +133,48 @@ def test_diagnostic_logs_severity_parser_noise_filter_and_protected_alerts(tmp_p
         svc.close()
 
 
-def test_diagnostic_logs_captures_recent_preexisting_hardware_error_but_not_old(tmp_path):
+def test_diagnostic_logs_journald_grace_window_and_hardware_subsystem_routing(tmp_path):
     project = tmp_path / "project"
     session = project / "runtime/teleop_logs/session_20261223_170100"
     (session / "middleware").mkdir(parents=True)
-    hardware = tmp_path / "HC_X1/runtime"
-    latest = hardware / "session_20261223_165900"
-    (latest / "drivers").mkdir(parents=True)
 
     now = time.time()
-    recent_ts = now - 60.0  # 1 minute before startup -> inside 300s grace window
-    old_ts = now - 3600.0   # 1 hour before startup -> outside 300s grace window
-    upper = latest / "drivers/upper_body.log"
-    upper.write_text(
-        f"[ERROR] [{old_ts:.6f}] [bridge]: ancient error 1h ago\n"
-        f"[ERROR] [{recent_ts:.6f}] [bridge]: recent startup fault 60s ago\n",
-        encoding="utf-8",
-    )
-    os.utime(upper, (recent_ts, recent_ts))
+    recent_ts = now - 60.0
+    seen_cmds: list[list[str]] = []
+    batches = [
+        SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps({
+                "__CURSOR": "s=hw1;i=1",
+                "__REALTIME_TIMESTAMP": str(int(recent_ts * 1_000_000)),
+                "PRIORITY": "3",
+                "_SYSTEMD_UNIT": "hc-x1.service",
+                "SYSLOG_IDENTIFIER": "hc-hardware",
+                "MESSAGE": "[ERROR] [bridge]: recent startup fault 60s ago",
+            }),
+        )
+    ]
 
-    dormant = latest / "drivers/old_no_ts.log"
-    dormant.write_text("[ERROR] untimestamped old fault\n", encoding="utf-8")
-    os.utime(dormant, (recent_ts, recent_ts))
+    def _runner(cmd):
+        seen_cmds.append(list(cmd))
+        return batches.pop(0) if batches else SimpleNamespace(returncode=0, stdout="")
 
     svc = DiagnosticLogs(
         project,
         session / "middleware",
         poll_interval=0.02,
-        external_roots=[("hardware", hardware)],
+        journald_units=["hc-x1.service"],
+        journald_grace_seconds=300.0,
+        journald_runner=_runner,
     ).start()
     try:
         res = _wait_for(svc, lambda r: any("recent startup fault 60s ago" in e["message"] for e in r["entries"]))
-        messages = [e["message"] for e in res["entries"]]
-        assert any("recent startup fault 60s ago" in m for m in messages)
-        assert not any("ancient error 1h ago" in m for m in messages)
-        assert not any("untimestamped old fault" in m for m in messages)
+        hw_entries = [e for e in res["entries"] if e["subsystem"] == "hardware"]
+        assert len(hw_entries) == 1
+        assert hw_entries[0]["source"] == "journald:hc-x1.service"
+        since_args = [a for a in seen_cmds[0] if a.startswith("--since=@")]
+        assert len(since_args) == 1
+        assert abs(int(since_args[0].split("@", 1)[1]) - int(svc._started_at - 300.0)) <= 2
     finally:
         svc.close()
 
@@ -591,25 +608,37 @@ def test_process_policy_12_core_partitioning_and_small_host_degradation(monkeypa
     assert dev_policy.cpus == frozenset()
 
 
-def test_diagnostic_logs_bracket_regex_precision_and_tail_seek_line_alignment(tmp_path):
+def test_diagnostic_logs_bracket_regex_precision_and_journald_passthrough(tmp_path):
+    from middleware.core.diagnostic_logs import _filter_journal_message, _infer_text_level
+
     project = tmp_path / "project"
     session = project / "runtime/teleop_logs/session_20261225_200000"
-    (session / "control").mkdir(parents=True)
     (session / "middleware").mkdir(parents=True)
-    ext_root = tmp_path / "HC_X1/runtime"
-    ext_session = ext_root / "session_20261225_195900/drivers"
-    ext_session.mkdir(parents=True)
+    now_us = str(int(time.time() * 1_000_000))
+    j_batches = [
+        SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps({
+                "__CURSOR": "s=p28;i=1",
+                "__REALTIME_TIMESTAMP": now_us,
+                "PRIORITY": "6",
+                "SYSLOG_IDENTIFIER": "hc-hardware",
+                "MESSAGE": f"[HC-Middleware ERR] [{time.time():.6f}] real aligned journald error",
+            }),
+        )
+    ]
     svc = DiagnosticLogs(
         project,
         session / "middleware",
         poll_interval=0.02,
-        external_roots=[("hardware", ext_root)],
+        journald_identifiers=["hc-hardware"],
+        journald_runner=lambda _cmd: j_batches.pop(0) if j_batches else SimpleNamespace(returncode=0, stdout=""),
     ).start()
     try:
         # P2-8: module names containing _err / -error / -warn must stay info, not error/warn.
         def _level(line: str) -> str:
-            entries = svc._raw_entry(line, "test.log", 1, f"k:{line}")
-            return entries[0]["level"] if entries else "filtered"
+            filtered = _filter_journal_message(line)
+            return _infer_text_level(filtered) if filtered else "filtered"
 
         assert _level("[camera_err] connected ok") == "info"
         assert _level("[no-error] healthy") == "info"
@@ -675,16 +704,12 @@ def test_diagnostic_logs_bracket_regex_precision_and_tail_seek_line_alignment(tm
         obs2._run()
         assert drained["called"] == 1
 
-        # P2-8: external active log tail seek (size - 65536) skips partial line and orphan traceback lines.
-        big_log = ext_session / "big.log"
-        orphan_tail = "  File \"orphan.py\", line 99, in fake\n"
-        real_err = f"[HC-Middleware ERR] [{time.time():.6f}] real aligned error after seek\n"
-        big_log.write_text((orphan_tail * 2000) + real_err, encoding="utf-8")
+        # P2-8: journald record ingested cleanly as hardware error with cursor tracking.
         res = _wait_for(
             svc,
-            lambda r: any("real aligned error after seek" in e["message"] for e in r["entries"]),
+            lambda r: any("real aligned journald error" in e["message"] for e in r["entries"]),
         )
-        assert not any("orphan.py" in e["message"] for e in res["entries"])
+        assert any(e["subsystem"] == "hardware" and e["level"] == "error" for e in res["entries"])
     finally:
         svc.close()
 

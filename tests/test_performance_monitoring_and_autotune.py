@@ -2144,15 +2144,13 @@ printf 'v23=%s' "$(_resolve_v23_cpu)"
     assert med_err["active"] is False and med_err["encode_ms"] == 0.0
 
     # DiagnosticLogs: timestamp-prefixed [HC-DIAG ERROR] dropped, [Clear Arm Error] -> info, mark_runtime_restart()
+    from middleware.core.diagnostic_logs import _filter_journal_message, _infer_text_level
     dlog = DiagnosticLogs(tmp_path, log_dir=tmp_path / "dlogs", terminal_echo=False)
-    assert dlog._raw_entry("2026-12-26 22:00:00 [HC-DIAG ERROR] [hardware] echoed fault", "m.log", 1) == []
-    clear_entries = dlog._raw_entry("[Clear Arm Error] both sides acknowledged", "m.log", 2)
-    assert len(clear_entries) == 1 and clear_entries[0]["level"] == "info"
-    warn_entries = dlog._raw_entry("[my_node WARN] loop jitter", "m.log", 3)
-    assert len(warn_entries) == 1 and warn_entries[0]["level"] == "warning"
-    colon_entries = dlog._raw_entry("[camera: error] frame dropped", "m.log", 4)
-    assert len(colon_entries) == 1 and colon_entries[0]["level"] == "error"
-    dlog._append(colon_entries[0], persist=False)
+    assert _filter_journal_message("2026-12-26 22:00:00 [HC-DIAG ERROR] [hardware] echoed fault") == ""
+    assert _infer_text_level("[Clear Arm Error] both sides acknowledged") == "info"
+    assert _infer_text_level("[my_node WARN] loop jitter") == "warning"
+    assert _infer_text_level("[camera: error] frame dropped") == "error"
+    dlog._append(dlog._normalize({"kind": "journald", "source": "journald:hc-hardware", "subsystem": "hardware", "payload": {"level": "error", "message": "[camera: error] frame dropped"}}), persist=False)
     assert dlog._summary(list(dlog._entries))[0]["recent_errors"] == 1
     dlog.mark_runtime_restart()
     assert dlog._summary(list(dlog._entries), min_recent_id=dlog._recent_error_floor_id)[0]["recent_errors"] == 0

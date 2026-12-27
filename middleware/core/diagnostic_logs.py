@@ -1,13 +1,16 @@
 """Bounded diagnostics, independent of control/recording and their locks.
 
 Producers only enqueue references; callers must not mutate emitted event objects.
-Formatting, redaction, causal indexing and disk I/O run on the worker. Existing
-session log files are read from an allowlisted catalog, never from API paths.
+Formatting, redaction, causal indexing, systemd-journald ingestion/emission, and
+session JSONL persistence run on the worker thread. Disk `.log` file tailing is
+not used; external service logs are read directly from systemd journald and ROS 2
+`/rosout`.
 """
 from __future__ import annotations
 
 import asyncio
 from collections import deque
+from datetime import datetime, timezone
 import hashlib
 import itertools
 import json
@@ -17,12 +20,13 @@ from pathlib import Path
 import queue
 import re
 import shutil
+import socket
+import struct
 import subprocess
 import sys
 import threading
 import time
 import traceback
-from datetime import datetime, timezone
 from typing import Any, Callable
 
 from aiohttp import web
@@ -36,10 +40,6 @@ _CLI_SECRET = re.compile(r'(?i)(--[\w-]*(?:token|password|secret|api-key)\s+)(\S
 _AUTH = re.compile(r'(?i)(\b(?:Bearer|Basic)\s+)\S+')
 _URL_AUTH = re.compile(r'(https?://)[^\s/@:]+:[^\s/@]+@', re.I)
 _ANSI = re.compile(r'\x1b\[[0-9;?]*[ -/]*[@-~]')
-_EPOCH_STAMP = re.compile(r'\[(\d{9,}\.\d+)\]')
-_LOCAL_STAMP = re.compile(
-    r'\[?(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2}(?:[.,]\d{1,9})?)(Z|[+-]\d{2}:?\d{2})?\]?'
-)
 _LEVELS = {'debug': 10, 'info': 20, 'warning': 30, 'error': 40, 'critical': 50}
 _SKIP = {'vr_pose', 'ros_message', 'camera_frame', 'camera_status', 'status'}
 _CONTROL_DIAGNOSTICS = {'manual_input_timeout', 'heartbeat_timeout', 'recording_failed'}
@@ -51,7 +51,6 @@ _ROUTINE_SAFETY_EXACT = frozenset({
 })
 _ROUTINE_SAFETY_PREFIXES = ('robot profile applied:',)
 _RECENT_ERROR_SECONDS = 300
-_EXTERNAL_HISTORY_GRACE_SECONDS = 300.0
 _NOISE_SUBSTRINGS = (
     'NvMMLiteOpen',
     'NvMMLiteBlockCreate',
@@ -76,9 +75,6 @@ _MODULE_BRACKET_LEVEL_RE = re.compile(
     r'|[A-Za-z0-9_./-]+\s+(?P<space_lvl>DEBUG|INFO|WARN(?:ING)?|ERR(?:OR)?|FATAL|CRITICAL)'
     r'|(?:[A-Z0-9_./-]{2,}|[A-Za-z]*[_./0-9-][A-Za-z0-9_./-]*)\s+(?P<title_lvl>Debug|Info|Warn(?:ing)?|Err(?:or)?|Fatal|Critical)'
     r')\s*\]'
-)
-_TRACEBACK_END_RE = re.compile(
-    r'^(?:[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Fault|Interrupt|Exit|Warning)|BaseException|StopIteration|KeyboardInterrupt|SystemExit)(?:\s*:.*|\s*$)'
 )
 _UNBRACKETED_EXC_RE = re.compile(
     r'(?:^|\n)\s*(?:'
@@ -107,6 +103,62 @@ _LOCAL_ROSOUT_PREFIXES = (
 )
 _INFERENCE_NODE_HINTS = ('holobrain', 'async_client', 'policy', 'infer', 'vla', 'model', 'motion')
 _NODE_HEX_SUFFIX = re.compile(r'_[0-9a-f]{8}$')
+
+DEFAULT_JOURNALD_UNITS: tuple[str, ...] = (
+    'hc-teleop.service',
+    'hc-middleware.service',
+    'hc-control.service',
+    'hc-x1.service',
+)
+DEFAULT_JOURNALD_IDENTIFIERS: tuple[str, ...] = (
+    'hc-middleware',
+    'hc-session-monitor',
+    'hc-control',
+    'hc-v23-solver',
+    'hc-motion-solver',
+    'hc-teleop-controller',
+    'hc-motion-bridge',
+    'hc-hardware',
+    'hc-x1',
+)
+_JOURNALD_SOCKET = '/run/systemd/journal/socket'
+_JOURNAL_UNIT_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.@:-]{0,127}$')
+_GENERIC_SYSTEMD_UNIT_RE = re.compile(
+    r'^(?:user@\d+\.service|session-[^.]+\.scope|init\.scope|sshd\.service|systemd-journald\.service)$'
+)
+_JOURNAL_CURSOR_RE = re.compile(r'^[A-Za-z0-9_;=:+/.-]{1,256}$')
+_JOURNAL_FIELD_KEY_RE = re.compile(r'^[A-Z0-9_]{1,64}$')
+_JOURNAL_SINCE_PRESETS = {
+    '15m': '-15m',
+    '1h': '-1h',
+    '6h': '-6h',
+    '24h': '-24h',
+}
+_JOURNAL_PRIORITY_MAP = {
+    'all': '0..7',
+    'debug': '0..7',
+    'info': '0..6',
+    'warning': '0..4',
+    'error': '0..3',
+    'critical': '0..2',
+}
+_SYSLOG_TO_LEVEL = {
+    0: 'critical',
+    1: 'critical',
+    2: 'critical',
+    3: 'error',
+    4: 'warning',
+    5: 'info',
+    6: 'info',
+    7: 'debug',
+}
+_LEVEL_TO_SYSLOG = {
+    'critical': 2,
+    'error': 3,
+    'warning': 4,
+    'info': 6,
+    'debug': 7,
+}
 
 
 def _is_routine_safety_stop(message):
@@ -143,13 +195,83 @@ def _format_control_clip(payload):
     return f'arm velocity clipped ({count}x)'
 
 
+def _infer_text_level(text: str) -> str:
+    """Infer severity from plain-text ROS/Python stdout lines logged at journald PRIORITY=5..6."""
+    candidate_levels: list[str] = []
+    for high_match in _HIGH_BRACKET_LEVEL_RE.finditer(text):
+        candidate_levels.append(high_match.group('lvl').lower())
+    for low_match in _LOW_PREFIX_BRACKET_LEVEL_RE.finditer(text):
+        token = low_match[0].rsplit('[', 1)[-1][:-1].lower()
+        candidate_levels.append(token)
+    for mod_match in _MODULE_BRACKET_LEVEL_RE.finditer(text):
+        candidate_levels.append(
+            (
+                mod_match.group('colon_lvl')
+                or mod_match.group('space_lvl')
+                or mod_match.group('title_lvl')
+            ).lower()
+        )
+    for exc_match in _UNBRACKETED_EXC_RE.finditer(text):
+        raw_lvl = exc_match.group('ts_lvl') or exc_match.group('bare_lvl')
+        candidate_levels.append(raw_lvl.lower() if raw_lvl else 'error')
+    norm_candidates = [
+        {'warn': 'warning', 'err': 'error', 'fatal': 'critical'}.get(lv, lv)
+        for lv in candidate_levels
+    ]
+    level = (
+        max(norm_candidates, key=lambda lv: _LEVELS.get(lv, 20))
+        if norm_candidates
+        else 'info'
+    )
+    if 'Traceback (most recent call last)' in text:
+        level = 'error'
+    return level
+
+
+def _classify_journal_unit(unit_or_ident: str) -> tuple[str, str]:
+    """Map a systemd unit or syslog identifier to `(subsystem, source)`."""
+    name = str(unit_or_ident or 'systemd').strip() or 'systemd'
+    lower = name.lower()
+    if any(tok in lower for tok in ('hardware', 'hc-x1', 'hc_x1', 'marvin', 'omnihand', 'chassis', 'smoother', 'camera')):
+        subsystem = 'hardware'
+    elif any(tok in lower for tok in ('control', 'v23', 'solver', 'teleop-controller', 'motion-bridge', 'motion_bridge', 'arm_controller')):
+        subsystem = 'control'
+    elif any(tok in lower for tok in ('infer', 'holobrain', 'policy', 'vla')):
+        subsystem = 'inference'
+    elif any(tok in lower for tok in ('middleware', 'hc-teleop', 'dashboard', 'session-monitor')):
+        subsystem = 'middleware'
+    else:
+        subsystem = 'system'
+    return subsystem, f'journald:{name}'
+
+
+def _filter_journal_message(raw_msg: Any, *, strip_echo: bool = True) -> str:
+    """Decode journald MESSAGE (str or byte array), strip ANSI, drop HC-DIAG echoes & GPU noise."""
+    if isinstance(raw_msg, list):
+        try:
+            msg_text = bytes(int(b) & 0xFF for b in raw_msg).decode('utf-8', 'replace')
+        except (TypeError, ValueError):
+            msg_text = str(raw_msg)
+    else:
+        msg_text = str(raw_msg or '')
+    kept_lines: list[str] = []
+    for ln in msg_text.splitlines():
+        clean_ln = _ANSI.sub('', ln)
+        if strip_echo and (_HC_DIAG_ECHO_RE.search(clean_ln) or '[HC-DIAG]' in clean_ln):
+            continue
+        if any(noise in clean_ln for noise in _NOISE_SUBSTRINGS):
+            continue
+        kept_lines.append(clean_ln)
+    return '\n'.join(kept_lines).strip()
+
+
 class RosoutLogFilter:
     """Filter remote ROS 2 /rosout messages (e.g. inference clients) into diagnostic events.
 
-    Ignores local middleware/control/hardware nodes already tailed from disk,
-    extracts latched faults and clipping from `[motion-diag]` INFO heartbeats on
-    state transitions, and rate-limits burst duplicates so a failing remote node
-    cannot saturate the bounded diagnostic queue.
+    Ignores local middleware/control/hardware nodes already captured via systemd
+    journald or in-process diagnostics, extracts latched faults and clipping from
+    `[motion-diag]` INFO heartbeats on state transitions, and rate-limits burst
+    duplicates so a failing remote node cannot saturate the bounded queue.
     """
 
     def __init__(self, *, dedup_window_s=2.0, clip_window_s=5.0, clock=time.monotonic):
@@ -161,8 +283,7 @@ class RosoutLogFilter:
 
     @staticmethod
     def _clean_node(name):
-        node = str(name or '').strip().lstrip('/')
-        return node
+        return str(name or '').strip().lstrip('/')
 
     @classmethod
     def _is_local_node(cls, node):
@@ -352,42 +473,6 @@ class RosoutLogFilter:
         return events
 
 
-def _extract_log_epoch(text):
-    match = _EPOCH_STAMP.search(text)
-    if match:
-        try:
-            stamp = float(match[1])
-            if stamp > 1e12:
-                stamp /= 1e9
-            if 0 < stamp < 32503680000:
-                return stamp
-        except (TypeError, ValueError, OverflowError):
-            pass
-    local = _LOCAL_STAMP.search(text)
-    if local:
-        try:
-            time_part = local[2].replace(',', '.')
-            if '.' in time_part:
-                hms, frac = time_part.split('.', 1)
-                time_part = f"{hms}.{frac[:6].ljust(6, '0')}"
-            tz_part = local[3] or ''
-            if tz_part == 'Z':
-                tz_part = '+00:00'
-            elif len(tz_part) == 5 and tz_part[0] in '+-' and ':' not in tz_part:
-                tz_part = f'{tz_part[:3]}:{tz_part[3:]}'
-            return datetime.fromisoformat(f'{local[1]}T{time_part}{tz_part}').timestamp()
-        except ValueError:
-            pass
-    return None
-
-
-def _subsystem_source(file, label=None):
-    """`control/reload_1/v23_solver.log` -> ('control', 'control/v23_solver')."""
-    parts = Path(file).parts
-    subsystem = label or (parts[0] if len(parts) > 1 else 'middleware')
-    return subsystem, f'{subsystem}/{Path(file).stem}'
-
-
 def _entry_epoch(entry):
     try:
         return datetime.fromisoformat(str(entry.get('time'))).timestamp()
@@ -441,80 +526,334 @@ class DiagnosticLogHandler(logging.Handler):
             self.service._offer(('python', record))
 
 
-class JournaldLogSource:
-    """Cursor-tracked systemd-journald JSON reader for configured HC service units.
+class JournaldWriter:
+    """Non-blocking native systemd-journald AF_UNIX datagram emitter.
 
-    Zero-overhead when `units` is empty or `journalctl` is absent: never spawns
-    subprocesses unless units are explicitly configured.
+    Runs exclusively on the diagnostic worker thread. Tags emitted records with
+    `HC_DIAG_EMITTED=1` so `JournaldLogSource.poll()` structurally skips
+    re-ingesting middleware's own entries while direct `/api/logs/journal`
+    passthrough still surfaces the unified HC journal stream.
     """
 
-    _PRIORITY_TO_LEVEL = {
-        0: 'critical',
-        1: 'critical',
-        2: 'critical',
-        3: 'error',
-        4: 'warning',
-    }
+    def __init__(
+        self,
+        *,
+        enabled: bool | None = None,
+        identifier: str = 'hc-middleware',
+        socket_path: str = _JOURNALD_SOCKET,
+    ) -> None:
+        if enabled is None:
+            env_val = os.environ.get('HC_JOURNALD_WRITE', '').strip().lower()
+            if env_val in {'0', 'false', 'off', 'no'}:
+                enabled = False
+            elif env_val in {'1', 'true', 'on', 'yes'}:
+                enabled = True
+            else:
+                enabled = not bool(os.environ.get('PYTEST_CURRENT_TEST'))
+        self.identifier = identifier if _JOURNAL_UNIT_RE.match(identifier or '') else 'hc-middleware'
+        self.socket_path = str(socket_path)
+        self._enabled = bool(enabled) and os.path.exists(self.socket_path)
+        self._sock: socket.socket | None = None
+        self._lock = threading.Lock()
+
+    @property
+    def enabled(self) -> bool:
+        return self._enabled
+
+    @staticmethod
+    def encode_fields(fields: dict[str, Any]) -> bytes:
+        chunks: list[bytes] = []
+        for key, val in fields.items():
+            key_str = str(key)
+            if not _JOURNAL_FIELD_KEY_RE.fullmatch(key_str):
+                continue
+            raw = str(val).encode('utf-8', 'replace')
+            if b'\n' in raw or b'\x00' in raw:
+                chunks.append(key_str.encode('ascii') + b'\n' + struct.pack('<Q', len(raw)) + raw + b'\n')
+            else:
+                chunks.append(key_str.encode('ascii') + b'=' + raw + b'\n')
+        return b''.join(chunks)
+
+    def write(self, entry: dict[str, Any], *, session_id: str = '') -> bool:
+        if not self._enabled or not isinstance(entry, dict):
+            return False
+        source = str(entry.get('source') or '')
+        if source.startswith('journald:'):
+            return False
+        level = str(entry.get('level') or 'info').lower()
+        prio = _LEVEL_TO_SYSLOG.get(level, 6)
+        msg = _text(entry.get('message') or '', 4000).strip()
+        if not msg:
+            return False
+        fields: dict[str, Any] = {
+            'MESSAGE': msg,
+            'PRIORITY': str(prio),
+            'SYSLOG_IDENTIFIER': self.identifier,
+            'HC_DIAG_EMITTED': '1',
+            'HC_SUBSYSTEM': str(entry.get('subsystem') or 'middleware')[:64],
+            'HC_SOURCE': source[:128],
+            'HC_KIND': str(entry.get('kind') or 'log')[:64],
+        }
+        if session_id:
+            fields['HC_SESSION_ID'] = str(session_id)[:64]
+        payload = self.encode_fields(fields)
+        with self._lock:
+            if not self._enabled:
+                return False
+            try:
+                if self._sock is None:
+                    sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+                    sock.setblocking(False)
+                    self._sock = sock
+                self._sock.sendto(payload, self.socket_path)
+                return True
+            except OSError:
+                return False
+
+    def close(self) -> None:
+        with self._lock:
+            self._enabled = False
+            if self._sock is not None:
+                try:
+                    self._sock.close()
+                except OSError:
+                    pass
+                self._sock = None
+
+
+class JournaldLogSource:
+    """Cursor-tracked systemd-journald JSON reader and direct passthrough query client.
+
+    Supports both systemd units (`_SYSTEMD_UNIT` / `_SYSTEMD_USER_UNIT`) and
+    syslog identifiers (`SYSLOG_IDENTIFIER`, e.g. from `systemd-cat` or native
+    journald writers). Zero-overhead when neither units nor identifiers are
+    configured or `journalctl` is absent.
+    """
 
     def __init__(
         self,
         units: list[str] | tuple[str, ...] | None = None,
         *,
+        identifiers: list[str] | tuple[str, ...] | None = None,
         since_epoch: float | None = None,
-        max_lines: int = 64,
+        since_grace_seconds: float | None = None,
+        max_lines: int = 128,
+        min_level: str | None = None,
         runner: Callable[..., Any] | None = None,
     ) -> None:
-        raw_units = list(units or ())
-        if not raw_units:
+        if units is None:
             env_units = os.environ.get('HC_DIAGNOSTIC_JOURNALD_UNITS', '').strip()
-            if env_units:
-                raw_units = [u.strip() for u in env_units.split(',') if u.strip()]
-        self.units = [u for u in raw_units if re.fullmatch(r'[A-Za-z0-9_.@-]{1,128}', u)]
+            raw_units = [u.strip() for u in env_units.split(',') if u.strip()] if env_units else []
+        else:
+            raw_units = list(units)
+        if identifiers is None:
+            env_idents = os.environ.get('HC_DIAGNOSTIC_JOURNALD_IDENTIFIERS', '').strip()
+            raw_idents = [i.strip() for i in env_idents.split(',') if i.strip()] if env_idents else []
+        else:
+            raw_idents = list(identifiers)
+        self.units = [u for u in raw_units if _JOURNAL_UNIT_RE.fullmatch(u)]
+        self.identifiers = [i for i in raw_idents if _JOURNAL_UNIT_RE.fullmatch(i)]
         self.since_epoch = time.time() if since_epoch is None else float(since_epoch)
-        self.max_lines = max(1, int(max_lines))
+        if since_grace_seconds is None:
+            try:
+                since_grace_seconds = float(os.environ.get('HC_DIAGNOSTIC_JOURNALD_GRACE_SECONDS', '0') or 0.0)
+            except ValueError:
+                since_grace_seconds = 0.0
+        self.since_grace_seconds = max(0.0, float(since_grace_seconds))
+        self.max_lines = max(1, min(int(max_lines), 500))
+        raw_min = (
+            min_level
+            if min_level is not None
+            else os.environ.get('HC_DIAGNOSTIC_JOURNALD_MIN_LEVEL', 'warning')
+        )
+        norm_min = str(raw_min or 'warning').strip().lower()
+        self.min_level = norm_min if norm_min in _LEVELS else 'warning'
+        self._min_rank = _LEVELS[self.min_level]
         self._runner = runner
         self._cursor: str | None = None
-        self._available = bool(self.units) and (
-            runner is not None or shutil.which('journalctl') is not None
-        )
+        self._journalctl_available = (runner is not None) or (shutil.which('journalctl') is not None)
+        self._available = bool(self.units or self.identifiers) and self._journalctl_available
+        self._ingested_count = 0
+        self._last_error = ''
 
     @property
     def enabled(self) -> bool:
-        return self._available and bool(self.units)
+        return self._available and bool(self.units or self.identifiers)
+
+    @property
+    def journalctl_available(self) -> bool:
+        return self._journalctl_available
+
+    def status(self) -> dict[str, Any]:
+        return {
+            'enabled': self.enabled,
+            'journalctl_available': self._journalctl_available,
+            'units': list(self.units),
+            'identifiers': list(self.identifiers),
+            'min_level': self.min_level,
+            'cursor_active': bool(self._cursor),
+            'ingested_count': self._ingested_count,
+            'last_error': self._last_error,
+        }
+
+    @staticmethod
+    def _build_match_args(units: list[str] | tuple[str, ...], identifiers: list[str] | tuple[str, ...]) -> list[str]:
+        if units and not identifiers:
+            args: list[str] = []
+            for unit in units:
+                args.extend(['-u', unit])
+            return args
+        if identifiers and not units:
+            args = []
+            for ident in identifiers:
+                args.extend(['-t', ident])
+            return args
+        terms: list[str] = []
+        for unit in units:
+            terms.append(f'_SYSTEMD_UNIT={unit}')
+            terms.append(f'_SYSTEMD_USER_UNIT={unit}')
+        for ident in identifiers:
+            terms.append(f'SYSLOG_IDENTIFIER={ident}')
+        args = []
+        for idx, term in enumerate(terms):
+            if idx > 0:
+                args.append('+')
+            args.append(term)
+        return args
+
+    def _run_journalctl(self, cmd: list[str], *, timeout: float = 1.5) -> tuple[Any | None, str]:
+        try:
+            if self._runner is not None:
+                return self._runner(cmd), ''
+            return (
+                subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                    check=False,
+                ),
+                '',
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return None, _text(f'{type(exc).__name__}: {exc}', 256)
+
+    @staticmethod
+    def _parse_json_record(
+        obj: dict[str, Any],
+        *,
+        skip_emitted: bool,
+        strip_echo: bool,
+        min_rank: int,
+    ) -> tuple[str, dict[str, Any] | None]:
+        cursor = str(obj.get('__CURSOR') or '').strip()
+        if skip_emitted and str(obj.get('HC_DIAG_EMITTED') or '').strip() == '1':
+            return cursor, None
+        clean_msg = _filter_journal_message(obj.get('MESSAGE'), strip_echo=strip_echo)
+        if not clean_msg:
+            return cursor, None
+        try:
+            prio = int(obj.get('PRIORITY', 6))
+        except (TypeError, ValueError):
+            prio = 6
+        sys_level = _SYSLOG_TO_LEVEL.get(prio, 'info')
+        text_level = _infer_text_level(clean_msg)
+        if prio <= 4:
+            level = (
+                text_level
+                if _LEVELS.get(text_level, 20) > _LEVELS.get(sys_level, 20)
+                else sys_level
+            )
+        else:
+            level = text_level
+        if _LEVELS.get(level, 20) < min_rank:
+            return cursor, None
+        try:
+            ts_us = int(obj.get('__REALTIME_TIMESTAMP', 0))
+            stamp = ts_us / 1_000_000.0 if ts_us > 0 else time.time()
+        except (TypeError, ValueError):
+            stamp = time.time()
+        sys_unit = str(
+            obj.get('_SYSTEMD_UNIT')
+            or obj.get('_SYSTEMD_USER_UNIT')
+            or ''
+        ).strip()
+        ident = str(obj.get('SYSLOG_IDENTIFIER') or '').strip()
+        if sys_unit and not _GENERIC_SYSTEMD_UNIT_RE.match(sys_unit):
+            source_name = sys_unit
+        elif ident:
+            source_name = ident
+        elif sys_unit:
+            source_name = sys_unit
+        elif str(obj.get('_TRANSPORT') or '') == 'kernel':
+            source_name = 'kernel'
+        else:
+            source_name = 'systemd'
+        unit_name = sys_unit or ident or source_name
+        explicit_sub = str(obj.get('HC_SUBSYSTEM') or '').strip()
+        inferred_sub, _ = _classify_journal_unit(ident or source_name)
+        subsystem = explicit_sub[:64] if explicit_sub else inferred_sub
+        pid_raw = obj.get('_PID')
+        try:
+            pid = int(pid_raw) if pid_raw is not None and str(pid_raw).strip() else None
+        except (TypeError, ValueError):
+            pid = None
+        event_key = (
+            f'journald:{cursor}'
+            if cursor
+            else 'journald:' + hashlib.sha256(f'{source_name}:{stamp}:{clean_msg}'.encode()).hexdigest()
+        )
+        kind = 'control_rejection' if '[control-diag]' in clean_msg else 'journald'
+        payload: dict[str, Any] = {
+            'level': level,
+            'message': _text(clean_msg, 4000),
+            'unit': unit_name,
+            'identifier': ident,
+            'priority': prio,
+        }
+        if pid is not None:
+            payload['pid'] = pid
+        if cursor:
+            payload['cursor'] = cursor
+        record = {
+            'kind': kind,
+            'source': f'journald:{source_name}',
+            'subsystem': subsystem,
+            'timestamp': stamp,
+            'event_id': event_key,
+            'payload': payload,
+        }
+        return cursor, record
 
     def poll(self) -> list[dict[str, Any]]:
         if not self.enabled:
             return []
+        prio_range = '0..7' if self._min_rank <= _LEVELS['debug'] else '0..6'
         cmd = [
             'journalctl',
             '--no-pager',
             '--quiet',
             '--output=json',
-            '--priority=0..4',
+            f'--priority={prio_range}',
             f'--lines={self.max_lines}',
         ]
-        for unit in self.units:
-            cmd.extend(['-u', unit])
+        cmd.extend(self._build_match_args(self.units, self.identifiers))
         if self._cursor:
             cmd.append(f'--after-cursor={self._cursor}')
         else:
-            since_ts = max(0, int(self.since_epoch - _EXTERNAL_HISTORY_GRACE_SECONDS))
+            since_ts = max(0, int(self.since_epoch - self.since_grace_seconds))
             cmd.append(f'--since=@{since_ts}')
-        try:
-            if self._runner is not None:
-                proc = self._runner(cmd)
-            else:
-                proc = subprocess.run(
-                    cmd,
-                    capture_output=True,
-                    text=True,
-                    timeout=1.0,
-                    check=False,
-                )
-        except (OSError, subprocess.SubprocessError):
+        proc, run_err = self._run_journalctl(cmd, timeout=1.5)
+        if proc is None:
+            if run_err:
+                self._last_error = run_err
             return []
         if getattr(proc, 'returncode', 1) != 0:
+            err_text = str(getattr(proc, 'stderr', '') or '').strip()
+            if err_text:
+                self._last_error = _text(err_text, 256)
             return []
+        self._last_error = ''
         stdout = getattr(proc, 'stdout', '') or ''
         records: list[dict[str, Any]] = []
         for raw_line in stdout.splitlines():
@@ -527,63 +866,176 @@ class JournaldLogSource:
                 continue
             if not isinstance(obj, dict):
                 continue
-            cursor = str(obj.get('__CURSOR') or '').strip()
+            cursor, record = self._parse_json_record(
+                obj,
+                skip_emitted=True,
+                strip_echo=True,
+                min_rank=self._min_rank,
+            )
             if cursor:
                 self._cursor = cursor
-            raw_msg = obj.get('MESSAGE')
-            if isinstance(raw_msg, list):
-                try:
-                    msg_text = bytes(int(b) & 0xFF for b in raw_msg).decode('utf-8', 'replace')
-                except (TypeError, ValueError):
-                    msg_text = str(raw_msg)
-            else:
-                msg_text = str(raw_msg or '').strip()
-            if not msg_text or '[HC-DIAG]' in msg_text:
-                continue
-            try:
-                prio = int(obj.get('PRIORITY', 4))
-            except (TypeError, ValueError):
-                prio = 4
-            level = self._PRIORITY_TO_LEVEL.get(prio)
-            if not level:
-                continue
-            try:
-                ts_us = int(obj.get('__REALTIME_TIMESTAMP', 0))
-                stamp = ts_us / 1_000_000.0 if ts_us > 0 else time.time()
-            except (TypeError, ValueError):
-                stamp = time.time()
-            unit_name = str(
-                obj.get('_SYSTEMD_UNIT')
-                or obj.get('SYSLOG_IDENTIFIER')
-                or 'systemd'
-            ).strip()
-            event_key = (
-                f'journald:{cursor}'
-                if cursor
-                else 'journald:' + hashlib.sha256(f'{unit_name}:{stamp}:{msg_text}'.encode()).hexdigest()
-            )
-            records.append(
-                {
-                    'kind': 'saved_log',
-                    'source': f'journald:{unit_name}',
-                    'timestamp': stamp,
-                    'event_id': event_key,
-                    'payload': {
-                        'level': level,
-                        'message': _text(msg_text, 4000),
-                        'unit': unit_name,
-                        'priority': prio,
-                    },
-                }
-            )
+            if record is not None:
+                records.append(record)
+        self._ingested_count += len(records)
         return records
+
+    def query(
+        self,
+        *,
+        scope: str = 'hc',
+        unit: str = '',
+        priority: str = 'all',
+        since: str = 'session',
+        lines: int = 200,
+        after_cursor: str = '',
+        q: str = '',
+    ) -> dict[str, Any]:
+        """Direct read-only systemd journal passthrough with strict input allowlisting & redaction."""
+        scope_norm = str(scope or 'hc').strip().lower()
+        if scope_norm not in {'hc', 'unit', 'kernel', 'system'}:
+            raise ValueError('invalid journal scope')
+        prio_norm = str(priority or 'all').strip().lower()
+        if prio_norm not in _JOURNAL_PRIORITY_MAP:
+            raise ValueError('invalid journal priority')
+        since_norm = str(since or 'session').strip().lower()
+        if since_norm not in {'session', 'boot', *_JOURNAL_SINCE_PRESETS}:
+            raise ValueError('invalid journal since window')
+        unit_norm = str(unit or '').strip()
+        if scope_norm == 'unit':
+            if not unit_norm or not _JOURNAL_UNIT_RE.fullmatch(unit_norm):
+                raise ValueError('invalid journal unit or identifier')
+        elif unit_norm and not _JOURNAL_UNIT_RE.fullmatch(unit_norm):
+            raise ValueError('invalid journal unit or identifier')
+        cursor_norm = str(after_cursor or '').strip()
+        if cursor_norm and not _JOURNAL_CURSOR_RE.fullmatch(cursor_norm):
+            raise ValueError('invalid journal cursor')
+        limit = max(1, min(int(lines), 500))
+        q_norm = str(q or '').strip().lower()[:256]
+
+        configured_units = list(self.units) if self.units else list(DEFAULT_JOURNALD_UNITS)
+        configured_idents = list(self.identifiers) if self.identifiers else list(DEFAULT_JOURNALD_IDENTIFIERS)
+        base_meta = {
+            'available': self._journalctl_available,
+            'error': '',
+            'scope': scope_norm,
+            'unit': unit_norm,
+            'priority': prio_norm,
+            'since': since_norm,
+            'configured_units': configured_units,
+            'configured_identifiers': configured_idents,
+            'cursor': cursor_norm,
+            'entries': [],
+        }
+        if not self._journalctl_available:
+            base_meta['error'] = 'journalctl 不可用（当前环境未安装或未启用 systemd-journald）'
+            return base_meta
+
+        reverse_fetch = not bool(cursor_norm)
+        fetch_limit = max(limit, 500) if (reverse_fetch and q_norm) else limit
+        cmd = [
+            'journalctl',
+            '--no-pager',
+            '--quiet',
+            '--output=json',
+            f'--priority={_JOURNAL_PRIORITY_MAP[prio_norm]}',
+            f'--lines={fetch_limit}',
+        ]
+        if reverse_fetch:
+            cmd.append('--reverse')
+        if scope_norm == 'kernel':
+            cmd.append('-k')
+        elif scope_norm == 'unit':
+            if unit_norm.endswith(('.service', '.slice', '.scope', '.timer', '.socket', '.target')):
+                cmd.extend(['-u', unit_norm])
+            else:
+                cmd.extend(self._build_match_args([unit_norm], [unit_norm]))
+        elif scope_norm == 'hc':
+            cmd.extend(self._build_match_args(configured_units, configured_idents))
+
+        if cursor_norm:
+            cmd.append(f'--after-cursor={cursor_norm}')
+        elif since_norm == 'boot':
+            cmd.append('-b')
+        elif since_norm == 'session':
+            cmd.append(f'--since=@{max(0, int(self.since_epoch))}')
+        else:
+            cmd.append(f'--since={_JOURNAL_SINCE_PRESETS[since_norm]}')
+
+        proc, run_err = self._run_journalctl(cmd, timeout=2.5)
+        if proc is None:
+            base_meta['error'] = run_err or '调用 journalctl 失败'
+            return base_meta
+        if getattr(proc, 'returncode', 1) != 0:
+            err_text = _text(getattr(proc, 'stderr', '') or f'journalctl exited {proc.returncode}', 300)
+            base_meta['error'] = err_text
+            return base_meta
+
+        entries: list[dict[str, Any]] = []
+        last_cursor = cursor_norm
+        newest_cursor = ''
+        for raw_line in (getattr(proc, 'stdout', '') or '').splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            cursor, rec = self._parse_json_record(
+                obj,
+                skip_emitted=False,
+                strip_echo=True,
+                min_rank=0,
+            )
+            if cursor:
+                if reverse_fetch:
+                    if not newest_cursor:
+                        newest_cursor = cursor
+                else:
+                    last_cursor = cursor
+            if rec is None:
+                continue
+            payload = rec['payload']
+            item = {
+                'cursor': cursor,
+                'time': _stamp(rec['timestamp']),
+                'level': payload['level'],
+                'priority': payload['priority'],
+                'unit': payload['unit'],
+                'identifier': payload['identifier'],
+                'pid': payload.get('pid'),
+                'subsystem': rec['subsystem'],
+                'source': rec['source'],
+                'kind': rec['kind'],
+                'message': payload['message'],
+            }
+            if q_norm:
+                haystack = f"{item['message']} {item['unit']} {item['identifier']} {item['source']}".lower()
+                if q_norm not in haystack:
+                    continue
+            entries.append(item)
+            if len(entries) >= limit:
+                break
+
+        if reverse_fetch:
+            entries.reverse()
+            last_cursor = newest_cursor or cursor_norm
+
+        base_meta['cursor'] = last_cursor
+        base_meta['entries'] = entries
+        return base_meta
 
 
 class DiagnosticLogs:
     def __init__(self, project_root, log_dir=None, *, queue_size=1024,
                  max_entries=2000, max_bytes=5 * 1024 * 1024, backups=4,
-                 poll_interval=.25, external_roots=(), terminal_echo=None,
-                 terminal_stream=None, journald_units=None, journald_runner=None):
+                 poll_interval=.25, terminal_echo=None,
+                 terminal_stream=None, journald_units=None,
+                 journald_identifiers=None, journald_min_level=None,
+                 journald_grace_seconds=None, journald_runner=None,
+                 journald_write=None):
         self.project = Path(project_root).resolve()
         self.max_entries = max(10, min(int(max_entries), 10000))
         self.max_bytes = max(512, min(int(max_bytes), 20 * 1024 * 1024))
@@ -607,11 +1059,6 @@ class DiagnosticLogs:
         if path.is_symlink() or any(p.is_symlink() for p in path.parents):
             raise ValueError('log directory must not contain symlinks')
         self.log_dir = path
-        # (label, base): the newest session_* folder under each base is tailed
-        # too, e.g. the separately started HC_X1 hardware stack. Only warnings
-        # and errors are kept from it so verbose drivers cannot evict evidence.
-        self.external_roots = [(re.sub(r'[^a-zA-Z0-9_-]', '_', str(label))[:32], Path(base).absolute())
-                               for label, base in external_roots]
         self.current_root = path.parent if path.name == 'middleware' else path
         self._boot_nonce = os.urandom(8).hex()
         self.current_session_id = hashlib.sha256(
@@ -633,27 +1080,32 @@ class DiagnosticLogs:
         self.persistence_error = ''
         # Keep parsing/processing failures separate from a recoverable disk
         # write error. A later successful write must not erase evidence that
-        # a source log or queued event was lost.
+        # a journald record or queued event was lost.
         self.processing_error = ''
         self.processing_failures = 0
         self._next_id = 1
         self._recent_error_floor_id = 0
         self._seen = set()
-        self._tails = {}
-        self._tail_paths = []
-        self._next_catalog = 0.
         self._started_at = time.time()
-        self._initial_external_scan_done = False
         self._version = 0
         self._journald = JournaldLogSource(
             journald_units,
+            identifiers=journald_identifiers,
             since_epoch=self._started_at,
+            since_grace_seconds=journald_grace_seconds,
+            min_level=journald_min_level,
             runner=journald_runner,
         )
+        self._journald_writer = JournaldWriter(enabled=journald_write)
 
     @property
     def _protected_alerts(self):
         return [*self._protected_warnings, *self._protected_errors]
+
+    def journald_status(self) -> dict[str, Any]:
+        status = self._journald.status()
+        status['writer_enabled'] = self._journald_writer.enabled
+        return status
 
     def _record_protected(self, entry):
         rank = _LEVELS.get(entry.get('level'), 20)
@@ -678,9 +1130,6 @@ class DiagnosticLogs:
             return False
 
     def emit(self, event):
-        # These high-rate payloads were already discarded by _normalize.
-        # Reject before waking the worker: queueing each ROS/camera sample
-        # used to trigger another saved-log scan and compete with control.
         if isinstance(event, dict) and event.get('kind') in _SKIP:
             return not self._closed
         return self._offer(('event', event))
@@ -719,6 +1168,7 @@ class DiagnosticLogs:
             self._thread.join(timeout=5)
             if self._thread.is_alive():
                 self.persistence_error = 'diagnostic worker shutdown timed out; final queue may be incomplete'
+        self._journald_writer.close()
 
     def _catalog(self):
         paths = {self.current_session_id: self.current_root}
@@ -742,7 +1192,8 @@ class DiagnosticLogs:
         return {'sessions': [{'id': key, 'label': path.name,
                               'current': key == self.current_session_id}
                              for key, path in self._catalog().items()],
-                'current_session_id': self.current_session_id}
+                'current_session_id': self.current_session_id,
+                'journald': self.journald_status()}
 
     @staticmethod
     def _safe(path, root):
@@ -819,38 +1270,6 @@ class DiagnosticLogs:
             merged[e['id']] = e
         return [merged[k] for k in sorted(merged)]
 
-    def _raw_files(self, root):
-        files = []
-        # Session-local files only; do not traverse artifacts, other sessions or symlinks.
-        stack = [(root, 0)]
-        while stack and len(files) < 64:
-            folder, depth = stack.pop()
-            try:
-                children = sorted(folder.iterdir())[:128]
-            except OSError:
-                continue
-            for path in children:
-                if not self._safe(path, root) or path.is_symlink():
-                    continue
-                if path.is_file() and path.suffix == '.log':
-                    files.append(path)
-                elif depth < 3 and path.is_dir() and path.name not in {'artifacts', 'topic_recordings'}:
-                    stack.append((path, depth + 1))
-        return files[:64]
-
-    def _external_files(self):
-        for label, base in self.external_roots:
-            try:
-                if base.is_symlink() or not base.is_dir():
-                    continue
-                sessions = sorted((p for p in base.iterdir()
-                                   if p.name.startswith('session_') and p.is_dir() and not p.is_symlink()),
-                                  key=lambda p: p.name)
-            except OSError:
-                continue
-            if sessions:
-                yield from ((path, sessions[-1], label) for path in self._raw_files(sessions[-1]))
-
     def _normalize(self, event):
         if not isinstance(event, dict):
             return None
@@ -889,9 +1308,6 @@ class DiagnosticLogs:
             message = (f"{payload.get('reason', 'teleop input timeout')}: "
                        f"{payload['input_gap_ms']} ms > {payload.get('limit_ms', '?')} ms")
         elif kind == 'heartbeat_timeout':
-            # A watchdog reports this before changing state/epoch. Its reason
-            # still describes the preceding grant (e.g. 'manual request'), not
-            # the failure observed here, so display the actual typed evidence.
             message = (f"{payload.get('participant', 'unknown')} heartbeat timeout: "
                        f"{payload.get('gap_ms', '?')} ms > {payload.get('limit_ms', '?')} ms")
         owner = [event.get(k) for k in ('controller_instance_id', 'session_id', 'epoch')]
@@ -911,75 +1327,6 @@ class DiagnosticLogs:
                 'owner_key': ':'.join(map(str, owner)) if control else None,
                 'incident_id': event.get('incident_id') or payload.get('incident_id')}
 
-    def _raw_entry(self, text, file, line, raw_key=None, label=None):
-        if not text or not text.strip():
-            return []
-        stripped_full = _ANSI.sub('', text)
-        if _HC_DIAG_ECHO_RE.search(stripped_full.splitlines()[0] if stripped_full.splitlines() else stripped_full):
-            if len(stripped_full.splitlines()) <= 1:
-                return []
-        # Strip ANSI escape codes before checking self-echoes or benign noise lines so
-        # colored or timestamp-prefixed TTY [HC-DIAG ...] output can never be re-ingested as a new error.
-        kept_lines = []
-        for ln in text.splitlines():
-            clean_ln = _ANSI.sub('', ln)
-            if _HC_DIAG_ECHO_RE.search(clean_ln):
-                continue
-            if any(noise in clean_ln for noise in _NOISE_SUBSTRINGS):
-                continue
-            kept_lines.append(clean_ln)
-        if not kept_lines:
-            return []
-        text = '\n'.join(kept_lines)
-        if not text.strip():
-            return []
-        # Structured control errors are also printed into middleware.log. Reuse
-        # their original identity rather than count them twice.
-        if '[control-event] ' in text:
-            try:
-                events = json.loads(text.split('[control-event] ', 1)[1])
-                if isinstance(events, list):
-                    return [self._normalize({'kind': 'control_event', 'source': 'ros_bridge', 'payload': e})
-                            for e in events if isinstance(e, dict)]
-            except ValueError:
-                pass
-        candidate_levels: list[str] = []
-        for high_match in _HIGH_BRACKET_LEVEL_RE.finditer(text):
-            candidate_levels.append(high_match.group('lvl').lower())
-        for low_match in _LOW_PREFIX_BRACKET_LEVEL_RE.finditer(text):
-            token = low_match[0].rsplit('[', 1)[-1][:-1].lower()
-            candidate_levels.append(token)
-        for mod_match in _MODULE_BRACKET_LEVEL_RE.finditer(text):
-            candidate_levels.append(
-                (
-                    mod_match.group('colon_lvl')
-                    or mod_match.group('space_lvl')
-                    or mod_match.group('title_lvl')
-                ).lower()
-            )
-        for exc_match in _UNBRACKETED_EXC_RE.finditer(text):
-            raw_lvl = exc_match.group('ts_lvl') or exc_match.group('bare_lvl')
-            candidate_levels.append(raw_lvl.lower() if raw_lvl else 'error')
-        norm_candidates = [
-            {'warn': 'warning', 'err': 'error', 'fatal': 'critical'}.get(lv, lv)
-            for lv in candidate_levels
-        ]
-        level = (
-            max(norm_candidates, key=lambda lv: _LEVELS.get(lv, 20))
-            if norm_candidates
-            else 'info'
-        )
-        if 'Traceback (most recent call last)' in text:
-            level = 'error'
-        timestamp = _extract_log_epoch(text)
-        subsystem, source = _subsystem_source(file, label)
-        entry = {'time': _stamp(timestamp if timestamp is not None else time.time()), 'level': level,
-                 'source': source, 'subsystem': subsystem, 'message': _text(text),
-                 'kind': 'control_rejection' if '[control-diag]' in text else 'saved_log',
-                 'details': {}, 'file': file, 'line': line, 'event_key': raw_key,
-                 'cause_key': None, 'owner_key': None, 'incident_id': None}
-        return [entry]
-
     def _echo_to_terminal(self, entry):
         if not self.terminal_echo or entry is None:
             return
@@ -988,16 +1335,9 @@ class DiagnosticLogs:
             return
         if entry.get('kind') == 'safety_stop' and _is_routine_safety_stop(entry.get('message')):
             return
-        source_str = str(entry.get('source') or '')
-        file_str = str(entry.get('file') or '')
-        if entry.get('kind') == 'saved_log' and (
-            source_str == 'middleware/middleware'
-            or source_str.endswith('/middleware')
-            or file_str == 'middleware.log'
-            or file_str.endswith('/middleware.log')
-        ):
-            return
         source = str(entry.get('source') or 'middleware')
+        if source in {'journald:hc-middleware', 'journald:hc-middleware.service'}:
+            return
         message = str(entry.get('message') or '').strip()
         if not message:
             return
@@ -1049,6 +1389,7 @@ class DiagnosticLogs:
                 }
             self._version += 1
         self._echo_to_terminal(entry)
+        self._journald_writer.write(entry, session_id=self.current_session_id)
         if persist:
             self._write(entry)
 
@@ -1079,163 +1420,17 @@ class DiagnosticLogs:
             message = '异常信息无法格式化'
         self.processing_error = f'{source}: {type(exc).__name__}: {message}'
 
-    def _tail(self):
-        now = time.monotonic()
-        if now >= self._next_catalog:
-            self._tail_paths = ([(path, self.current_root, None) for path in self._raw_files(self.current_root)]
-                                + list(self._external_files()))
-            active_paths = {p for p, _r, _l in self._tail_paths}
-            for stale_path in [p for p in self._tails if p not in active_paths]:
-                self._tails.pop(stale_path, None)
-            self._next_catalog = now + 1.
-        for path, root, label in self._tail_paths:
+    def _poll_journald(self):
+        if not self._journald.enabled:
+            return
+        for j_ev in self._journald.poll():
             try:
-                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-                with os.fdopen(fd, 'rb') as stream:
-                    stat = os.fstat(stream.fileno())
-                    state = self._tails.get(path)
-                    if state is None or state['inode'] != stat.st_ino or stat.st_size < state['offset']:
-                        preexisting = False
-                        preexisting_end = 0
-                        if label and state is None:
-                            if stat.st_mtime < self._started_at - _EXTERNAL_HISTORY_GRACE_SECONDS:
-                                # Dormant external logs older than the grace window are skipped.
-                                start_offset = stat.st_size
-                                preexisting_end = stat.st_size
-                            else:
-                                # Active external stacks (e.g. HC_X1) may have started minutes before
-                                # middleware and keep writing past _started_at; mark all bytes already
-                                # present on disk during the initial external scan (or predating startup)
-                                # as preexisting backfill so un-timestamped historical lines are ignored
-                                # while timestamped recent alerts and post-scan bytes are still ingested.
-                                start_offset = max(0, stat.st_size - 65536)
-                                if (not self._initial_external_scan_done) or (stat.st_mtime < self._started_at):
-                                    preexisting = start_offset < stat.st_size
-                                    preexisting_end = stat.st_size
-                        else:
-                            start_offset = max(0, stat.st_size - self.max_bytes)
-                        need_align = 0 < start_offset < stat.st_size
-                        skip_orphan_cont = False
-                        if need_align:
-                            stream.seek(start_offset - 1)
-                            if stream.read(1) == b'\n':
-                                need_align = False
-                                skip_orphan_cont = True
-                        state = {'inode': stat.st_ino, 'offset': start_offset,
-                                 'line': 0, 'partial': b'', 'pending': [], 'pending_line': 1,
-                                 'in_traceback': False,
-                                 'preexisting': preexisting, 'preexisting_end': preexisting_end,
-                                 'align_line': need_align, 'skip_orphan_cont': skip_orphan_cont}
-                        self._tails[path] = state
-                    if state.get('align_line'):
-                        if state['offset'] >= stat.st_size:
-                            continue
-                        stream.seek(state['offset'])
-                        while True:
-                            skipped = stream.readline(65536)
-                            if not skipped:
-                                break
-                            if skipped.endswith(b'\n'):
-                                state['align_line'] = False
-                                state['skip_orphan_cont'] = True
-                                break
-                        state['offset'] = stream.tell()
-                        if state.get('preexisting') and state['offset'] >= state.get('preexisting_end', 0):
-                            state['preexisting'] = False
-                        if state.get('align_line'):
-                            continue
-                    read_start_offset = state['offset']
-                    prev_partial_len = len(state['partial'])
-                    stream.seek(read_start_offset)
-                    chunk = stream.read(65536)
-                    state['offset'] += len(chunk)
-                    lines = (state['partial'] + chunk).split(b'\n')
-                    state['partial'] = lines.pop()[:65536]
-                    line_cursor = read_start_offset - prev_partial_len
-                    for raw in lines:
-                        line_start_offset = line_cursor
-                        line_cursor += len(raw) + 1
-                        state['line'] += 1
-                        text = raw.decode('utf-8', 'replace')[:16384]
-                        is_indented = bool(text[:1].isspace())
-                        is_chained_sep = text.startswith(('During handling', 'The above exception'))
-                        is_tb_start = text.startswith('Traceback ')
-                        is_orphan_cont = bool(is_indented or is_chained_sep)
-                        if state.get('skip_orphan_cont'):
-                            if is_orphan_cont and not state['pending']:
-                                continue
-                            state['skip_orphan_cont'] = False
-                        if is_indented or is_chained_sep:
-                            continuation = True
-                        elif is_tb_start:
-                            last_non_empty = next((ln for ln in reversed(state['pending']) if ln.strip()), '')
-                            continuation = bool(
-                                state['pending']
-                                and last_non_empty.startswith(('During handling', 'The above exception'))
-                            )
-                        elif state.get('in_traceback') and _TRACEBACK_END_RE.match(text):
-                            continuation = True
-                        else:
-                            continuation = False
-                        if (
-                            state.get('preexisting')
-                            and line_start_offset >= state.get('preexisting_end', 0)
-                            and not continuation
-                        ):
-                            if state['pending']:
-                                self._flush_raw(path, state, root, label)
-                            state['preexisting'] = False
-                        if state['pending'] and not continuation:
-                            self._flush_raw(path, state, root, label)
-                        if not state['pending']:
-                            state['pending_line'] = state['line']
-                        state['pending'].append(text)
-                        if is_tb_start:
-                            state['in_traceback'] = True
-                        elif state.get('in_traceback') and not is_indented and not is_chained_sep:
-                            state['in_traceback'] = False
-                        if sum(map(len, state['pending'])) > 32768:
-                            self._flush_raw(path, state, root, label)
-                    if not chunk and state['pending']:
-                        self._flush_raw(path, state, root, label)
-                    if (
-                        state.get('preexisting')
-                        and state['offset'] >= state.get('preexisting_end', stat.st_size)
-                        and not state['partial']
-                    ):
-                        if state['pending']:
-                            self._flush_raw(path, state, root, label)
-                        state['preexisting'] = False
-            except OSError:
-                continue
+                self._append(self._normalize(j_ev))
             except Exception as exc:
-                # One malformed or unformattable source must not terminate
-                # collection for all the other sources and future events.
-                self._processing_failed(exc, 'saved log processing failed')
-        self._initial_external_scan_done = True
-
-    def _flush_raw(self, path, state, root=None, label=None):
-        text = '\n'.join(state['pending'])
-        state['pending'] = []
-        state['in_traceback'] = False
-        if label:
-            line_epoch = _extract_log_epoch(text)
-            if line_epoch is not None and line_epoch < self._started_at - _EXTERNAL_HISTORY_GRACE_SECONDS:
-                return
-            if state.get('preexisting') and line_epoch is None:
-                return
-        relative = str(path.relative_to(root or self.current_root))
-        shown = f'{label}/{relative}' if label else relative
-        key = 'raw:' + hashlib.sha256(f"{shown}:{state['inode']}:{state['pending_line']}:{text}".encode()).hexdigest()
-        for entry in self._raw_entry(text, relative, state['pending_line'], key, label):
-            if label and entry is not None:
-                if _LEVELS.get(entry['level'], 20) < _LEVELS['warning']:
-                    continue
-                entry['file'] = shown
-            self._append(entry)
+                self._processing_failed(exc, 'journald log processing failed')
 
     def _run(self):
-        next_tail = 0.
+        next_poll = 0.
         while not self._stop.is_set() or not self._queue.empty():
             try:
                 kind, value = self._queue.get(timeout=self.poll_interval)
@@ -1266,27 +1461,12 @@ class DiagnosticLogs:
                 except Exception as exc:
                     self._processing_failed(exc, 'log gap processing failed')
             now = time.monotonic()
-            if not self._stop.is_set() and now >= next_tail:
-                next_tail = now + self.poll_interval
+            if not self._stop.is_set() and now >= next_poll:
+                next_poll = now + self.poll_interval
                 try:
-                    self._tail()
+                    self._poll_journald()
                 except Exception as exc:
-                    self._processing_failed(exc, 'saved log collection failed')
-                if self._journald.enabled:
-                    try:
-                        for j_ev in self._journald.poll():
-                            self._append(self._normalize(j_ev))
-                    except Exception as exc:
-                        self._processing_failed(exc, 'journald log collection failed')
-        origins = {path: (root, label) for path, root, label in self._tail_paths}
-        for path, state in self._tails.items():
-            if state['partial']:
-                state['pending'].append(state['partial'].decode('utf-8', 'replace'))
-            if state['pending'] and path in origins:
-                try:
-                    self._flush_raw(path, state, *origins[path])
-                except Exception as exc:
-                    self._processing_failed(exc, 'final saved log processing failed')
+                    self._processing_failed(exc, 'journald log collection failed')
 
     @staticmethod
     def _causes(entries, session):
@@ -1324,9 +1504,6 @@ class DiagnosticLogs:
             is_fault = ((entry['kind'] == 'safety_stop' and not is_routine_stop)
                         or entry['kind'] in {'inference_fault', 'qos_mismatch'}
                         or (entry['kind'] == 'revoked' and entry.get('details', {}).get('state') in {'FAULT', 'ESTOP'}))
-            # Explicit event identity wins, even when its parent has fallen
-            # outside retention. Only legacy records without a cause pointer
-            # may use the narrowly scoped same-owner typed diagnostic fallback.
             if entry.get('owner_key') and not entry.get('cause_key'):
                 evidence = incident_roots.get(entry['owner_key'])
                 if evidence and evidence.get('details', {}).get('reason') == entry.get('details', {}).get('reason'):
@@ -1421,48 +1598,21 @@ class DiagnosticLogs:
                 entries = [merged[k] for k in sorted(merged)]
         else:
             entries = self._read_journal(root)
-            if not entries:
-                next_id = 1
-                for file in self._raw_files(root):
-                    try:
-                        fd = os.open(file, os.O_RDONLY | os.O_NOFOLLOW)
-                        with os.fdopen(fd, 'rb') as stream:
-                            size = os.fstat(stream.fileno()).st_size
-                            if size > 262144:
-                                stream.seek(size - 262144)
-                                stream.readline(65536)
-                            text = stream.read(262144).decode('utf-8', 'replace')
-                        for number, line in enumerate(text.splitlines(), 1):
-                            for entry in self._raw_entry(line, str(file.relative_to(root)), number):
-                                if entry:
-                                    # Retention shrinks the list, not the
-                                    # session's sequence. Resetting IDs to its
-                                    # length makes later files overwrite pages.
-                                    entry['id'] = next_id
-                                    next_id += 1
-                                    entries.append(entry)
-                        entries = entries[-self.max_entries:]
-                    except OSError:
-                        continue
         entries, incidents = self._causes(entries, session)
         floor_id = self._recent_error_floor_id if session == self.current_session_id else 0
         summary = self._summary(entries, min_recent_id=floor_id)
         subsystem = str(subsystem or '')[:64]
         q = str(q).lower()[:256]
+
         def matches(entry):
             return ((level == 'all' or _LEVELS.get(entry['level'], 20) >= _LEVELS[level])
                     and (not subsystem or (entry.get('subsystem') or 'middleware') == subsystem)
                     and (not q or q in (entry['message'] + ' ' + entry['source']).lower()))
 
-        # An error at the end of a long session must be visible immediately,
-        # even while chronological pages are still loading. This preview never
-        # moves the chronological cursor and obeys all the same view filters.
         priority_entries = sorted(
             (entry for entry in entries if matches(entry)
              and _LEVELS.get(entry['level'], 20) >= _LEVELS['error']),
             key=lambda entry: entry['id'], reverse=True)[:50]
-        # Advance over nonmatching rows as well; cursor always follows ingest
-        # order, never severity order, so priority cannot skip unseen records.
         remaining = [e for e in entries if e['id'] > after]
         scanned, selected = [], []
         for entry in remaining:
@@ -1476,6 +1626,7 @@ class DiagnosticLogs:
             selected.sort(key=lambda e: (-_LEVELS.get(e['level'], 20), -e['id']))
         return {'session_id': session, 'entries': selected, 'priority_entries': priority_entries,
                 'incidents': incidents, 'summary': summary,
+                'journald': self.journald_status(),
                 'cursor': cursor, 'has_more': bool(remaining and cursor < remaining[-1]['id']),
                 'dropped': self._dropped if session == self.current_session_id else 0,
                 'persistence_error': (self.persistence_error or self.processing_error)
@@ -1492,6 +1643,50 @@ class DiagnosticLogs:
             rows.extend(result['entries'])
             cursor = result['cursor']
         return ''.join(json.dumps(_clean(e), ensure_ascii=False, allow_nan=False) + '\n' for e in rows)
+
+    def query_journal(
+        self,
+        *,
+        scope: str = 'hc',
+        unit: str = '',
+        priority: str = 'all',
+        since: str = 'session',
+        lines: int = 200,
+        after_cursor: str = '',
+        q: str = '',
+    ) -> dict[str, Any]:
+        return self._journald.query(
+            scope=scope,
+            unit=unit,
+            priority=priority,
+            since=since,
+            lines=lines,
+            after_cursor=after_cursor,
+            q=q,
+        )
+
+    def export_journal(
+        self,
+        *,
+        scope: str = 'hc',
+        unit: str = '',
+        priority: str = 'all',
+        since: str = 'session',
+        lines: int = 500,
+        q: str = '',
+    ) -> str:
+        result = self.query_journal(
+            scope=scope,
+            unit=unit,
+            priority=priority,
+            since=since,
+            lines=lines,
+            q=q,
+        )
+        return ''.join(
+            json.dumps(_clean(row), ensure_ascii=False, allow_nan=False) + '\n'
+            for row in result.get('entries', [])
+        )
 
 
 def register_log_routes(app, service):
@@ -1518,6 +1713,47 @@ def register_log_routes(app, service):
         except (ValueError, TypeError):
             raise web.HTTPBadRequest(text='unknown log session')
 
+    async def journal(request):
+        try:
+            values = request.query
+            result = await asyncio.to_thread(
+                service.query_journal,
+                scope=values.get('scope', 'hc'),
+                unit=values.get('unit', ''),
+                priority=values.get('priority', 'all'),
+                since=values.get('since', 'session'),
+                lines=int(values.get('lines', 200)),
+                after_cursor=values.get('after_cursor', ''),
+                q=values.get('q', ''),
+            )
+            return web.json_response(result)
+        except (ValueError, TypeError):
+            raise web.HTTPBadRequest(text='invalid journal query')
+
+    async def journal_export(request):
+        try:
+            values = request.query
+            scope = values.get('scope', 'hc')
+            body = await asyncio.to_thread(
+                service.export_journal,
+                scope=scope,
+                unit=values.get('unit', ''),
+                priority=values.get('priority', 'all'),
+                since=values.get('since', 'session'),
+                lines=int(values.get('lines', 500)),
+                q=values.get('q', ''),
+            )
+            safe_scope = re.sub(r'[^a-zA-Z0-9_-]', '_', str(scope))[:32] or 'hc'
+            return web.Response(
+                text=body,
+                content_type='application/x-ndjson',
+                headers={'Content-Disposition': f'attachment; filename="journal-{safe_scope}.jsonl"'},
+            )
+        except (ValueError, TypeError):
+            raise web.HTTPBadRequest(text='invalid journal export query')
+
     app.router.add_get('/api/logs/sessions', sessions)
     app.router.add_get('/api/logs', entries)
     app.router.add_get('/api/logs/export', export)
+    app.router.add_get('/api/logs/journal', journal)
+    app.router.add_get('/api/logs/journal/export', journal_export)

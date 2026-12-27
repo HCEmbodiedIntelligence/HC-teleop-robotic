@@ -20,7 +20,7 @@ def test_ignored_telemetry_leaves_capacity_for_actual_fault(tmp_path):
     assert entries[0]['message'] == 'original control fault'
 
 
-def test_actual_log_burst_does_not_scan_saved_files_per_event(tmp_path, monkeypatch):
+def test_actual_log_burst_does_not_poll_journald_per_event(tmp_path, monkeypatch):
     service = DiagnosticLogs(tmp_path, queue_size=256, poll_interval=.25)
     calls = []
     consumed = threading.Event()
@@ -32,7 +32,7 @@ def test_actual_log_burst_does_not_scan_saved_files_per_event(tmp_path, monkeypa
             consumed.set()
 
     monkeypatch.setattr(service, '_append', append)
-    monkeypatch.setattr(service, '_tail', lambda: calls.append(time.monotonic()))
+    monkeypatch.setattr(service, '_poll_journald', lambda: calls.append(time.monotonic()))
     for i in range(100):
         assert service.log('info', f'log {i}')
     service.start()
