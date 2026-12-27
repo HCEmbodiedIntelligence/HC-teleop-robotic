@@ -41,7 +41,13 @@ from .control.safety_controller import SafetyController
 from .control.system_metrics import SystemPerformanceSampler, summarize_runtime_performance
 from .control.teleop_api import external_publish_rejection, register_teleop_routes
 from .robot.hardware_manifest import infer_manifest_from_observations
-from .diagnostic_logs import DiagnosticLogHandler, DiagnosticLogs, register_log_routes
+from .diagnostic_logs import (
+    DEFAULT_JOURNALD_IDENTIFIERS,
+    DEFAULT_JOURNALD_UNITS,
+    DiagnosticLogHandler,
+    DiagnosticLogs,
+    register_log_routes,
+)
 from .media.camera_api import build_camera_services, register_camera_routes
 from .media.camera_process import CameraProcessService as CameraService
 from .media.vr_gateway import VrGateway
@@ -1247,13 +1253,33 @@ async def _stream_simulation_frames(
 def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.Application:
     config = store.load()
     runtime = MiddlewareRuntime(config, store.path.parent)
-    hardware_logs = Path(
-        os.environ.get("HC_X1_LOG_ROOT", str(Path.home() / "HC_X1" / "runtime"))
-    )
+    journald_disabled = os.environ.get("HC_DIAGNOSTIC_JOURNALD", "").strip().lower() in {
+        "0",
+        "false",
+        "off",
+        "no",
+    }
+    if journald_disabled or os.environ.get("PYTEST_CURRENT_TEST"):
+        journald_units: tuple[str, ...] | list[str] = ()
+        journald_identifiers: tuple[str, ...] | list[str] = ()
+    else:
+        env_units = os.environ.get("HC_DIAGNOSTIC_JOURNALD_UNITS", "").strip()
+        env_idents = os.environ.get("HC_DIAGNOSTIC_JOURNALD_IDENTIFIERS", "").strip()
+        journald_units = (
+            [u.strip() for u in env_units.split(",") if u.strip()]
+            if env_units
+            else DEFAULT_JOURNALD_UNITS
+        )
+        journald_identifiers = (
+            [i.strip() for i in env_idents.split(",") if i.strip()]
+            if env_idents
+            else DEFAULT_JOURNALD_IDENTIFIERS
+        )
     diagnostics = DiagnosticLogs(
         Path(__file__).resolve().parents[2],
         os.environ.get("HC_MIDDLEWARE_LOG_DIR"),
-        external_roots=[("hardware", hardware_logs)],
+        journald_units=journald_units,
+        journald_identifiers=journald_identifiers,
     )
     runtime.diagnostics = diagnostics
     diagnostic_handler = DiagnosticLogHandler(diagnostics)

@@ -9,6 +9,7 @@
     control: '控制与遥操作',
     hardware: '硬件驱动 (HC_X1)',
     ros: '远端 ROS 节点',
+    system: '系统日志 (journald)',
     diagnostics: '日志系统',
   };
   const SOURCE_LABELS = {
@@ -31,6 +32,20 @@
     'hardware/control_adapter': '硬件控制适配',
     'hardware/hardware': '硬件启动器',
     'inference/holobrain_hc_tj_async_client': '推理客户端 (HoloBrain)',
+    'journald:hc-middleware': '中间件 (journald)',
+    'journald:hc-middleware.service': '中间件服务 (journald)',
+    'journald:hc-teleop.service': '遥操作服务 (journald)',
+    'journald:hc-control': '控制层 (journald)',
+    'journald:hc-control.service': '控制层服务 (journald)',
+    'journald:hc-v23-solver': '上肢逆解 (journald)',
+    'journald:hc-motion-solver': 'Motion 求解器 (journald)',
+    'journald:hc-motion-bridge': 'Motion 桥接 (journald)',
+    'journald:hc-teleop-controller': 'VR 遥操作节点 (journald)',
+    'journald:hc-session-monitor': '会话事件记录 (journald)',
+    'journald:hc-hardware': '硬件驱动 (journald)',
+    'journald:hc-x1': '硬件驱动 HC_X1 (journald)',
+    'journald:hc-x1.service': '硬件驱动服务 (journald)',
+    'journald:kernel': 'Linux 内核 (dmesg)',
     diagnostics: '日志采集器',
   };
   const KIND_LABELS = {
@@ -44,6 +59,7 @@
     control_diagnostic: '控制边界拦截',
     control_clip: '速度限幅截断',
     rosout: 'ROS 日志',
+    journald: 'systemd 日志',
     vr_input_fault: 'VR 输入异常',
     safety_stop: '安全急停',
     safety_trigger: '触发急停',
@@ -112,6 +128,10 @@
     const raw = String(source || '');
     if (!raw) return '未知模块';
     if (Object.hasOwn(SOURCE_LABELS, raw)) return SOURCE_LABELS[raw];
+    if (raw.startsWith('journald:')) {
+      const unit = raw.slice('journald:'.length);
+      return unit ? (unit + ' (journald)') : 'systemd journal';
+    }
     const parts = raw.split('/');
     if (parts.length === 2 && Object.hasOwn(SUBSYSTEMS, parts[0])) return SUBSYSTEMS[parts[0]] + ' · ' + parts[1];
     return raw;
@@ -586,6 +606,16 @@
     const setTimer = options.setTimeout || global.setTimeout.bind(global);
     const clearTimer = options.clearTimeout || global.clearTimeout.bind(global);
     const model = new LogModel();
+    let viewMode = 'logs';
+    let journalState = {
+      available: true,
+      error: '',
+      entries: [],
+      cursor: '',
+      configuredUnits: [],
+      configuredIdentifiers: [],
+      loaded: false,
+    };
     let timer = null, requestController = null, busy = false, refreshQueued = false, disposed = false, sessionsLoaded = false, lastSessionsAt = 0, filterTimer = null, lastKnownCurrentSession = '', followingCurrentSession = true;
     function element(tag, className, text) {
       const node = doc.createElement(tag);
@@ -603,7 +633,7 @@
     const title = element('div');
     title.append(
       element('h2', '', '运行日志与故障诊断'),
-      element('p', '', '点击上方模块卡片可按模块筛选，点「一键清错」仅取消上方聚焦高亮，所有历史报错保留在下方日志列表中。')
+      element('p', '', '已切换为结构化事件、ROS /rosout 与 systemd journald（无磁盘文件 tail）；点击「系统日志 (journald)」可直接透传查看本机 journalctl。')
     );
     const headingActions = element('div', 'diagnostic-log-heading-actions');
     const clearAllBtn = element('button', 'diagnostic-log-clear-btn', '一键清错');
@@ -624,6 +654,7 @@
       {value: 'error', label: '仅看报错'},
       {value: 'warning', label: '错误与警告'},
       {value: 'all', label: '全部日志'},
+      {value: 'journal', label: '系统日志 (journald)'},
     ];
     const tabButtons = new Map();
     tabDefs.forEach(def => {
@@ -632,7 +663,18 @@
       btn.dataset.level = def.value;
       btn.setAttribute('role', 'tab');
       btn.addEventListener('click', () => {
-        if (level.value !== def.value) {
+        if (def.value === 'journal') {
+          if (viewMode !== 'journal') {
+            viewMode = 'journal';
+            syncViewMode();
+            resetJournalView();
+          }
+          return;
+        }
+        const modeChanged = viewMode !== 'logs';
+        viewMode = 'logs';
+        syncViewMode();
+        if (modeChanged || level.value !== def.value) {
           level.value = def.value;
           resetView();
         }
@@ -666,18 +708,104 @@
       refresh
     );
 
+    const journalToolbar = element('div', 'diagnostic-log-toolbar diagnostic-log-journal-toolbar');
+    journalToolbar.hidden = true;
+    const journalScope = element('select'); journalScope.setAttribute('aria-label', '系统日志范围');
+    [
+      ['hc', 'HC 服务栈 (默认)'],
+      ['kernel', 'Linux 内核 / 驱动 (-k)'],
+      ['system', '本机全部系统日志'],
+    ].forEach(([value, name]) => {
+      const option = element('option', '', name); option.value = value; journalScope.append(option);
+    });
+    const journalPriority = element('select'); journalPriority.setAttribute('aria-label', '系统日志优先级');
+    [
+      ['all', '全部优先级 (0..7)'],
+      ['info', '信息及以上 (0..6)'],
+      ['warning', '告警及以上 (0..4)'],
+      ['error', '仅报错 (0..3)'],
+      ['critical', '仅严重 (0..2)'],
+    ].forEach(([value, name]) => {
+      const option = element('option', '', name); option.value = value; journalPriority.append(option);
+    });
+    const journalSince = element('select'); journalSince.setAttribute('aria-label', '系统日志时间范围');
+    [
+      ['session', '本次会话启动至今'],
+      ['15m', '最近 15 分钟'],
+      ['1h', '最近 1 小时'],
+      ['6h', '最近 6 小时'],
+      ['24h', '最近 24 小时'],
+      ['boot', '本次开机 (-b)'],
+    ].forEach(([value, name]) => {
+      const option = element('option', '', name); option.value = value; journalSince.append(option);
+    });
+    const journalQuery = element('input'); journalQuery.type = 'search'; journalQuery.placeholder = '过滤 unit、标识或正文'; journalQuery.maxLength = 200;
+    const journalRefresh = element('button', '', '刷新 journal'); journalRefresh.type = 'button';
+    journalToolbar.append(
+      labelled('Journal 范围', journalScope),
+      labelled('优先级', journalPriority),
+      labelled('时间窗口', journalSince),
+      labelled('搜索', journalQuery),
+      journalRefresh
+    );
+
     const status = element('div', 'diagnostic-log-status', '正在读取日志会话…'); status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite');
     const error = element('div', 'diagnostic-log-error'); error.hidden = true; error.setAttribute('role', 'alert');
     const warning = element('div', 'diagnostic-log-warning'); warning.hidden = true;
     const list = element('ol', 'diagnostic-log-list'); list.setAttribute('aria-label', '已保存的日志条目');
     const empty = element('p', 'diagnostic-log-empty', '当前会话没有匹配的日志。'); empty.hidden = true;
     const more = element('button', 'diagnostic-log-more', '加载后续记录'); more.type = 'button'; more.hidden = true;
-    root.replaceChildren(heading, overview, tabs, toolbar, status, error, warning, list, empty, more);
+    root.replaceChildren(heading, overview, tabs, toolbar, journalToolbar, status, error, warning, list, empty, more);
 
+    function journalQueryParams(lines = '200') {
+      const rawScope = journalScope.value || 'hc';
+      const params = new URLSearchParams({
+        priority: journalPriority.value || 'all',
+        since: journalSince.value || 'session',
+        lines: String(lines),
+        q: journalQuery.value.trim(),
+      });
+      if (rawScope.startsWith('unit:')) {
+        params.set('scope', 'unit');
+        params.set('unit', rawScope.slice('unit:'.length));
+      } else {
+        params.set('scope', rawScope);
+      }
+      return params;
+    }
+    function syncJournalUnitOptions(units, identifiers) {
+      const known = new Set(Array.from(journalScope.options).map(o => o.value));
+      const allTargets = [...(Array.isArray(units) ? units : []), ...(Array.isArray(identifiers) ? identifiers : [])];
+      allTargets.forEach(name => {
+        const clean = String(name || '').trim();
+        if (!clean) return;
+        const val = 'unit:' + clean;
+        if (known.has(val)) return;
+        known.add(val);
+        const opt = element('option', '', '指定源 · ' + clean);
+        opt.value = val;
+        journalScope.append(opt);
+      });
+    }
+    function syncViewMode() {
+      const isJournal = viewMode === 'journal';
+      toolbar.hidden = isJournal;
+      journalToolbar.hidden = !isJournal;
+      if (isJournal) more.hidden = true;
+      updateDownload();
+      updateTabs();
+    }
     function visible() {
       return !doc.hidden && (!root.getClientRects || root.getClientRects().length > 0);
     }
     function updateDownload() {
+      if (viewMode === 'journal') {
+        download.textContent = '导出当前 journal';
+        download.href = '/api/logs/journal/export?' + journalQueryParams('500');
+        download.removeAttribute('aria-disabled');
+        return;
+      }
+      download.textContent = '下载本会话日志';
       if (model.session) {
         download.href = '/api/logs/export?' + new URLSearchParams({session: model.session});
         download.removeAttribute('aria-disabled');
@@ -692,11 +820,17 @@
       };
       tabDefs.forEach(def => {
         const btn = tabButtons.get(def.value);
-        const active = level.value === def.value;
+        const active = def.value === 'journal'
+          ? viewMode === 'journal'
+          : (viewMode === 'logs' && level.value === def.value);
         btn.classList.toggle('active', active);
         btn.setAttribute('aria-selected', String(active));
         btn.replaceChildren(element('span', '', def.label));
-        if (model.summary.length) {
+        if (def.value === 'journal') {
+          if (journalState.loaded) {
+            btn.append(element('span', 'diagnostic-log-tab-count', String(journalState.entries.length)));
+          }
+        } else if (model.summary.length) {
           btn.append(element('span', 'diagnostic-log-tab-count', String(counts[def.value] || 0)));
         }
       });
@@ -797,6 +931,10 @@
       });
     }
     function selectSubsystem(name) {
+      if (viewMode === 'journal') {
+        viewMode = 'logs';
+        syncViewMode();
+      }
       subsystem.value = subsystem.value === name ? '' : name;
       resetView();
     }
@@ -875,7 +1013,61 @@
       const foldText = collapse.checked && rawCount > shownCount ? ('（已将 ' + rawCount + ' 条重复日志合并）') : ('（最多 ' + MAX_ENTRIES + ' 条）');
       status.textContent = '已显示 ' + shownCount + ' 条' + foldText + ' · ' + modeText + ' · 更新于 ' + new Date().toLocaleTimeString('zh-CN', {hour12: false});
     }
+    function makeJournalEntry(entry, idx) {
+      const severity = levelOf(entry);
+      const row = element('li', 'diagnostic-log-entry diagnostic-log-level-' + (Object.hasOwn(LEVELS, severity) ? severity : 'info'));
+      row.dataset.journalIndex = String(idx);
+      const meta = element('div', 'diagnostic-log-meta');
+      meta.append(element('span', 'diagnostic-log-level', LABELS[severity] || severity));
+      const unitText = String(entry.identifier || entry.unit || 'systemd');
+      const srcTag = element('span', 'diagnostic-log-source', sourceLabel(entry.source || ('journald:' + unitText)));
+      if (entry.unit && entry.unit !== unitText) srcTag.title = String(entry.unit);
+      meta.append(srcTag);
+      if (entry.priority != null) {
+        meta.append(element('span', 'diagnostic-log-journal-pill', 'P' + entry.priority));
+      }
+      if (entry.pid != null) {
+        meta.append(element('span', 'diagnostic-log-kind', 'PID ' + entry.pid));
+      }
+      meta.append(element('time', '', formatTime(entry.time)));
+      row.append(meta);
+      const cleaned = cleanDisplayMessage(entry.message);
+      const explained = explainEntry(entry);
+      if (explained) {
+        row.append(element('div', 'diagnostic-log-headline', explained.title));
+        if (explained.hint) row.append(element('p', 'diagnostic-log-hint', explained.hint));
+      }
+      row.append(element('pre', 'diagnostic-log-message' + (explained ? ' diagnostic-log-message-raw' : ''), cleaned.text));
+      return row;
+    }
+    function renderJournal() {
+      const cleared = currentCleared();
+      renderOverview(cleared);
+      const rows = journalState.entries.slice().reverse().map((entry, idx) => makeJournalEntry(entry, idx));
+      list.replaceChildren(...rows);
+      more.hidden = true;
+      empty.hidden = rows.length !== 0;
+      if (rows.length === 0) {
+        empty.textContent = journalState.available
+          ? '当前筛选条件下没有匹配的 systemd journal 记录（可切换时间窗口或将范围切换为「本机全部系统日志」）。'
+          : '当前环境不可用 systemd-journald，请使用上方结构化日志视图。';
+      }
+      const scopeOption = journalScope.options[journalScope.selectedIndex];
+      const scopeName = scopeOption ? scopeOption.textContent : journalScope.value;
+      status.textContent = 'systemd journald 透传 · ' + scopeName + ' · 已显示 ' + rows.length + ' 条 · 更新于 ' + new Date().toLocaleTimeString('zh-CN', {hour12: false});
+      if (journalState.error) {
+        warning.textContent = '系统日志透传提示：' + clip(journalState.error, 500);
+        warning.hidden = false;
+      } else {
+        warning.hidden = true;
+      }
+      updateDownload();
+    }
     function render() {
+      if (viewMode === 'journal') {
+        renderJournal();
+        return;
+      }
       // Preserve the evidence the user is reading across polls.
       const openDetails = new Set(Array.from(root.querySelectorAll('details[data-diagnostic-key]'))
         .filter(node => node.open).map(node => node.dataset.diagnosticKey));
@@ -910,6 +1102,17 @@
       if (busy) refreshQueued = true;
       else void refreshLogs(true);
     }
+    function resetJournalView() {
+      cancelRequest();
+      model.generation += 1;
+      journalState.cursor = '';
+      journalState.entries = [];
+      journalState.loaded = false;
+      updateDownload();
+      renderJournal();
+      if (busy) refreshQueued = true;
+      else void refreshLogs(true);
+    }
     async function getJSON(url, signal) {
       const response = await fetcher(url, {signal, headers: {'Accept': 'application/json'}});
       if (!response.ok) throw new Error('日志服务返回 HTTP ' + response.status);
@@ -919,14 +1122,32 @@
       if (disposed) return;
       if (busy) { if (force) refreshQueued = true; return; }
       if (!force && !visible()) return;
-      busy = true; refresh.disabled = true; more.disabled = true;
+      busy = true; refresh.disabled = true; journalRefresh.disabled = true; more.disabled = true;
       const controller = new AbortController(); requestController = controller;
       const deadline = setTimer(() => controller.abort(), 8000);
       let generation = model.generation;
       try {
+        if (viewMode === 'journal') {
+          const result = await getJSON('/api/logs/journal?' + journalQueryParams('200'), controller.signal);
+          if (disposed || generation !== model.generation || viewMode !== 'journal') return;
+          error.hidden = true;
+          journalState.available = result.available !== false;
+          journalState.error = String(result.error || '');
+          journalState.cursor = String(result.cursor || '');
+          journalState.configuredUnits = Array.isArray(result.configured_units) ? result.configured_units : [];
+          journalState.configuredIdentifiers = Array.isArray(result.configured_identifiers) ? result.configured_identifiers : [];
+          journalState.entries = Array.isArray(result.entries) ? result.entries.slice(-MAX_ENTRIES) : [];
+          journalState.loaded = true;
+          syncJournalUnitOptions(journalState.configuredUnits, journalState.configuredIdentifiers);
+          renderJournal();
+          return;
+        }
         if (!sessionsLoaded || Date.now() - lastSessionsAt > 15000) {
           const result = await getJSON('/api/logs/sessions', controller.signal);
           if (generation !== model.generation || disposed) return;
+          if (result.journald) {
+            syncJournalUnitOptions(result.journald.units, result.journald.identifiers);
+          }
           const saved = session.value;
           const nextCurrent = String(result.current_session_id || '').trim();
           const prevCurrent = lastKnownCurrentSession;
@@ -970,7 +1191,7 @@
           error.textContent = '日志请求已超时或取消，已显示的记录仍保留。'; error.hidden = false;
         }
       } finally {
-        clearTimer(deadline); busy = false; refresh.disabled = false; more.disabled = false;
+        clearTimer(deadline); busy = false; refresh.disabled = false; journalRefresh.disabled = false; more.disabled = false;
         if (requestController === controller) requestController = null;
         if (timer) clearTimer(timer);
         const queued = refreshQueued; refreshQueued = false;
@@ -991,6 +1212,11 @@
     query.addEventListener('input', () => { if (filterTimer) clearTimer(filterTimer); filterTimer = setTimer(resetView, 300); });
     automatic.addEventListener('change', () => { if (timer) clearTimer(timer); if (automatic.checked) void refreshLogs(); });
     refresh.addEventListener('click', () => { sessionsLoaded = false; void refreshLogs(true); });
+    journalScope.addEventListener('change', resetJournalView);
+    journalPriority.addEventListener('change', resetJournalView);
+    journalSince.addEventListener('change', resetJournalView);
+    journalQuery.addEventListener('input', () => { if (filterTimer) clearTimer(filterTimer); filterTimer = setTimer(resetJournalView, 300); });
+    journalRefresh.addEventListener('click', () => { void refreshLogs(true); });
     more.addEventListener('click', () => void refreshLogs(true));
     function onVisibility() { if (doc.hidden) { cancelRequest(); if (timer) clearTimer(timer); } else if (automatic.checked) void refreshLogs(); }
     doc.addEventListener('visibilitychange', onVisibility);

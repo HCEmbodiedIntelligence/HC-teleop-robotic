@@ -591,3 +591,14 @@ _hc_topology_cpus_satisfy_min_cores() {
   done
   return 0
 }
+
+hc_stdout_is_journal_stream() {
+  # Per systemd.exec(5), JOURNAL_STREAM is inherited across child processes even
+  # when stdout is redirected to a log file; verify fd 1's actual st_dev:st_ino.
+  [[ -n "${JOURNAL_STREAM:-}" ]] || return 1
+  local _fd _fd1_id=""
+  exec {_fd}>&1
+  _fd1_id="$(stat -Lc '%d:%i' "/proc/self/fd/${_fd}" 2>/dev/null || true)"
+  exec {_fd}>&-
+  [[ -n "${_fd1_id}" && "${_fd1_id}" == "${JOURNAL_STREAM}" ]]
+}

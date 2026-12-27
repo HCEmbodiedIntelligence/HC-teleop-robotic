@@ -50,7 +50,7 @@ class ControlRuntime:
             self.log_dir = base_log / f"reload_{time.time_ns()}"
             self.log_dir.mkdir(parents=True, mode=0o700)
             env = os.environ.copy()
-            for key in ("HC_CONTROLLER_CONFIG", "HC_ARM_TELEOP_CONFIG", "HC_CONTROL_BACKEND"):
+            for key in ("HC_CONTROLLER_CONFIG", "HC_ARM_TELEOP_CONFIG", "HC_CONTROL_BACKEND", "JOURNAL_STREAM"):
                 env.pop(key, None)
             # Adapters read the on-disk defaults again. Use the same resolved
             # profile that this runtime validated, including site overrides.

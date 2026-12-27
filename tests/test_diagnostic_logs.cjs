@@ -311,3 +311,96 @@ test('clearing focus errors clears overview cards and sidebar badge while keepin
     h.close();
   }
 });
+
+test('system journal tab queries /api/logs/journal directly, populates units, escapes HTML, and switches back cleanly', async () => {
+  const dom = new JSDOM('<article id="logs"></article>');
+  const doc = dom.window.document;
+  Object.defineProperty(doc, 'hidden', {get: () => false});
+  const root = doc.querySelector('#logs');
+  root.getClientRects = () => [{}];
+  const seenUrls = [];
+  const panel = mount(root, {
+    fetch: (url) => {
+      seenUrls.push(String(url));
+      if (String(url) === '/api/logs/sessions') return Promise.resolve(response(catalog));
+      if (String(url).startsWith('/api/logs/journal?')) {
+        return Promise.resolve(response({
+          available: true,
+          error: '',
+          scope: 'hc',
+          unit: '',
+          priority: 'all',
+          since: 'session',
+          configured_units: ['hc-teleop.service'],
+          configured_identifiers: ['hc-middleware', 'hc-v23-solver'],
+          cursor: 's=j1;i=2',
+          entries: [
+            {
+              cursor: 's=j1;i=1',
+              time: '2026-12-27T03:00:00.000Z',
+              level: 'info',
+              priority: 6,
+              unit: 'hc-v23-solver',
+              identifier: 'hc-v23-solver',
+              pid: 1234,
+              subsystem: 'control',
+              source: 'journald:hc-v23-solver',
+              kind: 'journald',
+              message: 'solver ready <script>alert(1)</script>',
+            },
+            {
+              cursor: 's=j1;i=2',
+              time: '2026-12-27T03:00:05.000Z',
+              level: 'error',
+              priority: 3,
+              unit: 'hc-x1.service',
+              identifier: 'hc-hardware',
+              pid: 5678,
+              subsystem: 'hardware',
+              source: 'journald:hc-x1.service',
+              kind: 'journald',
+              message: 'servo fault 42',
+            },
+          ],
+        }));
+      }
+      return Promise.resolve(response(page('alpha', [entry(1, 'structured row')])));
+    },
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+  });
+  try {
+    await settle();
+    assert.equal(sourceLabel('journald:hc-v23-solver'), '上肢逆解 (journald)');
+    assert.equal(sourceLabel('journald:custom-daemon'), 'custom-daemon (journald)');
+
+    const journalTab = root.querySelector('.diagnostic-log-tab[data-level="journal"]');
+    assert.ok(journalTab);
+    journalTab.click();
+    await settle();
+
+    assert.ok(seenUrls.some(u => u.startsWith('/api/logs/journal?')));
+    assert.equal(root.querySelector('.diagnostic-log-journal-toolbar').hidden, false);
+    const rows = root.querySelectorAll('.diagnostic-log-list > li');
+    assert.equal(rows.length, 2);
+    // Newest journal entry appears first, and HTML tags stay literal text.
+    assert.match(rows[0].textContent, /servo fault 42/);
+    assert.equal(root.querySelectorAll('script').length, 0);
+    assert.ok(rows[1].textContent.includes('<script>alert(1)</script>'));
+    // Export link points to journal export endpoint.
+    assert.match(root.querySelector('.diagnostic-log-download').getAttribute('href'), /^\/api\/logs\/journal\/export\?/);
+    // Configured units & identifiers added to scope dropdown.
+    const scopeOpts = Array.from(root.querySelector('[aria-label="系统日志范围"]').options).map(o => o.value);
+    assert.ok(scopeOpts.includes('unit:hc-teleop.service'));
+    assert.ok(scopeOpts.includes('unit:hc-v23-solver'));
+
+    // Switching back to structured logs hides journal toolbar and fetches /api/logs again.
+    root.querySelector('.diagnostic-log-tab[data-level="all"]').click();
+    await settle();
+    assert.equal(root.querySelector('.diagnostic-log-journal-toolbar').hidden, true);
+    assert.match(root.querySelector('.diagnostic-log-download').getAttribute('href'), /^\/api\/logs\/export\?/);
+  } finally {
+    panel.dispose();
+    dom.window.close();
+  }
+});

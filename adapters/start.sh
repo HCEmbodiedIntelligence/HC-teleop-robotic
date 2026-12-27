@@ -140,20 +140,43 @@ _wait_for_solver_startup() {
 hc_load_cpu_topology "${PROJECT_ROOT}"
 export RMW_FASTRTPS_PUBLICATION_MODE="${RMW_FASTRTPS_PUBLICATION_MODE:-ASYNCHRONOUS}"
 
+_HC_JOURNAL_MODE="file"
+if hc_stdout_is_journal_stream; then
+  _HC_JOURNAL_MODE="systemd"
+elif [[ "${HC_JOURNAL_PIPE:-1}" != "0" && -S /run/systemd/journal/socket ]] && command -v systemd-cat >/dev/null 2>&1; then
+  _HC_JOURNAL_MODE="pipe"
+fi
+
 SOLVER_NICE_PREFIX=()
 if nice -n "${HC_V23_NICE:--15}" true >/dev/null 2>&1; then
   SOLVER_NICE_PREFIX=(nice -n "${HC_V23_NICE:--15}")
 fi
 SOLVER_LOG="${LOG_DIR}/${CONTROL_BACKEND}_solver.log"
-setsid "${SOLVER_NICE_PREFIX[@]}" /usr/bin/python3 "${PROJECT_ROOT}/tools/runtime/process_supervisor.py" --parent "$$" -- "${CONTROLLER_COMMAND[@]}" \
-  >"${SOLVER_LOG}" 2>&1 &
+if [[ "${_HC_JOURNAL_MODE}" == "systemd" ]]; then
+  setsid "${SOLVER_NICE_PREFIX[@]}" /usr/bin/python3 "${PROJECT_ROOT}/tools/runtime/process_supervisor.py" --parent "$$" -- "${CONTROLLER_COMMAND[@]}" \
+    > >(tee --output-error=warn "${SOLVER_LOG}" /dev/null 2>/dev/null) 2>&1 &
+elif [[ "${_HC_JOURNAL_MODE}" == "pipe" ]]; then
+  setsid "${SOLVER_NICE_PREFIX[@]}" /usr/bin/python3 "${PROJECT_ROOT}/tools/runtime/process_supervisor.py" --parent "$$" -- "${CONTROLLER_COMMAND[@]}" \
+    > >(tee --output-error=warn "${SOLVER_LOG}" >(systemd-cat -t "hc-${CONTROL_BACKEND}-solver") >/dev/null 2>/dev/null) 2>&1 &
+else
+  setsid "${SOLVER_NICE_PREFIX[@]}" /usr/bin/python3 "${PROJECT_ROOT}/tools/runtime/process_supervisor.py" --parent "$$" -- "${CONTROLLER_COMMAND[@]}" \
+    >"${SOLVER_LOG}" 2>&1 &
+fi
 SOLVER_PID="$!"
 PIDS+=("${SOLVER_PID}")
 _wait_for_solver_startup "${SOLVER_PID}" "${SOLVER_LOG}"
 hc_source_motion_setup "${MOTION_INSTALL}"
 if [[ "${CONTROL_BACKEND}" == motion ]]; then
-  setsid /usr/bin/python3 "${PROJECT_ROOT}/tools/runtime/process_supervisor.py" --parent "$$" -- /usr/bin/python3 -u "${PROJECT_ROOT}/adapters/nodes/motion_teleop_bridge.py" \
-    >"${LOG_DIR}/motion_bridge.log" 2>&1 &
+  if [[ "${_HC_JOURNAL_MODE}" == "systemd" ]]; then
+    setsid /usr/bin/python3 "${PROJECT_ROOT}/tools/runtime/process_supervisor.py" --parent "$$" -- /usr/bin/python3 -u "${PROJECT_ROOT}/adapters/nodes/motion_teleop_bridge.py" \
+      > >(tee --output-error=warn "${LOG_DIR}/motion_bridge.log" /dev/null 2>/dev/null) 2>&1 &
+  elif [[ "${_HC_JOURNAL_MODE}" == "pipe" ]]; then
+    setsid /usr/bin/python3 "${PROJECT_ROOT}/tools/runtime/process_supervisor.py" --parent "$$" -- /usr/bin/python3 -u "${PROJECT_ROOT}/adapters/nodes/motion_teleop_bridge.py" \
+      > >(tee --output-error=warn "${LOG_DIR}/motion_bridge.log" >(systemd-cat -t hc-motion-bridge) >/dev/null 2>/dev/null) 2>&1 &
+  else
+    setsid /usr/bin/python3 "${PROJECT_ROOT}/tools/runtime/process_supervisor.py" --parent "$$" -- /usr/bin/python3 -u "${PROJECT_ROOT}/adapters/nodes/motion_teleop_bridge.py" \
+      >"${LOG_DIR}/motion_bridge.log" 2>&1 &
+  fi
   PIDS+=("$!")
 fi
 
@@ -167,9 +190,17 @@ TELEOP_COMMAND=(
   --config "${ARM_CONFIG}" --backend "${CONTROL_BACKEND}"
 )
 
-log "启动 VR 到标准机器人接口控制节点..."
-setsid /usr/bin/python3 "${PROJECT_ROOT}/tools/runtime/process_supervisor.py" --parent "$$" -- "${TELEOP_COMMAND[@]}" \
-  >"${LOG_DIR}/teleop_controller.log" 2>&1 &
+log "启动 VR 到标准机器人接口控制节点 (journal=${_HC_JOURNAL_MODE})..."
+if [[ "${_HC_JOURNAL_MODE}" == "systemd" ]]; then
+  setsid /usr/bin/python3 "${PROJECT_ROOT}/tools/runtime/process_supervisor.py" --parent "$$" -- "${TELEOP_COMMAND[@]}" \
+    > >(tee --output-error=warn "${LOG_DIR}/teleop_controller.log" /dev/null 2>/dev/null) 2>&1 &
+elif [[ "${_HC_JOURNAL_MODE}" == "pipe" ]]; then
+  setsid /usr/bin/python3 "${PROJECT_ROOT}/tools/runtime/process_supervisor.py" --parent "$$" -- "${TELEOP_COMMAND[@]}" \
+    > >(tee --output-error=warn "${LOG_DIR}/teleop_controller.log" >(systemd-cat -t hc-teleop-controller) >/dev/null 2>/dev/null) 2>&1 &
+else
+  setsid /usr/bin/python3 "${PROJECT_ROOT}/tools/runtime/process_supervisor.py" --parent "$$" -- "${TELEOP_COMMAND[@]}" \
+    >"${LOG_DIR}/teleop_controller.log" 2>&1 &
+fi
 PIDS+=("$!")
 
 log "通用控制层已启动，只使用 /action、/observation、/control、/status 标准话题。"

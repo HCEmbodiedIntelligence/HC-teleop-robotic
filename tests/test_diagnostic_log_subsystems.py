@@ -1,7 +1,9 @@
-"""Per-subsystem log sources and the error summary behind the dashboard cards."""
+"""Per-subsystem log sources (systemd journald + /rosout) and dashboard health cards."""
+import json
 import time
+from types import SimpleNamespace
 
-from middleware.core.diagnostic_logs import DiagnosticLogs
+from middleware.core.diagnostic_logs import DiagnosticLogs, RosoutLogFilter
 
 
 def wait_for(service, predicate, timeout=5.):
@@ -14,39 +16,58 @@ def wait_for(service, predicate, timeout=5.):
     raise AssertionError(result)
 
 
-def make_service(tmp_path, hardware):
+def _jline(cursor, ts, prio, message, *, unit='', ident=''):
+    obj = {
+        '__CURSOR': cursor,
+        '__REALTIME_TIMESTAMP': str(int(ts * 1_000_000)),
+        'PRIORITY': str(prio),
+        'MESSAGE': message,
+    }
+    if unit:
+        obj['_SYSTEMD_UNIT'] = unit
+    if ident:
+        obj['SYSLOG_IDENTIFIER'] = ident
+    return json.dumps(obj)
+
+
+def test_logs_are_grouped_by_subsystem_and_journald_filters_routine_info(tmp_path):
     project = tmp_path / 'project'
-    session = project / 'runtime/teleop_logs/session_20261116_105459'
-    (session / 'control/reload_1').mkdir(parents=True)
-    (session / 'middleware').mkdir()
+    session = project / 'runtime/teleop_logs/session_20261116_105459/middleware'
+    session.mkdir(parents=True)
     now = time.time()
-    (session / 'control/reload_1/v23_solver.log').write_text(
-        f'[INFO] [{now:.6f}] [solver]: ready\n[ERROR] [{now:.6f}] [solver]: IK rejected right arm\n')
-    (session / 'middleware/middleware.log').write_text(f'[WARN] [{now:.6f}] [mw]: Emergency stop: startup\n')
-    service = DiagnosticLogs(project, session / 'middleware', poll_interval=.02,
-                             external_roots=[('hardware', hardware)])
-    return service.start(), now
+    batches = [
+        SimpleNamespace(
+            returncode=0,
+            stdout='\n'.join([
+                _jline('s=g1;i=1', now, 6, f'[INFO] [{now:.6f}] [solver]: ready', unit='user@1000.service', ident='hc-v23-solver'),
+                _jline('s=g1;i=2', now, 6, f'[ERROR] [{now:.6f}] [solver]: IK rejected right arm', unit='user@1000.service', ident='hc-v23-solver'),
+                _jline('s=g1;i=3', now, 4, f'[WARN] [{now:.6f}] [mw]: Emergency stop: startup', unit='user@1000.service', ident='hc-middleware'),
+                _jline('s=g1;i=4', now, 6, f'[INFO] [{now:.6f}] [smoother]: stream resumed', unit='hc-x1.service', ident='hc-x1'),
+                _jline('s=g1;i=5', now, 4, f'[WARN] [{now:.6f}] [smoother]: feedback tracking lag detected', unit='hc-x1.service', ident='hc-x1'),
+                _jline('s=g1;i=6', now, 3, f'[ERROR] [{now:.6f}] [chassis]: SLAM Init Localization Failed', unit='hc-x1.service', ident='hc-x1'),
+            ]),
+        )
+    ]
 
+    def fake_runner(_cmd):
+        return batches.pop(0) if batches else SimpleNamespace(returncode=0, stdout='')
 
-def test_logs_are_grouped_by_subsystem_and_hardware_keeps_only_warnings(tmp_path):
-    hardware = tmp_path / 'HC_X1/runtime'
-    (hardware / 'session_20261116_085929/drivers').mkdir(parents=True)
-    (hardware / 'session_20261116_085929/drivers/camera.log').write_text('[ERROR] old hardware session\n')
-    latest = hardware / 'session_20261116_105534'
-    (latest / 'drivers').mkdir(parents=True)
-    service, now = make_service(tmp_path, hardware)
+    service = DiagnosticLogs(
+        project,
+        session,
+        poll_interval=.02,
+        journald_units=['hc-x1.service'],
+        journald_identifiers=['hc-v23-solver', 'hc-middleware'],
+        journald_runner=fake_runner,
+    ).start()
     try:
-        (latest / 'joint_smoother.log').write_text(
-            f'[INFO] [{now:.6f}] [smoother]: stream resumed\n'
-            f'[WARN] [{now:.6f}] [smoother]: feedback tracking lag detected\n')
-        (latest / 'drivers/chassis.log').write_text(f'[ERROR] [{now:.6f}] [chassis]: SLAM Init Localization Failed\n')
         result = wait_for(service, lambda r: {e['source'] for e in r['entries']} >= {
-            'control/v23_solver', 'middleware/middleware', 'hardware/joint_smoother', 'hardware/chassis'})
+            'journald:hc-v23-solver', 'journald:hc-middleware', 'journald:hc-x1.service'})
         entries = result['entries']
         hardware_entries = [e for e in entries if e['subsystem'] == 'hardware']
         assert {e['level'] for e in hardware_entries} == {'warning', 'error'}
-        assert not any('old hardware session' in e['message'] for e in entries)
-        assert {e['file'] for e in hardware_entries} == {'hardware/joint_smoother.log', 'hardware/drivers/chassis.log'}
+        assert not any('stream resumed' in e['message'] for e in entries)
+        assert not any('[solver]: ready' in e['message'] for e in entries)
 
         summary = {group['subsystem']: group for group in result['summary']}
         assert summary['control']['errors'] == 1 and summary['control']['state'] == 'error'
@@ -68,45 +89,79 @@ def test_old_errors_are_counted_but_do_not_raise_the_alarm():
     from datetime import datetime, timezone
     stamp = datetime.fromtimestamp(old, timezone.utc).isoformat()
     groups = DiagnosticLogs._summary([
-        {'id': 1, 'time': stamp, 'level': 'error', 'source': 'control/v23_solver', 'subsystem': 'control',
-         'message': 'old', 'kind': 'saved_log'}])
+        {'id': 1, 'time': stamp, 'level': 'error', 'source': 'journald:hc-v23-solver', 'subsystem': 'control',
+         'message': 'old', 'kind': 'journald'}])
     assert groups[0]['errors'] == 1
     assert groups[0]['recent_errors'] == 0
     assert groups[0]['state'] == 'warning'
 
 
-def test_missing_hardware_root_is_ignored(tmp_path):
-    service, _ = make_service(tmp_path, tmp_path / 'absent')
+def test_disk_log_files_are_not_tailed_and_failing_journalctl_is_ignored(tmp_path):
+    project = tmp_path / 'project'
+    session = project / 'runtime/teleop_logs/session_no_tail'
+    (session / 'control').mkdir(parents=True)
+    (session / 'middleware').mkdir(parents=True)
+    (session / 'control/v23_solver.log').write_text('[ERROR] stale file on disk must never be tailed\n')
+    (session / 'middleware/middleware.log').write_text('[ERROR] middleware file must never be tailed\n')
+
+    def failing_runner(_cmd):
+        return SimpleNamespace(returncode=1, stdout='', stderr='journal unavailable')
+
+    service = DiagnosticLogs(
+        project,
+        session / 'middleware',
+        poll_interval=.02,
+        journald_units=['hc-x1.service'],
+        journald_runner=failing_runner,
+    ).start()
     try:
-        result = wait_for(service, lambda r: len(r['entries']) >= 3)
-        assert {e['subsystem'] for e in result['entries']} == {'control', 'middleware'}
+        service.log('warning', 'structured in-process warning')
+        result = wait_for(service, lambda r: any('structured in-process warning' in e['message'] for e in r['entries']))
+        assert {e['subsystem'] for e in result['entries']} == {'middleware'}
+        assert not any('must never be tailed' in e['message'] for e in result['entries'])
     finally:
         service.close()
 
 
-def test_pre_session_hardware_logs_are_not_backfilled_into_new_session(tmp_path):
-    import os
-    hardware = tmp_path / 'HC_X1/runtime'
-    latest = hardware / 'session_20261123_092058'
-    (latest / 'drivers').mkdir(parents=True)
-    old_ts = time.time() - 3600
-    upper = latest / 'drivers/upper_body.log'
-    upper.write_text(
-        f'[hc_tj_marvin_bridge_node-1] [WARN] [{old_ts:.6f}] [bridge]: old warning from 1 hour ago\n')
-    dormant = latest / 'drivers/chassis.log'
-    dormant.write_text('[ERROR] dormant pre-session error without timestamp\n')
-    os.utime(dormant, (old_ts, old_ts))
+def test_journald_starts_at_session_epoch_with_zero_backfill_by_default(tmp_path):
+    project = tmp_path / 'project'
+    session = project / 'runtime/teleop_logs/session_20261123_092058/middleware'
+    session.mkdir(parents=True)
+    seen_cmds = []
+    now = time.time()
+    batches = [
+        SimpleNamespace(returncode=0, stdout=''),
+        SimpleNamespace(
+            returncode=0,
+            stdout=_jline(
+                's=fresh1;i=1',
+                now + 1.0,
+                4,
+                f'[hc_tj_marvin_bridge_node-1] [WARN] [{now:.6f}] [bridge]: fresh current warning',
+                unit='hc-x1.service',
+                ident='hc-hardware',
+            ),
+        ),
+    ]
 
-    service, now = make_service(tmp_path, hardware)
+    def fake_runner(cmd):
+        seen_cmds.append(list(cmd))
+        return batches.pop(0) if batches else SimpleNamespace(returncode=0, stdout='')
+
+    service = DiagnosticLogs(
+        project,
+        session,
+        poll_interval=.02,
+        journald_units=['hc-x1.service'],
+        journald_runner=fake_runner,
+    ).start()
     try:
-        # Append a fresh post-startup warning to the already-running upper_body log.
-        with upper.open('a') as stream:
-            stream.write(f'[hc_tj_marvin_bridge_node-1] [WARN] [{now:.6f}] [bridge]: fresh current warning\n')
         result = wait_for(service, lambda r: any('fresh current warning' in e['message'] for e in r['entries']))
-        messages = [e['message'] for e in result['entries']]
-        assert any('fresh current warning' in m for m in messages)
-        assert not any('old warning from 1 hour ago' in m for m in messages)
-        assert not any('dormant pre-session error' in m for m in messages)
+        # Initial poll starts at >= _started_at - 1s (default grace is 0s, never 300s backfill).
+        since_args = [a for a in seen_cmds[0] if a.startswith('--since=@')]
+        assert len(since_args) == 1
+        since_val = int(since_args[0].split('@', 1)[1])
+        assert abs(since_val - int(service._started_at)) <= 1
         summary = {group['subsystem']: group for group in result['summary']}
         assert summary['hardware']['warnings'] == 1
         assert summary['hardware']['latest_warning'] is not None
@@ -115,27 +170,50 @@ def test_pre_session_hardware_logs_are_not_backfilled_into_new_session(tmp_path)
         service.close()
 
 
-def test_ansi_codes_are_stripped_from_saved_logs(tmp_path):
+def test_ansi_codes_are_stripped_from_journald_and_byte_array_messages(tmp_path):
     project = tmp_path / 'project'
-    session = project / 'runtime/teleop_logs/session_ansi'
-    (session / 'control').mkdir(parents=True)
-    (session / 'middleware').mkdir()
-    (session / 'control/launcher.log').write_text('\x1b[1;34m[HC-Control]\x1b[0m ready\n')
-    service = DiagnosticLogs(project, session / 'middleware', poll_interval=.02).start()
+    session = project / 'runtime/teleop_logs/session_ansi/middleware'
+    session.mkdir(parents=True)
+    now = time.time()
+    byte_msg = list('\x1b[1;33m[HC-Control WARN]\x1b[0m byte array warning'.encode('utf-8'))
+    batches = [
+        SimpleNamespace(
+            returncode=0,
+            stdout='\n'.join([
+                _jline('s=a1;i=1', now, 4, '\x1b[1;34m[HC-Control]\x1b[0m colored warning', ident='hc-control'),
+                json.dumps({
+                    '__CURSOR': 's=a1;i=2',
+                    '__REALTIME_TIMESTAMP': str(int(now * 1_000_000)),
+                    'PRIORITY': '4',
+                    'SYSLOG_IDENTIFIER': 'hc-control',
+                    'MESSAGE': byte_msg,
+                }),
+            ]),
+        )
+    ]
+
+    def fake_runner(_cmd):
+        return batches.pop(0) if batches else SimpleNamespace(returncode=0, stdout='')
+
+    service = DiagnosticLogs(
+        project,
+        session,
+        poll_interval=.02,
+        journald_identifiers=['hc-control'],
+        journald_runner=fake_runner,
+    ).start()
     try:
-        result = wait_for(service, lambda r: any('[HC-Control] ready' in e['message'] for e in r['entries']))
+        result = wait_for(service, lambda r: any('byte array warning' in e['message'] for e in r['entries']))
+        assert any('[HC-Control] colored warning' in e['message'] for e in result['entries'])
         assert all('\x1b[' not in e['message'] for e in result['entries'])
     finally:
         service.close()
 
 
 def test_rosout_filter_captures_inference_fault_clipping_and_skips_local_nodes(tmp_path):
-    import json
-    from middleware.core.diagnostic_logs import RosoutLogFilter
-
     now_box = [100.0]
     filt = RosoutLogFilter(clock=lambda: now_box[0])
-    # Local nodes already tailed from disk must be skipped to prevent duplication.
+    # Local nodes captured via journald/in-process diagnostics must be skipped to prevent duplication.
     assert filt.process('hc_robot_vr_teleop', 40, 'Teleop disabled by emergency stop') == []
     assert filt.process('hc_tj_marvin_bridge', 30, 'Marvin SDK warning') == []
     assert filt.process('_ros2cli_daemon_13_abc', 40, 'cli error') == []

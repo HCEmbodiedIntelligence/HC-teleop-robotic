@@ -5,6 +5,7 @@ import logging
 from pathlib import Path
 import threading
 import time
+from types import SimpleNamespace
 
 from aiohttp import web
 from aiohttp.test_utils import make_mocked_request
@@ -39,12 +40,42 @@ def test_secrets_are_redacted_without_formatting_errors(text, secret):
     assert '[REDACTED]' in clean
 
 
-def test_secret_in_saved_log_keeps_worker_alive_and_never_reaches_disk(tmp_path):
+def test_secret_in_journald_keeps_worker_alive_and_never_reaches_disk(tmp_path):
     folder = tmp_path / 'runtime/teleop_logs/session_test/middleware'
     folder.mkdir(parents=True)
-    (folder / 'middleware.log').write_text(
-        '[ERROR] Authorization: Bearer never-write-this\n[INFO] tail ready\n')
-    service = DiagnosticLogs(tmp_path, folder, poll_interval=.02).start()
+    # Disk .log files are never tailed; secrets arrive via systemd journald instead.
+    (folder / 'middleware.log').write_text('[ERROR] ignored-disk-tail-line\n')
+    now_us = str(int(time.time() * 1_000_000))
+    batches = [
+        SimpleNamespace(
+            returncode=0,
+            stdout='\n'.join([
+                json.dumps({
+                    '__CURSOR': 's=sec1;i=1',
+                    '__REALTIME_TIMESTAMP': now_us,
+                    'PRIORITY': '3',
+                    'SYSLOG_IDENTIFIER': 'hc-middleware',
+                    'MESSAGE': '[ERROR] Authorization: Bearer never-write-this',
+                }),
+                json.dumps({
+                    '__CURSOR': 's=sec1;i=2',
+                    '__REALTIME_TIMESTAMP': now_us,
+                    'PRIORITY': '4',
+                    'SYSLOG_IDENTIFIER': 'hc-middleware',
+                    'MESSAGE': '[WARN] journald ready',
+                }),
+            ]),
+        )
+    ]
+
+    def fake_runner(_cmd):
+        return batches.pop(0) if batches else SimpleNamespace(returncode=0, stdout='')
+
+    service = DiagnosticLogs(
+        tmp_path, folder, poll_interval=.02,
+        journald_identifiers=['hc-middleware'],
+        journald_runner=fake_runner,
+    ).start()
     try:
         wait_for(service, lambda r: len(r['entries']) >= 2)
         service.log('error', 'new error after credential line')
@@ -52,23 +83,54 @@ def test_secret_in_saved_log_keeps_worker_alive_and_never_reaches_disk(tmp_path)
         assert service._thread.is_alive()
         assert 'never-write-this' not in json.dumps(result)
         assert 'never-write-this' not in service.journal.read_text()
+        assert 'ignored-disk-tail-line' not in json.dumps(result)
     finally:
         service.close()
 
 
-def test_malformed_saved_record_does_not_kill_worker_or_erase_error(tmp_path, monkeypatch):
+def test_malformed_journald_record_does_not_kill_worker_or_erase_error(tmp_path, monkeypatch):
     folder = tmp_path / 'runtime/teleop_logs/session_test/middleware'
     folder.mkdir(parents=True)
-    (folder / 'middleware.log').write_text('[ERROR] bad record\n[INFO] good record\n')
-    service = DiagnosticLogs(tmp_path, folder, poll_interval=.02)
-    original = service._raw_entry
+    now_us = str(int(time.time() * 1_000_000))
+    batches = [
+        SimpleNamespace(
+            returncode=0,
+            stdout='\n'.join([
+                json.dumps({
+                    '__CURSOR': 's=bad1;i=1',
+                    '__REALTIME_TIMESTAMP': now_us,
+                    'PRIORITY': '3',
+                    'SYSLOG_IDENTIFIER': 'hc-control',
+                    'MESSAGE': '[ERROR] bad record',
+                }),
+                json.dumps({
+                    '__CURSOR': 's=bad1;i=2',
+                    '__REALTIME_TIMESTAMP': now_us,
+                    'PRIORITY': '4',
+                    'SYSLOG_IDENTIFIER': 'hc-control',
+                    'MESSAGE': '[WARN] good record',
+                }),
+            ]),
+        )
+    ]
 
-    def parse(text, *args, **kwargs):
-        if 'bad record' in text:
+    def fake_runner(_cmd):
+        return batches.pop(0) if batches else SimpleNamespace(returncode=0, stdout='')
+
+    service = DiagnosticLogs(
+        tmp_path, folder, poll_interval=.02,
+        journald_identifiers=['hc-control'],
+        journald_runner=fake_runner,
+    )
+    original = service._normalize
+
+    def normalize(event):
+        payload = event.get('payload') if isinstance(event, dict) else {}
+        if isinstance(payload, dict) and 'bad record' in str(payload.get('message') or ''):
             raise ValueError('unreadable record token=private-value')
-        return original(text, *args, **kwargs)
+        return original(event)
 
-    monkeypatch.setattr(service, '_raw_entry', parse)
+    monkeypatch.setattr(service, '_normalize', normalize)
     service.start()
     try:
         wait_for(service, lambda r: r['processing_failures'] > 0)
@@ -150,11 +212,23 @@ def test_blocked_file_writer_cannot_block_producers_and_overflow_is_visible(tmp_
         service.close()
 
 
-def test_historical_multiple_files_keep_monotonic_unique_cursor_ids(tmp_path):
+def test_historical_rotated_journals_keep_monotonic_unique_cursor_ids(tmp_path):
     root = tmp_path / 'runtime/teleop_logs/session_old'
-    root.mkdir(parents=True)
-    (root / 'a.log').write_text(''.join(f'[ERROR] a{i}\n' for i in range(30)))
-    (root / 'b.log').write_text(''.join(f'[ERROR] b{i}\n' for i in range(5)))
+    mw = root / 'middleware'
+    mw.mkdir(parents=True)
+    ts = '2026-12-27T01:00:00.000+00:00'
+    (mw / 'diagnostic_events.jsonl.1').write_text(''.join(
+        json.dumps({'id': i + 1, 'time': ts, 'level': 'info', 'source': 'middleware',
+                    'subsystem': 'middleware', 'kind': 'log', 'message': f'a{i}'}) + '\n'
+        for i in range(30)
+    ))
+    (mw / 'diagnostic_events.jsonl').write_text(''.join(
+        json.dumps({'id': 31 + i, 'time': ts, 'level': 'info', 'source': 'middleware',
+                    'subsystem': 'middleware', 'kind': 'log', 'message': f'b{i}'}) + '\n'
+        for i in range(5)
+    ))
+    # Unrelated disk .log files must NOT be read as historical fallback.
+    (root / 'ignored.log').write_text('[ERROR] never-read-from-disk\n')
     service = DiagnosticLogs(tmp_path, max_entries=10)
     session = service._session_id(root)
     cursor, entries = 0, []
@@ -166,7 +240,8 @@ def test_historical_multiple_files_keep_monotonic_unique_cursor_ids(tmp_path):
         if not page['has_more']:
             break
     assert [e['id'] for e in entries] == list(range(26, 36))
-    assert [e['message'] for e in entries][-5:] == [f'[ERROR] b{i}' for i in range(5)]
+    assert [e['message'] for e in entries][-5:] == [f'b{i}' for i in range(5)]
+    assert not any('never-read-from-disk' in e['message'] for e in entries)
     exported = [json.loads(line) for line in service.export(session).splitlines()]
     assert [e['id'] for e in exported] == list(range(26, 36))
 
@@ -207,18 +282,38 @@ def test_rotation_restart_recovers_sanitized_journal_and_next_id(tmp_path):
         service.close()
 
 
-def test_api_rejects_path_queries_and_symlink_source(tmp_path):
+def test_api_rejects_path_queries_symlink_source_and_unsafe_journal_args(tmp_path):
     async def exercise():
         root = tmp_path / 'runtime/teleop_logs/session_history'
         root.mkdir(parents=True)
         outside = tmp_path / 'private.log'
         outside.write_text('[ERROR] do-not-read-private-source\n')
         (root / 'escape.log').symlink_to(outside)
-        service = DiagnosticLogs(tmp_path)
+        now_us = str(int(time.time() * 1_000_000))
+        seen_cmds = []
+
+        def fake_runner(cmd):
+            seen_cmds.append(list(cmd))
+            return SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps({
+                    '__CURSOR': 's=j1;i=1',
+                    '__REALTIME_TIMESTAMP': now_us,
+                    'PRIORITY': '3',
+                    'SYSLOG_IDENTIFIER': 'hc-middleware',
+                    '_PID': '4321',
+                    'MESSAGE': 'Authorization: Bearer leak-attempt-secret',
+                }),
+            )
+
+        service = DiagnosticLogs(
+            tmp_path,
+            journald_identifiers=['hc-middleware'],
+            journald_runner=fake_runner,
+        )
         app = web.Application()
         register_log_routes(app, service)
-        # Exercise actual registered route handlers without opening a listener;
-        # the logger remains a read-only application component in this test.
+
         async def get(url):
             request = make_mocked_request('GET', url)
             route = await app.router.resolve(request)
@@ -228,9 +323,194 @@ def test_api_rejects_path_queries_and_symlink_source(tmp_path):
             await get('/api/logs?session=../../private.log')
         with pytest.raises(web.HTTPBadRequest):
             await get('/api/logs/export?session=' + str(outside))
+        with pytest.raises(web.HTTPBadRequest):
+            await get('/api/logs/journal?scope=invalid')
+        with pytest.raises(web.HTTPBadRequest):
+            await get('/api/logs/journal?scope=unit&unit=--system')
+        with pytest.raises(web.HTTPBadRequest):
+            await get('/api/logs/journal?after_cursor=;rm%20-rf')
+        with pytest.raises(web.HTTPBadRequest):
+            await get('/api/logs/journal?since=99y')
+
         response = await get('/api/logs?session=' + service._session_id(root))
         assert response.status == 200
         body = json.loads(response.text)
         assert body['entries'] == []
         assert 'do-not-read-private-source' not in json.dumps(body)
+
+        jresp = await get('/api/logs/journal?scope=hc&priority=all&since=15m&lines=50')
+        assert jresp.status == 200
+        jbody = json.loads(jresp.text)
+        assert jbody['available'] is True
+        assert len(jbody['entries']) == 1
+        assert jbody['entries'][0]['pid'] == 4321
+        assert 'leak-attempt-secret' not in jresp.text
+        assert '[REDACTED]' in jbody['entries'][0]['message']
+
+        jexp = await get('/api/logs/journal/export?scope=hc')
+        assert jexp.status == 200
+        assert 'leak-attempt-secret' not in jexp.text
+        assert '[REDACTED]' in jexp.text
     asyncio.run(exercise())
+
+
+def test_journald_query_returns_newest_entries_and_isolates_poll_error():
+    import os
+    import shutil
+    from middleware.core.diagnostic_logs import JournaldLogSource, JournaldWriter
+
+    now_us = int(time.time() * 1_000_000)
+    seen_cmds: list[list[str]] = []
+
+    def fake_runner(cmd):
+        seen_cmds.append(list(cmd))
+        if '--unit-fail-boom' in cmd or '-u' in cmd and 'boom.service' in cmd:
+            raise OSError('simulated journalctl failure')
+        if '--reverse' in cmd:
+            # Newest -> oldest from journalctl --reverse
+            rows = [
+                {
+                    '__CURSOR': f's=rev;i={idx}',
+                    '__REALTIME_TIMESTAMP': str(now_us + idx * 1000),
+                    'PRIORITY': '6',
+                    'SYSLOG_IDENTIFIER': 'hc-middleware',
+                    'MESSAGE': f'seq-{idx} ' + ('needle' if idx in (3, 5, 7) else 'other'),
+                }
+                for idx in (9, 8, 7, 6, 5, 4, 3)
+            ]
+        else:
+            # Forward after-cursor order: oldest -> newest
+            rows = [
+                {
+                    '__CURSOR': f's=fwd;i={idx}',
+                    '__REALTIME_TIMESTAMP': str(now_us + idx * 1000),
+                    'PRIORITY': '6',
+                    'SYSLOG_IDENTIFIER': 'hc-middleware',
+                    'MESSAGE': f'seq-{idx}',
+                }
+                for idx in (10, 11)
+            ]
+        return SimpleNamespace(returncode=0, stdout='\n'.join(json.dumps(r) for r in rows))
+
+    src = JournaldLogSource(identifiers=['hc-middleware'], since_epoch=time.time() - 60, runner=fake_runner)
+
+    # 1. Window query without after_cursor MUST pass --reverse and return newest `lines` chronologically.
+    res = src.query(scope='hc', since='15m', lines=3)
+    assert '--reverse' in seen_cmds[-1]
+    assert [e['message'].split()[0] for e in res['entries']] == ['seq-7', 'seq-8', 'seq-9']
+    assert res['cursor'] == 's=rev;i=9'
+
+    # 2. Substring filter `q` expands fetch_limit to 500 and returns the newest `lines` matches chronologically.
+    qres = src.query(scope='hc', since='15m', lines=2, q='needle')
+    assert '--reverse' in seen_cmds[-1]
+    assert '--lines=500' in seen_cmds[-1]
+    assert [e['message'].split()[0] for e in qres['entries']] == ['seq-5', 'seq-7']
+    assert qres['cursor'] == 's=rev;i=9'
+
+    # 3. Incremental cursor query MUST NOT pass --reverse.
+    fres = src.query(scope='hc', after_cursor='s=rev;i=9', lines=10)
+    assert '--reverse' not in seen_cmds[-1]
+    assert '--after-cursor=s=rev;i=9' in seen_cmds[-1]
+    assert [e['message'] for e in fres['entries']] == ['seq-10', 'seq-11']
+    assert fres['cursor'] == 's=fwd;i=11'
+
+    # 4. Failing ad-hoc query() must NOT pollute background poll() status()['last_error'].
+    assert src.status()['last_error'] == ''
+    err_res = src.query(scope='unit', unit='boom.service', since='15m', lines=10)
+    assert 'simulated journalctl failure' in err_res['error']
+    assert src.status()['last_error'] == ''
+
+    # 5. Live host journalctl verification: writing 6 entries and requesting lines=2 returns the NEWEST 2.
+    if os.path.exists('/run/systemd/journal/socket') and shutil.which('journalctl'):
+        tag = f'hc-revtest-{int(time.time() * 1000)}'
+        t0 = time.time() - 2.0
+        writer = JournaldWriter(enabled=True, identifier=tag)
+        try:
+            for idx in range(6):
+                assert writer.write(
+                    {'level': 'info', 'source': 'middleware', 'subsystem': 'middleware', 'kind': 'log',
+                     'message': f'{tag} seq-{idx}'},
+                    session_id='revtest',
+                )
+            live = JournaldLogSource(identifiers=[tag], since_epoch=t0)
+            deadline = time.monotonic() + 2.5
+            msgs: list[str] = []
+            while time.monotonic() < deadline:
+                out = live.query(scope='unit', unit=tag, priority='all', since='15m', lines=2)
+                if out.get('error'):
+                    break
+                msgs = [e['message'] for e in out.get('entries', [])]
+                if len(msgs) == 2 and msgs[-1].endswith('seq-5'):
+                    break
+                time.sleep(0.05)
+            if msgs:
+                assert msgs == [f'{tag} seq-4', f'{tag} seq-5']
+        finally:
+            writer.close()
+            # Closed writer must be a safe no-op.
+            assert writer.write({'level': 'info', 'source': 'middleware', 'message': 'after close'}) is False
+
+
+def test_journal_stream_detection_and_sigpipe_resilient_launchers(tmp_path):
+    import subprocess
+    from pathlib import Path
+
+    repo = Path(__file__).resolve().parents[1]
+    common_env = repo / 'tools/runtime/common_env.sh'
+    out_file = tmp_path / 'redirected.log'
+
+    # 1. Spoofed/inherited JOURNAL_STREAM when stdout is redirected to a file MUST return false (non-zero).
+    proc_redirected = subprocess.run(
+        [
+            'bash', '-c',
+            f'source "{common_env}"; export JOURNAL_STREAM="8:999999"; '
+            f'if hc_stdout_is_journal_stream; then echo YES; else echo NO; fi',
+        ],
+        stdout=out_file.open('wb'),
+        stderr=subprocess.PIPE,
+        check=True,
+    )
+    assert proc_redirected.returncode == 0
+    assert out_file.read_text().strip() == 'NO'
+
+    # 2. When JOURNAL_STREAM actually matches fd 1 st_dev:st_ino, hc_stdout_is_journal_stream MUST return 0.
+    match_file = tmp_path / 'matched.log'
+    proc_match = subprocess.run(
+        [
+            'bash', '-c',
+            f'source "{common_env}"; '
+            f'exec {{_fd}}>&1; export JOURNAL_STREAM="$(stat -Lc "%d:%i" "/proc/self/fd/${{_fd}}")"; exec {{_fd}}>&-; '
+            f'if hc_stdout_is_journal_stream; then echo YES; else echo NO; fi',
+        ],
+        stdout=match_file.open('wb'),
+        stderr=subprocess.PIPE,
+        check=True,
+    )
+    assert proc_match.returncode == 0
+    assert match_file.read_text().strip() == 'YES'
+
+    # 3. SIGPIPE resilience: producer survives even when BOTH >(sink) AND outer stdout close early.
+    marker = tmp_path / 'survived.txt'
+    sigpipe_cmd = (
+        '('
+        f'  /usr/bin/python3 -u -c "import time; [print(f\\"l {{i}}\\", flush=True) or time.sleep(0.03) for i in range(10)]; '
+        f'open(\\"{marker}\\", \\"w\\").write(\\"OK\\")" '
+        '  > >(tee --output-error=warn >(head -n 1 >/dev/null) /dev/null 2>/dev/null) 2>&1'
+        ') | head -n 1 >/dev/null'
+    )
+    subprocess.run(['bash', '-c', sigpipe_cmd], check=True)
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline and not marker.exists():
+        time.sleep(0.05)
+    assert marker.read_text() == 'OK'
+
+    # 4. Launchers and ControlRuntime use the hardened patterns.
+    adapters_sh = (repo / 'adapters/start.sh').read_text(encoding='utf-8')
+    middleware_sh = (repo / 'middleware/start.sh').read_text(encoding='utf-8')
+    ctrl_rt = (repo / 'middleware/core/control/control_runtime.py').read_text(encoding='utf-8')
+    assert 'hc_stdout_is_journal_stream' in adapters_sh
+    assert 'hc_stdout_is_journal_stream' in middleware_sh
+    assert 'tee --output-error=warn' in adapters_sh
+    assert 'tee --output-error=warn' in middleware_sh
+    assert '| systemd-cat' not in adapters_sh
+    assert '"JOURNAL_STREAM"' in ctrl_rt
