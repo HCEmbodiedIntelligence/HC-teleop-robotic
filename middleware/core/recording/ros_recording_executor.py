@@ -1108,16 +1108,14 @@ class RosRecordingExecutor:
                 topics=[topic for state in states for topic in (state.get('warm_qos_override') or {}).get('topics', [])],
                 scope='ordinary warm sensors excluding reliable Servo events and logical grip samples')
                 if any(state.get('warm_qos_override') is not None for state in states) else None)
-            dedup_qos: dict[tuple[str, str, str], dict[str, Any]] = {}
+            from ..control.qos_graph_inspector import qos_mismatch_key
+
+            dedup_qos: dict[tuple[str, ...], dict[str, Any]] = {}
             for state in states:
                 for item in (state.get('qos_mismatches') or ()):
                     if not isinstance(item, dict):
                         continue
-                    qkey = (
-                        str(item.get('topic') or ''),
-                        str(item.get('endpoint_kind') or ''),
-                        str(item.get('event_type') or ''),
-                    )
+                    qkey = qos_mismatch_key(item)
                     prev = dedup_qos.get(qkey)
                     if prev is None or int(item.get('count') or item.get('total_count') or 0) >= int(
                         prev.get('count') or prev.get('total_count') or 0

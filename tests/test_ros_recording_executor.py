@@ -375,3 +375,41 @@ def test_reset_executor_iterator_closes_suspended_waitset_generator_before_destr
     assert fake_exec._cb_iter is None
     assert fake_exec._cached_wait_set is None
     assert fake_exec._cached_counts is None
+
+
+def test_recording_executor_refresh_status_preserves_multi_pair_graph_qos_mismatches():
+    import queue as _queue
+
+    recorder = SimpleNamespace(is_recording=lambda: False)
+    executor = RosRecordingExecutor({"enabled": True, "subscriptions": []}, recorder)
+    q1: _queue.Queue = _queue.Queue()
+    q2: _queue.Queue = _queue.Queue()
+    m1 = {
+        "topic": "/observation/cameras/head/color/compressed",
+        "endpoint_kind": "subscription",
+        "event_type": "GRAPH_INCOMPATIBLE_QOS",
+        "policy": "RELIABILITY",
+        "publisher_node": "/cam_a",
+        "subscription_node": "/rec_1",
+        "count": 1,
+    }
+    m2 = {
+        "topic": "/observation/cameras/head/color/compressed",
+        "endpoint_kind": "subscription",
+        "event_type": "GRAPH_INCOMPATIBLE_QOS",
+        "policy": "DURABILITY",
+        "publisher_node": "/cam_b",
+        "subscription_node": "/rec_2",
+        "count": 1,
+    }
+    alive_proc = SimpleNamespace(is_alive=lambda: True, exitcode=None)
+    executor._workers = [
+        {"name": "media_0", "process": alive_proc, "status_queue": q1, "status": {"state": "ready", "qos_mismatches": [m1, m2]}},
+        {"name": "media_1", "process": alive_proc, "status_queue": q2, "status": {"state": "ready", "qos_mismatches": [dict(m1, count=2)]}},
+    ]
+    executor._refresh_status()
+    merged = executor._status["qos_mismatches"]
+    assert len(merged) == 2
+    by_pub = {item["publisher_node"]: item for item in merged}
+    assert set(by_pub) == {"/cam_a", "/cam_b"}
+    assert by_pub["/cam_a"]["count"] == 2
