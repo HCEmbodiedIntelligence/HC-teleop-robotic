@@ -834,31 +834,6 @@
     </form>
   </dialog>
 
-  <!-- 远端目录浏览器弹窗 -->
-  <dialog id="storageBrowseDialog" style="width:min(600px,92vw);max-width:600px;">
-    <form method="dialog" onsubmit="event.preventDefault();">
-      <div class="dialog-title">
-        <div>
-          <h2>浏览远端目录</h2>
-          <p id="storageBrowseMsg" style="margin:4px 0 0;font-size:12px;"></p>
-        </div>
-        <button class="dialog-close" type="button" id="storageBrowseClose">×</button>
-      </div>
-      <div style="margin-top:12px;">
-        <div id="storageBrowseCrumbs" class="storage-breadcrumbs"></div>
-        <div id="storageBrowseList" class="storage-dir-list"></div>
-        <div class="storage-path-input-row" style="margin-top:10px;">
-          <input id="storageBrowseNewFolder" type="text" placeholder="新建子目录名称">
-          <button type="button" id="storageBrowseMkdirBtn">新建文件夹</button>
-        </div>
-      </div>
-      <div class="dialog-actions">
-        <button type="button" onclick="document.getElementById('storageBrowseDialog').close()">取消</button>
-        <button type="button" class="primary" id="storageBrowsePickBtn">选择当前目录</button>
-      </div>
-    </form>
-  </dialog>
-
   <!-- 选择目标并上传数据集弹窗 -->
   <dialog id="storageUploadDialog" style="width:min(580px,92vw);max-width:580px;">
     <form id="storageUploadForm" method="dialog">
@@ -899,6 +874,31 @@
       <div class="dialog-actions">
         <button type="button" id="storageUploadCancel">取消</button>
         <button type="submit" class="primary" id="storageUploadSubmit">开始上传</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- 远端目录浏览器弹窗（置于上传弹窗之后，配合动态 z-index 确保嵌套打开时始终位于顶层） -->
+  <dialog id="storageBrowseDialog" style="width:min(600px,92vw);max-width:600px;">
+    <form method="dialog" onsubmit="event.preventDefault();">
+      <div class="dialog-title">
+        <div>
+          <h2>浏览远端目录</h2>
+          <p id="storageBrowseMsg" style="margin:4px 0 0;font-size:12px;"></p>
+        </div>
+        <button class="dialog-close" type="button" id="storageBrowseClose">×</button>
+      </div>
+      <div style="margin-top:12px;">
+        <div id="storageBrowseCrumbs" class="storage-breadcrumbs"></div>
+        <div id="storageBrowseList" class="storage-dir-list"></div>
+        <div class="storage-path-input-row" style="margin-top:10px;">
+          <input id="storageBrowseNewFolder" type="text" placeholder="新建子目录名称">
+          <button type="button" id="storageBrowseMkdirBtn">新建文件夹</button>
+        </div>
+      </div>
+      <div class="dialog-actions">
+        <button type="button" onclick="document.getElementById('storageBrowseDialog').close()">取消</button>
+        <button type="button" class="primary" id="storageBrowsePickBtn">选择当前目录</button>
       </div>
     </form>
   </dialog>

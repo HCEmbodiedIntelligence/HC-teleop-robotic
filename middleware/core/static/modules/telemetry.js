@@ -121,6 +121,7 @@ let blockerResumeInFlight = false;
 let latestReplayWaiting = false;
 let latestSafetyGeneration = null;
 let latestSafetySessionId = '';
+const retiredSafetySessions = new Set();
 let activeSafetyResumeAbort = null;
 let clientSafetyStopSeq = 0;
 let statusMutationSeq = 0;
@@ -403,7 +404,18 @@ export async function executeBlockerAction(actionId) {
     }
   }
   if (isControlBusy()) return;
-  if (actionId === 'resume_safety' && safetyStatusReceivedAt > 0 && Date.now() - safetyStatusReceivedAt > 3000) {
+  if (
+    actionId === 'resume_safety'
+    && (
+      safetyOutputEnabled !== false
+      || safetyStatusReceivedAt <= 0
+      || Date.now() - safetyStatusReceivedAt > 3000
+    )
+  ) {
+    if (safetyOutputEnabled === true && safetyStatusReceivedAt > 0 && Date.now() - safetyStatusReceivedAt <= 3000) {
+      toast('当前控制输出已开启，无需重复解除急停');
+      return;
+    }
     renderSafetyButton({});
     try {
       const fresh = await fetchStatusSnapshot({ timeoutMs: 4000 });
@@ -815,7 +827,7 @@ export function renderSafetyButton(ros, replayWaiting = false) {
   const effectiveEnabled=typeof enabled==='boolean'?(enabled||handover):null;
   safetyOutputEnabled=ros?.state==='running'&&typeof effectiveEnabled==='boolean'?effectiveEnabled:null;
   safetyOutputEnabledSig.value=safetyOutputEnabled;
-  safetyStatusReceivedAt=Date.now();
+  safetyStatusReceivedAt=safetyOutputEnabled!==null?Date.now():0;
   syncSafetyButtonDisabled();
   button.title='状态来自中间件命令输出开关，不代表实体硬件急停按钮状态';
 }
@@ -1136,7 +1148,18 @@ export function renderStatus(data) {
   const incomingSessionId = typeof data?.active_blockers?.session_id === 'string'
     ? data.active_blockers.session_id
     : '';
+  if (incomingSessionId && retiredSafetySessions.has(incomingSessionId)) {
+    // Drop late out-of-order /api/status responses from an older retired middleware session.
+    return;
+  }
   if (incomingSessionId && incomingSessionId !== latestSafetySessionId) {
+    if (latestSafetySessionId) {
+      retiredSafetySessions.add(latestSafetySessionId);
+      if (retiredSafetySessions.size > 32) {
+        const oldest = retiredSafetySessions.values().next().value;
+        if (oldest) retiredSafetySessions.delete(oldest);
+      }
+    }
     latestSafetySessionId = incomingSessionId;
     latestSafetyGeneration = typeof data?.safety_generation === 'number' ? data.safety_generation : null;
     setSafetyGeneration(latestSafetyGeneration);
