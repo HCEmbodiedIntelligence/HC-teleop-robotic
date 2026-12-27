@@ -766,3 +766,59 @@ def test_inproc_python_warnings_are_not_reingested_from_middleware_journald(tmp_
         assert len(result['entries']) == 4
     finally:
         service.close()
+
+
+def test_journald_systemd_service_subsystem_not_masked_by_generic_identifier():
+    from middleware.core.diagnostic_logs import JournaldLogSource
+
+    now_us = str(int(time.time() * 1_000_000))
+    cases = [
+        # System service with generic python3/bash identifier must classify by _SYSTEMD_UNIT, not 'system'.
+        (
+            {'_SYSTEMD_UNIT': 'hc-teleop.service', 'SYSLOG_IDENTIFIER': 'python3', 'PRIORITY': '3', 'MESSAGE': 'crash'},
+            'middleware',
+            'journald:hc-teleop.service',
+        ),
+        (
+            {'_SYSTEMD_UNIT': 'hc-hardware.service', 'SYSLOG_IDENTIFIER': 'bash', 'PRIORITY': '3', 'MESSAGE': 'arm fault'},
+            'hardware',
+            'journald:hc-hardware.service',
+        ),
+        (
+            {'_SYSTEMD_UNIT': 'hc-control.service', 'SYSLOG_IDENTIFIER': 'python3', 'PRIORITY': '4', 'MESSAGE': 'ik warn'},
+            'control',
+            'journald:hc-control.service',
+        ),
+        # More specific child identifier under a broader HC service keeps the child's subsystem.
+        (
+            {'_SYSTEMD_UNIT': 'hc-teleop.service', 'SYSLOG_IDENTIFIER': 'hc-control', 'PRIORITY': '3', 'MESSAGE': 'solver err'},
+            'control',
+            'journald:hc-teleop.service',
+        ),
+        # systemd --user service (user@1000.service + _SYSTEMD_USER_UNIT) must not be masked by user@1000.service or python3.
+        (
+            {
+                '_SYSTEMD_UNIT': 'user@1000.service',
+                '_SYSTEMD_USER_UNIT': 'hc-middleware.service',
+                'SYSLOG_IDENTIFIER': 'python3',
+                'PRIORITY': '3',
+                'MESSAGE': 'user unit error',
+            },
+            'middleware',
+            'journald:hc-middleware.service',
+        ),
+        # Unrelated daemon still classifies as system.
+        (
+            {'_SYSTEMD_UNIT': 'sshd.service', 'SYSLOG_IDENTIFIER': 'sshd', 'PRIORITY': '3', 'MESSAGE': 'auth failed'},
+            'system',
+            'journald:sshd',
+        ),
+    ]
+    for idx, (row, want_sub, want_source) in enumerate(cases, start=1):
+        rec_row = {'__CURSOR': f's=svc;i={idx}', '__REALTIME_TIMESTAMP': now_us, **row}
+        _cur, parsed = JournaldLogSource._parse_json_record(
+            rec_row, skip_emitted=False, strip_echo=False, min_rank=0
+        )
+        assert parsed is not None
+        assert parsed['subsystem'] == want_sub, (row, parsed)
+        assert parsed['source'] == want_source, (row, parsed)

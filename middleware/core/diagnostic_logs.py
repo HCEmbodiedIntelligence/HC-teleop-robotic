@@ -820,11 +820,14 @@ class JournaldLogSource:
             stamp = ts_us / 1_000_000.0 if ts_us > 0 else time.time()
         except (TypeError, ValueError):
             stamp = time.time()
-        sys_unit = str(
-            obj.get('_SYSTEMD_UNIT')
-            or obj.get('_SYSTEMD_USER_UNIT')
-            or ''
-        ).strip()
+        raw_sys_unit = str(obj.get('_SYSTEMD_UNIT') or '').strip()
+        user_unit = str(obj.get('_SYSTEMD_USER_UNIT') or '').strip()
+        if raw_sys_unit and not _GENERIC_SYSTEMD_UNIT_RE.match(raw_sys_unit):
+            sys_unit = raw_sys_unit
+        elif user_unit and not _GENERIC_SYSTEMD_UNIT_RE.match(user_unit):
+            sys_unit = user_unit
+        else:
+            sys_unit = raw_sys_unit or user_unit
         ident = str(obj.get('SYSLOG_IDENTIFIER') or '').strip()
         if sys_unit and not _GENERIC_SYSTEMD_UNIT_RE.match(sys_unit):
             source_name = sys_unit
@@ -838,8 +841,17 @@ class JournaldLogSource:
             source_name = 'systemd'
         unit_name = sys_unit or ident or source_name
         explicit_sub = str(obj.get('HC_SUBSYSTEM') or '').strip()
-        inferred_sub, _ = _classify_journal_unit(ident or source_name)
-        subsystem = explicit_sub[:64] if explicit_sub else inferred_sub
+        if explicit_sub:
+            subsystem = explicit_sub[:64]
+        else:
+            subsystem = 'system'
+            for candidate in (ident, source_name, user_unit, raw_sys_unit):
+                if not candidate:
+                    continue
+                cand_sub, _ = _classify_journal_unit(candidate)
+                if cand_sub != 'system':
+                    subsystem = cand_sub
+                    break
         pid_raw = obj.get('_PID')
         try:
             pid = int(pid_raw) if pid_raw is not None and str(pid_raw).strip() else None
