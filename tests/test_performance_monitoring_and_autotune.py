@@ -841,6 +841,8 @@ def test_systemd_slice_placement_mover_install_fence_and_rtprio_activation(tmp_p
     fifo_calls: list[tuple[int, int, int]] = []
     monkeypatch.setenv("HC_CONTROL_RTPRIO", "40")
     monkeypatch.setattr(process_policy, "current_systemd_slice", lambda *_a, **_kw: "hc-rt.slice")
+    monkeypatch.setattr(process_policy, "_detect_online_cpus", lambda *_a, **_kw: set(range(12)))
+    monkeypatch.setattr(process_policy, "_detect_cgroup_cpuset", lambda *_a, **_kw: {1, 2, 3})
     monkeypatch.setattr(
         os,
         "sched_setscheduler",
@@ -850,7 +852,15 @@ def test_systemd_slice_placement_mover_install_fence_and_rtprio_activation(tmp_p
     assert control_worker._elevate_control_rtprio() is True
     assert fifo_calls == [(0, os.SCHED_FIFO, 40)]
 
-    # 5. run_generic_controller.sh preserves HC_V23_RTPRIO=42 when inside hc-rt.slice (and zeroes it outside).
+    # Unpinned / --allow-degraded hc-rt.slice (spans all host CPUs) must refuse SCHED_FIFO.
+    fifo_calls.clear()
+    monkeypatch.setattr(process_policy, "_detect_cgroup_cpuset", lambda *_a, **_kw: set(range(12)))
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _pid: set(range(12)), raising=False)
+    assert control_worker._elevate_control_rtprio() is False
+    assert fifo_calls == []
+
+    # 5. run_generic_controller.sh preserves HC_V23_RTPRIO=42 inside pinned hc-rt.slice,
+    # and zeroes it when hc-rt.slice is unpinned (--allow-degraded) or outside hc-rt.slice.
     fake_proj = tmp_path / "proj_rt_slice"
     (fake_proj / "tools/runtime").mkdir(parents=True)
     (fake_proj / "middleware").mkdir(parents=True)
@@ -869,22 +879,38 @@ def test_systemd_slice_placement_mover_install_fence_and_rtprio_activation(tmp_p
     stub_solver.chmod(0o755)
     cg_in_rt = tmp_path / "cg_in_rt"
     cg_in_rt.write_text("0::/hc-rt.slice/hc-v23-solver-123.scope\n", encoding="utf-8")
+    online_12 = tmp_path / "online_12"
+    online_12.write_text("0-11\n", encoding="utf-8")
+    status_pinned = tmp_path / "status_pinned"
+    status_pinned.write_text("Cpus_allowed_list:\t1-3\n", encoding="utf-8")
+    status_unpinned = tmp_path / "status_unpinned"
+    status_unpinned.write_text("Cpus_allowed_list:\t0-11\n", encoding="utf-8")
+    base_v23_env = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": str(tmp_path),
+        "HC_ROBOT_CONFIG_ROOT": str(fake_proj / "adapters/robots"),
+        "HC_ROBOT_NAME": "x1",
+        "HC_MOTION_CPP_BIN": str(stub_solver),
+        "HC_CONTROLLER_CONFIG": str(fake_proj / "adapters/robots/x1/controller_v23.yml"),
+        "_HC_PROC_CGROUP_FILE": str(cg_in_rt),
+        "_HC_CPU_ONLINE_FILE": str(online_12),
+    }
     res_in_rt = subprocess.run(
         [str(fake_proj / "run_generic_controller.sh"), "--run"],
-        env={
-            "PATH": "/usr/bin:/bin",
-            "HOME": str(tmp_path),
-            "HC_ROBOT_CONFIG_ROOT": str(fake_proj / "adapters/robots"),
-            "HC_ROBOT_NAME": "x1",
-            "HC_MOTION_CPP_BIN": str(stub_solver),
-            "HC_CONTROLLER_CONFIG": str(fake_proj / "adapters/robots/x1/controller_v23.yml"),
-            "_HC_PROC_CGROUP_FILE": str(cg_in_rt),
-        },
+        env={**base_v23_env, "_HC_PROC_STATUS_FILE": str(status_pinned)},
         capture_output=True,
         text=True,
         check=True,
     )
     assert "V23=off RT=42" in res_in_rt.stdout, res_in_rt.stdout
+    res_unpinned = subprocess.run(
+        [str(fake_proj / "run_generic_controller.sh"), "--run"],
+        env={**base_v23_env, "_HC_PROC_STATUS_FILE": str(status_unpinned)},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "V23=off RT=0" in res_unpinned.stdout, res_unpinned.stdout
 
     # 6. Launchers wire --slice flags into process_supervisor.py.
     adapters_sh = (repo_root / "adapters/start.sh").read_text(encoding="utf-8")
@@ -1003,3 +1029,131 @@ def test_systemd_slice_placement_mover_install_fence_and_rtprio_activation(tmp_p
         text=True,
     )
     assert fail_deg_fence.returncode != 0
+
+
+def test_slice_self_lock_unfence_ext_rt_guard_and_turbo_collision(tmp_path: Path, monkeypatch):
+    from tools.runtime import process_policy
+
+    repo_root = Path(__file__).resolve().parents[1]
+    install_script = repo_root / "tools/runtime/systemd/install_slices.sh"
+
+    # 1. --unfence clears runtime AllowedCPUs on user.slice and system.slice.
+    sc_log = tmp_path / "unfence_sc.log"
+    stub_sc = tmp_path / "systemctl_unfence"
+    stub_sc.write_text(f'#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> "{sc_log}"\n', encoding="utf-8")
+    stub_sc.chmod(0o755)
+    subprocess.run(
+        ["bash", str(install_script), "--unfence"],
+        env={
+            "PATH": "/usr/bin:/bin",
+            "HC_INSTALL_ROOT": str(tmp_path / "sysroot"),
+            "HC_INSTALL_SYSTEMCTL_BIN": str(stub_sc),
+        },
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    sc_lines = sc_log.read_text(encoding="utf-8").splitlines()
+    assert "set-property --runtime user.slice AllowedCPUs=" in sc_lines
+    assert "set-property --runtime system.slice AllowedCPUs=" in sc_lines
+
+    # 2. --fence-system migrates running external HC_X1 RT drivers into hc-rt.slice first,
+    # and refuses to fence user.slice/system.slice if migration fails.
+    fake_proc = tmp_path / "proc_ext"
+    (fake_proc / "9999").mkdir(parents=True)
+    (fake_proc / "9999" / "cgroup").write_text("0::/user.slice/user-1000.slice/session-1.scope\n", encoding="utf-8")
+    mover_log = tmp_path / "mover_ext.log"
+    ok_mover = tmp_path / "ok_mover"
+    ok_mover.write_text(f'#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> "{mover_log}"\n', encoding="utf-8")
+    ok_mover.chmod(0o755)
+    bad_mover = tmp_path / "bad_mover"
+    bad_mover.write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
+    bad_mover.chmod(0o755)
+    fence_log = tmp_path / "fence_ext_sc.log"
+    stub_sc2 = tmp_path / "systemctl_ext"
+    stub_sc2.write_text(f'#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> "{fence_log}"\n', encoding="utf-8")
+    stub_sc2.chmod(0o755)
+
+    ext_env = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": str(tmp_path),
+        "HC_INSTALL_ROOT": str(tmp_path / "sysroot_ext"),
+        "HC_INSTALL_ONLINE_CPUS": "0-11",
+        "HC_INSTALL_SYSTEMCTL_BIN": str(stub_sc2),
+        "HC_INSTALL_EXT_RT_PIDS": "9999",
+        "HC_INSTALL_PROC_ROOT": str(fake_proc),
+    }
+    fail_ext = subprocess.run(
+        ["bash", str(install_script), "--apply", "--fence-system", "--no-allow-user"],
+        env={**ext_env, "HC_INSTALL_MOVER_BIN": str(bad_mover)},
+        capture_output=True,
+        text=True,
+    )
+    assert fail_ext.returncode != 0
+    assert "refusing --fence-system" in fail_ext.stderr
+    assert not any("set-property" in line for line in fence_log.read_text(encoding="utf-8").splitlines())
+
+    fence_log.unlink()
+    subprocess.run(
+        ["bash", str(install_script), "--apply", "--fence-system", "--no-allow-user"],
+        env={**ext_env, "HC_INSTALL_MOVER_BIN": str(ok_mover)},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "hc-rt.slice 9999 hc-ext-rt" in mover_log.read_text(encoding="utf-8")
+    assert any("user.slice AllowedCPUs=0,8-11" in line for line in fence_log.read_text(encoding="utf-8").splitlines())
+
+    # 3. Slice self-lock prevention: inside hc-media.slice (4 cores) or fenced user-1000.slice (5 cores),
+    # neither process_policy nor common_env.sh degrades topology on a 12-core host.
+    cg_media = tmp_path / "cg_media"
+    cg_media.write_text("0::/hc-media.slice/hc-middleware.scope\n", encoding="utf-8")
+    cg_fenced_user = tmp_path / "cg_fenced_user"
+    cg_fenced_user.write_text("0::/user.slice/user-1000.slice/session-2.scope\n", encoding="utf-8")
+    assert process_policy.is_hc_slice_or_fenced_cgroup(
+        proc_cgroup_path=cg_media, cgroup_set={8, 9, 10, 11}, online_cpus=set(range(12)), repo_root=repo_root
+    ) is True
+    assert process_policy.is_hc_slice_or_fenced_cgroup(
+        proc_cgroup_path=cg_fenced_user, cgroup_set={0, 8, 9, 10, 11}, online_cpus=set(range(12)), repo_root=repo_root
+    ) is True
+    # Genuine small container cgroup (e.g. 4 cores 0-3) is NOT treated as HC fence.
+    assert process_policy.is_hc_slice_or_fenced_cgroup(
+        proc_cgroup_path=cg_fenced_user, cgroup_set={0, 1, 2, 3}, online_cpus=set(range(12)), repo_root=repo_root
+    ) is False
+
+    # common_env.sh keeps HC_TOPOLOGY_ACTIVE=1 inside fenced user.slice/user-1000.slice.
+    fake_cg_root = tmp_path / "fake_cg"
+    (fake_cg_root / "user.slice/user-1000.slice/session-2.scope").mkdir(parents=True)
+    (fake_cg_root / "user.slice/user-1000.slice/session-2.scope/cpuset.cpus.effective").write_text("0,8-11\n", encoding="utf-8")
+    online_12 = tmp_path / "online_12_env"
+    online_12.write_text("0-11\n", encoding="utf-8")
+    env_check = subprocess.run(
+        ["bash", "-c", f'source "{repo_root}/tools/runtime/common_env.sh"; hc_load_cpu_topology "{repo_root}"; echo "ACTIVE=${{HC_TOPOLOGY_ACTIVE}}"'],
+        env={
+            "PATH": "/usr/bin:/bin",
+            "HOME": str(tmp_path),
+            "_HC_PROC_CGROUP_FILE": str(cg_fenced_user),
+            "_HC_CGROUP_ROOT_DIR": str(fake_cg_root),
+            "_HC_CPU_ONLINE_FILE": str(online_12),
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "ACTIVE=1" in env_check.stdout, env_check.stdout
+
+    # 4. Intel Turbo preferred cores (e.g. CPU 2,3 boosted higher than CPU 1,4) must NEVER
+    # collide HC_STD_MARVIN_RT_CPU with HC_CONTROL_CPU or HC_V23_CPU.
+    sys_turbo = tmp_path / "sys_turbo"
+    sys_turbo.mkdir()
+    (sys_turbo / "online").write_text("0-11\n", encoding="utf-8")
+    freqs = {0: 4_800_000, 1: 5_000_000, 2: 5_200_000, 3: 5_200_000, 4: 4_900_000, 5: 4_800_000,
+             6: 4_800_000, 7: 4_800_000, 8: 3_600_000, 9: 3_600_000, 10: 3_600_000, 11: 3_600_000}
+    for cid, khz in freqs.items():
+        _write_sysfs_cpu(sys_turbo, cid, core_id=cid, siblings=str(cid), max_freq_khz=khz)
+    plan_turbo = ath.plan_resource_allocation(ath.detect_cpu_topology(sys_turbo), has_ethercat=False)
+    env_t = plan_turbo["env"]
+    std_rt = [env_t["HC_STD_MARVIN_RT_CPU"], env_t["HC_V23_CPU"], env_t["HC_CONTROL_CPU"]]
+    x1l_rt = [env_t["HC_X1L_ECAT_CPU"], env_t["HC_X1L_MARVIN_RT_CPU"], env_t["HC_V23_CPU"], env_t["HC_CONTROL_CPU"]]
+    assert len(set(std_rt)) == 3, f"STD RT collision: {std_rt}"
+    assert len(set(x1l_rt)) == 4, f"X1L RT collision: {x1l_rt}"

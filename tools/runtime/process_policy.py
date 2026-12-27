@@ -204,6 +204,79 @@ class RolePolicy:
     applied_slice: bool = False
 
 
+def is_hc_slice_or_fenced_cgroup(
+    *,
+    proc_cgroup_path: Path = Path("/proc/self/cgroup"),
+    cgroup_set: set[int] | None = None,
+    online_cpus: set[int] | None = None,
+    topology: CpuTopology | None = None,
+    repo_root: Path | None = None,
+) -> bool:
+    """Return True when the process is inside an HC slice or a --fence-system fenced slice.
+
+    Distinguishes HC's own systemd CPU partitioning (which intentionally restricts
+    each slice or fenced `user.slice`/`system.slice` to a subset of host cores) from
+    external container cpuset limits (e.g. Docker `--cpuset-cpus`).
+    """
+    active_slice = current_systemd_slice(proc_cgroup_path)
+    if active_slice in ALLOWED_SLICES:
+        return True
+    in_user_or_system = active_slice in {"user.slice", "system.slice"} or active_slice.startswith(
+        ("user-", "system-")
+    )
+    if not in_user_or_system:
+        try:
+            cg_text = Path(proc_cgroup_path).read_text(encoding="utf-8", errors="replace")
+            if "/user.slice" in cg_text or "/system.slice" in cg_text:
+                in_user_or_system = True
+        except OSError:
+            pass
+    if in_user_or_system:
+        online = set(online_cpus) if online_cpus is not None else _detect_online_cpus()
+        cg = set(cgroup_set) if cgroup_set is not None else _detect_cgroup_cpuset(proc_cgroup_path=proc_cgroup_path)
+        if cg and cg < online:
+            topo = topology if topology is not None else load_cpu_topology(repo_root, prefer_mode_specific=True)
+            fenced_expected = set(topo.safe_system_cpus) & online
+            if fenced_expected and cg == fenced_expected:
+                return True
+    return False
+
+
+def hc_rt_slice_is_isolated(
+    *,
+    proc_cgroup_path: Path = Path("/proc/self/cgroup"),
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
+    online_cpus: set[int] | None = None,
+    topology: CpuTopology | None = None,
+    repo_root: Path | None = None,
+) -> tuple[bool, str]:
+    """Return (True, '') only when inside `hc-rt.slice` with real kernel CPU pinning.
+
+    Prevents `--allow-degraded` (unpinned `hc-rt.slice` on <min_cores hosts) from
+    enabling SCHED_FIFO on shared cores.
+    """
+    active_slice = current_systemd_slice(proc_cgroup_path)
+    if active_slice != "hc-rt.slice":
+        return False, f"slice={active_slice or '<none>'}"
+    online = set(online_cpus) if online_cpus is not None else _detect_online_cpus()
+    topo = topology if topology is not None else load_cpu_topology(repo_root, prefer_mode_specific=True)
+    if len(online) < topo.min_cores:
+        return False, f"degraded host ({len(online)} online CPUs < min_cores={topo.min_cores})"
+    cg_set = _detect_cgroup_cpuset(proc_cgroup_path=proc_cgroup_path, cgroup_root=cgroup_root)
+    if not cg_set or not (cg_set < online):
+        # Fallback to process sched_getaffinity when unit tests mock current_systemd_slice
+        # outside a real /sys/fs/cgroup/hc-rt.slice hierarchy.
+        aff: set[int] = set()
+        if hasattr(os, "sched_getaffinity"):
+            try:
+                aff = set(os.sched_getaffinity(0)) & online
+            except OSError:
+                aff = set()
+        if not (aff and aff < online):
+            return False, "hc-rt.slice has no AllowedCPUs isolation (unpinned/degraded slice)"
+    return True, ""
+
+
 def _read_cpu_file(path: str) -> set[int]:
     try:
         with open(path, encoding="utf-8") as f:
@@ -376,8 +449,17 @@ def _resolve_role_policy_impl(
         cgroup_effective_online = set(online)
     else:
         cgroup_set = _detect_cgroup_cpuset()
-        assignable = (online & cgroup_set) if cgroup_set else set(online)
-        cgroup_effective_online = set(assignable)
+        if cgroup_set and is_hc_slice_or_fenced_cgroup(
+            cgroup_set=cgroup_set, online_cpus=online, topology=topo, repo_root=repo_root
+        ):
+            # Inside an HC slice or --fence-system fenced user/system slice: keep host
+            # online CPUs for min_cores & topology evaluation so entering a 3-4 core
+            # slice never self-triggers degraded mode.
+            assignable = set(online)
+            cgroup_effective_online = set(online)
+        else:
+            assignable = (online & cgroup_set) if cgroup_set else set(online)
+            cgroup_effective_online = set(assignable)
 
     isolated = set(isolated_cpus) if isolated_cpus is not None else _read_cpu_file("/sys/devices/system/cpu/isolated")
     enough_cores = len(cgroup_effective_online) >= topo.min_cores

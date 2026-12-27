@@ -7,6 +7,7 @@
 #   ./tools/runtime/systemd/install_slices.sh --dry-run
 #   ./tools/runtime/systemd/install_slices.sh --render-dir /tmp/hc-slices
 #   sudo ./tools/runtime/systemd/install_slices.sh --apply [--fence-system] [--allow-degraded] [--allow-user USER | --no-allow-user]
+#   sudo ./tools/runtime/systemd/install_slices.sh --unfence
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -45,6 +46,8 @@ while [[ $# -gt 0 ]]; do
       MODE="apply"; shift ;;
     --fence-system)
       FENCE_SYSTEM=1; shift ;;
+    --unfence)
+      MODE="unfence"; shift ;;
     --allow-degraded)
       ALLOW_DEGRADED=1; shift ;;
     --allow-user)
@@ -62,6 +65,22 @@ while [[ $# -gt 0 ]]; do
 done
 
 export PYTHONPATH="${PROJECT_ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
+
+if [[ "${MODE}" == "unfence" ]]; then
+  if [[ -z "${INSTALL_ROOT}" && "${EUID}" -ne 0 ]]; then
+    echo "ERROR: --unfence requires root privileges (use sudo)" >&2
+    exit 1
+  fi
+  if ! command -v "${SYSTEMCTL_BIN}" >/dev/null 2>&1; then
+    echo "ERROR: ${SYSTEMCTL_BIN} not found" >&2
+    exit 1
+  fi
+  for _fenced_unit in user.slice system.slice; do
+    "${SYSTEMCTL_BIN}" set-property --runtime "${_fenced_unit}" "AllowedCPUs="
+    echo "Cleared runtime AllowedCPUs fence on ${_fenced_unit}."
+  done
+  exit 0
+fi
 
 if [[ "${MODE}" == "dry-run" ]]; then
   "${PYTHON_BIN}" - "${PROJECT_ROOT}" "${ONLINE_CPUS_OVERRIDE}" <<'PY'
@@ -232,10 +251,42 @@ EOF
     "${SYSTEMCTL_BIN}" start hc-rt.slice hc-support.slice hc-media.slice hc-background.slice
     echo "Activated hc-rt.slice, hc-support.slice, hc-media.slice, hc-background.slice."
     if [[ "${FENCE_SYSTEM}" -eq 1 && -n "${SAFE_CPUS}" ]]; then
+      # Protect external HC_X1 1 kHz EtherCAT / Marvin RT drivers before fencing
+      # user.slice / system.slice so they are never evicted off RT cores.
+      _ext_rt_pids=""
+      _proc_root="/proc"
+      _mover_bin="${INSTALL_ROOT}/usr/local/libexec/hc-move-to-slice"
+      if [[ -z "${INSTALL_ROOT}" ]]; then
+        _ext_rt_pids="$(pgrep -f '[j]oint_driver_redis|(^|/)[t]est_redis([[:space:]]|$)|[h]c_tj_marvin_bridge|[h]c_x1_joint_command_smoother' 2>/dev/null || true)"
+      elif [[ -n "${HC_INSTALL_EXT_RT_PIDS:-}" ]]; then
+        _ext_rt_pids="${HC_INSTALL_EXT_RT_PIDS}"
+        _proc_root="${HC_INSTALL_PROC_ROOT:-/proc}"
+        _mover_bin="${HC_INSTALL_MOVER_BIN:-${_mover_bin}}"
+      fi
+      if [[ -n "${_ext_rt_pids}" ]]; then
+        for _rt_pid in ${_ext_rt_pids}; do
+          [[ -r "${_proc_root}/${_rt_pid}/cgroup" ]] || continue
+          if grep -qE '(^|/)hc-rt\.slice(/|$)' "${_proc_root}/${_rt_pid}/cgroup" 2>/dev/null; then
+            continue
+          fi
+          if [[ -x "${_mover_bin}" ]]; then
+            if env -u SUDO_UID "${_mover_bin}" hc-rt.slice "${_rt_pid}" "hc-ext-rt" </dev/null >/dev/null 2>&1; then
+              echo "Moved external RT driver PID ${_rt_pid} into hc-rt.slice before fencing system slices."
+            else
+              echo "ERROR: failed to move external HC_X1 RT driver PID ${_rt_pid} into hc-rt.slice; refusing --fence-system to avoid evicting it off RT cores." >&2
+              exit 1
+            fi
+          else
+            echo "ERROR: external HC_X1 RT driver PID ${_rt_pid} is running outside hc-rt.slice and ${_mover_bin} is unavailable; refusing --fence-system." >&2
+            exit 1
+          fi
+        done
+      fi
       for _fenced_unit in user.slice system.slice; do
         "${SYSTEMCTL_BIN}" set-property --runtime "${_fenced_unit}" "AllowedCPUs=${SAFE_CPUS}"
         echo "Applied runtime AllowedCPUs=${SAFE_CPUS} to ${_fenced_unit}."
       done
+      echo "Tip: run 'sudo $0 --unfence' anytime to clear runtime AllowedCPUs fences on user.slice/system.slice."
     fi
   else
     echo "WARNING: ${SYSTEMCTL_BIN} not found; slice files written to ${TARGET_DIR} only." >&2
