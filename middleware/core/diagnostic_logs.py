@@ -91,7 +91,17 @@ _INPROC_JOURNALD_DEDUP_SECONDS = 6.0
 _MIDDLEWARE_JOURNALD_SOURCES = frozenset({
     'journald:hc-middleware',
     'journald:hc-middleware.service',
+    'journald:hc-teleop',
+    'journald:hc-teleop.service',
 })
+_MIDDLEWARE_JOURNALD_IDENTIFIERS = frozenset({
+    'hc-middleware',
+    'hc-teleop',
+})
+_MIDDLEWARE_TRANSIENT_SCOPE_RE = re.compile(
+    r'^hc-(?:hc-)?middleware(?:-[0-9a-z_-]+)?\.scope$',
+    re.I,
+)
 _DEDUP_PREFIX_RE = re.compile(
     r'^(?:'
     r'(?:\[?\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?\]?|\[\d{9,}\.\d+\])\s*'
@@ -140,7 +150,7 @@ DEFAULT_JOURNALD_IDENTIFIERS: tuple[str, ...] = (
 _JOURNALD_SOCKET = '/run/systemd/journal/socket'
 _JOURNAL_UNIT_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.@:-]{0,127}$')
 _GENERIC_SYSTEMD_UNIT_RE = re.compile(
-    r'^(?:user@\d+\.service|session-[^.]+\.scope|init\.scope|sshd\.service|systemd-journald\.service)$'
+    r'^(?:user@\d+\.service|session-[^.]+\.scope|hc-[^.]+\.scope|init\.scope|sshd\.service|systemd-journald\.service)$'
 )
 _JOURNAL_CURSOR_RE = re.compile(r'^[A-Za-z0-9_;=:+/.-]{1,256}$')
 _JOURNAL_FIELD_KEY_RE = re.compile(r'^[A-Z0-9_]{1,64}$')
@@ -258,7 +268,7 @@ def _classify_journal_unit(unit_or_ident: str) -> tuple[str, str]:
     lower = name.lower()
     if any(tok in lower for tok in ('hardware', 'hc-x1', 'hc_x1', 'marvin', 'omnihand', 'chassis', 'smoother', 'camera')):
         subsystem = 'hardware'
-    elif any(tok in lower for tok in ('control', 'v23', 'solver', 'teleop-controller', 'motion-bridge', 'motion_bridge', 'arm_controller')):
+    elif any(tok in lower for tok in ('control', 'v23', 'solver', 'teleop-controller', 'teleop-ctrl', 'motion-bridge', 'motion_bridge', 'arm_controller')):
         subsystem = 'control'
     elif any(tok in lower for tok in ('infer', 'holobrain', 'policy', 'vla')):
         subsystem = 'inference'
@@ -267,6 +277,44 @@ def _classify_journal_unit(unit_or_ident: str) -> tuple[str, str]:
     else:
         subsystem = 'system'
     return subsystem, f'journald:{name}'
+
+
+def _is_middleware_journald_entry(entry: dict[str, Any]) -> bool:
+    """Return True when a journald entry originated from the middleware process itself.
+
+    Covers `hc-middleware`, `hc-middleware.service`, `hc-teleop.service`, and
+    `hc-move-to-slice` transient scopes (`hc-hc-middleware-*.scope`), while
+    preserving distinct child processes (e.g. `hc-control`, `hc-teleop-controller`)
+    even if they share `hc-teleop.service`.
+    """
+    source = str(entry.get('source') or '')
+    if not source.startswith('journald:'):
+        return False
+    details = entry.get('details')
+    details = details if isinstance(details, dict) else {}
+    pid = details.get('pid')
+    if isinstance(pid, int) and pid == os.getpid():
+        return True
+    ident = str(details.get('identifier') or '').strip()
+    if ident:
+        lower_ident = ident.lower()
+        if lower_ident in _MIDDLEWARE_JOURNALD_IDENTIFIERS:
+            return True
+        if lower_ident.startswith('hc-'):
+            return False
+        ident_sub, _ = _classify_journal_unit(ident)
+        if ident_sub not in {'system', 'middleware'}:
+            return False
+    if source in _MIDDLEWARE_JOURNALD_SOURCES:
+        return True
+    unit = str(details.get('unit') or '').strip()
+    if unit in {'hc-middleware.service', 'hc-teleop.service'}:
+        return True
+    if _MIDDLEWARE_TRANSIENT_SCOPE_RE.match(unit) or _MIDDLEWARE_TRANSIENT_SCOPE_RE.match(
+        source[len('journald:'):]
+    ):
+        return True
+    return False
 
 
 def _filter_journal_message(raw_msg: Any, *, strip_echo: bool = True) -> str:
@@ -1444,7 +1492,7 @@ class DiagnosticLogs:
         if entry.get('kind') == 'safety_stop' and _is_routine_safety_stop(entry.get('message')):
             return
         source = str(entry.get('source') or 'middleware')
-        if source in {'journald:hc-middleware', 'journald:hc-middleware.service'}:
+        if _is_middleware_journald_entry(entry):
             return
         message = str(entry.get('message') or '').strip()
         if not message:
@@ -1515,8 +1563,7 @@ class DiagnosticLogs:
                         self._inproc_recent[extra_norm] = now
 
     def _is_inproc_journald_duplicate(self, entry: dict[str, Any]) -> bool:
-        source = str(entry.get('source') or '')
-        if source not in _MIDDLEWARE_JOURNALD_SOURCES or not self._inproc_recent:
+        if not _is_middleware_journald_entry(entry) or not self._inproc_recent:
             return False
         now = time.monotonic()
         cutoff = now - _INPROC_JOURNALD_DEDUP_SECONDS

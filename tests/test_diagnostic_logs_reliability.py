@@ -822,3 +822,137 @@ def test_journald_systemd_service_subsystem_not_masked_by_generic_identifier():
         assert parsed is not None
         assert parsed['subsystem'] == want_sub, (row, parsed)
         assert parsed['source'] == want_source, (row, parsed)
+
+
+def test_transient_hc_scope_and_hc_teleop_service_dedup_and_no_double_echo(tmp_path):
+    """hc-move-to-slice transient scopes and hc-teleop.service must dedup in-proc logs and suppress [HC-DIAG] re-echo."""
+    import io
+
+    folder = tmp_path / 'runtime/teleop_logs/session_scope_dedup/middleware'
+    folder.mkdir(parents=True)
+    now_us = str(int(time.time() * 1_000_000))
+    batches: list[SimpleNamespace] = []
+    term_buf = io.StringIO()
+
+    def fake_runner(_cmd):
+        return batches.pop(0) if batches else SimpleNamespace(returncode=0, stdout='')
+
+    service = DiagnosticLogs(
+        tmp_path,
+        folder,
+        poll_interval=.02,
+        terminal_echo=True,
+        terminal_stream=term_buf,
+        journald_units=['hc-teleop.service'],
+        journald_identifiers=['hc-middleware', 'hc-control', 'hc-session-monitor'],
+        journald_runner=fake_runner,
+    ).start()
+    try:
+        handler = DiagnosticLogHandler(service)
+        handler.handle(
+            logging.LogRecord(
+                'middleware.core.app',
+                logging.ERROR,
+                __file__,
+                42,
+                'VR pose socket timeout on port 5005',
+                (),
+                None,
+            )
+        )
+        # Wait for async worker to ingest the in-proc error -> 1 [HC-DIAG ERROR] on terminal so far.
+        wait_for(
+            service,
+            lambda r: any('VR pose socket timeout on port 5005' in e['message'] for e in r['entries']),
+        )
+        assert term_buf.getvalue().count('VR pose socket timeout on port 5005') == 1
+
+        batches.append(
+            SimpleNamespace(
+                returncode=0,
+                stdout='\n'.join([
+                    # Middleware moved into transient scope with systemd-cat -t hc-middleware
+                    json.dumps({
+                        '__CURSOR': 's=sc;i=1',
+                        '__REALTIME_TIMESTAMP': now_us,
+                        'PRIORITY': '6',
+                        '_SYSTEMD_UNIT': 'hc-hc-middleware-12345-1798354000-9876.scope',
+                        'SYSLOG_IDENTIFIER': 'hc-middleware',
+                        'MESSAGE': '[ERROR] VR pose socket timeout on port 5005',
+                    }),
+                    # Middleware moved into transient scope with generic python3 identifier
+                    json.dumps({
+                        '__CURSOR': 's=sc;i=2',
+                        '__REALTIME_TIMESTAMP': now_us,
+                        'PRIORITY': '3',
+                        '_SYSTEMD_UNIT': 'hc-hc-middleware-12345-1798354000-9876.scope',
+                        'SYSLOG_IDENTIFIER': 'python3',
+                        'MESSAGE': 'ERROR: VR pose socket timeout on port 5005',
+                    }),
+                    # Middleware running under hc-teleop.service with generic python3 identifier
+                    json.dumps({
+                        '__CURSOR': 's=sc;i=3',
+                        '__REALTIME_TIMESTAMP': now_us,
+                        'PRIORITY': '3',
+                        '_SYSTEMD_UNIT': 'hc-teleop.service',
+                        'SYSLOG_IDENTIFIER': 'python3',
+                        'MESSAGE': 'ERROR: VR pose socket timeout on port 5005',
+                    }),
+                    # Uncaptured native stderr under hc-teleop.service: ingested once, NEVER re-echoed to terminal
+                    json.dumps({
+                        '__CURSOR': 's=sc;i=4',
+                        '__REALTIME_TIMESTAMP': now_us,
+                        'PRIORITY': '3',
+                        '_SYSTEMD_UNIT': 'hc-teleop.service',
+                        'SYSLOG_IDENTIFIER': 'python3',
+                        'MESSAGE': '[RTPS_TRANSPORT_SHM Error] native shm ring overflow',
+                    }),
+                    # Distinct sibling child under hc-teleop.service (hc-control): NOT deduped and STILL echoed
+                    json.dumps({
+                        '__CURSOR': 's=sc;i=5',
+                        '__REALTIME_TIMESTAMP': now_us,
+                        'PRIORITY': '3',
+                        '_SYSTEMD_UNIT': 'hc-teleop.service',
+                        'SYSLOG_IDENTIFIER': 'hc-control',
+                        'MESSAGE': 'VR pose socket timeout on port 5005',
+                    }),
+                    # Control process moved into transient scope: source uses identifier, subsystem is control
+                    json.dumps({
+                        '__CURSOR': 's=sc;i=6',
+                        '__REALTIME_TIMESTAMP': now_us,
+                        'PRIORITY': '3',
+                        '_SYSTEMD_UNIT': 'hc-hc-teleop-ctrl-9999-1798354000-1234.scope',
+                        'SYSLOG_IDENTIFIER': 'hc-teleop-controller',
+                        'MESSAGE': 'solver watchdog missed deadline',
+                    }),
+                ]),
+            )
+        )
+        result = wait_for(
+            service,
+            lambda r: any('solver watchdog missed deadline' in e['message'] for e in r['entries']),
+        )
+        entries = result['entries']
+        timeout_entries = [e for e in entries if 'VR pose socket timeout on port 5005' in e['message']]
+        # Exactly 2: the 1 in-proc middleware entry + the 1 distinct hc-control child entry (0 middleware journald duplicates).
+        assert len(timeout_entries) == 2, timeout_entries
+        assert sum(1 for e in timeout_entries if e['subsystem'] == 'middleware') == 1
+        assert sum(1 for e in timeout_entries if e['subsystem'] == 'control') == 1
+
+        # Uncaptured native stderr under hc-teleop.service was ingested once, without terminal re-echo.
+        shm_entries = [e for e in entries if 'native shm ring overflow' in e['message']]
+        assert len(shm_entries) == 1 and shm_entries[0]['subsystem'] == 'middleware'
+        assert 'native shm ring overflow' not in term_buf.getvalue()
+
+        # Transient control scope preserves clean identifier source and control subsystem + echoes once.
+        wd_entries = [e for e in entries if 'solver watchdog missed deadline' in e['message']]
+        assert len(wd_entries) == 1
+        assert wd_entries[0]['source'] == 'journald:hc-teleop-controller'
+        assert wd_entries[0]['subsystem'] == 'control'
+        assert term_buf.getvalue().count('solver watchdog missed deadline') == 1
+        # Middleware's own timeout was printed once in-proc + once for distinct hc-control (never for middleware journald).
+        assert '[journald:hc-middleware]' not in term_buf.getvalue()
+        assert '[journald:hc-hc-middleware' not in term_buf.getvalue()
+        assert term_buf.getvalue().count('VR pose socket timeout on port 5005') == 2
+    finally:
+        service.close()
