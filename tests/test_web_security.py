@@ -302,3 +302,40 @@ def test_ephemeral_token_logged_on_startup_and_cors_middleware_honors_app_config
             assert r_bad.status == 403
 
     asyncio.run(check_cors())
+
+
+def test_health_is_minimal_and_app_shutdown_runs_once_without_task_leak(tmp_path: Path):
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(
+        "ros:\n  enabled: false\nvr:\n  enabled: false\n"
+        "server:\n  host: 127.0.0.1\n  port: 7876\n"
+        "  auth:\n    enabled: true\n    token: secret-health-123\n    require_on_loopback: true\n",
+        encoding="utf-8",
+    )
+    store = ConfigStore(cfg_path)
+    stop_mock = AsyncMock()
+
+    async def exercise():
+        with patch.object(MiddlewareRuntime, "start", AsyncMock()), patch.object(
+            MiddlewareRuntime, "stop", stop_mock
+        ):
+            app = create_app(store)
+            async with TestClient(TestServer(app)) as client:
+                r_health = await client.get("/health")
+                assert r_health.status == 200
+                body = await r_health.json()
+                assert body == {"ok": True, "status": "ok"}
+                # Must not leak runtime internals, paths, or logs without authentication.
+                assert "ros" not in body and "logs" not in body and "recording" not in body
+            # After TestServer exit (on_shutdown + on_cleanup), runtime.stop() must run ONCE.
+            assert stop_mock.await_count == 1
+            # status_pusher and viewer_sender tasks must be cleanly cancelled (none pending).
+            current = asyncio.current_task()
+            pending = [
+                t for t in asyncio.all_tasks()
+                if t is not current and not t.done()
+                and any(name in repr(t.get_coro()) for name in ("_stream_status_updates", "_stream_simulation_frames"))
+            ]
+            assert pending == []
+
+    asyncio.run(exercise())

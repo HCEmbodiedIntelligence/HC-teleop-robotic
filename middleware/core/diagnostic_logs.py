@@ -794,7 +794,7 @@ class JournaldLogSource:
         if units and not identifiers:
             args: list[str] = []
             for unit in units:
-                args.extend(['-u', unit])
+                args.extend(['-u', unit, '--user-unit', unit])
             return args
         if identifiers and not units:
             args = []
@@ -1068,35 +1068,36 @@ class JournaldLogSource:
         needs_post_filter = bool(q_norm) or (
             scope_norm != 'kernel' and prio_norm not in {'all', 'debug'}
         )
-        fetch_limit = max(limit, 500) if needs_post_filter else limit
-        cmd = [
+        fetch_limit = max(limit, 4000) if needs_post_filter else limit
+        base_cmd = [
             'journalctl',
             '--no-pager',
             '--quiet',
             '--output=json',
-            f'--priority={prio_arg}',
-            f'--lines={fetch_limit}',
         ]
+        filter_args: list[str] = []
         if reverse_fetch:
-            cmd.append('--reverse')
+            filter_args.append('--reverse')
         if scope_norm == 'kernel':
-            cmd.append('-k')
+            filter_args.append('-k')
         elif scope_norm == 'unit':
             if unit_norm.endswith(('.service', '.slice', '.scope', '.timer', '.socket', '.target')):
-                cmd.extend(['-u', unit_norm])
+                filter_args.extend(['-u', unit_norm, '--user-unit', unit_norm])
             else:
-                cmd.extend(self._build_match_args([unit_norm], [unit_norm]))
+                filter_args.extend(self._build_match_args([unit_norm], [unit_norm]))
         elif scope_norm == 'hc':
-            cmd.extend(self._build_match_args(configured_units, configured_idents))
+            filter_args.extend(self._build_match_args(configured_units, configured_idents))
 
         if cursor_norm:
-            cmd.append(f'--after-cursor={cursor_norm}')
+            filter_args.append(f'--after-cursor={cursor_norm}')
         elif since_norm == 'boot':
-            cmd.append('-b')
+            filter_args.append('-b')
         elif since_norm == 'session':
-            cmd.append(f'--since=@{max(0, int(self.since_epoch))}')
+            filter_args.append(f'--since=@{max(0, int(self.since_epoch))}')
         else:
-            cmd.append(f'--since={_JOURNAL_SINCE_PRESETS[since_norm]}')
+            filter_args.append(f'--since={_JOURNAL_SINCE_PRESETS[since_norm]}')
+
+        cmd = [*base_cmd, f'--priority={prio_arg}', f'--lines={fetch_limit}', *filter_args]
 
         proc, run_err = self._run_journalctl(cmd, timeout=2.5)
         if proc is None:
@@ -1107,54 +1108,91 @@ class JournaldLogSource:
             base_meta['error'] = err_text
             return base_meta
 
-        entries: list[dict[str, Any]] = []
-        last_cursor = cursor_norm
-        newest_cursor = ''
-        for raw_line in (getattr(proc, 'stdout', '') or '').splitlines():
-            line = raw_line.strip()
-            if not line:
-                continue
-            try:
-                obj = json.loads(line)
-            except ValueError:
-                continue
-            if not isinstance(obj, dict):
-                continue
-            cursor, rec = self._parse_json_record(
-                obj,
-                skip_emitted=False,
-                strip_echo=True,
-                min_rank=min_rank,
-            )
-            if cursor:
-                if reverse_fetch:
-                    if not newest_cursor:
-                        newest_cursor = cursor
-                else:
-                    last_cursor = cursor
-            if rec is None:
-                continue
-            payload = rec['payload']
-            item = {
-                'cursor': cursor,
-                'time': _stamp(rec['timestamp']),
-                'level': payload['level'],
-                'priority': payload['priority'],
-                'unit': payload['unit'],
-                'identifier': payload['identifier'],
-                'pid': payload.get('pid'),
-                'subsystem': rec['subsystem'],
-                'source': rec['source'],
-                'kind': rec['kind'],
-                'message': payload['message'],
-            }
-            if q_norm:
-                haystack = f"{item['message']} {item['unit']} {item['identifier']} {item['source']}".lower()
-                if q_norm not in haystack:
+        def _parse_rows(stdout_text: str) -> tuple[list[dict[str, Any]], int, str, str]:
+            parsed_items: list[dict[str, Any]] = []
+            parsed_raw = 0
+            row_last_cursor = cursor_norm
+            row_newest_cursor = ''
+            for raw_line in stdout_text.splitlines():
+                line = raw_line.strip()
+                if not line:
                     continue
-            entries.append(item)
-            if len(entries) >= limit:
-                break
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                parsed_raw += 1
+                cursor, rec = self._parse_json_record(
+                    obj,
+                    skip_emitted=False,
+                    strip_echo=True,
+                    min_rank=min_rank,
+                )
+                if cursor:
+                    if reverse_fetch:
+                        if not row_newest_cursor:
+                            row_newest_cursor = cursor
+                    else:
+                        row_last_cursor = cursor
+                if rec is None:
+                    continue
+                payload = rec['payload']
+                item = {
+                    'cursor': cursor,
+                    'time': _stamp(rec['timestamp']),
+                    'level': payload['level'],
+                    'priority': payload['priority'],
+                    'unit': payload['unit'],
+                    'identifier': payload['identifier'],
+                    'pid': payload.get('pid'),
+                    'subsystem': rec['subsystem'],
+                    'source': rec['source'],
+                    'kind': rec['kind'],
+                    'message': payload['message'],
+                    '_ts': rec['timestamp'],
+                }
+                if q_norm:
+                    haystack = f"{item['message']} {item['unit']} {item['identifier']} {item['source']}".lower()
+                    if q_norm not in haystack:
+                        continue
+                parsed_items.append(item)
+                if len(parsed_items) >= limit:
+                    break
+            return parsed_items, parsed_raw, row_last_cursor, row_newest_cursor
+
+        entries, raw_count, last_cursor, newest_cursor = _parse_rows(getattr(proc, 'stdout', '') or '')
+
+        # If high-volume INFO lines saturated the post-filter window before filling `limit`
+        # error/warning results, issue one targeted native-priority fallback so genuine
+        # syslog errors/warnings from earlier in the window are never truncated away.
+        if (
+            scope_norm != 'kernel'
+            and prio_norm in {'critical', 'error', 'warning'}
+            and len(entries) < limit
+            and raw_count >= fetch_limit
+        ):
+            native_prio = _JOURNAL_PRIORITY_MAP[prio_norm]
+            native_lines = max(limit, 500) if q_norm else limit
+            fb_cmd = [*base_cmd, f'--priority={native_prio}', f'--lines={native_lines}', *filter_args]
+            fb_proc, _ = self._run_journalctl(fb_cmd, timeout=2.5)
+            if fb_proc is not None and getattr(fb_proc, 'returncode', 1) == 0:
+                fb_items, _, _, _ = _parse_rows(getattr(fb_proc, 'stdout', '') or '')
+                seen_keys = {
+                    (e['cursor'] if e.get('cursor') else (e['time'], e['source'], e['message']))
+                    for e in entries
+                }
+                for item in fb_items:
+                    key = item['cursor'] if item.get('cursor') else (item['time'], item['source'], item['message'])
+                    if key not in seen_keys:
+                        seen_keys.add(key)
+                        entries.append(item)
+                entries.sort(key=lambda e: float(e.get('_ts') or 0.0), reverse=reverse_fetch)
+                entries = entries[:limit]
+
+        for item in entries:
+            item.pop('_ts', None)
 
         if reverse_fetch:
             entries.reverse()
@@ -1536,6 +1574,21 @@ class DiagnosticLogs:
             newest = sorted(self._inproc_recent.items(), key=lambda item: item[1])[-128:]
             self._inproc_recent = dict(newest)
 
+    @staticmethod
+    def _is_generic_dedup_line(norm: str) -> bool:
+        if not norm:
+            return True
+        if norm.startswith(
+            (
+                'traceback (most recent call last)',
+                'stack (most recent call last)',
+                'during handling of the above exception',
+                'the above exception was the direct cause',
+            )
+        ):
+            return True
+        return norm in {'traceback:', 'traceback'}
+
     def _record_inproc_fingerprint(self, entry: dict[str, Any]) -> None:
         source = str(entry.get('source') or '')
         if source.startswith('journald:'):
@@ -1553,13 +1606,13 @@ class DiagnosticLogs:
         if not lines:
             return
         first_norm = _normalize_dedup_line(lines[0])
-        if first_norm:
+        if first_norm and not self._is_generic_dedup_line(first_norm):
             self._inproc_recent[first_norm] = now
         if len(lines) > 1:
             for extra in lines[1:]:
                 if _LEVELS.get(_infer_text_level(extra), 20) >= _LEVELS['warning']:
                     extra_norm = _normalize_dedup_line(extra)
-                    if extra_norm:
+                    if extra_norm and not self._is_generic_dedup_line(extra_norm):
                         self._inproc_recent[extra_norm] = now
 
     def _is_inproc_journald_duplicate(self, entry: dict[str, Any]) -> bool:
@@ -1571,7 +1624,20 @@ class DiagnosticLogs:
         if not lines:
             return False
         norm_first = _normalize_dedup_line(lines[0])
-        if not norm_first:
+        candidate = norm_first
+        if self._is_generic_dedup_line(norm_first):
+            # Never deduplicate unrelated stack traces just because both start with
+            # "Traceback (most recent call last):". Match on the substantive final
+            # exception line when present, and never drop a bare header line.
+            concrete = [
+                _normalize_dedup_line(ln)
+                for ln in reversed(lines[1:])
+                if not self._is_generic_dedup_line(_normalize_dedup_line(ln))
+            ]
+            if not concrete:
+                return False
+            candidate = concrete[0]
+        if not candidate:
             return False
         expired = []
         matched = False
@@ -1579,7 +1645,7 @@ class DiagnosticLogs:
             if ts < cutoff:
                 expired.append(fp)
                 continue
-            if norm_first == fp or (len(fp) >= 16 and fp in norm_first):
+            if candidate == fp or (len(fp) >= 16 and fp in candidate):
                 matched = True
                 break
         for fp in expired:

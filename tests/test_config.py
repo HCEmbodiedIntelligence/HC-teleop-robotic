@@ -248,6 +248,35 @@ class ConfigTests(unittest.TestCase):
                 }
             )
 
+    def test_nan_and_infinity_are_rejected_for_numeric_watchdogs_and_rates(self):
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            with self.assertRaisesRegex(ConfigError, "pose_timeout_ms"):
+                validate_config({"vr": {"pose_timeout_ms": bad}})
+            with self.assertRaisesRegex(ConfigError, "web_pose_hz"):
+                validate_config({"vr": {"web_pose_hz": bad}})
+            with self.assertRaisesRegex(ConfigError, "startup_timeout_sec"):
+                validate_config({"simulation": {"startup_timeout_sec": bad}})
+            with self.assertRaisesRegex(ConfigError, "max_hz"):
+                validate_config(
+                    {
+                        "ros": {
+                            "subscriptions": [
+                                {"topic": "/t", "type": "std_msgs/msg/String", "max_hz": bad}
+                            ]
+                        }
+                    }
+                )
+            with self.assertRaisesRegex(ConfigError, "event_max_hz"):
+                validate_config(
+                    {
+                        "ros": {
+                            "subscriptions": [
+                                {"topic": "/t", "type": "std_msgs/msg/String", "event_max_hz": bad}
+                            ]
+                        }
+                    }
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

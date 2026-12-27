@@ -461,13 +461,19 @@ def validate_config(config: dict[str, Any]) -> dict[str, Any]:
             raise ConfigError(f"simulation.{key} must be boolean")
 
     timeout = simulation.get("startup_timeout_sec")
-    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 < timeout <= 600:
+    if (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, (int, float))
+        or not math.isfinite(timeout)
+        or not 0 < timeout <= 600
+    ):
         raise ConfigError("simulation.startup_timeout_sec must be between 0 and 600 seconds")
 
     web_pose_hz = value["vr"].get("web_pose_hz", 10.0)
     if (
         isinstance(web_pose_hz, bool)
         or not isinstance(web_pose_hz, (int, float))
+        or not math.isfinite(web_pose_hz)
         or not 0 < web_pose_hz <= 60
     ):
         raise ConfigError("vr.web_pose_hz must be between 0 and 60")
@@ -653,8 +659,13 @@ def validate_config(config: dict[str, Any]) -> dict[str, Any]:
         raise ConfigError("vr.hand_port must differ from vr.pose_port and vr.discovery_port")
     value["vr"]["hand_port"] = hand_port
     timeout = value["vr"]["pose_timeout_ms"]
-    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout < 50:
-        raise ConfigError("vr.pose_timeout_ms must be at least 50")
+    if (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, (int, float))
+        or not math.isfinite(timeout)
+        or timeout < 50
+    ):
+        raise ConfigError("vr.pose_timeout_ms must be finite and at least 50")
     value["vr"]["data_topic"] = "/vrdata"
     value["vr"]["hand_data_topic"] = "/vrhand"
     for obsolete in (
@@ -693,16 +704,22 @@ def validate_config(config: dict[str, Any]) -> dict[str, Any]:
                 f"ros.subscriptions[{index}].outputs may only contain websocket, udp or record"
             )
         max_hz = item.get("max_hz", 0)
-        if isinstance(max_hz, bool) or not isinstance(max_hz, (int, float)) or max_hz < 0:
-            raise ConfigError(f"ros.subscriptions[{index}].max_hz must be >= 0")
+        if (
+            isinstance(max_hz, bool)
+            or not isinstance(max_hz, (int, float))
+            or not math.isfinite(max_hz)
+            or max_hz < 0
+        ):
+            raise ConfigError(f"ros.subscriptions[{index}].max_hz must be finite and >= 0")
         event_max_hz = item.get("event_max_hz", 0)
         if (
             isinstance(event_max_hz, bool)
             or not isinstance(event_max_hz, (int, float))
+            or not math.isfinite(event_max_hz)
             or event_max_hz < 0
         ):
             raise ConfigError(
-                f"ros.subscriptions[{index}].event_max_hz must be >= 0"
+                f"ros.subscriptions[{index}].event_max_hz must be finite and >= 0"
             )
         qos_reliability = item.get("qos_reliability")
         if qos_reliability is not None and qos_reliability not in ("best_effort", "reliable"):
@@ -727,7 +744,6 @@ def validate_config(config: dict[str, Any]) -> dict[str, Any]:
     mux = value["ros"].setdefault("command_mux", {})
     mux.setdefault("motion_topic", "/control/motion/joint_targets")
     timeout = mux.setdefault("hardware_ready_timeout_sec", 0.5)
-    import math
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
         raise ConfigError("hardware_ready_timeout_sec must be positive and finite")
     if not isinstance(mux["motion_topic"], str) or not mux["motion_topic"].startswith("/"):
@@ -750,7 +766,12 @@ def validate_config(config: dict[str, Any]) -> dict[str, Any]:
             raise ConfigError('recording.corrections.'+key+' is outside supported bounds')
     for key, default in (('observation_max_age_sec', .25), ('late_message_sec', .2), ('long_gap_sec', .2)):
         number = corrections.setdefault(key, default)
-        if isinstance(number, bool) or not isinstance(number, (float, int)) or not .01 <= number <= 2.:
+        if (
+            isinstance(number, bool)
+            or not isinstance(number, (float, int))
+            or not math.isfinite(number)
+            or not .01 <= number <= 2.
+        ):
             raise ConfigError('recording.corrections.'+key+' must be between .01 and 2 seconds')
     from .recording.recording_grips import hand_selection
     try:

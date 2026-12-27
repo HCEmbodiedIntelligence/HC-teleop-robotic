@@ -1739,6 +1739,7 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
 
     viewer_sender: asyncio.Task | None = None
     status_pusher: asyncio.Task | None = None
+    shutdown_done = False
 
     async def _stream_status_updates() -> None:
         while True:
@@ -1769,7 +1770,8 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
             managed_owner = None
 
     async def startup(_app: web.Application) -> None:
-        nonlocal platform_gateway, platform_local, viewer_sender, managed_owner
+        nonlocal platform_gateway, platform_local, viewer_sender, status_pusher, managed_owner, shutdown_done
+        shutdown_done = False
         await asyncio.to_thread(diagnostics.start)
         logging.getLogger().addHandler(diagnostic_handler)
         logging.getLogger(__name__).propagate = True
@@ -1831,6 +1833,12 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
             # aiohttp does not complete normal startup/cleanup if a startup
             # signal raises. Do not leave a handler/worker attached to a failed
             # application (or duplicate them on the next launch).
+            for _bg_task in (status_pusher, viewer_sender):
+                if _bg_task is not None:
+                    _bg_task.cancel()
+                    await asyncio.gather(_bg_task, return_exceptions=True)
+            status_pusher = None
+            viewer_sender = None
             await stop_gateway()
             if runtime_started:
                 await runtime.stop()
@@ -1842,7 +1850,10 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
             raise
 
     async def shutdown(_app: web.Application) -> None:
-        nonlocal viewer_sender, status_pusher
+        nonlocal viewer_sender, status_pusher, shutdown_done
+        if shutdown_done:
+            return
+        shutdown_done = True
         # Keep cameras and the interlock available until the gateway releases its lease.
         await stop_gateway()
         if status_pusher is not None:
@@ -1875,9 +1886,13 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
     async def get_hardware_manifest(_request: web.Request) -> web.Response:
         return web.json_response(await asyncio.to_thread(runtime._build_hardware_manifest))
 
+    async def health(_request: web.Request) -> web.Response:
+        # Public liveness probe only; never expose unauthenticated runtime status, paths, or logs.
+        return web.json_response({"ok": True, "status": "ok"})
+
     app.router.add_get("/api/status", get_status)
     app.router.add_get("/api/hardware/manifest", get_hardware_manifest)
-    app.router.add_get("/health", get_status)
+    app.router.add_get("/health", health)
     app.router.add_get("/api/auth/status", auth_status)
     app.router.add_post("/api/auth/login", auth_login)
     app.router.add_post("/api/auth/logout", auth_logout)
