@@ -497,3 +497,59 @@ def test_blind_review2_isolated_estop_publish_block_zero_base_and_source_snapsho
     finally:
         proxy.stop()
         loopback.node.destroy_subscription(base_sub)
+
+
+def test_isolated_initial_safety_latch_resume_stays_enabled_and_publishes_diagnostics(loopback):
+    """Production _initial_safety_latched=True must not let parent telemetry spam hardware/enabled=False."""
+    from diagnostic_msgs.msg import DiagnosticArray
+    from std_msgs.msg import String
+    from middleware.core.control.control_proxies import IsolatedRosBridge, publish_readonly_observation
+
+    hw_enable_msgs: list[bool] = []
+    evidence_msgs: list[str] = []
+    diag_msgs: list[DiagnosticArray] = []
+    hw_sub = loopback.node.create_subscription(
+        Bool, '/control/hardware/enabled', lambda m: hw_enable_msgs.append(bool(m.data)), 50
+    )
+    ev_sub = loopback.node.create_subscription(
+        String, '/internal/control/action_evidence', lambda m: evidence_msgs.append(m.data), 20
+    )
+    diag_sub = loopback.node.create_subscription(
+        DiagnosticArray, '/diagnostics', diag_msgs.append, 10
+    )
+
+    cfg = {**config(), '_initial_safety_latched': True, 'publish_ros_diagnostics': True}
+    proxy = IsolatedRosBridge(cfg, lambda *_a: None)
+    proxy._diagnostics_status_provider = lambda: {
+        'active_blockers': {'state': 'ready', 'headline': '系统就绪', 'items': []},
+        'hardware_manifest': {'active_profile_id': 'x1', 'controllable_groups': {'right_arm': True}},
+        'performance': {'bottleneck': {'state': 'ok', 'source': 'none', 'headline': '正常'}},
+        'ros': proxy.status(),
+    }
+    try:
+        proxy.start()
+        wait_until(lambda: proxy.control_ready())
+        wait_until(lambda: False in hw_enable_msgs)
+
+        # Resume output: child publishes /control/hardware/enabled=True and parent telemetry MUST NOT override with False!
+        hw_enable_msgs.clear()
+        proxy.resume_output('/control/emergency_stop', expected_fence=proxy.authorization_fence())
+        wait_until(lambda: True in hw_enable_msgs)
+        # Wait >300ms (3+ telemetry 10Hz ticks) and confirm zero rogue False messages arrived after True.
+        time.sleep(0.35)
+        assert hw_enable_msgs and hw_enable_msgs[-1] is True, f'Rogue hardware disable after resume: {hw_enable_msgs}'
+        assert all(v is True for v in hw_enable_msgs[hw_enable_msgs.index(True):])
+
+        # Read-only observation on /internal/control/action_evidence must not be blocked on parent telemetry.
+        assert publish_readonly_observation(proxy._telemetry, '/internal/control/action_evidence', {'seq': 1}) is True
+        wait_until(lambda: any('"seq": 1' in d or '"seq":1' in d for d in evidence_msgs))
+
+        # Full runtime diagnostics provider must be forwarded through IsolatedRosBridge to /diagnostics.
+        wait_until(lambda: bool(diag_msgs), timeout=4.0)
+        names = {st.name for st in diag_msgs[-1].status}
+        assert {'HC/ActiveBlockers', 'HC/HardwareManifest', 'HC/Performance'} <= names
+    finally:
+        proxy.stop()
+        loopback.node.destroy_subscription(hw_sub)
+        loopback.node.destroy_subscription(ev_sub)
+        loopback.node.destroy_subscription(diag_sub)

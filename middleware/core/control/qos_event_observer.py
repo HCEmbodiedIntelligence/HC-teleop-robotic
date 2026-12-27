@@ -268,10 +268,12 @@ class QosEventObserver:
 
     def _publish_mismatches_locked(self):
         merged = {}
+        native_topics = set()
         for key, rec in self._mismatches.items():
             merged[key] = dict(rec)
+            native_topics.add(rec.get('topic'))
         for key, rec in self._graph_mismatches.items():
-            if key not in merged:
+            if key not in merged and rec.get('topic') not in native_topics:
                 merged[key] = dict(rec)
         total = sum(int(item.get('count') or 0) for item in merged.values())
         snapshot = list(merged.values())
@@ -293,6 +295,7 @@ class QosEventObserver:
         to_report = []
         now_mono = time.monotonic()
         with self._lock:
+            native_topics = {rec.get('topic') for rec in self._mismatches.values()}
             changed = set(found) != set(self._graph_mismatches)
             updated_graph = {}
             for key, item in found.items():
@@ -301,7 +304,7 @@ class QosEventObserver:
                     item['first_seen'] = prev.get('first_seen', item['first_seen'])
                     item['count'] = int(prev.get('count') or 1)
                 updated_graph[key] = item
-                if self._on_mismatch is not None:
+                if self._on_mismatch is not None and item.get('topic') not in native_topics:
                     last_rep = self._last_reported.get(key, -1e9)
                     if now_mono - last_rep >= 5.0:
                         self._last_reported[key] = now_mono

@@ -1278,7 +1278,8 @@ class CommandDispatcher:
         with bridge._lock:
             bridge._ready_locked(time.monotonic())
             if (
-                not getattr(bridge, "_recovery", None)
+                getattr(bridge, "_mux_enabled", True)
+                and not getattr(bridge, "_recovery", None)
                 and not bridge._command_output_enabled
                 and (
                     not bridge.ownership.active
@@ -1291,6 +1292,8 @@ class CommandDispatcher:
     def publish_hardware_enable_locked(
         bridge: Any, node: Any, publishers: dict[tuple[str, str], Any], enabled: bool
     ) -> None:
+        if not getattr(bridge, "_mux_enabled", True):
+            return
         enabled = bool(enabled)
         if enabled and (
             bridge._actor_output_blocked()

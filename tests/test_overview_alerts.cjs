@@ -3142,6 +3142,19 @@ test('step2: zero-dependency signals.js reactivity and telemetry computed busy/e
   a.value = 99;
   assert.deepEqual(observed, [3, 30], 'disposed effect must stop subscribing');
 
+  // computed.peek() must NOT register reactive subscriptions on an enclosing effect
+  const p = signal(1);
+  const doubled = computed(() => p.value * 2);
+  const peekRuns = [];
+  const disposePeek = effect(() => {
+    peekRuns.push(doubled.peek());
+  });
+  assert.deepEqual(peekRuns, [2]);
+  p.value = 5;
+  assert.deepEqual(peekRuns, [2], 'computed.peek() must not subscribe enclosing effect');
+  assert.equal(doubled.peek(), 10);
+  disposePeek();
+
   // Verify bundled app.js wires globalThis.hcSignals (isControlBusy, isEmergencyStopMode, wsConnected)
   const appSource = fs
     .readFileSync(path.join(repoRoot, 'middleware/core/static/app.js'), 'utf8')

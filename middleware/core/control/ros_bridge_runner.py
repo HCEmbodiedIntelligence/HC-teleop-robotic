@@ -689,6 +689,17 @@ class RosBridgeRunner:
         from .qos_event_observer import QosEventObserver
 
         bridge = self.bridge
+        diag_pub = None
+        if bridge.config.get("publish_ros_diagnostics", True):
+            try:
+                from diagnostic_msgs.msg import DiagnosticArray as _DiagnosticArray
+
+                diag_pub = self.telemetry_node.create_publisher(
+                    _DiagnosticArray, "/diagnostics", 10
+                )
+            except Exception:
+                diag_pub = None
+
         unique_nodes = []
         seen_node_ids = set()
         for candidate in (
@@ -728,17 +739,6 @@ class RosBridgeRunner:
             target=self.executor.spin, name="ros-bridge-executor", daemon=True
         )
         self.executor_thread.start()
-
-        diag_pub = None
-        if bridge.config.get("publish_ros_diagnostics", True):
-            try:
-                from diagnostic_msgs.msg import DiagnosticArray as _DiagnosticArray
-
-                diag_pub = self.telemetry_node.create_publisher(
-                    _DiagnosticArray, "/diagnostics", 10
-                )
-            except Exception:
-                diag_pub = None
 
         last_discovery = 0.0
         last_discovered: list[dict[str, Any]] | None = None

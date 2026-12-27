@@ -643,3 +643,56 @@ def test_real_ros2_qos_graph_inspector_and_diagnostics_array_publisher():
                 except Exception:
                     pass
         context.shutdown()
+
+
+def test_qos_graph_inspector_deduplicates_against_native_dds_mismatch():
+    """Graph API findings must not double-count or re-emit topics already recorded by native DDS events."""
+    from middleware.core.control.qos_event_observer import QosEventObserver
+
+    class _FakeQos:
+        def __init__(self, rel):
+            self.reliability = SimpleNamespace(name=rel)
+            self.durability = SimpleNamespace(name="VOLATILE")
+            self.liveliness = SimpleNamespace(name="AUTOMATIC")
+
+    class _FakeOwner:
+        def __init__(self):
+            self.publishers = [SimpleNamespace(topic_name="/cam/color")]
+            self.subscriptions = []
+
+        def get_publishers_info_by_topic(self, topic):
+            if topic == "/cam/color":
+                return [SimpleNamespace(node_name="pub_node", qos_profile=_FakeQos("BEST_EFFORT"))]
+            return []
+
+        def get_subscriptions_info_by_topic(self, topic):
+            if topic == "/cam/color":
+                return [SimpleNamespace(node_name="sub_node", qos_profile=_FakeQos("RELIABLE"))]
+            return []
+
+    reported = []
+    obs = QosEventObserver([_FakeOwner()], enabled=False, on_mismatch=reported.append)
+    # 1. Before any native DDS mismatch is recorded, inspect_graph surfaces the incompatibility.
+    obs.inspect_graph()
+    assert obs.status()["mismatch_total"] == 1
+    assert len(obs.status()["mismatches"]) == 1
+    assert len(reported) == 1
+
+    # 2. Once native DDS records a mismatch on the same topic, graph duplicate is suppressed.
+    obs._record_mismatch(
+        None,
+        meta={
+            "node": "sub_node",
+            "topic": "/cam/color",
+            "endpoint_kind": "subscription",
+            "event_type": "RCL_SUBSCRIPTION_REQUESTED_INCOMPATIBLE_QOS",
+        },
+    )
+    assert obs.status()["mismatch_total"] == 1
+    assert len(obs.status()["mismatches"]) == 1
+    assert obs.status()["mismatches"][0]["endpoint_kind"] == "subscription"
+    reported_before = len(reported)
+    obs._last_reported.clear()
+    obs.inspect_graph()
+    assert len(reported) == reported_before
+    assert obs.status()["mismatch_total"] == 1
