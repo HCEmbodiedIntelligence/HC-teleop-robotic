@@ -15,4 +15,4 @@ def apply_dataset_affinity(*, include_media=False) -> bool:
         return True
     role = "recording_reader_shared" if include_media else "dataset_projection"
     policy = apply_process_role(role, apply_nice=False)
-    return policy.applied_affinity
+    return bool(policy.applied_slice or policy.applied_affinity)

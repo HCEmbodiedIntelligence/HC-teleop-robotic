@@ -811,6 +811,7 @@ def _raw_recording_process(
                         message_counts[t] = 0
                     for k in counters:
                         counters[k] = 0
+                    seen_in_prepared.clear()
             if not reset_event.is_set():
                 if qos_observer is not None:
                     try:
