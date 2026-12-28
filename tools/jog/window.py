@@ -350,13 +350,14 @@ class WaistJogWindow(JogPanelLayout):
         )
         if answer == QtWidgets.QMessageBox.Yes:
             current_gen = getattr(self.session.http_client, "observed_safety_generation", None)
-            if observed_gen is not None and current_gen is not None and current_gen != observed_gen:
+            if current_gen != observed_gen:
                 self._set_message("弹窗确认期间发生了新的急停事件，已取消解除，请重新确认现场安全", error=True)
                 return
             self._call_http_action(
                 "resume",
                 "安全锁已解除！请等待上方变为「硬件输出: 已允许 ✓」后，点击「② 开启面板控制 (AUTO)」。",
                 observed_safety_generation=observed_gen,
+                use_explicit_safety_generation=True,
             )
 
     def _call_http_action(
@@ -365,6 +366,7 @@ class WaistJogWindow(JogPanelLayout):
         ok_text: str,
         *,
         observed_safety_generation: int | None = None,
+        use_explicit_safety_generation: bool = False,
     ) -> None:
         if self._pending_action is not None:
             self._set_message("上一请求尚未结束，仍可随时急停", error=True)
@@ -380,11 +382,14 @@ class WaistJogWindow(JogPanelLayout):
         if action == "disable" and self.session.drag_tracker.any_drag_enabled():
             self.ros_node.publish_drag_command(ArmDragStateTracker.build_command_json(both=False))
         token = self.edit_pass.text() if action == "login" else ""
-        observed_gen = (
-            observed_safety_generation
-            if observed_safety_generation is not None
-            else getattr(self.session.http_client, "observed_safety_generation", None)
-        )
+        if use_explicit_safety_generation:
+            observed_gen = observed_safety_generation
+        else:
+            observed_gen = (
+                observed_safety_generation
+                if observed_safety_generation is not None
+                else getattr(self.session.http_client, "observed_safety_generation", None)
+            )
         self._pending_action = cancelled = threading.Event()
 
         def work():
@@ -423,7 +428,7 @@ class WaistJogWindow(JogPanelLayout):
             else:
                 self._set_message(f"操作未完成：{error}", error=True)
             return
-        if action in ("resume", "clear_arms"):
+        if action == "resume" or (action == "clear_arms" and isinstance(result, dict) and result.get("resume_accepted") is True):
             with self.ros_node.lock:
                 self.ros_node.guard.resume_accepted()
             ingest_safety = getattr(self.ros_node, "ingest_safety_state", None)
@@ -431,7 +436,7 @@ class WaistJogWindow(JogPanelLayout):
                 ingest_safety(False, "")
         elif action == "login":
             self.edit_pass.clear()
-        elif action != "estop":
+        elif action not in ("estop", "clear_arms"):
             self.ros_node.apply_ownership_dict(result.get("ownership") or result)
         self._set_message(ok_text, error=action == "estop")
 
@@ -447,6 +452,7 @@ class WaistJogWindow(JogPanelLayout):
             self._set_message("当前连接未启用机械臂清错发布接口", error=True)
             return
         label = {"left": "左臂", "right": "右臂", "both": "双臂"}.get(side, "双臂")
+        observed_gen = getattr(self.session.http_client, "observed_safety_generation", None)
         answer = QtWidgets.QMessageBox.question(
             self,
             f"确认执行{label}清错",
@@ -457,17 +463,21 @@ class WaistJogWindow(JogPanelLayout):
         )
         if answer != QtWidgets.QMessageBox.Yes:
             return
+        current_gen = getattr(self.session.http_client, "observed_safety_generation", None)
+        if current_gen != observed_gen:
+            self._set_message("弹窗确认期间发生了新的急停事件，已取消清错与自动解除，请重新确认现场安全", error=True)
+            return
 
         self._stop_all_jogs()
         with self.ros_node.lock:
             prev_seq = int(self.session.drag_tracker.clear_seq)
-        observed_gen = getattr(self.session.http_client, "observed_safety_generation", None)
         payload_json = ArmDragStateTracker.build_clear_errors_json(side)
         self._pending_action = cancelled = threading.Event()
         self._set_message(f"正在向{label}发送清错并恢复指令，请稍候...")
 
         def work() -> None:
             error = ""
+            resume_accepted = False
             ok_msg = f"{label}清错完成！请在上方确认「硬件输出: 已允许 ✓」后操作。"
             try:
                 pub_fn(payload_json)
@@ -496,13 +506,19 @@ class WaistJogWindow(JogPanelLayout):
                             or not self.session.engine.hardware_ready
                         )
                     if need_resume:
-                        res = self.session.http_client.safety_resume(safety_generation=observed_gen)
-                        if res.get("accepted") is not True:
-                            ok_msg = f"{ok_msg}（请再点击「① 解除安全锁」）"
+                        latest_gen = getattr(self.session.http_client, "observed_safety_generation", None)
+                        if latest_gen != observed_gen:
+                            ok_msg = f"{ok_msg}（检测到新的急停事件，未自动解除安全锁，请人工确认后点击「① 解除安全锁」）"
+                        else:
+                            res = self.session.http_client.safety_resume(safety_generation=observed_gen)
+                            if res.get("accepted") is True:
+                                resume_accepted = True
+                            else:
+                                ok_msg = f"{ok_msg}（请再点击「① 解除安全锁」）"
             except Exception as exc:
                 error = str(exc)
             if not cancelled.is_set():
-                self.action_finished.emit((cancelled, "clear_arms", ok_msg, {}, error))
+                self.action_finished.emit((cancelled, "clear_arms", ok_msg, {"resume_accepted": resume_accepted}, error))
 
         threading.Thread(target=work, daemon=True).start()
 
