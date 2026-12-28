@@ -13,6 +13,7 @@ import {
   discoveredTopics,
   endControlMutation,
   getPath,
+  openSafeConfirmDialog,
   openSafeDialog,
   pendingTopicRenames,
   persistedConfig,
@@ -39,12 +40,16 @@ import {
 import {
   bindInterventionControls,
   connectWebSocket,
+  getSafetyGuardSnapshot,
+  hasSafetyGuardChanged,
   isControlBusy,
   isPageVisible,
   refreshStatus,
   renderSafetyButton,
   renderStatus,
+  safetyOutputEnabled,
   syncControlBusyUi,
+  syncSafetyFreshness,
   toggleSafety,
   updateStatusPolling,
 } from './telemetry.js';
@@ -161,7 +166,12 @@ export async function init() {
     const msg=isActive
       ?`确认删除当前活动机器人配置 “${name}” (${profileId}) 及其全部模型和配置文件？\n注意：删除后当前活动配置将被清空。`
       :`确认删除机器人配置 “${name}” (${profileId}) 及其全部模型和配置文件？`;
-    if(!confirm(msg))return;
+    const confirmed = await openSafeConfirmDialog(msg, {
+      title: '确认删除机器人配置',
+      confirmLabel: '确认删除',
+      danger: true,
+    });
+    if (!confirmed) return;
     if (configActionInFlight || isControlBusy()) return;
     setConfigActionInFlight(true);
     beginControlMutation();
@@ -659,7 +669,11 @@ export async function init() {
         .map(cb => cb.dataset.filename)
         .filter(Boolean);
       if (!selected.length) return;
-      if (!confirm(`确认批量删除选中的 ${selected.length} 个数据集文件？此操作不可恢复。`)) return;
+      const confirmed = await openSafeConfirmDialog(
+        `确认批量删除选中的 ${selected.length} 个数据集文件？此操作不可恢复。`,
+        { title: '确认批量删除数据集', confirmLabel: '确认删除', danger: true },
+      );
+      if (!confirmed) return;
       try {
         const res = await api('/api/recordings/batch-delete', {
           method: 'POST',
@@ -789,7 +803,18 @@ export async function init() {
   const replayHomeBtn = $('#replayHomeBtn');
   if (replayHomeBtn) {
     replayHomeBtn.onclick = async () => {
-      if (replayHomeBtn.disabled || !window.confirm('请确认机器人周围安全。执行后机器人将回到配置的初始位姿。')) return;
+      if (replayHomeBtn.disabled || isControlBusy()) return;
+      const preGuard = getSafetyGuardSnapshot();
+      const confirmed = await openSafeConfirmDialog(
+        '请确认机器人周围安全。执行后机器人将回到配置的初始位姿。',
+        { title: '确认回初始位姿', confirmLabel: '执行回零', danger: true },
+      );
+      if (!confirmed) return;
+      if (hasSafetyGuardChanged(preGuard) || safetyOutputEnabled === false) {
+        toast('确认期间发生了新的急停或会话切换，已取消操作，请重新确认现场安全', true);
+        return;
+      }
+      if (replayHomeBtn.disabled || isControlBusy()) return;
       replayHomeBtn.dataset.pending = 'true';
       replayHomeBtn.disabled = true;
       try {
@@ -880,6 +905,7 @@ export async function init() {
   if($('#sourceMotion'))$('#sourceMotion').onclick=()=>setControlSource('motion');
   if($('#sourceExoskeleton'))$('#sourceExoskeleton').onclick=()=>setControlSource('exoskeleton');
   document.addEventListener('visibilitychange', () => {
+    if (isPageVisible()) syncSafetyFreshness();
     updateDatasetPolling(location.hash.slice(1));
     updateStatusPolling({ immediate: isPageVisible() });
   });

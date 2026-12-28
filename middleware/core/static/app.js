@@ -423,11 +423,20 @@ function closeSafeDialog(dialog) {
 }
 
 function openSafeConfirmDialog(message, options = {}) {
-  if (typeof document === 'undefined' || !document.body || typeof document.createElement !== 'function') {
-    if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
-      return Promise.resolve(Boolean(window.confirm(String(message || ''))));
+  const canRenderDialog = (
+    typeof document !== 'undefined'
+    && Boolean(document.body)
+    && typeof document.body.appendChild === 'function'
+    && typeof document.createElement === 'function'
+  );
+  if (!canRenderDialog) {
+    const confirmFn = (typeof window !== 'undefined' && typeof window.confirm === 'function')
+      ? window.confirm.bind(window)
+      : (typeof confirm === 'function' ? confirm : null);
+    if (confirmFn) {
+      return Promise.resolve(Boolean(confirmFn(String(message || ''))));
     }
-    return Promise.resolve(true);
+    return Promise.resolve(false);
   }
   const title = String(options.title || '请确认安全操作');
   const confirmLabel = String(options.confirmLabel || '确认执行');
@@ -435,33 +444,43 @@ function openSafeConfirmDialog(message, options = {}) {
   return new Promise(resolve => {
     const existing = document.getElementById?.('hcSafeConfirmDialog');
     if (existing) {
+      try { existing._hcSafeConfirmCancel?.(); } catch (_) {}
       try { closeSafeDialog(existing); } catch (_) {}
       try { existing.remove(); } catch (_) {}
     }
     const dialog = document.createElement('dialog');
     dialog.id = 'hcSafeConfirmDialog';
-    dialog.className = 'modal';
+    dialog.setAttribute?.('aria-labelledby', 'hcSafeConfirmTitle');
+    dialog.style.width = 'min(440px, calc(100vw - 32px))';
+    dialog.style.maxWidth = '440px';
 
-    const card = document.createElement('div');
-    card.className = 'modal-card';
+    const form = document.createElement('form');
+    form.setAttribute?.('method', 'dialog');
+    form.addEventListener?.('submit', event => {
+      event.preventDefault?.();
+    });
 
     const head = document.createElement('div');
-    head.className = 'modal-header';
-    const heading = document.createElement('h3');
+    head.className = 'dialog-title';
+    const heading = document.createElement('h2');
+    heading.id = 'hcSafeConfirmTitle';
     heading.textContent = title;
     head.appendChild(heading);
 
     const body = document.createElement('p');
-    body.className = 'modal-body';
+    body.className = 'form-help';
+    body.style.margin = '14px 0 0';
+    body.style.fontSize = '13px';
+    body.style.lineHeight = '1.6';
+    body.style.whiteSpace = 'pre-line';
     body.textContent = String(message || '');
 
     const actions = document.createElement('div');
-    actions.className = 'modal-actions';
+    actions.className = 'dialog-actions';
 
     const cancelBtn = document.createElement('button');
     cancelBtn.type = 'button';
     cancelBtn.id = 'hcSafeConfirmCancel';
-    cancelBtn.className = 'secondary';
     cancelBtn.textContent = cancelLabel;
 
     const okBtn = document.createElement('button');
@@ -472,20 +491,22 @@ function openSafeConfirmDialog(message, options = {}) {
 
     actions.appendChild(cancelBtn);
     actions.appendChild(okBtn);
-    card.appendChild(head);
-    card.appendChild(body);
-    card.appendChild(actions);
-    dialog.appendChild(card);
+    form.appendChild(head);
+    form.appendChild(body);
+    form.appendChild(actions);
+    dialog.appendChild(form);
     document.body.appendChild(dialog);
 
     let settled = false;
     const finish = result => {
       if (settled) return;
       settled = true;
+      delete dialog._hcSafeConfirmCancel;
       try { closeSafeDialog(dialog); } catch (_) {}
       try { dialog.remove(); } catch (_) {}
       resolve(Boolean(result));
     };
+    dialog._hcSafeConfirmCancel = () => finish(false);
 
     cancelBtn.addEventListener('click', () => finish(false));
     okBtn.addEventListener('click', () => finish(true));
@@ -496,7 +517,7 @@ function openSafeConfirmDialog(message, options = {}) {
     dialog.addEventListener('close', () => finish(false));
 
     openSafeDialog(dialog);
-    try { okBtn.focus?.(); } catch (_) {}
+    try { cancelBtn.focus?.(); } catch (_) {}
   });
 }
 
@@ -508,6 +529,7 @@ if (typeof globalThis !== 'undefined') {
 if (typeof window !== 'undefined') {
   window.hcOpenDialog = openSafeDialog;
   window.hcCloseDialog = closeSafeDialog;
+  window.hcConfirmDialog = openSafeConfirmDialog;
 }
 function syncControlSourceState(source, { forceInput = false } = {}) {
   const normalized = String(source || '').trim().toLowerCase();
@@ -893,6 +915,7 @@ let blockerResumeInFlight = false;
 let latestReplayWaiting = false;
 let latestSafetyGeneration = null;
 let latestSafetySessionId = '';
+let latestSafetySessionStartedAt = null;
 const retiredSafetySessions = new Set();
 let activeSafetyResumeAbort = null;
 let clientSafetyStopSeq = 0;
@@ -900,6 +923,54 @@ let statusMutationSeq = 0;
 let nextStatusFetchId = 0;
 let latestAppliedStatusFetchId = 0;
 let wsReconnectTimer = null;
+let safetyFreshnessTimer = null;
+
+function getSafetyGuardSnapshot() {
+  return {
+    stopSeq: clientSafetyStopSeq,
+    safetyGen: latestSafetyGeneration,
+    sessionId: latestSafetySessionId,
+  };
+}
+
+function hasSafetyGuardChanged(snapshot) {
+  if (!snapshot) return false;
+  return (
+    clientSafetyStopSeq !== snapshot.stopSeq
+    || latestSafetyGeneration !== snapshot.safetyGen
+    || latestSafetySessionId !== snapshot.sessionId
+  );
+}
+
+function stopSafetyFreshnessTimer() {
+  if (safetyFreshnessTimer !== null && typeof clearInterval === 'function') {
+    clearInterval(safetyFreshnessTimer);
+  }
+  safetyFreshnessTimer = null;
+}
+
+function ensureSafetyFreshnessTimer() {
+  if (safetyFreshnessTimer !== null || typeof setInterval !== 'function') return;
+  safetyFreshnessTimer = setInterval(syncSafetyFreshness, 1000);
+  if (safetyFreshnessTimer && typeof safetyFreshnessTimer.unref === 'function') {
+    safetyFreshnessTimer.unref();
+  }
+}
+
+function syncSafetyFreshness() {
+  if (
+    safetyOutputEnabled === false
+    && safetyStatusReceivedAt > 0
+    && Date.now() - safetyStatusReceivedAt > 3000
+  ) {
+    renderSafetyButton({});
+    return false;
+  }
+  if (safetyOutputEnabled !== false) {
+    stopSafetyFreshnessTimer();
+  }
+  return true;
+}
 
 function bumpStatusMutationSeq() {
   statusMutationSeq += 1;
@@ -1166,18 +1237,28 @@ async function executeBlockerAction(actionId) {
   }
   if (isControlBusy()) return;
   if (actionId === 'clear_arms') {
+    const preGuard = getSafetyGuardSnapshot();
     const confirmed = await openSafeConfirmDialog(
       '请确认机器人周围安全且实体急停已旋出。确定执行双臂清错吗？',
       { title: '确认机械臂清错', confirmLabel: '执行清错' },
     );
     if (!confirmed) return;
+    if (hasSafetyGuardChanged(preGuard)) {
+      toast('确认期间发生了新的急停或会话切换，已取消操作，请重新确认现场安全', true);
+      return;
+    }
   }
   if (actionId === 'restart_control') {
+    const preGuard = getSafetyGuardSnapshot();
     const confirmed = await openSafeConfirmDialog(
       '确认重启托管控制进程？重启完成后需人工解除急停。',
       { title: '确认重启控制进程', confirmLabel: '确认重启', danger: true },
     );
     if (!confirmed) return;
+    if (hasSafetyGuardChanged(preGuard)) {
+      toast('确认期间发生了新的急停或会话切换，已取消操作，请重新确认现场安全', true);
+      return;
+    }
   }
   if (isControlBusy()) return;
   if (
@@ -1196,6 +1277,7 @@ async function executeBlockerAction(actionId) {
     try {
       const fresh = await fetchStatusSnapshot({ timeoutMs: 4000 });
       if (fresh) renderStatus(fresh);
+      toast('安全状态已过期，已重新同步当前状态，请确认后再操作');
     } catch (error) {
       toast(error.message, true);
     }
@@ -1604,6 +1686,11 @@ function renderSafetyButton(ros, replayWaiting = false) {
   safetyOutputEnabled=ros?.state==='running'&&typeof effectiveEnabled==='boolean'?effectiveEnabled:null;
   safetyOutputEnabledSig.value=safetyOutputEnabled;
   safetyStatusReceivedAt=safetyOutputEnabled!==null?Date.now():0;
+  if (safetyOutputEnabled === false) {
+    ensureSafetyFreshnessTimer();
+  } else {
+    stopSafetyFreshnessTimer();
+  }
   syncSafetyButtonDisabled();
   button.title='状态来自中间件命令输出开关，不代表实体硬件急停按钮状态';
 }
@@ -1611,6 +1698,7 @@ function renderSafetyButton(ros, replayWaiting = false) {
 async function toggleSafety() {
   const emergencyStop = isEmergencyStopMode();
   if (emergencyStop) {
+    try { document.getElementById?.('hcSafeConfirmDialog')?._hcSafeConfirmCancel?.(); } catch (_) {}
     if (safetyStopInFlight) return;
     clientSafetyStopSeq += 1;
     bumpStatusMutationSeq();
@@ -1655,6 +1743,7 @@ async function toggleSafety() {
     try {
       const fresh = await fetchStatusSnapshot({ timeoutMs: 4000 });
       if (fresh) renderStatus(fresh);
+      toast('安全状态已过期，已重新同步当前状态，请确认后再操作');
     } catch (error) {
       toast(error.message, true);
     }
@@ -1920,15 +2009,31 @@ function renderPerformanceMonitor(perf) {
   setCellTone('#perfCellIo', tones.disk_io || '', 'disk_io');
 }
 
-function renderStatus(data) {
+function renderStatus(data, { authoritativeSession = false } = {}) {
   const incomingSessionId = typeof data?.active_blockers?.session_id === 'string'
-    ? data.active_blockers.session_id
+    ? data.active_blockers.session_id.trim()
     : '';
-  if (incomingSessionId && retiredSafetySessions.has(incomingSessionId)) {
+  const rawStartedAt = data?.active_blockers?.session_started_at ?? data?.session_started_at;
+  const incomingStartedAt = (typeof rawStartedAt === 'number' && Number.isFinite(rawStartedAt))
+    ? rawStartedAt
+    : null;
+  if (authoritativeSession && incomingSessionId) {
+    retiredSafetySessions.delete(incomingSessionId);
+  }
+  if (!authoritativeSession && incomingSessionId && retiredSafetySessions.has(incomingSessionId)) {
     // Drop late out-of-order /api/status responses from an older retired middleware session.
     return;
   }
   if (incomingSessionId && incomingSessionId !== latestSafetySessionId) {
+    if (
+      !authoritativeSession
+      && incomingStartedAt !== null
+      && latestSafetySessionStartedAt !== null
+      && incomingStartedAt < latestSafetySessionStartedAt
+    ) {
+      // Drop older snapshot directly without retiring the live session.
+      return;
+    }
     if (latestSafetySessionId) {
       retiredSafetySessions.add(latestSafetySessionId);
       if (retiredSafetySessions.size > 32) {
@@ -1937,17 +2042,29 @@ function renderStatus(data) {
       }
     }
     latestSafetySessionId = incomingSessionId;
+    latestSafetySessionStartedAt = incomingStartedAt;
     latestSafetyGeneration = typeof data?.safety_generation === 'number' ? data.safety_generation : null;
     setSafetyGeneration(latestSafetyGeneration);
-  } else if (typeof data?.safety_generation === 'number') {
-    if (typeof latestSafetyGeneration === 'number' && data.safety_generation < latestSafetyGeneration) {
-      // Drop out-of-order status snapshots from an older safety generation in the same session.
-      return;
+  } else {
+    if (incomingStartedAt !== null && (authoritativeSession || latestSafetySessionStartedAt === null)) {
+      latestSafetySessionStartedAt = incomingStartedAt;
     }
-    latestSafetyGeneration = data.safety_generation;
-    setSafetyGeneration(latestSafetyGeneration);
+    if (typeof data?.safety_generation === 'number') {
+      if (!authoritativeSession && typeof latestSafetyGeneration === 'number' && data.safety_generation < latestSafetyGeneration) {
+        // Drop out-of-order status snapshots from an older safety generation in the same session.
+        return;
+      }
+      latestSafetyGeneration = data.safety_generation;
+      setSafetyGeneration(latestSafetyGeneration);
+    }
   }
   if (incomingSessionId) {
+    if (authoritativeSession) {
+      globalThis.TeleopAlerts?.setSessionId?.(incomingSessionId, {
+        authoritative: true,
+        startedAt: incomingStartedAt,
+      });
+    }
     globalThis.TeleopDiagnosticLogs?.panel?.notifySessionId?.(incomingSessionId);
   }
   renderGlobalBlockers(data.active_blockers);
@@ -2207,6 +2324,7 @@ function connectWebSocket() {
   setWs(socket);
   socket.onopen=()=>{
     if (ws !== socket) return;
+    bumpStatusMutationSeq();
     setWsConnected(true);
     $('#connectionDot').className='online';
     $('#connectionText').textContent='网页已连接中间件';
@@ -2226,7 +2344,14 @@ function connectWebSocket() {
         return;
       }
       if(value.type==='simulation_viewer_ack') return;
-      if(value.kind==='connected')renderStatus(value.payload);
+      if(value.kind==='connected') {
+        const connStatus = value.payload || value.status;
+        const connSessionId = typeof connStatus?.active_blockers?.session_id === 'string'
+          ? connStatus.active_blockers.session_id.trim()
+          : '';
+        if (connSessionId) retiredSafetySessions.delete(connSessionId);
+        renderStatus(connStatus, { authoritativeSession: true });
+      }
       else if(value.kind==='status'){if(isPageVisible())renderStatus(value.payload);}
       else if(value.kind==='vr_pose')queueVrPose(value.payload||{});
       else if(value.kind==='ros_message'&&value.topic==='/status/teleop')renderTeleopStatus(value);
@@ -4700,7 +4825,11 @@ function renderDatasetTable(preservedSelected = null) {
     deleteBtn.disabled = datasetUnavailable(file);
     deleteBtn.onclick = async () => {
       if (datasetUnavailable(file)) return;
-      if (!confirm(`确认删除数据集 “${file.filename}”${isLeRobotDataset(file) ? ' 及其全部视频和数据' : ''}？`)) return;
+      const confirmed = await openSafeConfirmDialog(
+        `确认删除数据集 “${file.filename}”${isLeRobotDataset(file) ? ' 及其全部视频和数据' : ''}？`,
+        { title: '确认删除数据集', confirmLabel: '确认删除', danger: true },
+      );
+      if (!confirmed) return;
       try {
         await api(`/api/recordings/${encodeURIComponent(datasetIdentifier(file))}`, { method: 'DELETE' });
         toast(`已删除数据集：${file.filename}`);
@@ -5067,7 +5196,12 @@ async function init() {
     const msg=isActive
       ?`确认删除当前活动机器人配置 “${name}” (${profileId}) 及其全部模型和配置文件？\n注意：删除后当前活动配置将被清空。`
       :`确认删除机器人配置 “${name}” (${profileId}) 及其全部模型和配置文件？`;
-    if(!confirm(msg))return;
+    const confirmed = await openSafeConfirmDialog(msg, {
+      title: '确认删除机器人配置',
+      confirmLabel: '确认删除',
+      danger: true,
+    });
+    if (!confirmed) return;
     if (configActionInFlight || isControlBusy()) return;
     setConfigActionInFlight(true);
     beginControlMutation();
@@ -5565,7 +5699,11 @@ async function init() {
         .map(cb => cb.dataset.filename)
         .filter(Boolean);
       if (!selected.length) return;
-      if (!confirm(`确认批量删除选中的 ${selected.length} 个数据集文件？此操作不可恢复。`)) return;
+      const confirmed = await openSafeConfirmDialog(
+        `确认批量删除选中的 ${selected.length} 个数据集文件？此操作不可恢复。`,
+        { title: '确认批量删除数据集', confirmLabel: '确认删除', danger: true },
+      );
+      if (!confirmed) return;
       try {
         const res = await api('/api/recordings/batch-delete', {
           method: 'POST',
@@ -5695,7 +5833,18 @@ async function init() {
   const replayHomeBtn = $('#replayHomeBtn');
   if (replayHomeBtn) {
     replayHomeBtn.onclick = async () => {
-      if (replayHomeBtn.disabled || !window.confirm('请确认机器人周围安全。执行后机器人将回到配置的初始位姿。')) return;
+      if (replayHomeBtn.disabled || isControlBusy()) return;
+      const preGuard = getSafetyGuardSnapshot();
+      const confirmed = await openSafeConfirmDialog(
+        '请确认机器人周围安全。执行后机器人将回到配置的初始位姿。',
+        { title: '确认回初始位姿', confirmLabel: '执行回零', danger: true },
+      );
+      if (!confirmed) return;
+      if (hasSafetyGuardChanged(preGuard) || safetyOutputEnabled === false) {
+        toast('确认期间发生了新的急停或会话切换，已取消操作，请重新确认现场安全', true);
+        return;
+      }
+      if (replayHomeBtn.disabled || isControlBusy()) return;
       replayHomeBtn.dataset.pending = 'true';
       replayHomeBtn.disabled = true;
       try {
@@ -5786,6 +5935,7 @@ async function init() {
   if($('#sourceMotion'))$('#sourceMotion').onclick=()=>setControlSource('motion');
   if($('#sourceExoskeleton'))$('#sourceExoskeleton').onclick=()=>setControlSource('exoskeleton');
   document.addEventListener('visibilitychange', () => {
+    if (isPageVisible()) syncSafetyFreshness();
     updateDatasetPolling(location.hash.slice(1));
     updateStatusPolling({ immediate: isPageVisible() });
   });

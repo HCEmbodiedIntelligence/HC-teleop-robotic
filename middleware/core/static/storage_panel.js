@@ -1922,7 +1922,16 @@
       delBtn.className = 'danger';
       delBtn.textContent = '删除';
       delBtn.onclick = async () => {
-        if (!confirm(`确认删除存储目标「${target.name}」及其保存的凭据？`)) return;
+        const confirmMsg = `确认删除存储目标「${target.name}」及其保存的凭据？`;
+        const confirmDialog = (typeof window !== 'undefined' && typeof window.hcConfirmDialog === 'function')
+          ? window.hcConfirmDialog
+          : (typeof globalThis !== 'undefined' && typeof globalThis.hcConfirmDialog === 'function'
+            ? globalThis.hcConfirmDialog
+            : null);
+        const confirmed = confirmDialog
+          ? await confirmDialog(confirmMsg, { title: '确认删除存储目标', confirmLabel: '确认删除', danger: true })
+          : Boolean(typeof window !== 'undefined' && typeof window.confirm === 'function' ? window.confirm(confirmMsg) : false);
+        if (!confirmed) return;
         try {
           await del(`targets/${encodeURIComponent(target.id)}`);
           setBanner(`已删除存储目标「${target.name}」`, 'ok');
