@@ -443,6 +443,28 @@ def _merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+_INT_STRING_RE = re.compile(r"^[+-]?\d+$")
+
+
+def _require_int_field(raw: Any, default: int, field_name: str) -> int:
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        raise ConfigError(f"{field_name} must be an integer")
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, float):
+        if not math.isfinite(raw) or not raw.is_integer():
+            raise ConfigError(f"{field_name} must be a finite integer")
+        return int(raw)
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not _INT_STRING_RE.fullmatch(stripped):
+            raise ConfigError(f"{field_name} must be an integer")
+        return int(stripped)
+    raise ConfigError(f"{field_name} must be an integer")
+
+
 def _port(value: Any, path: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or not 0 < value < 65536:
         raise ConfigError(f"{path} must be an integer between 1 and 65535")
@@ -821,9 +843,9 @@ def validate_config(config: dict[str, Any]) -> dict[str, Any]:
         if custom_topic and not custom_topic.startswith("/"):
             custom_topic = "/" + custom_topic
         cam_config["custom_topic"] = custom_topic
-        cam_config["width"] = int(cam_config.get("width", 640))
-        cam_config["height"] = int(cam_config.get("height", 400))
-        cam_config["fps"] = int(cam_config.get("fps", 30))
+        cam_config["width"] = _require_int_field(cam_config.get("width"), 640, "camera.width")
+        cam_config["height"] = _require_int_field(cam_config.get("height"), 400, "camera.height")
+        cam_config["fps"] = _require_int_field(cam_config.get("fps"), 30, "camera.fps")
         if cam_config["width"] < 2 or cam_config["height"] < 2:
             raise ConfigError("camera width and height must be at least 2")
         if cam_config["fps"] < 1 or cam_config["fps"] > 60:
@@ -900,9 +922,9 @@ def validate_config(config: dict[str, Any]) -> dict[str, Any]:
                 raise ConfigError(f"camera.streams[{index}].type must be Image or CompressedImage")
             if subscription and subscription["type"] != message_type:
                 raise ConfigError(f"camera topic type conflicts with ROS subscription: {stream_topic}")
-            stream_width = int(item.get("width", cam_config["width"]))
-            stream_height = int(item.get("height", cam_config["height"]))
-            stream_fps = int(item.get("fps", cam_config["fps"]))
+            stream_width = _require_int_field(item.get("width"), cam_config["width"], f"camera.streams[{index}].width")
+            stream_height = _require_int_field(item.get("height"), cam_config["height"], f"camera.streams[{index}].height")
+            stream_fps = _require_int_field(item.get("fps"), cam_config["fps"], f"camera.streams[{index}].fps")
             stream_codec = str(item.get("codec", cam_config["codec"])).upper()
             if stream_width < 2 or stream_height < 2:
                 raise ConfigError(
@@ -1169,6 +1191,28 @@ def _is_profile_target_writable(path: Path) -> bool:
         return False
 
 
+def _should_use_profile_override(path: Path, override_path: Path | None) -> bool:
+    if os.environ.get("HC_PROFILE_READONLY_OVERRIDE", "").strip().lower() in {"1", "true", "yes", "on"}:
+        return True
+    if not _is_profile_target_writable(path):
+        return True
+    geteuid = getattr(os, "geteuid", None)
+    if callable(geteuid) and geteuid() == 0:
+        if override_path is not None and override_path.is_file():
+            return True
+        path_str = str(path)
+        try:
+            resolved_str = str(path.resolve())
+        except OSError:
+            resolved_str = path_str
+        if (
+            path_str.startswith(("/opt/", "/usr/"))
+            or resolved_str.startswith(("/opt/", "/usr/"))
+        ) and _probe_git_head_bytes(path)[0] == "no_git":
+            return True
+    return False
+
+
 def resolve_safety_tuning_defaults(
     config: dict[str, Any],
     config_dir: Path,
@@ -1321,23 +1365,28 @@ def validate_robot_middleware(value: dict[str, Any]) -> dict[str, Any]:
     return _robot_middleware_fields(normalized)
 
 
-def _replace_files(payloads: dict[Path, bytes]) -> None:
-    """Stage every write before replacing files; restore prior files on failure."""
+def _replace_files(payloads: dict[Path, bytes | None]) -> None:
+    """Stage every write before replacing/removing files; restore prior files on failure."""
     staged: dict[Path, str] = {}
     previous: dict[Path, bytes | None] = {}
     replaced: list[Path] = []
     try:
         for path, payload in payloads.items():
-            path.parent.mkdir(parents=True, exist_ok=True)
             previous[path] = path.read_bytes() if path.exists() else None
+            if payload is None:
+                continue
+            path.parent.mkdir(parents=True, exist_ok=True)
             fd, name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
             staged[path] = name
             with os.fdopen(fd, "wb") as stream:
                 stream.write(payload)
                 stream.flush()
                 os.fsync(stream.fileno())
-        for path, name in staged.items():
-            os.replace(name, path)
+        for path, payload in payloads.items():
+            if payload is None:
+                path.unlink(missing_ok=True)
+            else:
+                os.replace(staged[path], path)
             replaced.append(path)
     except Exception:
         for path in reversed(replaced):
@@ -1345,6 +1394,7 @@ def _replace_files(payloads: dict[Path, bytes]) -> None:
             if original is None:
                 path.unlink(missing_ok=True)
             else:
+                path.parent.mkdir(parents=True, exist_ok=True)
                 fd, name = tempfile.mkstemp(prefix=f".{path.name}.rollback-", dir=path.parent)
                 try:
                     with os.fdopen(fd, "wb") as stream:
@@ -1399,13 +1449,17 @@ class ConfigStore:
             safe_active = validate_profile_id(active)
         except RobotProfileError:
             return None
+        mw_path = self._profile_middleware_path(value)
+        if mw_path is None:
+            return None
+        root_hash = hashlib.sha256(str(mw_path.parent.parent.resolve()).encode("utf-8")).hexdigest()[:8]
         runtime_env = os.environ.get("HC_TELEOP_RUNTIME_DIR", "").strip()
         if runtime_env:
             base = Path(runtime_env).expanduser().resolve()
         else:
             local_state = resolve_local_state_path(self.path)
             base = local_state.parent if local_state is not None else (self.path.parent / "runtime")
-        return (base / "robot_overrides" / safe_active / "middleware.yaml").resolve()
+        return (base / "robot_overrides" / f"{safe_active}-{root_hash}" / "middleware.yaml").resolve()
 
     def apply_profile(self, value: dict[str, Any]) -> dict[str, Any]:
         """Load the selected robot's settings without modifying either file."""
@@ -1413,18 +1467,25 @@ class ConfigStore:
         path = self._profile_middleware_path(validated)
         if path is None or not path.is_file():
             return validated
-        read_path = path
-        if not _is_profile_target_writable(path):
-            override_path = self._profile_override_path(validated)
-            if override_path is not None and override_path.is_file():
-                read_path = override_path
         try:
-            loaded_robot = yaml.safe_load(read_path.read_text(encoding="utf-8"))
-            if loaded_robot is None:
-                loaded_robot = {}
-            robot = validate_robot_middleware(loaded_robot)
+            loaded_factory = yaml.safe_load(path.read_text(encoding="utf-8"))
+            if loaded_factory is None:
+                loaded_factory = {}
+            factory_robot = validate_robot_middleware(loaded_factory)
         except (OSError, yaml.YAMLError, ValueError) as exc:
-            raise ConfigError(f"unable to read robot middleware {read_path}: {exc}") from exc
+            raise ConfigError(f"unable to read robot middleware {path}: {exc}") from exc
+        robot = factory_robot
+        override_path = self._profile_override_path(validated)
+        if _should_use_profile_override(path, override_path) and override_path is not None and override_path.is_file():
+            try:
+                loaded_override = yaml.safe_load(override_path.read_text(encoding="utf-8"))
+                if loaded_override is None:
+                    loaded_override = {}
+                if not isinstance(loaded_override, dict):
+                    raise ConfigError("robot middleware override must be an object")
+                robot = validate_robot_middleware(_merge(factory_robot, loaded_override))
+            except (OSError, yaml.YAMLError, ValueError) as exc:
+                raise ConfigError(f"unable to read robot middleware {override_path}: {exc}") from exc
         # Replace each robot-owned field, including complete lists and camera
         # settings, so no settings from the previously selected robot survive.
         for section, settings in robot.items():
@@ -1465,12 +1526,13 @@ class ConfigStore:
             if switching:
                 validated = self.apply_profile(validated)
             host = copy.deepcopy(validated)
-            payloads: dict[Path, bytes] = {}
+            payloads: dict[Path, bytes | None] = {}
             if package_exists:
                 robot = validate_robot_middleware(_robot_middleware_fields(validated))
                 if not switching:
-                    new_mw_bytes = yaml.safe_dump(robot, allow_unicode=True, sort_keys=False).encode("utf-8")
-                    if _is_profile_target_writable(path):
+                    override_path = self._profile_override_path(validated)
+                    if not _should_use_profile_override(path, override_path):
+                        new_mw_bytes = yaml.safe_dump(robot, allow_unicode=True, sort_keys=False).encode("utf-8")
                         defaults_snapshot = path.parent / ".middleware.defaults.yaml"
                         git_status, _ = _probe_git_head_bytes(path)
                         if git_status in {"untracked", "no_git"}:
@@ -1487,10 +1549,22 @@ class ConfigStore:
                             payloads[defaults_snapshot] = _stamp_defaults_snapshot(base_factory, new_mw_bytes)
                         payloads[path] = new_mw_bytes
                     else:
-                        override_path = self._profile_override_path(validated)
                         if override_path is None:
                             raise ConfigError(f"robot middleware {path} is read-only and no writable override path is available")
-                        payloads[override_path] = new_mw_bytes
+                        try:
+                            loaded_factory = yaml.safe_load(path.read_text(encoding="utf-8"))
+                            if loaded_factory is None:
+                                loaded_factory = {}
+                            factory_robot = validate_robot_middleware(loaded_factory)
+                        except (OSError, yaml.YAMLError, ValueError) as exc:
+                            raise ConfigError(f"unable to read robot middleware {path}: {exc}") from exc
+                        delta = compute_dict_override_diff(factory_robot, robot)
+                        if delta:
+                            payloads[override_path] = yaml.safe_dump(
+                                delta, allow_unicode=True, sort_keys=False
+                            ).encode("utf-8")
+                        elif override_path.is_file():
+                            payloads[override_path] = None
                 for section, defaults in ROBOT_MIDDLEWARE_DEFAULTS.items():
                     for key in defaults:
                         host[section].pop(key, None)
