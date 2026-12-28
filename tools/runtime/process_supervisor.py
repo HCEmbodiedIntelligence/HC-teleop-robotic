@@ -69,6 +69,13 @@ def main():
         # the child (and all threads it creates) inherit the slice from instruction 0.
         tag = args.slice_tag or Path(command[0]).name
         _enter_target_slice(args.slice, tag)
+    if stopping or os.getppid() != args.parent:
+        if args.pass_fd is not None and args.pass_fd >= 3:
+            try:
+                os.close(args.pass_fd)
+            except OSError:
+                pass
+        return 1
     if args.pass_fd is None:
         child = subprocess.Popen(command)
     else:

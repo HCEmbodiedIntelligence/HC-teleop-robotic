@@ -1,0 +1,186 @@
+"""Tests for systemd service drop-in RT limits, supervisor signal race, and orphan-free workers."""
+from __future__ import annotations
+
+import os
+import queue
+import signal
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_install_slices_service_unit_dropin_and_validation(tmp_path):
+    install_sh = REPO_ROOT / "tools/runtime/systemd/install_slices.sh"
+    stub_dir = tmp_path / "bin"
+    stub_dir.mkdir()
+    sc_log = tmp_path / "systemctl.log"
+    stub_sc = stub_dir / "systemctl"
+    stub_sc.write_text(f'#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> "{sc_log}"\n', encoding="utf-8")
+    stub_sc.chmod(0o755)
+    stub_visudo = stub_dir / "visudo"
+    stub_visudo.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    stub_visudo.chmod(0o755)
+
+    sysroot = tmp_path / "sysroot"
+    env = {
+        "PATH": f"{stub_dir}:/usr/bin:/bin",
+        "HOME": str(tmp_path),
+        "HC_INSTALL_ROOT": str(sysroot),
+        "HC_INSTALL_ONLINE_CPUS": "0-11",
+        "HC_INSTALL_SYSTEMCTL_BIN": str(stub_sc),
+        "HC_INSTALL_VISUDO_BIN": str(stub_visudo),
+    }
+
+    res = subprocess.run(
+        [
+            "bash",
+            str(install_sh),
+            "--apply",
+            "--no-allow-user",
+            "--service-unit",
+            "hc-teleop.service",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    dropin = sysroot / "etc/systemd/system/hc-teleop.service.d/10-hc-rt-limits.conf"
+    assert dropin.is_file(), res.stdout + res.stderr
+    text = dropin.read_text(encoding="utf-8")
+    assert "LimitRTPRIO=80" in text
+    assert "LimitNICE=-20" in text
+    assert "NoNewPrivileges=no" in text
+
+    bad = subprocess.run(
+        [
+            "bash",
+            str(install_sh),
+            "--apply",
+            "--no-allow-user",
+            "--service-unit",
+            "../evil.service",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad.returncode == 2
+    assert "invalid systemd service unit name" in bad.stderr
+
+
+def test_install_slices_fence_pattern_covers_active_teleop_rt_processes():
+    text = (REPO_ROOT / "tools/runtime/systemd/install_slices.sh").read_text(encoding="utf-8")
+    for pattern in (
+        "umanoid_motion_control_node",
+        "ontroller_v2_3_ros2_cpp",
+        "ontrol_v2_3_ros2",
+        "penarmx_hc_robot_adapter",
+        "control-actor",
+    ):
+        assert pattern in text
+
+
+def test_process_supervisor_does_not_spawn_if_sigterm_arrives_during_slice_entry(monkeypatch):
+    from tools.runtime import process_supervisor
+
+    spawned = []
+    closed_fds = []
+
+    def fake_enter(_slice_unit, _tag):
+        os.kill(os.getpid(), signal.SIGTERM)
+        return True
+
+    def fake_popen(*args, **kwargs):
+        spawned.append((args, kwargs))
+        raise AssertionError("child should not be spawned after SIGTERM")
+
+    monkeypatch.setattr(process_supervisor, "_enter_target_slice", fake_enter)
+    monkeypatch.setattr(process_supervisor.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(process_supervisor.os, "setsid", lambda: None)
+    monkeypatch.setattr(process_supervisor.os, "getpgrp", os.getpid)
+    monkeypatch.setattr(process_supervisor.os, "close", lambda fd: closed_fds.append(fd))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "process_supervisor.py",
+            "--parent",
+            str(os.getppid()),
+            "--slice",
+            "hc-rt.slice",
+            "--pass-fd",
+            "42",
+            "--",
+            "echo",
+            "hi",
+        ],
+    )
+
+    rc = process_supervisor.main()
+    assert rc == 1
+    assert spawned == []
+    assert closed_fds == [42]
+
+
+def test_reusable_mcap_writer_exits_when_parent_changes(monkeypatch):
+    from middleware.core.recording import mcap_writer_worker
+
+    ppids = iter([1000, 1000, 1])
+    monkeypatch.setattr(mcap_writer_worker.os, "getppid", lambda: next(ppids, 1))
+    control = queue.Queue()
+
+    mcap_writer_worker._reusable_writer_process(
+        control=control,
+        event_queue=queue.Queue(),
+        messages=None,
+        errors=queue.Queue(),
+        ready=None,
+        finish=None,
+        accepted=None,
+        queued_bytes=None,
+        ingress_lock=None,
+        finished=None,
+        parent_poll_timeout=0.01,
+    )
+
+
+def test_background_process_preserves_sched_idle_under_fenced_user_slice(tmp_path, monkeypatch):
+    from middleware.core.recording import background_process
+    from tools.runtime import process_policy
+
+    online_file = tmp_path / "online"
+    online_file.write_text("0-11\n", encoding="utf-8")
+
+    class _FakePolicy:
+        applied_nice = True
+        applied_slice = False
+
+    monkeypatch.setattr(process_policy, "apply_process_role", lambda *a, **kw: _FakePolicy())
+    monkeypatch.setattr(process_policy, "current_systemd_slice", lambda *_a, **_kw: "user-1000.slice")
+    monkeypatch.setattr(process_policy, "_detect_cgroup_cpuset", lambda *_a, **_kw: {0, 8, 9, 10, 11})
+    monkeypatch.setattr(process_policy, "_detect_online_cpus", lambda *_a, **_kw: set(range(12)))
+    monkeypatch.setattr(process_policy, "is_hc_slice_or_fenced_cgroup", lambda **_kw: True)
+    monkeypatch.setattr(background_process.os, "sched_getaffinity", lambda _pid: {0, 8, 9, 10, 11})
+
+    # Temporarily patch online_path check by calling with real default path mocked via open
+    real_open = open
+
+    def fake_open(path, *args, **kwargs):
+        if path == "/sys/devices/system/cpu/online":
+            return real_open(online_file, *args, **kwargs)
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", fake_open)
+    background_process._init_artifact_worker_scheduling(
+        process_name="hc-artifact-worker",
+        online_path="/sys/devices/system/cpu/online",
+    )
+    assert background_process._artifact_cpus == frozenset({0, 8, 9, 10, 11})
+    assert len(background_process._artifact_online_cpus) == 12

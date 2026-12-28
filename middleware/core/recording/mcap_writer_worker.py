@@ -716,6 +716,7 @@ def _mcap_writer_process(
                 else:
                     dst.append(item)
 
+            initial_ppid = os.getppid()
             try:
                 while True:
                     if finish_event.is_set() and _counter_get(messages) >= _counter_get(accepted):
@@ -743,6 +744,8 @@ def _mcap_writer_process(
                         if x1l_action_buffer is not None:
                             for output in x1l_action_buffer.ready(time.time_ns()):
                                 write_event(output)
+                        if os.getppid() != initial_ppid:
+                            break
                         if bulk_queue is None:
                             try:
                                 _append_dequeued(batch, event_queue.get(timeout=0.1))
@@ -866,10 +869,19 @@ def _reusable_writer_process(
     ingress_lock,
     finished,
     capture_window=None,
+    parent_poll_timeout: float = 0.5,
 ):
     """Prepared correction slots reuse a warm writer process between files."""
+    initial_ppid = os.getppid()
     while True:
-        request = control.get()
+        try:
+            request = control.get(timeout=parent_poll_timeout)
+        except queue.Empty:
+            if os.getppid() != initial_ppid:
+                return
+            continue
+        except (EOFError, OSError):
+            return
         if request is None:
             return
         path, metadata, recording_topics = request
