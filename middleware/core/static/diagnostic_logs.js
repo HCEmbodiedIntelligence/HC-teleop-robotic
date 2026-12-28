@@ -623,7 +623,7 @@
       configuredIdentifiers: [],
       loaded: false,
     };
-    let timer = null, requestController = null, busy = false, refreshQueued = false, disposed = false, sessionsLoaded = false, lastSessionsAt = 0, filterTimer = null, lastKnownCurrentSession = '', lastNotifiedSession = '', followingCurrentSession = true;
+    let timer = null, requestController = null, busy = false, refreshQueued = false, disposed = false, sessionsLoaded = false, lastSessionsAt = 0, filterTimer = null, lastKnownCurrentSession = '', lastJournalNotifiedSession = '', pendingNotifiedSession = '', followingCurrentSession = true;
     function element(tag, className, text) {
       const node = doc.createElement(tag);
       if (className) node.className = className;
@@ -680,6 +680,7 @@
         }
         const modeChanged = viewMode !== 'logs';
         viewMode = 'logs';
+        if (modeChanged) lastJournalNotifiedSession = '';
         syncViewMode();
         if (modeChanged || level.value !== def.value) {
           level.value = def.value;
@@ -966,6 +967,7 @@
     function selectSubsystem(name) {
       if (viewMode === 'journal') {
         viewMode = 'logs';
+        lastJournalNotifiedSession = '';
         syncViewMode();
       }
       subsystem.value = subsystem.value === name ? '' : name;
@@ -1098,6 +1100,7 @@
       renderOverview(cleared);
       const prevScrollKey = list.dataset.diagnosticScrollKey || '';
       const prevScrollTop = list.scrollTop || 0;
+      const prevScrollHeight = list.scrollHeight || 0;
       const nextScrollKey = journalScrollKey();
       const sameView = prevScrollKey === nextScrollKey;
       const unchanged = sameView
@@ -1108,7 +1111,11 @@
         const rows = journalState.entries.slice().reverse().map((entry, idx) => makeJournalEntry(entry, idx));
         list.replaceChildren(...rows);
         journalState.renderedEntries = journalState.entries.slice();
-        list.scrollTop = sameView ? prevScrollTop : 0;
+        list.scrollTop = sameView
+          ? (prevScrollTop > 0
+            ? prevScrollTop + Math.max(0, (list.scrollHeight || 0) - prevScrollHeight)
+            : 0)
+          : 0;
       }
       const rowCount = journalState.entries.length;
       more.hidden = true;
@@ -1232,7 +1239,6 @@
           const currentRotated = Boolean(nextCurrent && prevCurrent && nextCurrent !== prevCurrent);
           if (nextCurrent) {
             lastKnownCurrentSession = nextCurrent;
-            lastNotifiedSession = nextCurrent;
           }
           session.replaceChildren();
           (Array.isArray(result.sessions) ? result.sessions : []).forEach(item => {
@@ -1266,13 +1272,14 @@
         more.hidden = !result.has_more;
         render();
       } catch (failure) {
+        if (viewMode === 'journal') lastJournalNotifiedSession = '';
         if (!disposed && !controller.signal.aborted && generation === model.generation) {
           error.textContent = '读取日志失败：' + failure.message + '。已显示的记录仍保留。'; error.hidden = false;
         } else if (!disposed && controller.signal.aborted && generation === model.generation && visible()) {
           error.textContent = '日志请求已超时或取消，已显示的记录仍保留。'; error.hidden = false;
         }
       } finally {
-        clearTimer(deadline); busy = false; refresh.disabled = false; journalRefresh.disabled = false; more.disabled = false;
+        clearTimer(deadline); busy = false; pendingNotifiedSession = ''; refresh.disabled = false; journalRefresh.disabled = false; more.disabled = false;
         if (requestController === controller) requestController = null;
         if (timer) clearTimer(timer);
         const queued = refreshQueued; refreshQueued = false;
@@ -1314,22 +1321,33 @@
       refresh: () => refreshLogs(true),
       notifySessionId(nextId) {
         const norm = String(nextId || '').trim();
-        if (!norm || norm === lastKnownCurrentSession || norm === lastNotifiedSession) return;
-        lastNotifiedSession = norm;
-        sessionsLoaded = false;
-        if (followingCurrentSession && !disposed) {
-          if (visible()) {
-            if (viewMode === 'journal') {
-              // Refresh journald at most once per session change (only if auto-refresh is on
-              // and window is tied to session), avoiding 1 Hz journalctl polling storms.
-              if (automatic.checked && journalSince.value === 'session') {
-                if (busy) refreshQueued = true;
-                else void refreshLogs(true);
-              }
-            } else {
+        if (!norm) return;
+        if (viewMode === 'journal') {
+          const effectiveJournalSession = lastJournalNotifiedSession || lastKnownCurrentSession;
+          if (norm === effectiveJournalSession) return;
+          lastJournalNotifiedSession = norm;
+          sessionsLoaded = false;
+          if (followingCurrentSession && !disposed && visible()) {
+            // Refresh journald at most once per session change (only if auto-refresh is on
+            // and window is tied to session), avoiding 1 Hz journalctl polling storms.
+            if (automatic.checked && journalSince.value === 'session') {
               if (busy) refreshQueued = true;
               else void refreshLogs(true);
             }
+          }
+          return;
+        }
+        if (norm === lastKnownCurrentSession) return;
+        sessionsLoaded = false;
+        if (followingCurrentSession && !disposed && visible()) {
+          if (busy) {
+            if (norm !== pendingNotifiedSession) {
+              pendingNotifiedSession = norm;
+              refreshQueued = true;
+            }
+          } else {
+            pendingNotifiedSession = norm;
+            void refreshLogs(true);
           }
         }
       },
@@ -1355,6 +1373,9 @@
     const dismissedSubsystems = new Map();
     const maxDismissedKeys = 256;
     let currentSessionId = String(options.sessionId || '').trim();
+    let currentSessionStartedAt = typeof options.sessionStartedAt === 'number' && Number.isFinite(options.sessionStartedAt)
+      ? options.sessionStartedAt
+      : null;
     const levelLabels = {blocked: '阻塞', critical: '严重', error: '报错', warning: '告警'};
     const severityRank = {warning: 1, error: 2, critical: 3, blocked: 3};
 
@@ -1648,15 +1669,39 @@
       return Boolean(normalized && retiredSessions.has(normalized));
     }
 
-    function setSessionId(nextId) {
+    function setSessionId(nextId, meta = {}) {
       const normalized = String(nextId || '').trim();
-      if (!normalized || normalized === currentSessionId) return false;
-      if (retiredSessions.has(normalized)) return false;
+      if (!normalized) return false;
+      const authoritative = Boolean(meta && meta.authoritative);
+      const rawStartedAt = meta && typeof meta.startedAt === 'number' && Number.isFinite(meta.startedAt)
+        ? meta.startedAt
+        : null;
+      if (authoritative) {
+        retiredSessions.delete(normalized);
+      }
+      if (normalized === currentSessionId) {
+        if (rawStartedAt !== null && (authoritative || currentSessionStartedAt === null)) {
+          currentSessionStartedAt = rawStartedAt;
+        }
+        return false;
+      }
+      if (!authoritative && retiredSessions.has(normalized)) return false;
+      if (
+        !authoritative
+        && rawStartedAt !== null
+        && currentSessionStartedAt !== null
+        && rawStartedAt < currentSessionStartedAt
+      ) {
+        // Out-of-order older session response: ignore without retiring the live session.
+        rememberRetiredSession(normalized);
+        return false;
+      }
       const hadPreviousSession = Boolean(currentSessionId);
       if (hadPreviousSession) {
         rememberRetiredSession(currentSessionId);
       }
       currentSessionId = normalized;
+      currentSessionStartedAt = rawStartedAt;
       if (hadPreviousSession) {
         clearAll();
       }
@@ -1673,10 +1718,25 @@
       }
     });
 
-    function syncBlockers(blockers) {
+    function syncBlockers(blockers, syncOptions = {}) {
       if (blockers && typeof blockers.session_id === 'string' && blockers.session_id.trim()) {
-        if (isRetiredSession(blockers.session_id)) return;
-        setSessionId(blockers.session_id);
+        const authoritative = Boolean(syncOptions && syncOptions.authoritative);
+        const startedAt = typeof blockers.session_started_at === 'number' && Number.isFinite(blockers.session_started_at)
+          ? blockers.session_started_at
+          : null;
+        if (!authoritative && isRetiredSession(blockers.session_id)) return;
+        if (
+          !authoritative
+          && currentSessionId
+          && blockers.session_id.trim() !== currentSessionId
+          && startedAt !== null
+          && currentSessionStartedAt !== null
+          && startedAt < currentSessionStartedAt
+        ) {
+          rememberRetiredSession(blockers.session_id);
+          return;
+        }
+        setSessionId(blockers.session_id, {authoritative, startedAt});
       }
       const cleared = (currentSessionId && doc) ? loadClearedState(doc, currentSessionId) : null;
       const items = blockers && Array.isArray(blockers.items) ? blockers.items : [];
@@ -1841,6 +1901,7 @@
       isLogEntryBlockedByCapacity,
       setActionHandler,
       setSessionId,
+      getSessionId: () => currentSessionId,
       isRetiredSession,
       clear: clearAll,
       size: () => cards.size,
@@ -1864,6 +1925,7 @@
     let timer = null;
     let disposed = false;
     let lastSessionId = '';
+    let lastSessionStartedAt = null;
     let lastSummary = [];
     let baselineReady = false;
     const retiredBadgeSessions = new Set();
@@ -1949,10 +2011,30 @@
             const data = await response.json();
             if (disposed) return;
             const nextSession = String(data.session_id || '').trim();
+            const nextStartedAt = typeof data.session_started_at === 'number' && Number.isFinite(data.session_started_at)
+              ? data.session_started_at
+              : null;
+            const alertCurrentSession = typeof alertCenter?.getSessionId === 'function'
+              ? String(alertCenter.getSessionId() || '').trim()
+              : '';
+            if (nextSession && alertCurrentSession && nextSession === alertCurrentSession) {
+              retiredBadgeSessions.delete(nextSession);
+            }
             if (
               nextSession
               && (retiredBadgeSessions.has(nextSession) || Boolean(alertCenter?.isRetiredSession?.(nextSession)))
             ) {
+              return;
+            }
+            if (
+              lastSessionId
+              && nextSession
+              && nextSession !== lastSessionId
+              && nextStartedAt !== null
+              && lastSessionStartedAt !== null
+              && nextStartedAt < lastSessionStartedAt
+            ) {
+              rememberRetiredBadgeSession(nextSession);
               return;
             }
             if (lastSessionId && nextSession && nextSession !== lastSessionId) {
@@ -1964,14 +2046,15 @@
               seenErrorIds.clear();
               seenWarningIds.clear();
               if (typeof alertCenter?.setSessionId === 'function') {
-                alertCenter.setSessionId(nextSession);
+                alertCenter.setSessionId(nextSession, {startedAt: nextStartedAt});
               } else {
                 alertCenter?.clear?.();
               }
             }
             if (nextSession) {
               lastSessionId = nextSession;
-              alertCenter?.setSessionId?.(nextSession);
+              if (nextStartedAt !== null) lastSessionStartedAt = nextStartedAt;
+              alertCenter?.setSessionId?.(nextSession, {startedAt: nextStartedAt});
             }
             lastSummary = Array.isArray(data.summary) ? data.summary : [];
             applyBadge();

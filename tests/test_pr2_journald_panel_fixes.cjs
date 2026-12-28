@@ -297,3 +297,106 @@ test('explainEntry provides distinct groupKey for all branches and alert cards n
     dom.window.close();
   }
 });
+
+test('notifySessionId self-heals after failed fetch with auto-refresh off and handles alpha->beta->alpha on journal tab', async () => {
+  const dom = new JSDOM('<article id="logs"></article>');
+  const doc = dom.window.document;
+  Object.defineProperty(doc, 'hidden', {get: () => false});
+  const root = doc.querySelector('#logs');
+  root.getClientRects = () => [{}];
+
+  let currentSession = 'alpha';
+  let failSessionsOnce = false;
+  let sessionFetches = 0;
+  let journalFetches = 0;
+
+  const panel = mount(root, {
+    fetch: (url) => {
+      const s = String(url);
+      if (s === '/api/logs/sessions') {
+        sessionFetches += 1;
+        if (failSessionsOnce) {
+          failSessionsOnce = false;
+          return Promise.reject(new Error('502 restarting'));
+        }
+        return Promise.resolve(response({
+          sessions: [
+            {id: 'alpha', label: 'Alpha', current: currentSession === 'alpha'},
+            {id: 'beta', label: 'Beta', current: currentSession === 'beta'},
+          ],
+          current_session_id: currentSession,
+        }));
+      }
+      if (s.startsWith('/api/logs/journal?')) {
+        journalFetches += 1;
+        return Promise.resolve(response(makeJournalBody([], 's=j3;i=1')));
+      }
+      return Promise.resolve(response({
+        session_id: currentSession,
+        entries: [],
+        priority_entries: [],
+        incidents: [],
+        summary: [],
+        cursor: 0,
+        has_more: false,
+      }));
+    },
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+  });
+
+  try {
+    await settle();
+    // Turn off auto-refresh on logs tab, fail once during restart to beta, then retry notifySessionId('beta').
+    const autoCheck = root.querySelectorAll('input[type=checkbox]')[1];
+    autoCheck.checked = false;
+    autoCheck.dispatchEvent(new dom.window.Event('change'));
+    await settle();
+
+    currentSession = 'beta';
+    failSessionsOnce = true;
+    const beforeFail = sessionFetches;
+    panel.notifySessionId('beta');
+    await settle();
+    assert.equal(sessionFetches, beforeFail + 1);
+
+    // Must NOT drop subsequent notifySessionId('beta') after earlier fetch failed!
+    panel.notifySessionId('beta');
+    await settle();
+    assert.equal(sessionFetches, beforeFail + 2);
+    assert.equal(panel.model.session, 'beta');
+
+    // Re-enable auto-refresh, switch to journal tab, verify beta->alpha->beta triggers journal refresh on each change.
+    autoCheck.checked = true;
+    autoCheck.dispatchEvent(new dom.window.Event('change'));
+    await settle();
+    root.querySelector('.diagnostic-log-tab[data-level="journal"]').click();
+    await settle();
+    const j0 = journalFetches;
+    panel.notifySessionId('alpha');
+    await settle();
+    assert.equal(journalFetches, j0 + 1);
+    panel.notifySessionId('beta');
+    await settle();
+    assert.equal(journalFetches, j0 + 2);
+  } finally {
+    panel.dispose();
+    dom.window.close();
+  }
+});
+
+test('createAlertCenter ignores older out-of-order session_started_at without retiring live session', () => {
+  const dom = new JSDOM('<div id="alerts"></div>');
+  const container = dom.window.document.querySelector('#alerts');
+  const center = createAlertCenter(container, {window: dom.window, maxVisible: 5});
+  try {
+    assert.equal(center.setSessionId('S2', {authoritative: true, startedAt: 2000}), true);
+    assert.equal(center.setSessionId('S1', {startedAt: 1000}), false);
+    assert.equal(center.getSessionId(), 'S2');
+    assert.equal(center.isRetiredSession('S2'), false);
+    assert.equal(center.isRetiredSession('S1'), true);
+  } finally {
+    center.dispose();
+    dom.window.close();
+  }
+});

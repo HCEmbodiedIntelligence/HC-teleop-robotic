@@ -207,3 +207,106 @@ def test_query_reverse_fallback_bounds_entries_to_primary_snapshot_cursor():
     assert res['cursor'] == 's=rev;i=0'
     msgs = [e['message'] for e in res['entries']]
     assert msgs == ['buried earlier error']
+
+
+def test_initial_poll_does_not_double_spawn_on_unrelated_permission_error():
+    seen_cmds: list[list[str]] = []
+
+    def perm_denied_runner(cmd: list[str]):
+        seen_cmds.append(list(cmd))
+        return SimpleNamespace(returncode=1, stdout='', stderr='Failed to open journal: Permission denied')
+
+    src = JournaldLogSource(
+        identifiers=['hc-middleware'],
+        since_epoch=time.time() - 5.0,
+        max_lines=10,
+        min_level='warning',
+        runner=perm_denied_runner,
+    )
+    assert src.poll() == []
+    assert len(seen_cmds) == 1
+    assert '--lines=+10' in seen_cmds[0]
+    assert 'Permission denied' in src.status()['last_error']
+
+
+def test_query_reverse_fallback_filters_same_microsecond_and_newer_burst_before_limit():
+    now_us = int(time.time() * 1_000_000)
+
+    def burst_runner(cmd: list[str]):
+        if '--priority=0..6' in cmd:
+            rows = [
+                _jrow(f's=burst;i={i}', now_us - i * 100, 6, f'[INFO] flood {i}')
+                for i in range(4000)
+            ]
+            return SimpleNamespace(returncode=0, stdout='\n'.join(rows), stderr='')
+        # 5 concurrent newer/same-microsecond native errors arrive ahead of the buried error
+        # with limit=2: pre-limit filtering must skip all 5 and still return the buried errors.
+        rows = [
+            _jrow('s=burst;i=fut4', now_us + 4000, 3, 'newer-4'),
+            _jrow('s=burst;i=fut3', now_us + 3000, 3, 'newer-3'),
+            _jrow('s=burst;i=fut2', now_us + 2000, 3, 'newer-2'),
+            _jrow('s=burst;i=fut1', now_us + 1000, 3, 'newer-1'),
+            _jrow('s=burst;i=same_us', now_us, 3, 'same-microsecond-after-cursor'),
+            _jrow('s=burst;i=old1', now_us - 4_000_000, 3, 'buried-1'),
+            _jrow('s=burst;i=old2', now_us - 5_000_000, 3, 'buried-2'),
+        ]
+        return SimpleNamespace(returncode=0, stdout='\n'.join(rows), stderr='')
+
+    src = JournaldLogSource(identifiers=['hc-middleware'], runner=burst_runner)
+    res = src.query(scope='hc', priority='error', lines=2)
+    assert res['cursor'] == 's=burst;i=0'
+    assert [e['message'] for e in res['entries']] == ['buried-2', 'buried-1']
+
+
+def test_multiline_exception_dedup_matches_error_line_not_trailing_context(tmp_path):
+    import logging
+    import sys
+    from middleware.core.diagnostic_logs import DiagnosticLogHandler, DiagnosticLogs
+
+    folder = tmp_path / 'runtime/teleop_logs/session_ml/middleware'
+    folder.mkdir(parents=True)
+    now_us = int(time.time() * 1_000_000)
+    batches: list[SimpleNamespace] = []
+    service = DiagnosticLogs(
+        tmp_path,
+        folder,
+        poll_interval=0.02,
+        journald_identifiers=['hc-middleware'],
+        journald_runner=lambda _c: batches.pop(0) if batches else SimpleNamespace(returncode=0, stdout=''),
+    ).start()
+    try:
+        handler = DiagnosticLogHandler(service)
+        try:
+            raise ValueError('bad joint limit exceeded\nfield=shoulder_pitch')
+        except ValueError:
+            ei = sys.exc_info()
+        handler.handle(logging.LogRecord('middleware.core.app', logging.ERROR, __file__, 1, 'op failed', (), ei))
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and not service.snapshot(limit=500, priority=False)['entries']:
+            time.sleep(0.02)
+
+        batches.append(
+            SimpleNamespace(
+                returncode=0,
+                stdout='\n'.join([
+                    _jrow(
+                        's=ml;i=1',
+                        now_us,
+                        3,
+                        'Traceback (most recent call last):\n  File "x.py", line 1\nValueError: bad joint limit exceeded\nfield=shoulder_pitch',
+                    ),
+                    _jrow('s=ml;i=2', now_us + 1000, 3, 'distinct fatal error sentinel'),
+                ]),
+            )
+        )
+        deadline = time.monotonic() + 2.0
+        entries = []
+        while time.monotonic() < deadline:
+            entries = service.snapshot(limit=500, priority=False)['entries']
+            if any('distinct fatal error sentinel' in e['message'] for e in entries):
+                break
+            time.sleep(0.02)
+        mw_j = [e['message'] for e in entries if str(e.get('source') or '').startswith('journald:')]
+        assert len(mw_j) == 1 and 'distinct fatal error sentinel' in mw_j[0]
+    finally:
+        service.close()
