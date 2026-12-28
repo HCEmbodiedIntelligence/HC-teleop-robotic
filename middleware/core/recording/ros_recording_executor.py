@@ -323,6 +323,28 @@ def _salvage_node_waitables(node: Any, obs: Any = None) -> None:
             pass
 
 
+def _resolve_parent_guard() -> tuple[int, Any]:
+    """Capture initial parent PID and multiprocessing parent handle for orphan detection."""
+    expected_ppid = os.getppid()
+    parent_proc = mp.parent_process()
+    if parent_proc is not None and getattr(parent_proc, "pid", None):
+        expected_ppid = int(parent_proc.pid)
+    return expected_ppid, parent_proc
+
+
+def _parent_exited(expected_ppid: int, parent_proc: Any) -> bool:
+    """Return True if the parent process that spawned this worker has exited."""
+    if parent_proc is not None:
+        try:
+            if not parent_proc.is_alive():
+                return True
+        except Exception:
+            pass
+    if expected_ppid > 1 and os.getppid() != expected_ppid:
+        return True
+    return False
+
+
 def _raw_recording_process(
     config: dict[str, Any],
     subscriptions: list[dict[str, Any]],
@@ -479,15 +501,38 @@ def _raw_recording_process(
     prepared_until = 0.0
     capture_seen = False
     has_capture_subscriptions = False
+    prepared_active = False
+    warming_up = False
+    prepare_gen = 0
+    last_status = 0.0
+    expected_ppid, parent_proc = _resolve_parent_guard()
+    last_parent_check = time.monotonic() - 0.25
+    parent_gone = False
+
+    def parent_has_exited() -> bool:
+        nonlocal last_parent_check, parent_gone
+        if parent_gone:
+            return True
+        now_mono = time.monotonic()
+        if now_mono - last_parent_check < 0.25:
+            return False
+        last_parent_check = now_mono
+        if _parent_exited(expected_ppid, parent_proc):
+            parent_gone = True
+            return True
+        return False
 
     def publish_status(state: str, error: str | None = None) -> None:
+        nonlocal last_status
         flush_pending_events()
         now = time.monotonic()
+        last_status = now
         _put_latest(
             status_queue,
             {
                 "state": state,
                 "active": accepting_event.is_set(),
+                "prepare_gen": prepare_gen,
                 "active_subscriptions": len(ros_subscriptions),
                 "idle_monitor_subscriptions": len(
                     idle_topics.intersection(ros_subscriptions)
@@ -638,7 +683,12 @@ def _raw_recording_process(
                     hdr_sec = _cdr_header_stamp_sec(raw_data, msg_type)
                     if hdr_sec is not None:
                         latest_clock_info[topic] = (hdr_sec, entry_wall_ns / 1e9)
-                if has_capture_subscriptions and not accepting_event.is_set() and topic not in seen_in_prepared:
+                if (
+                    (prepared_active or has_capture_subscriptions)
+                    and not warming_up
+                    and not accepting_event.is_set()
+                    and topic not in seen_in_prepared
+                ):
                     seen_in_prepared.add(topic)
                     if len(seen_in_prepared) >= len(subscriptions):
                         publish_status("ready")
@@ -729,15 +779,22 @@ def _raw_recording_process(
 
         def activate_subscriptions() -> None:
             nonlocal prepared_until, capture_seen, capture_active, has_capture_subscriptions
+            nonlocal prepared_active, warming_up, prepare_gen, last_status
             # A second prepare can arrive while spin_once is pre-filling the
             # first reader. If the first live callback already flushed this
             # exact window, acknowledge it without flushing or resetting twice.
             if (capture_active and accepting_event.is_set()
                     and active_window is not None and active_window == window_id()):
+                prepare_gen += 1
+                publish_status("recording")
+                last_status = time.monotonic()
                 subscriptions_ready_event.set()
                 return
+            prepare_gen += 1
             prepared_until = time.monotonic() + 30.0
             capture_seen = accepting_event.is_set()
+            prepared_active = not capture_seen
+            warming_up = True
             gate.reset()
             capture_active = False
             latest_clock_info.clear()
@@ -747,82 +804,90 @@ def _raw_recording_process(
                 message_counts[topic] = 0
             for key in counters:
                 counters[key] = 0
-            # Ordinary recording reuses its persistent warm readers with
-            # unchanged DDS identity across capture boundaries. Other streams
-            # and snapshot/correction modes use configured recording QoS.
-            existing_sources = set(ros_subscriptions)
-            newly_created: list[tuple[str, str]] = []
-            ordinary = sensor_window and capture_window.enabled()
-            for item in subscriptions:
-                topic_name = str(item["topic"])
-                for source in recording_inputs(topic_name, config):
-                    was_new = source not in existing_sources
-                    create_subscription(item, source, recording=True,
-                                        warm=ordinary and item['topic'] in warm_topics)
-                    if was_new:
-                        newly_created.append((source, topic_name))
-            # Even an all-camera worker needs to restore its warm QoS after a
-            # frozen capture that subscribed to the same topics with different QoS.
-            has_capture_subscriptions = any(source not in idle_topics or mode == 'recording'
-                                            for source, mode in subscription_modes.items())
-            # Move newly created incompatible-QoS handlers before discovery/preroll spin_once
-            # so initial mismatch events are captured by qos_observer instead of swallowed.
-            if qos_observer is not None:
-                try:
-                    qos_observer.refresh()
-                except Exception:
-                    pass
-            # Wait briefly (up to 0.45s) for newly-added capture subscriptions that
-            # already have active publishers to complete DDS discovery and receive a
-            # first sample before opening the recording gate, then pre-fill SensorPreroll.
-            if newly_created and not stop_event.is_set():
-                try:
-                    pending_topics = {
-                        topic_name
-                        for source, topic_name in newly_created
-                        if node.count_publishers(source) > 0 and message_counts.get(topic_name, 0) == 0
-                    }
-                except Exception:
-                    pending_topics = set()
-                if pending_topics:
-                    wait_deadline = time.monotonic() + 0.45
-                    while (
-                        not stop_event.is_set()
-                        and not accepting_event.is_set()
-                        and not reset_event.is_set()
-                        and time.monotonic() < wait_deadline
-                        and any(message_counts.get(t, 0) == 0 for t in pending_topics)
-                    ):
-                        executor.spin_once(timeout_sec=0.01)
-                    flush_pending_events()
-                if sensor_window and capture_window.enabled():
-                    preroll_deadline = time.monotonic() + 0.26
-                    while (
-                        not stop_event.is_set()
-                        and not accepting_event.is_set()
-                        and not reset_event.is_set()
-                        and time.monotonic() < preroll_deadline
-                    ):
-                        executor.spin_once(timeout_sec=0.01)
-                    flush_pending_events()
-                if not accepting_event.is_set():
-                    for t in timestamps:
-                        timestamps[t].clear()
-                        message_counts[t] = 0
-                    for k in counters:
-                        counters[k] = 0
-                    seen_in_prepared.clear()
-            if not reset_event.is_set():
+            try:
+                # Ordinary recording reuses its persistent warm readers with
+                # unchanged DDS identity across capture boundaries. Other streams
+                # and snapshot/correction modes use configured recording QoS.
+                existing_sources = set(ros_subscriptions)
+                newly_created: list[tuple[str, str]] = []
+                ordinary = sensor_window and capture_window.enabled()
+                for item in subscriptions:
+                    topic_name = str(item["topic"])
+                    for source in recording_inputs(topic_name, config):
+                        was_new = source not in existing_sources
+                        create_subscription(item, source, recording=True,
+                                            warm=ordinary and item['topic'] in warm_topics)
+                        if was_new:
+                            newly_created.append((source, topic_name))
+                # Even an all-camera worker needs to restore its warm QoS after a
+                # frozen capture that subscribed to the same topics with different QoS.
+                has_capture_subscriptions = any(source not in idle_topics or mode == 'recording'
+                                                for source, mode in subscription_modes.items())
+                # Move newly created incompatible-QoS handlers before discovery/preroll spin_once
+                # so initial mismatch events are captured by qos_observer instead of swallowed.
                 if qos_observer is not None:
                     try:
                         qos_observer.refresh()
                     except Exception:
                         pass
+                # Wait briefly (up to 0.45s) for newly-added capture subscriptions that
+                # already have active publishers to complete DDS discovery and receive a
+                # first sample before opening the recording gate, then pre-fill SensorPreroll.
+                if newly_created and not stop_event.is_set():
+                    try:
+                        pending_topics = {
+                            topic_name
+                            for source, topic_name in newly_created
+                            if node.count_publishers(source) > 0 and message_counts.get(topic_name, 0) == 0
+                        }
+                    except Exception:
+                        pending_topics = set()
+                    if pending_topics:
+                        wait_deadline = time.monotonic() + 0.45
+                        while (
+                            not stop_event.is_set()
+                            and not parent_has_exited()
+                            and not accepting_event.is_set()
+                            and not reset_event.is_set()
+                            and time.monotonic() < wait_deadline
+                            and any(message_counts.get(t, 0) == 0 for t in pending_topics)
+                        ):
+                            executor.spin_once(timeout_sec=0.01)
+                        flush_pending_events()
+                    if sensor_window and capture_window.enabled():
+                        preroll_deadline = time.monotonic() + 0.26
+                        while (
+                            not stop_event.is_set()
+                            and not parent_has_exited()
+                            and not accepting_event.is_set()
+                            and not reset_event.is_set()
+                            and time.monotonic() < preroll_deadline
+                        ):
+                            executor.spin_once(timeout_sec=0.01)
+                        flush_pending_events()
+                    if not accepting_event.is_set():
+                        for t in timestamps:
+                            timestamps[t].clear()
+                            message_counts[t] = 0
+                        for k in counters:
+                            counters[k] = 0
+                        seen_in_prepared.clear()
+            finally:
+                warming_up = False
+            if accepting_event.is_set():
+                prepared_active = False
+            if not reset_event.is_set() and not parent_gone:
+                if qos_observer is not None:
+                    try:
+                        qos_observer.refresh()
+                    except Exception:
+                        pass
+                publish_status("recording" if accepting_event.is_set() else "ready")
+                last_status = time.monotonic()
                 subscriptions_ready_event.set()
-                publish_status("ready")
 
         def deactivate_capture_subscriptions() -> None:
-            nonlocal capture_seen, has_capture_subscriptions
+            nonlocal capture_seen, has_capture_subscriptions, prepared_active
             flush_pending_events()
             for source in list(ros_subscriptions):
                 if source not in idle_topics:
@@ -838,6 +903,7 @@ def _raw_recording_process(
                     pass
             capture_seen = False
             has_capture_subscriptions = False
+            prepared_active = False
             subscriptions_ready_event.clear()
             publish_status("monitoring")
 
@@ -858,14 +924,23 @@ def _raw_recording_process(
         publish_status("monitoring" if ros_subscriptions else "standby")
         last_status = time.monotonic()
         while not stop_event.is_set():
+            if parent_has_exited():
+                _LOG.warning(
+                    "Parent process exited; stopping raw recording worker (%s)",
+                    reader_group,
+                )
+                break
             if reset_event.is_set():
                 reset_event.clear()
                 activate_subscriptions()
+                if parent_gone:
+                    break
                 if reset_event.is_set():
                     continue
             accepting = accepting_event.is_set()
             if accepting:
                 capture_seen = True
+                prepared_active = False
                 begin_capture()
             elif _should_release_subscriptions(
                 has_subscriptions=has_capture_subscriptions,
@@ -875,6 +950,11 @@ def _raw_recording_process(
                 prepared_until=prepared_until,
             ):
                 deactivate_capture_subscriptions()
+            elif prepared_active and (capture_seen or time.monotonic() >= prepared_until):
+                prepared_active = False
+                capture_seen = False
+                subscriptions_ready_event.clear()
+                publish_status("monitoring" if ros_subscriptions else "standby")
             if not accepting:
                 capture_active = False
             if ros_subscriptions:
@@ -896,9 +976,10 @@ def _raw_recording_process(
             else:
                 stop_event.wait(0.05)
             now = time.monotonic()
+            ready_active = prepared_active or has_capture_subscriptions
             status_interval = (
                 0.05
-                if (has_capture_subscriptions and not accepting and len(seen_in_prepared) < len(subscriptions))
+                if (ready_active and not accepting and len(seen_in_prepared) < len(subscriptions))
                 else 0.5
             )
             if now - last_status >= status_interval:
@@ -906,7 +987,7 @@ def _raw_recording_process(
                     "recording"
                     if accepting
                     else "ready"
-                    if has_capture_subscriptions
+                    if ready_active
                     else "monitoring"
                     if ros_subscriptions
                     else "standby"
@@ -994,6 +1075,7 @@ class RosRecordingExecutor:
         self._workers = []
         for index, (name, items) in enumerate(groups):
             self._workers.append(dict(name=name, subscriptions=items, process=None, status={},
+                expected_prepare_gen=0, last_prepare_gen=0,
                 reset=self._reset_event if index == 0 else self._mp.Event(),
                 ready=self._subscriptions_ready_event if index == 0 else self._mp.Event(),
                 status_queue=self._status_queue if index == 0 else self._mp.Queue(maxsize=4)))
@@ -1018,27 +1100,45 @@ class RosRecordingExecutor:
         }
 
     def start(self) -> None:
-        if not self.config.get("enabled", True) or self._process is not None:
+        if not self.config.get("enabled", True):
             return
-        resources = self.recorder.ipc_resources()
-        event_queue, accepting_event, dropped_counter = resources[:3]
-        self._stop_event.clear()
-        for worker in self._workers:
-            worker['ready'].clear()
-            worker_config = self.config
-            if self._isolated_readers:
-                worker_config = {**self.config,
-                    'node_name': self.config.get('node_name', 'hc_teleop_middleware')+'_'+worker['name'],
-                    '_normal_recording_priority': self._normal_priority, '_recording_reader_group': worker['name']}
-            proc = self._mp.Process(
-                target=_raw_recording_process,
-                args=(worker_config, worker['subscriptions'], event_queue, accepting_event,
-                    dropped_counter, self._stop_event, worker['reset'], worker['ready'],
-                    worker['status_queue'], resources, self._capture_window),
-                name='ros-cdr-recorder-'+worker['name'] if self._isolated_readers else 'ros-cdr-recorder',
-                daemon=True)
-            proc.start()
-            with self._refresh_lock:
+        with self._refresh_lock:
+            if self._process is not None:
+                return
+            resources = self.recorder.ipc_resources()
+            event_queue, accepting_event, dropped_counter = resources[:3]
+            self._stop_event.clear()
+            for worker in self._workers:
+                while True:
+                    try:
+                        worker['status_queue'].get_nowait()
+                    except queue.Empty:
+                        break
+                worker['status'] = {}
+                worker['expected_prepare_gen'] = 0
+                worker['last_prepare_gen'] = 0
+                worker['reset'].clear()
+                worker['ready'].clear()
+            with self._lock:
+                self._status.update(state="starting", active=False, error=None)
+            for worker in self._workers:
+                worker_config = {
+                    **self.config,
+                    '_normal_recording_priority': self._normal_priority,
+                    '_recording_reader_group': worker['name'],
+                }
+                if self._isolated_readers:
+                    worker_config['node_name'] = (
+                        self.config.get('node_name', 'hc_teleop_middleware') + '_' + worker['name']
+                    )
+                proc = self._mp.Process(
+                    target=_raw_recording_process,
+                    args=(worker_config, worker['subscriptions'], event_queue, accepting_event,
+                        dropped_counter, self._stop_event, worker['reset'], worker['ready'],
+                        worker['status_queue'], resources, self._capture_window),
+                    name='ros-cdr-recorder-'+worker['name'] if self._isolated_readers else 'ros-cdr-recorder',
+                    daemon=True)
+                proc.start()
                 worker['process'] = proc
                 if self._process is None:
                     self._process = proc  # Existing primary-reader diagnostics.
@@ -1059,21 +1159,43 @@ class RosRecordingExecutor:
                 self._status.update(state='draining', active=False)
             if self.recorder.status().get('error'):
                 raise RuntimeError('writer failed while ROS input was draining; source is incomplete')
-        with self._refresh_lock:
-            self._process = None
+        self._refresh_status()
+        with self._refresh_lock, self._lock:
+            has_error = False
             for worker in self._workers:
+                if worker['status'].get('state') == 'error' or worker['status'].get('error'):
+                    has_error = True
+                    worker['status']['active'] = False
+                else:
+                    worker['status'].update(state='stopped', active=False)
                 worker['process'] = None
-        with self._lock:
-            self._status.update(state="stopped", active=False)
+            self._process = None
+            self._status.update(
+                state="error" if has_error else "stopped",
+                active=False,
+                readers=[{**worker['status'], 'group': worker['name']} for worker in self._workers],
+            )
 
     def _refresh_status(self) -> None:
         with self._refresh_lock:
             for worker in self._workers:
+                expected_gen = int(worker.get('expected_prepare_gen', 0))
                 while True:
                     try:
-                        worker['status'] = worker['status_queue'].get_nowait()
+                        item = worker['status_queue'].get_nowait()
                     except queue.Empty:
                         break
+                    if isinstance(item, dict) and 'prepare_gen' in item:
+                        worker['last_prepare_gen'] = max(
+                            int(worker.get('last_prepare_gen', 0)),
+                            int(item['prepare_gen']),
+                        )
+                        if (
+                            item.get('state') not in {'error', 'stopped'}
+                            and int(item['prepare_gen']) < expected_gen
+                        ):
+                            continue
+                    worker['status'] = item
                 process = worker['process']
                 if process is not None and not process.is_alive() and worker['status'].get('state') not in {'error', 'stopped'}:
                     if self._stop_event.is_set() and process.exitcode == 0:
@@ -1145,13 +1267,29 @@ class RosRecordingExecutor:
     def prepare_recording(self) -> None:
         if not self.config.get("enabled", True):
             return
-        if self._process is None:
-            self.start()
+        self.start()
         self._gate.reset()
-        for worker in self._workers:
-            worker['ready'].clear()
-            worker['reset'].set()
-        with self._lock:
+        with self._refresh_lock, self._lock:
+            for worker in self._workers:
+                if isinstance(worker.get('status'), dict) and 'prepare_gen' in worker['status']:
+                    worker['last_prepare_gen'] = max(
+                        int(worker.get('last_prepare_gen', 0)),
+                        int(worker['status']['prepare_gen']),
+                    )
+                while True:
+                    try:
+                        drained = worker['status_queue'].get_nowait()
+                    except queue.Empty:
+                        break
+                    if isinstance(drained, dict) and 'prepare_gen' in drained:
+                        worker['last_prepare_gen'] = max(
+                            int(worker.get('last_prepare_gen', 0)),
+                            int(drained['prepare_gen']),
+                        )
+                worker['expected_prepare_gen'] = int(worker.get('last_prepare_gen', 0)) + 1
+                worker['status'] = {}
+                worker['ready'].clear()
+                worker['reset'].set()
             self._status.update(
                 received=0,
                 recorded=0,
@@ -1159,6 +1297,7 @@ class RosRecordingExecutor:
                 rejected=0,
                 serialization_errors=0,
                 preroll_recorded=0,
+                topic_health={},
             )
         deadline = time.monotonic()+5.
         for worker in self._workers:
@@ -1167,6 +1306,12 @@ class RosRecordingExecutor:
                 error = self._status.get('error')
                 raise TimeoutError(f"ROS {worker['name']} recording subscriptions did not become ready within 5 seconds"
                     + (f": {error}" if error else ''))
+            with self._refresh_lock:
+                worker['last_prepare_gen'] = max(
+                    int(worker.get('last_prepare_gen', 0)),
+                    int(worker.get('expected_prepare_gen', 0)),
+                )
+        self._refresh_status()
 
     def _resolve_ready_timeout_sec(self, override: float | None = None) -> float:
         if override is not None:
