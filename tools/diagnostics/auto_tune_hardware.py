@@ -405,11 +405,11 @@ def plan_resource_allocation(
         x1l_pool = [
             int(c["cpu_id"])
             for c in non_ecat_rt
-            if int(c["cpu_id"]) not in {v23_cpu, ctrl_cpu, std_marvin}
+            if int(c["cpu_id"]) == std_marvin and std_marvin not in {v23_cpu, ctrl_cpu}
         ] + [
             int(c["cpu_id"])
             for c in non_ecat_rt
-            if int(c["cpu_id"]) == std_marvin and std_marvin not in {v23_cpu, ctrl_cpu}
+            if int(c["cpu_id"]) not in {v23_cpu, ctrl_cpu, std_marvin}
         ]
         if v23_cpu == ecat_cpu and x1l_pool:
             v23_cpu = x1l_pool.pop(0)

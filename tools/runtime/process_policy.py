@@ -79,14 +79,28 @@ def current_systemd_slice(proc_cgroup_path: Path = Path("/proc/self/cgroup")) ->
         lines = Path(proc_cgroup_path).read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
         return ""
+    v2_slice = ""
+    systemd_slice = ""
+    fallback_slice = ""
     for line in lines:
         parts = line.split(":", 2)
         if len(parts) != 3:
             continue
-        for seg in reversed(parts[2].strip().split("/")):
+        hierarchy, controllers, cg_path = parts[0].strip(), parts[1].strip(), parts[2].strip()
+        found = ""
+        for seg in reversed(cg_path.split("/")):
             if seg.endswith(".slice"):
-                return seg
-    return ""
+                found = seg
+                break
+        if not found:
+            continue
+        if hierarchy == "0" and controllers == "":
+            v2_slice = found
+        elif controllers == "name=systemd" and not systemd_slice:
+            systemd_slice = found
+        elif not fallback_slice:
+            fallback_slice = found
+    return v2_slice or systemd_slice or fallback_slice
 
 
 def enter_systemd_slice(
@@ -263,17 +277,25 @@ def hc_rt_slice_is_isolated(
     if len(online) < topo.min_cores:
         return False, f"degraded host ({len(online)} online CPUs < min_cores={topo.min_cores})"
     cg_set = _detect_cgroup_cpuset(proc_cgroup_path=proc_cgroup_path, cgroup_root=cgroup_root)
-    if not cg_set or not (cg_set < online):
-        # Fallback to process sched_getaffinity when unit tests mock current_systemd_slice
-        # outside a real /sys/fs/cgroup/hc-rt.slice hierarchy.
-        aff: set[int] = set()
-        if hasattr(os, "sched_getaffinity"):
-            try:
-                aff = set(os.sched_getaffinity(0)) & online
-            except OSError:
-                aff = set()
-        if not (aff and aff < online):
+    rt_allows_cpu0 = 0 in set(topo.rt_exclusive_cpus)
+    if cg_set:
+        if not (cg_set < online):
             return False, "hc-rt.slice has no AllowedCPUs isolation (unpinned/degraded slice)"
+        if 0 in cg_set and 0 in online and not rt_allows_cpu0:
+            return False, "hc-rt.slice includes CPU 0 (shared housekeeping core)"
+        return True, ""
+    # Fallback to process sched_getaffinity ONLY when no cgroup cpuset file is readable
+    # (e.g. unit tests mocking current_systemd_slice outside /sys/fs/cgroup).
+    aff: set[int] = set()
+    if hasattr(os, "sched_getaffinity"):
+        try:
+            aff = set(os.sched_getaffinity(0)) & online
+        except OSError:
+            aff = set()
+    if not (aff and aff < online):
+        return False, "hc-rt.slice has no AllowedCPUs isolation (unpinned/degraded slice)"
+    if 0 in aff and 0 in online and not rt_allows_cpu0:
+        return False, "process affinity includes CPU 0 (isolcpus/shared housekeeping core)"
     return True, ""
 
 

@@ -323,14 +323,22 @@ hc_load_cpu_topology() {
   fi
   HC_CONTROL_CPU="$(_hc_normalize_single_cpu_spec "${HC_CONTROL_CPU}")"
 
-  [[ "${_ov_marvin_cpu}" != "__UNSET__" ]] && HC_MARVIN_RT_CPU="${_ov_marvin_cpu}" || HC_MARVIN_RT_CPU="${def_marvin}"
-  [[ "${_ov_rt_excl}" != "__UNSET__" ]] && HC_RT_EXCLUSIVE_CPUS="${_ov_rt_excl}" || HC_RT_EXCLUSIVE_CPUS="${def_rt_excl}"
+  if [[ "${_ov_marvin_cpu}" != "__UNSET__" ]]; then
+    HC_MARVIN_RT_CPU="${_ov_marvin_cpu}"
+  elif [[ -z "${HC_MARVIN_RT_CPU+x}" ]]; then
+    HC_MARVIN_RT_CPU="${def_marvin}"
+  fi
+  if [[ "${_ov_rt_excl}" != "__UNSET__" ]]; then
+    HC_RT_EXCLUSIVE_CPUS="${_ov_rt_excl}"
+  elif [[ -z "${HC_RT_EXCLUSIVE_CPUS+x}" ]]; then
+    HC_RT_EXCLUSIVE_CPUS="${def_rt_excl}"
+  fi
 
   if [[ "${_ov_support}" != "__UNSET__" ]]; then
     HC_SUPPORT_CPUS="${_ov_support}"
   elif [[ "${_ov_x1_support}" != "__UNSET__" ]]; then
     HC_SUPPORT_CPUS="${_ov_x1_support}"
-  else
+  elif [[ -z "${HC_SUPPORT_CPUS+x}" ]]; then
     HC_SUPPORT_CPUS="${def_support}"
   fi
   HC_SUPPORT_CPUS="$(_hc_normalize_pool_spec "${HC_SUPPORT_CPUS}" "${def_support}")"

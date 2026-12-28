@@ -2,6 +2,10 @@
 # Motion only; does not start a driver, camera, VR receiver or middleware.
 set -euo pipefail
 PROJECT_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+_HC_CALLER_V23_RTPRIO_SET="${HC_V23_RTPRIO+1}"
+source "${PROJECT_ROOT}/tools/runtime/common_env.sh"
+hc_init_runtime_paths "${PROJECT_ROOT}"
+hc_load_cpu_topology "${PROJECT_ROOT}"
 source "${PROJECT_ROOT}/tools/runtime/motion_paths.sh"
 if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
   echo 'Usage: ./tools/run_motion.sh [ROS launch arguments, e.g. urdf_file:=...]'
@@ -31,4 +35,34 @@ URDF="$(/usr/bin/python3 -c 'import sys,yaml; from pathlib import Path; p=Path(s
 ARGS=("params_file:=${RUNTIME_DIR}/motion.yaml" "channel_config_file:=${RUNTIME_DIR}/channels.yaml"
       "sdk_config_file:=${RUNTIME_DIR}/sdk.yaml" "tool_config_file:=${PROFILE}/motion/tools.yaml" "urdf_file:=${URDF}"
       "robot_api_file:=${RUNTIME_DIR}/robot_api.resolved.yaml" "joint_state_endpoint:=/internal/robot/joint_states")
+
+_motion_in_isolated_rt_slice() {
+  local cg_file="${_HC_PROC_CGROUP_FILE:-/proc/self/cgroup}"
+  [[ -r "${cg_file}" ]] && grep -qE '(^|/)hc-rt\.slice(/|$)' "${cg_file}" 2>/dev/null || return 1
+  [[ "${HC_TOPOLOGY_ACTIVE:-0}" == "1" ]] || return 1
+  local online_file="${_HC_CPU_ONLINE_FILE:-/sys/devices/system/cpu/online}"
+  local status_file="${_HC_PROC_STATUS_FILE:-/proc/self/status}"
+  local cg_root="${_HC_CGROUP_ROOT:-/sys/fs/cgroup}"
+  local allowed_list online_list cg_eff
+  allowed_list="$(awk '/^Cpus_allowed_list:/{print $2; exit}' "${status_file}" 2>/dev/null || true)"
+  online_list="$(cat "${online_file}" 2>/dev/null | tr -d '[:space:]' || true)"
+  [[ -n "${allowed_list}" && -n "${online_list}" ]] || return 1
+  [[ "${allowed_list}" != "${online_list}" ]] || return 1
+  if [[ -r "${cg_root}/hc-rt.slice/cpuset.cpus.effective" ]]; then
+    cg_eff="$(cat "${cg_root}/hc-rt.slice/cpuset.cpus.effective" 2>/dev/null | tr -d '[:space:]' || true)"
+    [[ -z "${cg_eff}" || "${cg_eff}" != "${online_list}" ]] || return 1
+  fi
+  [[ ! "${allowed_list}" =~ (^|,)0($|,|-) ]] || return 1
+  return 0
+}
+
+# Match run_generic_controller.sh: enforce systemd hc-rt.slice as sole CPU isolator
+# and disable SCHED_FIFO when hc-rt.slice is unavailable or unpinned.
+hc_enter_systemd_slice "hc-rt.slice" "$$" "hc-motion-solver" || true
+export HC_V23_CPU="off"
+_inherited_cpus="$(awk '/^Cpus_allowed_list:/{print $2; exit}' "${_HC_PROC_STATUS_FILE:-/proc/self/status}" 2>/dev/null || true)"
+export HC_SUPPORT_CPUS="${_inherited_cpus:-off}"
+if ! _motion_in_isolated_rt_slice && ( [[ -z "${_HC_CALLER_V23_RTPRIO_SET}" ]] || hc_is_auto_exported_topology_var "HC_V23_RTPRIO" "${HC_V23_RTPRIO:-}" ); then
+  export HC_V23_RTPRIO="0"
+fi
 exec ros2 launch "${PROJECT_ROOT}/tools/motion.launch.py" "${ARGS[@]}" "$@"
