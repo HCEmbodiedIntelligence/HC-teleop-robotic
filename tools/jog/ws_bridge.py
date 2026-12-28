@@ -49,11 +49,16 @@ class WaistJogWsBridge:
         if op in {"estop", "base_stop"}:
             return True
         if op == "drag":
-            raw = cmd.get("data")
+            raw = cmd.get("cmd_json") if "cmd_json" in cmd else cmd.get("data")
             try:
                 parsed = json.loads(raw) if isinstance(raw, str) else raw
-                if isinstance(parsed, dict) and parsed and all(v is False for v in parsed.values()):
-                    return True
+                if (
+                    isinstance(parsed, dict)
+                    and parsed
+                    and set(parsed).issubset({"left", "right", "both", "mode"})
+                ):
+                    side_vals = [parsed[k] for k in ("left", "right", "both") if k in parsed]
+                    return bool(side_vals) and all(v is False for v in side_vals)
             except Exception:
                 pass
         return False
@@ -71,9 +76,9 @@ class WaistJogWsBridge:
     def set_ws_wakeup(self, cb: Callable[[], None] | None) -> None:
         has_pending = False
         with self._out_lock:
-            self._latest_cmds.clear()
-            self._latest_order.clear()
             if cb is None:
+                self._latest_cmds.clear()
+                self._latest_order.clear()
                 self._event_cmds = deque(
                     (cmd for cmd in self._event_cmds if self._is_safety_stop_cmd(cmd)),
                     maxlen=64,
@@ -137,6 +142,24 @@ class WaistJogWsBridge:
                 self._event_cmds.appendleft(cmd)
             else:
                 self._event_cmds.append(cmd)
+            cb = self._wakeup_cb
+        if cb is not None:
+            try:
+                cb()
+            except Exception:
+                pass
+
+    def requeue_safety_stop_commands(self, cmds: list[dict[str, Any]]) -> None:
+        """Re-enqueue unsent safety-stop commands to the front after a mid-batch send failure."""
+        stops = [cmd for cmd in cmds if isinstance(cmd, dict) and self._is_safety_stop_cmd(cmd)]
+        if not stops:
+            return
+        cb: Callable[[], None] | None
+        with self._out_lock:
+            cap = self._event_cmds.maxlen
+            to_push = stops[:cap] if cap is not None else stops
+            for cmd in reversed(to_push):
+                self._event_cmds.appendleft(cmd)
             cb = self._wakeup_cb
         if cb is not None:
             try:
