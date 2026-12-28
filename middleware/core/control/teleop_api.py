@@ -531,7 +531,19 @@ def register_teleop_routes(
 
     def _check_restart_conflicts() -> web.Response | None:
         recorder = getattr(runtime, "recorder", None)
-        if recorder is not None:
+        ros_obj = getattr(runtime, "ros", None)
+        ros_status_fn = getattr(ros_obj, "status", None) if ros_obj is not None else None
+        ros_state = ""
+        if callable(ros_status_fn):
+            try:
+                raw_ros_status = ros_status_fn()
+                if isinstance(raw_ros_status, dict):
+                    ros_state = str(raw_ros_status.get("state") or "").strip().lower()
+            except Exception:
+                ros_state = ""
+        control_core_crashed = ros_state == "error"
+
+        if recorder is not None and not control_core_crashed:
             if recorder.is_recording():
                 return web.json_response(
                     {"ok": False, "error": "请先停止当前录制，再重启控制进程"},
@@ -565,7 +577,7 @@ def register_teleop_routes(
                         status=409,
                     )
         player = getattr(runtime, "player", None)
-        if player is not None:
+        if player is not None and not control_core_crashed:
             player_status_fn = getattr(player, "status", None)
             if callable(player_status_fn):
                 try:
@@ -590,10 +602,9 @@ def register_teleop_routes(
                 {"ok": False, "error": "请先停止当前仿真，再重启控制进程"},
                 status=409,
             )
-        ros_obj = getattr(runtime, "ros", None)
         own_obj = getattr(ros_obj, "ownership", None) if ros_obj is not None else None
         own_state = str(getattr(own_obj, "state", "") or "").upper()
-        if own_state in {"HOLD", "AUTO", "MANUAL", "TAKEOVER", "RETURNING"}:
+        if not control_core_crashed and own_state in {"HOLD", "AUTO", "MANUAL", "TAKEOVER", "RETURNING"}:
             return web.json_response(
                 {"ok": False, "error": "请先结束当前模型控制与 DAgger 会话，再重启控制进程"},
                 status=409,
@@ -604,8 +615,11 @@ def register_teleop_routes(
         conflict = _check_restart_conflicts()
         if conflict is not None:
             return conflict
+        ros_obj = getattr(runtime, "ros", None)
+        ros_status = ros_obj.status() if ros_obj is not None and callable(getattr(ros_obj, "status", None)) else {}
+        control_core_crashed = isinstance(ros_status, dict) and str(ros_status.get("state") or "").strip().lower() == "error"
         ctrl = getattr(runtime, "control_runtime", None)
-        if ctrl is None or not getattr(ctrl, "enabled", False):
+        if not control_core_crashed and (ctrl is None or not getattr(ctrl, "enabled", False)):
             return web.json_response(
                 {
                     "ok": False,
@@ -630,12 +644,17 @@ def register_teleop_routes(
                 {
                     "ok": False,
                     "error": f"控制进程重启异常: {exc}",
-                    "control_runtime": ctrl.status(),
+                    "control_runtime": ctrl.status() if ctrl is not None else {"state": "unmanaged"},
                 },
                 status=503,
             )
-        status = ctrl.status()
-        ok = status.get("state") == "running"
+        status = ctrl.status() if ctrl is not None else {"state": "unmanaged"}
+        if ctrl is not None and getattr(ctrl, "enabled", False):
+            ok = status.get("state") == "running"
+        else:
+            new_ros = getattr(runtime, "ros", None)
+            new_ros_status = new_ros.status() if new_ros is not None and callable(getattr(new_ros, "status", None)) else {}
+            ok = isinstance(new_ros_status, dict) and new_ros_status.get("state") == "running"
         restart_msg = "控制进程已重启，请人工确认安全后解除急停" if ok else (status.get("error") or "控制进程重启失败")
         restart_out: dict[str, Any] = {
             "ok": ok,

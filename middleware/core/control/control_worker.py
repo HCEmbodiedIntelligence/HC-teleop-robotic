@@ -1107,7 +1107,7 @@ class ControlWorkerHost:
                         capture.close()
                     except Exception:
                         pass
-            for name in ("observers", "observer_ros", "status", "replay"):
+            for name in ("observers", "observer_ros", "status", "replay", "replies", "hooks", "hook_replies"):
                 if name in self.channels:
                     if (
                         name == "status"
