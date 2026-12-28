@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import multiprocessing as mp
 import os
 from pathlib import Path
 import queue
@@ -502,6 +503,25 @@ class _StartupTopicAligner:
         return flushed
 
 
+def _resolve_parent_guard(expected_ppid: int | None = None) -> tuple[int, Any]:
+    parent = mp.parent_process()
+    if expected_ppid is not None:
+        return int(expected_ppid), parent
+    if parent is not None and parent.pid is not None:
+        return int(parent.pid), parent
+    return os.getppid(), None
+
+
+def _parent_exited(expected_ppid: int, parent_proc: Any) -> bool:
+    if parent_proc is not None:
+        try:
+            if not parent_proc.is_alive():
+                return True
+        except Exception:
+            pass
+    return os.getppid() != expected_ppid
+
+
 def _mcap_writer_process(
     path: str,
     event_queue: Any,
@@ -519,6 +539,7 @@ def _mcap_writer_process(
     bulk_queue: Any = None,
     startup_align_timeout_sec: float = 0.0,
     optional_align_topics: Any = None,
+    expected_ppid: int | None = None,
 ) -> None:
     """Write MCAP in a process isolated from WebRTC and the dashboard."""
     os.environ.update(background_environment())
@@ -716,7 +737,7 @@ def _mcap_writer_process(
                 else:
                     dst.append(item)
 
-            initial_ppid = os.getppid()
+            guard_ppid, guard_parent = _resolve_parent_guard(expected_ppid)
             try:
                 while True:
                     if finish_event.is_set() and _counter_get(messages) >= _counter_get(accepted):
@@ -744,7 +765,7 @@ def _mcap_writer_process(
                         if x1l_action_buffer is not None:
                             for output in x1l_action_buffer.ready(time.time_ns()):
                                 write_event(output)
-                        if os.getppid() != initial_ppid:
+                        if _parent_exited(guard_ppid, guard_parent):
                             break
                         if bulk_queue is None:
                             try:
@@ -872,12 +893,12 @@ def _reusable_writer_process(
     parent_poll_timeout: float = 0.5,
 ):
     """Prepared correction slots reuse a warm writer process between files."""
-    initial_ppid = os.getppid()
+    guard_ppid, guard_parent = _resolve_parent_guard()
     while True:
         try:
             request = control.get(timeout=parent_poll_timeout)
         except queue.Empty:
-            if os.getppid() != initial_ppid:
+            if _parent_exited(guard_ppid, guard_parent):
                 return
             continue
         except (EOFError, OSError):
@@ -898,5 +919,8 @@ def _reusable_writer_process(
             ingress_lock,
             recording_topics,
             capture_window,
+            expected_ppid=guard_ppid,
         )
         finished.set()
+        if _parent_exited(guard_ppid, guard_parent):
+            return

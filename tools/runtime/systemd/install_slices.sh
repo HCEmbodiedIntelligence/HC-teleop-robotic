@@ -193,6 +193,29 @@ for name, body in sorted(units.items()):
     print(f"Wrote {dest}")
 PY
 
+if [[ ${#SERVICE_UNITS[@]} -gt 0 ]]; then
+  for _svc_unit in "${SERVICE_UNITS[@]}"; do
+    if [[ ! "${_svc_unit}" =~ ^[A-Za-z0-9@_.-]+\.service$ || "${_svc_unit}" == *".."* ]]; then
+      echo "ERROR: invalid systemd service unit name for --service-unit: ${_svc_unit}" >&2
+      exit 2
+    fi
+    _dropin_dir="${TARGET_DIR}/${_svc_unit}.d"
+    _dropin_dst="${_dropin_dir}/10-hc-rt-limits.conf"
+    mkdir -p "${_dropin_dir}"
+    cat > "${_dropin_dst}" <<EOF
+# Managed by HC-teleop-robotic tools/runtime/systemd/install_slices.sh
+# systemd services ignore /etc/security/limits.d; grant RTPRIO/NICE and allow
+# hc-move-to-slice sudo transitions for child workers.
+[Service]
+LimitRTPRIO=80
+LimitNICE=-20
+NoNewPrivileges=no
+EOF
+    chmod 0644 "${_dropin_dst}"
+    echo "Installed ${_dropin_dst}"
+  done
+fi
+
 if [[ "${MODE}" == "apply" ]]; then
   # Install locked-down PID-to-slice mover helper so runtime launchers and spawned
   # Python workers (control-actor, solver, recorder, artifact worker) can enter
@@ -260,29 +283,6 @@ EOF
     fi
   fi
 
-  if [[ ${#SERVICE_UNITS[@]} -gt 0 ]]; then
-    for _svc_unit in "${SERVICE_UNITS[@]}"; do
-      if [[ ! "${_svc_unit}" =~ ^[A-Za-z0-9@_.-]+\.service$ || "${_svc_unit}" == *".."* ]]; then
-        echo "ERROR: invalid systemd service unit name for --service-unit: ${_svc_unit}" >&2
-        exit 2
-      fi
-      _dropin_dir="${TARGET_DIR}/${_svc_unit}.d"
-      _dropin_dst="${_dropin_dir}/10-hc-rt-limits.conf"
-      mkdir -p "${_dropin_dir}"
-      cat > "${_dropin_dst}" <<EOF
-# Managed by HC-teleop-robotic tools/runtime/systemd/install_slices.sh
-# systemd services ignore /etc/security/limits.d; grant RTPRIO/NICE and allow
-# hc-move-to-slice sudo transitions for child workers.
-[Service]
-LimitRTPRIO=80
-LimitNICE=-20
-NoNewPrivileges=no
-EOF
-      chmod 0644 "${_dropin_dst}"
-      echo "Installed ${_dropin_dst}"
-    done
-  fi
-
   if command -v "${SYSTEMCTL_BIN}" >/dev/null 2>&1; then
     "${SYSTEMCTL_BIN}" daemon-reload
     echo "Reloaded systemd daemon."
@@ -298,10 +298,12 @@ EOF
       if [[ -z "${INSTALL_ROOT}" ]]; then
         _ext_rt_pids="$(
           {
-            pgrep -f '[j]oint_driver_redis|(^|/)[t]est_redis([[:space:]]|$)|[h]c_tj_marvin_bridge|[h]c_x1_joint_command_smoother|[h]umanoid_motion_control_node|[c]ontroller_v2_3_ros2_cpp|[c]ontrol_v2_3_ros2\.py|[o]penarmx_hc_robot_adapter' 2>/dev/null || true
+            pgrep -f '[j]oint_driver_redis|(^|/)[t]est_redis([[:space:]]|$)|[h]c_tj_marvin_bridge|[h]c_x1_joint_command_smoother|[h]umanoid_motion_control_node|[h]umanoid_driver_runtime_node|[c]ontroller_v2_3_ros2_cpp|[c]ontrol_v2_3_ros2\.py|[o]penarmx_hc_robot_adapter' 2>/dev/null || true
             for _comm in /proc/[0-9]*/task/[0-9]*/comm; do
               [[ -r "${_comm}" ]] || continue
-              if [[ "$(cat "${_comm}" 2>/dev/null || true)" == "control-actor" ]]; then
+              _tcomm=""
+              read -r _tcomm < "${_comm}" 2>/dev/null || continue
+              if [[ "${_tcomm}" == "control-actor" ]]; then
                 _pid_seg="${_comm#/proc/}"
                 printf '%s\n' "${_pid_seg%%/*}"
               fi

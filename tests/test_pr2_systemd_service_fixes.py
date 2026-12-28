@@ -184,3 +184,47 @@ def test_background_process_preserves_sched_idle_under_fenced_user_slice(tmp_pat
     )
     assert background_process._artifact_cpus == frozenset({0, 8, 9, 10, 11})
     assert len(background_process._artifact_online_cpus) == 12
+
+
+def test_mcap_writer_parent_guard_detects_early_reparent_via_mp_parent_process(monkeypatch):
+    from types import SimpleNamespace
+    from middleware.core.recording import mcap_writer_worker
+
+    # Simulate parent PID 5000 already dead & reparented to PID 1 before worker reaches its loop.
+    fake_parent = SimpleNamespace(pid=5000, is_alive=lambda: False)
+    monkeypatch.setattr(mcap_writer_worker.mp, "parent_process", lambda: fake_parent)
+    monkeypatch.setattr(mcap_writer_worker.os, "getppid", lambda: 1)
+
+    guard_ppid, guard_parent = mcap_writer_worker._resolve_parent_guard()
+    assert guard_ppid == 5000
+    assert mcap_writer_worker._parent_exited(guard_ppid, guard_parent) is True
+
+
+def test_install_slices_render_dir_emits_service_dropin_and_rescues_humanoid_driver(tmp_path):
+    script = REPO_ROOT / "tools/runtime/systemd/install_slices.sh"
+    text = script.read_text(encoding="utf-8")
+    assert "[h]umanoid_driver_runtime_node" in text
+    assert "$(cat" not in text
+
+    render_dir = tmp_path / "rendered"
+    res = subprocess.run(
+        [
+            "bash",
+            str(script),
+            "--render-dir",
+            str(render_dir),
+            "--service-unit",
+            "hc-teleop.service",
+        ],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "HC_CI_PYTHON": sys.executable, "HC_SLICE_ONLINE_CPUS": "0-11"},
+    )
+    assert res.returncode == 0, res.stderr
+    dropin = render_dir / "hc-teleop.service.d" / "10-hc-rt-limits.conf"
+    assert dropin.is_file()
+    body = dropin.read_text(encoding="utf-8")
+    assert "LimitRTPRIO=80" in body
+    assert "LimitNICE=-20" in body
+    assert "NoNewPrivileges=no" in body
+
