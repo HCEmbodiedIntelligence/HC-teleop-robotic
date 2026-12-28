@@ -177,13 +177,10 @@ def _init_artifact_worker_scheduling(
 
         topo = load_cpu_topology(prefer_mode_specific=True)
         proc_name = mp.current_process().name if process_name is None else process_name
-        # When running inside hc-background.slice (or hc-media.slice on a host
-        # with >= min_cores online CPUs), never let the 4-core slice cpuset
-        # defeat the min_cores check and silently disable SCHED_IDLE transcoding.
-        enough_cores = (
-            (online_path == '/sys/devices/system/cpu/online' and (policy.applied_slice or active_slice == 'hc-background.slice'))
-            or len(online) >= topo.min_cores
-        )
+        # When running inside an HC slice (or fenced user/system slice), `online`
+        # keeps full `host_online` so the slice cpuset does not defeat `min_cores`,
+        # while degraded `<min_cores` hosts still skip hard partitioning.
+        enough_cores = len(online) >= topo.min_cores
         if proc_name == 'hc-artifact-worker' and enough_cores and hasattr(os, 'sched_getaffinity'):
             inherited = frozenset(os.sched_getaffinity(0)) & online
             launcher_media = frozenset(topo.media_cpus) & online

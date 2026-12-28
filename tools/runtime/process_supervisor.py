@@ -62,7 +62,15 @@ def main():
 
     for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, stop)
-    if os.getppid() != args.parent:
+    def _close_pass_fd():
+        if args.pass_fd is not None and args.pass_fd >= 3:
+            try:
+                os.close(args.pass_fd)
+            except OSError:
+                pass
+
+    if stopping or os.getppid() != args.parent:
+        _close_pass_fd()
         return 1
     if args.slice:
         # Enter the target systemd cgroup v2 slice BEFORE spawning `child` so
@@ -70,11 +78,7 @@ def main():
         tag = args.slice_tag or Path(command[0]).name
         _enter_target_slice(args.slice, tag)
     if stopping or os.getppid() != args.parent:
-        if args.pass_fd is not None and args.pass_fd >= 3:
-            try:
-                os.close(args.pass_fd)
-            except OSError:
-                pass
+        _close_pass_fd()
         return 1
     if args.pass_fd is None:
         child = subprocess.Popen(command)
@@ -97,8 +101,11 @@ def main():
             if not group_members(os.getpgrp()):
                 break
             time.sleep(0.05)
-        if group_members(os.getpgrp()):
-            os.killpg(os.getpgrp(), signal.SIGKILL)
+        for pid in group_members(os.getpgrp()):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
         child.wait()
     return child.returncode if child.returncode >= 0 else 128 - child.returncode
 

@@ -738,10 +738,16 @@ def _mcap_writer_process(
                     dst.append(item)
 
             guard_ppid, guard_parent = _resolve_parent_guard(expected_ppid)
+            last_parent_check: float | None = None
             try:
                 while True:
                     if finish_event.is_set() and _counter_get(messages) >= _counter_get(accepted):
                         break
+                    now_mono = time.monotonic()
+                    if last_parent_check is None or (now_mono - last_parent_check) >= 0.25:
+                        last_parent_check = now_mono
+                        if _parent_exited(guard_ppid, guard_parent):
+                            break
                     batch = []
                     while len(batch) < 256:
                         try:
@@ -904,6 +910,8 @@ def _reusable_writer_process(
         except (EOFError, OSError):
             return
         if request is None:
+            return
+        if _parent_exited(guard_ppid, guard_parent):
             return
         path, metadata, recording_topics = request
         _mcap_writer_process(
