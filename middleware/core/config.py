@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import ipaddress
 import math
 import os
@@ -1129,6 +1130,45 @@ def _read_git_head_bytes(path: Path) -> bytes | None:
     return _probe_git_head_bytes(path)[1]
 
 
+_DEFAULTS_SAVED_SHA_RE = re.compile(rb"^# hc-last-saved-sha256:\s*([0-9a-f]{64})\s*$", re.M)
+
+
+def _sha256_hex(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _extract_defaults_saved_sha256(snapshot_bytes: bytes) -> str | None:
+    match = _DEFAULTS_SAVED_SHA_RE.search(snapshot_bytes)
+    return match.group(1).decode("ascii") if match else None
+
+
+def _stamp_defaults_snapshot(factory_bytes: bytes, saved_mw_bytes: bytes) -> bytes:
+    cleaned = _DEFAULTS_SAVED_SHA_RE.sub(b"", factory_bytes).rstrip(b"\r\n")
+    marker = f"# hc-last-saved-sha256: {_sha256_hex(saved_mw_bytes)}\n".encode("ascii")
+    return (cleaned + b"\n" + marker) if cleaned else marker
+
+
+def _is_defaults_snapshot_stale(snapshot_bytes: bytes, current_mw_bytes: bytes) -> bool:
+    saved_sha = _extract_defaults_saved_sha256(snapshot_bytes)
+    if saved_sha is None:
+        return False
+    return _sha256_hex(current_mw_bytes) != saved_sha
+
+
+def _is_profile_target_writable(path: Path) -> bool:
+    try:
+        parent_mode = path.parent.stat().st_mode
+        if (parent_mode & 0o222) == 0 or not os.access(path.parent, os.W_OK):
+            return False
+        if path.exists():
+            file_mode = path.stat().st_mode
+            if (file_mode & 0o222) == 0 or not os.access(path, os.W_OK):
+                return False
+        return True
+    except OSError:
+        return False
+
+
 def resolve_safety_tuning_defaults(
     config: dict[str, Any],
     config_dir: Path,
@@ -1194,7 +1234,11 @@ def resolve_safety_tuning_defaults(
             if candidate_dir.parent == proot:
                 git_status, raw_bytes = _probe_git_head_bytes(mw_path)
                 if raw_bytes is None and snapshot_path.is_file():
-                    raw_bytes = snapshot_path.read_bytes()
+                    snap_bytes = snapshot_path.read_bytes()
+                    if mw_path.is_file() and _is_defaults_snapshot_stale(snap_bytes, mw_path.read_bytes()):
+                        raw_bytes = mw_path.read_bytes()
+                    else:
+                        raw_bytes = snap_bytes
                 elif (
                     raw_bytes is None
                     and git_status in {"untracked", "no_git"}
@@ -1344,19 +1388,43 @@ class ConfigStore:
             root = self.path.parent / root
         return root.resolve() / active / "middleware.yaml"
 
+    def _profile_override_path(self, value: dict[str, Any]) -> Path | None:
+        from middleware.core.host_state import resolve_local_state_path
+        from .robot.robot_profiles import RobotProfileError, validate_profile_id
+
+        active = str(value.get("robot_profiles", {}).get("active") or "").strip()
+        if not active:
+            return None
+        try:
+            safe_active = validate_profile_id(active)
+        except RobotProfileError:
+            return None
+        runtime_env = os.environ.get("HC_TELEOP_RUNTIME_DIR", "").strip()
+        if runtime_env:
+            base = Path(runtime_env).expanduser().resolve()
+        else:
+            local_state = resolve_local_state_path(self.path)
+            base = local_state.parent if local_state is not None else (self.path.parent / "runtime")
+        return (base / "robot_overrides" / safe_active / "middleware.yaml").resolve()
+
     def apply_profile(self, value: dict[str, Any]) -> dict[str, Any]:
         """Load the selected robot's settings without modifying either file."""
         validated = self._runtime_selection(value)
         path = self._profile_middleware_path(validated)
         if path is None or not path.is_file():
             return validated
+        read_path = path
+        if not _is_profile_target_writable(path):
+            override_path = self._profile_override_path(validated)
+            if override_path is not None and override_path.is_file():
+                read_path = override_path
         try:
-            loaded_robot = yaml.safe_load(path.read_text(encoding="utf-8"))
+            loaded_robot = yaml.safe_load(read_path.read_text(encoding="utf-8"))
             if loaded_robot is None:
                 loaded_robot = {}
             robot = validate_robot_middleware(loaded_robot)
         except (OSError, yaml.YAMLError, ValueError) as exc:
-            raise ConfigError(f"unable to read robot middleware {path}: {exc}") from exc
+            raise ConfigError(f"unable to read robot middleware {read_path}: {exc}") from exc
         # Replace each robot-owned field, including complete lists and camera
         # settings, so no settings from the previously selected robot survive.
         for section, settings in robot.items():
@@ -1401,12 +1469,28 @@ class ConfigStore:
             if package_exists:
                 robot = validate_robot_middleware(_robot_middleware_fields(validated))
                 if not switching:
-                    defaults_snapshot = path.parent / ".middleware.defaults.yaml"
-                    if not defaults_snapshot.is_file():
+                    new_mw_bytes = yaml.safe_dump(robot, allow_unicode=True, sort_keys=False).encode("utf-8")
+                    if _is_profile_target_writable(path):
+                        defaults_snapshot = path.parent / ".middleware.defaults.yaml"
                         git_status, _ = _probe_git_head_bytes(path)
                         if git_status in {"untracked", "no_git"}:
-                            payloads[defaults_snapshot] = path.read_bytes()
-                    payloads[path] = yaml.safe_dump(robot, allow_unicode=True, sort_keys=False).encode("utf-8")
+                            current_mw_bytes = path.read_bytes()
+                            if defaults_snapshot.is_file():
+                                prev_snap = defaults_snapshot.read_bytes()
+                                base_factory = (
+                                    current_mw_bytes
+                                    if _is_defaults_snapshot_stale(prev_snap, current_mw_bytes)
+                                    else prev_snap
+                                )
+                            else:
+                                base_factory = current_mw_bytes
+                            payloads[defaults_snapshot] = _stamp_defaults_snapshot(base_factory, new_mw_bytes)
+                        payloads[path] = new_mw_bytes
+                    else:
+                        override_path = self._profile_override_path(validated)
+                        if override_path is None:
+                            raise ConfigError(f"robot middleware {path} is read-only and no writable override path is available")
+                        payloads[override_path] = new_mw_bytes
                 for section, defaults in ROBOT_MIDDLEWARE_DEFAULTS.items():
                     for key in defaults:
                         host[section].pop(key, None)
