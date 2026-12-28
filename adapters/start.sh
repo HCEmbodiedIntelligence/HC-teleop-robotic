@@ -19,6 +19,7 @@ err() { echo -e "\033[1;31m[HC-Control ERR]\033[0m $*" >&2; }
 cleanup() {
   if [[ "${_CLEANED}" -eq 1 ]]; then return; fi
   _CLEANED=1
+  trap '' HUP INT TERM
   warn "正在关闭通用逆解与遥操作控制节点..."
   hc_stop_pids "${PIDS[@]}"
   log "通用控制层已退出；外部硬件适配项目未被触碰。"

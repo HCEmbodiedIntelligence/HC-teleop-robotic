@@ -22,6 +22,7 @@ cleanup() {
     return
   fi
   _CLEANED=1
+  trap '' HUP INT TERM
   warn "正在关闭网页、VR 网关和录制进程..."
   hc_stop_pids "${PIDS[@]}"
   log "中间件已退出；硬件驱动和控制适配节点未被触碰。"
@@ -105,7 +106,7 @@ fi
 log "启动前端、系统配置、ZIP 导入与 MCAP 录制服务 (journal=${_HC_JOURNAL_MODE})..."
 if [[ "${_HC_JOURNAL_MODE}" == "systemd" ]]; then
   setsid /usr/bin/python3 "${PROJECT_ROOT}/tools/runtime/process_supervisor.py" --parent "$$" --slice hc-media.slice --slice-tag hc-middleware -- /usr/bin/python3 -u "${PROJECT_ROOT}/middleware/server.py" \
-    --config "${CONFIG_PATH}" "${SERVER_ARGS[@]}" &
+    --config "${CONFIG_PATH}" "${SERVER_ARGS[@]}" > >(trap '' HUP INT TERM; exec sed -u -E 's/(\[auth\] LAN session token[^:]*:[[:space:]]*).*/\1[REDACTED]/') 2>&1 &
 elif [[ "${_HC_JOURNAL_MODE}" == "pipe" ]]; then
   setsid /usr/bin/python3 "${PROJECT_ROOT}/tools/runtime/process_supervisor.py" --parent "$$" --slice hc-media.slice --slice-tag hc-middleware -- /usr/bin/python3 -u "${PROJECT_ROOT}/middleware/server.py" \
     --config "${CONFIG_PATH}" "${SERVER_ARGS[@]}" > >(trap '' HUP INT TERM; exec tee --output-error=warn >(trap '' HUP INT TERM; sed -u -E 's/(\[auth\] LAN session token[^:]*:[[:space:]]*).*/\1[REDACTED]/' | systemd-cat -t hc-middleware) /dev/null 2>/dev/null) 2>&1 &
