@@ -376,6 +376,7 @@
     }
     if (lower.includes('ik rejected') || lower.includes('action jump')) {
       return {
+        groupKey: 'control_action_jump_rejected',
         title: '动作目标跳变或超出安全限制，已被拦截',
         hint: '目标关节角相对当前姿态偏差过大，请检查模型/逆解输出或机器人初始位姿。',
         secondary: false,
@@ -383,6 +384,7 @@
     }
     if (kind === 'recording_failed') {
       return {
+        groupKey: 'recording_failed',
         title: '数据录制失败',
         hint: '录制过程中出现异常，请展开下方诊断字段查看详细错误。',
         secondary: false,
@@ -390,6 +392,7 @@
     }
     if (lower.includes('slam init localization failed')) {
       return {
+        groupKey: 'slam_init_localization_failed',
         title: '底盘 SLAM 定位初始化失败',
         hint: '底盘建图或定位模块启动异常，请检查激光雷达与底盘驱动。',
         secondary: false,
@@ -397,6 +400,7 @@
     }
     if (lower.includes('dashboard emergency stop')) {
       return {
+        groupKey: 'dashboard_emergency_stop',
         title: '网页控制台手动触发急停',
         hint: '操作员在网页界面点击了急停按钮。',
         secondary: false,
@@ -408,6 +412,7 @@
         || lower === 'control configuration reload; explicit resume required'
         || lower.startsWith('robot profile applied:')) {
       return {
+        groupKey: 'system_lifecycle_safety_lock',
         title: '系统启停 / 加载配置安全锁定（正常流程）',
         hint: '系统启动、切配置或停止时自动锁定输出，需手动确认恢复，不属于运行故障。',
         secondary: true,
@@ -612,12 +617,13 @@
       allowSystemScopes: false,
       error: '',
       entries: [],
+      renderedEntries: null,
       cursor: '',
       configuredUnits: [],
       configuredIdentifiers: [],
       loaded: false,
     };
-    let timer = null, requestController = null, busy = false, refreshQueued = false, disposed = false, sessionsLoaded = false, lastSessionsAt = 0, filterTimer = null, lastKnownCurrentSession = '', followingCurrentSession = true;
+    let timer = null, requestController = null, busy = false, refreshQueued = false, disposed = false, sessionsLoaded = false, lastSessionsAt = 0, filterTimer = null, lastKnownCurrentSession = '', lastNotifiedSession = '', followingCurrentSession = true;
     function element(tag, className, text) {
       const node = doc.createElement(tag);
       if (className) node.className = className;
@@ -739,12 +745,15 @@
       const option = element('option', '', name); option.value = value; journalSince.append(option);
     });
     const journalQuery = element('input'); journalQuery.type = 'search'; journalQuery.placeholder = '过滤 unit、标识或正文'; journalQuery.maxLength = 200;
+    const journalAutomatic = element('input'); journalAutomatic.type = 'checkbox'; journalAutomatic.checked = automatic.checked;
+    journalAutomatic.setAttribute('aria-label', '自动刷新系统日志');
     const journalRefresh = element('button', '', '刷新 journal'); journalRefresh.type = 'button';
     journalToolbar.append(
       labelled('Journal 范围', journalScope),
       labelled('优先级', journalPriority),
       labelled('时间窗口', journalSince),
       labelled('搜索', journalQuery),
+      labelled('自动刷新', journalAutomatic),
       journalRefresh
     );
 
@@ -1064,14 +1073,47 @@
       row.append(element('pre', 'diagnostic-log-message' + (explained ? ' diagnostic-log-message-raw' : ''), cleaned.text));
       return row;
     }
+    function journalScrollKey() {
+      return 'journal:' + [journalScope.value, journalPriority.value, journalSince.value, journalQuery.value.trim()].join(':');
+    }
+    function journalEntriesUnchanged(prev, next) {
+      if (!Array.isArray(prev) || prev.length !== next.length) return false;
+      for (let i = 0; i < next.length; i += 1) {
+        const a = prev[i], b = next[i];
+        if (a === b) continue;
+        if (!a || !b) return false;
+        if (
+          (a.cursor || '') !== (b.cursor || '')
+          || (a.time || '') !== (b.time || '')
+          || (a.level || '') !== (b.level || '')
+          || (a.message || '') !== (b.message || '')
+        ) {
+          return false;
+        }
+      }
+      return true;
+    }
     function renderJournal() {
       const cleared = currentCleared();
       renderOverview(cleared);
-      const rows = journalState.entries.slice().reverse().map((entry, idx) => makeJournalEntry(entry, idx));
-      list.replaceChildren(...rows);
+      const prevScrollKey = list.dataset.diagnosticScrollKey || '';
+      const prevScrollTop = list.scrollTop || 0;
+      const nextScrollKey = journalScrollKey();
+      const sameView = prevScrollKey === nextScrollKey;
+      const unchanged = sameView
+        && list.childNodes.length === journalState.entries.length
+        && journalEntriesUnchanged(journalState.renderedEntries, journalState.entries);
+      list.dataset.diagnosticScrollKey = nextScrollKey;
+      if (!unchanged) {
+        const rows = journalState.entries.slice().reverse().map((entry, idx) => makeJournalEntry(entry, idx));
+        list.replaceChildren(...rows);
+        journalState.renderedEntries = journalState.entries.slice();
+        list.scrollTop = sameView ? prevScrollTop : 0;
+      }
+      const rowCount = journalState.entries.length;
       more.hidden = true;
-      empty.hidden = rows.length !== 0;
-      if (rows.length === 0) {
+      empty.hidden = rowCount !== 0;
+      if (rowCount === 0) {
         empty.textContent = journalState.available
           ? (journalState.allowSystemScopes
             ? '当前筛选条件下没有匹配的 systemd journal 记录（可切换时间窗口或将范围切换为「本机全部系统日志」）。'
@@ -1080,7 +1122,7 @@
       }
       const scopeOption = journalScope.options[journalScope.selectedIndex];
       const scopeName = scopeOption ? scopeOption.textContent : journalScope.value;
-      status.textContent = 'systemd journald 透传 · ' + scopeName + ' · 已显示 ' + rows.length + ' 条 · 更新于 ' + new Date().toLocaleTimeString('zh-CN', {hour12: false});
+      status.textContent = 'systemd journald 透传 · ' + scopeName + ' · 已显示 ' + rowCount + ' 条 · 更新于 ' + new Date().toLocaleTimeString('zh-CN', {hour12: false});
       if (journalState.error) {
         warning.textContent = '系统日志透传提示：' + clip(journalState.error, 500);
         warning.hidden = false;
@@ -1133,7 +1175,9 @@
       model.generation += 1;
       journalState.cursor = '';
       journalState.entries = [];
+      journalState.renderedEntries = null;
       journalState.loaded = false;
+      list.scrollTop = 0;
       updateDownload();
       renderJournal();
       if (busy) refreshQueued = true;
@@ -1186,7 +1230,10 @@
           const nextCurrent = String(result.current_session_id || '').trim();
           const prevCurrent = lastKnownCurrentSession;
           const currentRotated = Boolean(nextCurrent && prevCurrent && nextCurrent !== prevCurrent);
-          if (nextCurrent) lastKnownCurrentSession = nextCurrent;
+          if (nextCurrent) {
+            lastKnownCurrentSession = nextCurrent;
+            lastNotifiedSession = nextCurrent;
+          }
           session.replaceChildren();
           (Array.isArray(result.sessions) ? result.sessions : []).forEach(item => {
             const option = element('option', '', (item.label || item.id) + (item.current ? ' · 当前' : '')); option.value = item.id; session.append(option);
@@ -1244,7 +1291,15 @@
     priority.addEventListener('change', () => { render(); });
     collapse.addEventListener('change', () => { render(); });
     query.addEventListener('input', () => { if (filterTimer) clearTimer(filterTimer); filterTimer = setTimer(resetView, 300); });
-    automatic.addEventListener('change', () => { if (timer) clearTimer(timer); if (automatic.checked) void refreshLogs(); });
+    function syncAutomaticToggle(checked) {
+      const next = Boolean(checked);
+      automatic.checked = next;
+      journalAutomatic.checked = next;
+      if (timer) clearTimer(timer);
+      if (next) void refreshLogs();
+    }
+    automatic.addEventListener('change', () => syncAutomaticToggle(automatic.checked));
+    journalAutomatic.addEventListener('change', () => syncAutomaticToggle(journalAutomatic.checked));
     refresh.addEventListener('click', () => { sessionsLoaded = false; void refreshLogs(true); });
     journalScope.addEventListener('change', resetJournalView);
     journalPriority.addEventListener('change', resetJournalView);
@@ -1259,12 +1314,22 @@
       refresh: () => refreshLogs(true),
       notifySessionId(nextId) {
         const norm = String(nextId || '').trim();
-        if (!norm || norm === lastKnownCurrentSession) return;
+        if (!norm || norm === lastKnownCurrentSession || norm === lastNotifiedSession) return;
+        lastNotifiedSession = norm;
         sessionsLoaded = false;
         if (followingCurrentSession && !disposed) {
           if (visible()) {
-            if (busy) refreshQueued = true;
-            else void refreshLogs(true);
+            if (viewMode === 'journal') {
+              // Refresh journald at most once per session change (only if auto-refresh is on
+              // and window is tied to session), avoiding 1 Hz journalctl polling storms.
+              if (automatic.checked && journalSince.value === 'session') {
+                if (busy) refreshQueued = true;
+                else void refreshLogs(true);
+              }
+            } else {
+              if (busy) refreshQueued = true;
+              else void refreshLogs(true);
+            }
           }
         }
       },
@@ -1713,7 +1778,7 @@
         const cutoff = clearedCutoffForSubsystem(sub, loadClearedState(doc, currentSessionId));
         if (cutoff > 0 && entryId <= cutoff) return false;
       }
-      const id = `log:${sub}:${explained ? explained.groupKey : (entry.kind || sev)}`;
+      const id = `log:${sub}:${(explained && explained.groupKey) || entry.kind || sev}`;
       const fp = `${id}:${entry.id || ''}`;
       if (dismissedKeys.has(fp)) return false;
       const existing = cards.get(id);
@@ -1759,7 +1824,7 @@
         const cutoff = clearedCutoffForSubsystem(sub, loadClearedState(doc, currentSessionId));
         if (cutoff > 0 && entryId <= cutoff) return false;
       }
-      const id = `log:${sub}:${explained ? explained.groupKey : (entry.kind || sev)}`;
+      const id = `log:${sub}:${(explained && explained.groupKey) || entry.kind || sev}`;
       const fp = `${id}:${entry.id || ''}`;
       if (dismissedKeys.has(fp)) return false;
       const existing = cards.get(id);

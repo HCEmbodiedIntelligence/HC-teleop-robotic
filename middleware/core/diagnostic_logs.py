@@ -758,6 +758,7 @@ class JournaldLogSource:
         self._has_backlog = False
         self._ingested_count = 0
         self._last_error = ''
+        self._supports_forward_lines = True
 
     @property
     def has_backlog(self) -> bool:
@@ -937,21 +938,37 @@ class JournaldLogSource:
         if not self.enabled:
             return []
         prio_range = '0..7' if self._min_rank <= _LEVELS['debug'] else '0..6'
+        had_cursor = bool(self._cursor)
+        use_forward_lines = (not had_cursor) and self._supports_forward_lines
+        lines_arg = f'--lines=+{self.max_lines}' if use_forward_lines else f'--lines={self.max_lines}'
         cmd = [
             'journalctl',
             '--no-pager',
             '--quiet',
             '--output=json',
             f'--priority={prio_range}',
-            f'--lines={self.max_lines}',
+            lines_arg,
         ]
         cmd.extend(self._build_match_args(self.units, self.identifiers))
-        if self._cursor:
+        if had_cursor:
             cmd.append(f'--after-cursor={self._cursor}')
         else:
             since_ts = max(0, int(self.since_epoch - self.since_grace_seconds))
             cmd.append(f'--since=@{since_ts}')
+        used_forward_order = had_cursor or use_forward_lines
         proc, run_err = self._run_journalctl(cmd, timeout=1.5)
+        if use_forward_lines and proc is not None and getattr(proc, 'returncode', 1) != 0:
+            # Older systemd (< 248) rejects `--lines=+N`; verify whether plain `--lines=N`
+            # succeeds and cache the fallback to avoid double-spawning on future polls.
+            fallback_cmd = list(cmd)
+            fallback_cmd[5] = f'--lines={self.max_lines}'
+            fb_proc, fb_err = self._run_journalctl(fallback_cmd, timeout=1.5)
+            if fb_proc is not None and getattr(fb_proc, 'returncode', 1) == 0:
+                self._supports_forward_lines = False
+                used_forward_order = False
+                proc, run_err = fb_proc, fb_err
+            elif fb_proc is None and fb_err:
+                proc, run_err = fb_proc, fb_err
         if proc is None:
             if run_err:
                 self._last_error = run_err
@@ -986,7 +1003,7 @@ class JournaldLogSource:
                 self._cursor = cursor
             if record is not None:
                 records.append(record)
-        self._has_backlog = raw_records >= self.max_lines
+        self._has_backlog = used_forward_order and bool(self._cursor) and (raw_records >= self.max_lines)
         self._ingested_count += len(records)
         return records
 
@@ -1108,11 +1125,12 @@ class JournaldLogSource:
             base_meta['error'] = err_text
             return base_meta
 
-        def _parse_rows(stdout_text: str) -> tuple[list[dict[str, Any]], int, str, str]:
+        def _parse_rows(stdout_text: str) -> tuple[list[dict[str, Any]], int, str, str, float]:
             parsed_items: list[dict[str, Any]] = []
             parsed_raw = 0
             row_last_cursor = cursor_norm
             row_newest_cursor = ''
+            row_newest_ts = 0.0
             for raw_line in stdout_text.splitlines():
                 line = raw_line.strip()
                 if not line:
@@ -1134,6 +1152,12 @@ class JournaldLogSource:
                     if reverse_fetch:
                         if not row_newest_cursor:
                             row_newest_cursor = cursor
+                            try:
+                                rt_raw = obj.get('__REALTIME_TIMESTAMP')
+                                if rt_raw is not None:
+                                    row_newest_ts = float(rt_raw) / 1_000_000.0
+                            except (TypeError, ValueError):
+                                pass
                     else:
                         row_last_cursor = cursor
                 if rec is None:
@@ -1160,15 +1184,20 @@ class JournaldLogSource:
                 parsed_items.append(item)
                 if len(parsed_items) >= limit:
                     break
-            return parsed_items, parsed_raw, row_last_cursor, row_newest_cursor
+            return parsed_items, parsed_raw, row_last_cursor, row_newest_cursor, row_newest_ts
 
-        entries, raw_count, last_cursor, newest_cursor = _parse_rows(getattr(proc, 'stdout', '') or '')
+        entries, raw_count, last_cursor, newest_cursor, newest_ts = _parse_rows(getattr(proc, 'stdout', '') or '')
 
-        # If high-volume INFO lines saturated the post-filter window before filling `limit`
+        # If high-volume INFO lines saturated the initial reverse window before filling `limit`
         # error/warning results, issue one targeted native-priority fallback so genuine
         # syslog errors/warnings from earlier in the window are never truncated away.
+        # Incremental forward (`after_cursor`) polls already scan priority 0..6 chronologically
+        # (a superset of native 0..4); skipping fallback there prevents returning entries past
+        # `last_cursor` (which would cause duplicates on the next poll or skip interleaved
+        # systemd-cat errors if `last_cursor` jumped ahead).
         if (
-            scope_norm != 'kernel'
+            reverse_fetch
+            and scope_norm != 'kernel'
             and prio_norm in {'critical', 'error', 'warning'}
             and len(entries) < limit
             and raw_count >= fetch_limit
@@ -1178,12 +1207,16 @@ class JournaldLogSource:
             fb_cmd = [*base_cmd, f'--priority={native_prio}', f'--lines={native_lines}', *filter_args]
             fb_proc, _ = self._run_journalctl(fb_cmd, timeout=2.5)
             if fb_proc is not None and getattr(fb_proc, 'returncode', 1) == 0:
-                fb_items, _, _, _ = _parse_rows(getattr(fb_proc, 'stdout', '') or '')
+                fb_items, _, _, _, _ = _parse_rows(getattr(fb_proc, 'stdout', '') or '')
                 seen_keys = {
                     (e['cursor'] if e.get('cursor') else (e['time'], e['source'], e['message']))
                     for e in entries
                 }
                 for item in fb_items:
+                    # Keep fallback bounded to the primary snapshot timestamp so entries
+                    # arriving after `newest_cursor` are deferred to the next incremental poll.
+                    if newest_ts > 0.0 and float(item.get('_ts') or 0.0) > newest_ts:
+                        continue
                     key = item['cursor'] if item.get('cursor') else (item['time'], item['source'], item['message'])
                     if key not in seen_keys:
                         seen_keys.add(key)
