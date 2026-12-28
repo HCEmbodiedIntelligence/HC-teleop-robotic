@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
 # Motion only; does not start a driver, camera, VR receiver or middleware.
 set -euo pipefail
-PROJECT_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-_HC_CALLER_V23_RTPRIO_SET="${HC_V23_RTPRIO+1}"
-source "${PROJECT_ROOT}/tools/runtime/common_env.sh"
-hc_init_runtime_paths "${PROJECT_ROOT}"
-hc_load_cpu_topology "${PROJECT_ROOT}"
-source "${PROJECT_ROOT}/tools/runtime/motion_paths.sh"
 if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
   echo 'Usage: ./tools/run_motion.sh [ROS launch arguments, e.g. urdf_file:=...]'
   echo 'Use --profile adapters/robots/x1 or the effective HC_ROBOT_NAME/config.yaml selection.'
   echo 'Generates checked runtime parameters; starts Motion only, never hardware.'
   exit 0
 fi
+PROJECT_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+_HC_CALLER_V23_RTPRIO_SET="${HC_V23_RTPRIO+1}"
+source "${PROJECT_ROOT}/tools/runtime/common_env.sh"
+hc_init_runtime_paths "${PROJECT_ROOT}"
+hc_load_cpu_topology "${PROJECT_ROOT}"
+source "${PROJECT_ROOT}/tools/runtime/motion_paths.sh"
 MOTION_INSTALL="${HC_MOTION_INSTALL:-${PROJECT_ROOT}/install_motion}"
 [[ -f "${MOTION_INSTALL}/setup.bash" ]] || { echo 'Run ./bootstrap_colcon.sh build first.' >&2; exit 2; }
 set +u
@@ -36,21 +36,38 @@ ARGS=("params_file:=${RUNTIME_DIR}/motion.yaml" "channel_config_file:=${RUNTIME_
       "sdk_config_file:=${RUNTIME_DIR}/sdk.yaml" "tool_config_file:=${PROFILE}/motion/tools.yaml" "urdf_file:=${URDF}"
       "robot_api_file:=${RUNTIME_DIR}/robot_api.resolved.yaml" "joint_state_endpoint:=/internal/robot/joint_states")
 
-_motion_in_isolated_rt_slice() {
+_motion_in_hc_rt_slice() {
   local cg_file="${_HC_PROC_CGROUP_FILE:-/proc/self/cgroup}"
-  [[ -r "${cg_file}" ]] && grep -qE '(^|/)hc-rt\.slice(/|$)' "${cg_file}" 2>/dev/null || return 1
+  [[ -r "${cg_file}" ]] || return 1
+  local cg_path=""
+  if declare -F _hc_cgroup_primary_path >/dev/null 2>&1; then
+    cg_path="$(_hc_cgroup_primary_path "${cg_file}" 2>/dev/null || true)"
+  else
+    cg_path="$(awk -F: '$1=="0" && $2=="" {print $3; found=1; exit} END{if(!found) exit 1}' "${cg_file}" 2>/dev/null || true)"
+    [[ -n "${cg_path}" ]] || cg_path="$(awk -F: '$2=="name=systemd" {print $3; exit}' "${cg_file}" 2>/dev/null || true)"
+    [[ -n "${cg_path}" ]] || cg_path="$(cat "${cg_file}" 2>/dev/null || true)"
+  fi
+  [[ -n "${cg_path}" && "${cg_path}" =~ (^|/)hc-rt\.slice(/|$) ]]
+}
+
+_motion_in_isolated_rt_slice() {
+  _motion_in_hc_rt_slice || return 1
   [[ "${HC_TOPOLOGY_ACTIVE:-0}" == "1" ]] || return 1
   local online_file="${_HC_CPU_ONLINE_FILE:-/sys/devices/system/cpu/online}"
   local status_file="${_HC_PROC_STATUS_FILE:-/proc/self/status}"
   local cg_root="${_HC_CGROUP_ROOT:-/sys/fs/cgroup}"
-  local allowed_list online_list cg_eff
+  local allowed_list online_list cg_eff cg_pinned
   allowed_list="$(awk '/^Cpus_allowed_list:/{print $2; exit}' "${status_file}" 2>/dev/null || true)"
   online_list="$(cat "${online_file}" 2>/dev/null | tr -d '[:space:]' || true)"
   [[ -n "${allowed_list}" && -n "${online_list}" ]] || return 1
   [[ "${allowed_list}" != "${online_list}" ]] || return 1
+  if [[ -r "${cg_root}/hc-rt.slice/cpuset.cpus" ]]; then
+    cg_pinned="$(cat "${cg_root}/hc-rt.slice/cpuset.cpus" 2>/dev/null | tr -d '[:space:]' || true)"
+    [[ -n "${cg_pinned}" ]] || return 1
+  fi
   if [[ -r "${cg_root}/hc-rt.slice/cpuset.cpus.effective" ]]; then
     cg_eff="$(cat "${cg_root}/hc-rt.slice/cpuset.cpus.effective" 2>/dev/null | tr -d '[:space:]' || true)"
-    [[ -z "${cg_eff}" || "${cg_eff}" != "${online_list}" ]] || return 1
+    [[ -z "${cg_eff}" || ( "${cg_eff}" != "${online_list}" && ! "${cg_eff}" =~ (^|,)0($|,|-) ) ]] || return 1
   fi
   [[ ! "${allowed_list}" =~ (^|,)0($|,|-) ]] || return 1
   return 0
@@ -59,6 +76,9 @@ _motion_in_isolated_rt_slice() {
 # Match run_generic_controller.sh: enforce systemd hc-rt.slice as sole CPU isolator
 # and disable SCHED_FIFO when hc-rt.slice is unavailable or unpinned.
 hc_enter_systemd_slice "hc-rt.slice" "$$" "hc-motion-solver" || true
+if [[ "${HC_TOPOLOGY_ACTIVE:-0}" != "1" ]] && _motion_in_hc_rt_slice; then
+  hc_load_cpu_topology "${PROJECT_ROOT}"
+fi
 export HC_V23_CPU="off"
 _inherited_cpus="$(awk '/^Cpus_allowed_list:/{print $2; exit}' "${_HC_PROC_STATUS_FILE:-/proc/self/status}" 2>/dev/null || true)"
 export HC_SUPPORT_CPUS="${_inherited_cpus:-off}"

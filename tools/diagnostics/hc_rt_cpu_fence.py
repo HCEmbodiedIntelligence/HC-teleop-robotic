@@ -34,11 +34,25 @@ PROTECTED_CMDLINE_TOKENS = (
 )
 
 
-def _is_protected_rt_tid(pid: int, tid: int, comm: str, cmdline: str) -> bool:
+def _is_protected_rt_tid(
+    pid: int,
+    tid: int,
+    comm: str,
+    cmdline: str,
+    *,
+    proc_root: Path = Path("/proc"),
+) -> bool:
     if comm in PROTECTED_COMMS:
         return True
-    if tid == pid and cmdline and any(tok in cmdline for tok in PROTECTED_CMDLINE_TOKENS):
+    if cmdline and any(tok in cmdline for tok in PROTECTED_CMDLINE_TOKENS):
         return True
+    try:
+        from tools.runtime.process_policy import current_systemd_slice
+
+        if current_systemd_slice(proc_root / str(pid) / "cgroup") == "hc-rt.slice":
+            return True
+    except Exception:
+        pass
     if hasattr(os, "sched_getscheduler"):
         try:
             sched = os.sched_getscheduler(tid)

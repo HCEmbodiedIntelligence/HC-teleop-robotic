@@ -530,17 +530,17 @@ def plan_resource_allocation(
         and physical_count >= 6
         and len(rem_non_rt) >= 2
     )
-    min_cores_out = str(min(12, logical_count)) if hard_partition_viable else "12"
+    min_cores_out = str(min(12, logical_count)) if hard_partition_viable else str(max(12, logical_count + 1))
     v23_cpu_out = str(v23_cpu) if hard_partition_viable else "off"
     ctrl_cpu_out = str(ctrl_cpu) if hard_partition_viable else "off"
     if not hard_partition_viable:
         if logical_count < 8:
             plan_notes.append(
-                f"逻辑核心为 {logical_count} 个（少于 8），保持 HC_TOPOLOGY_MIN_CORES=12 以默认使用共享调度"
+                f"逻辑核心为 {logical_count} 个（少于 8），保持 HC_TOPOLOGY_MIN_CORES={min_cores_out} 以默认使用共享调度"
             )
         else:
             plan_notes.append(
-                f"物理核心 {physical_count} 个、非实时剩余线程 {len(rem_non_rt)} 个（硬分区需 >=6 物理核且 >=2 非实时剩余线程），保持 HC_TOPOLOGY_MIN_CORES=12 与 HC_V23_CPU/HC_CONTROL_CPU=off 以使用共享调度"
+                f"物理核心 {physical_count} 个、非实时剩余线程 {len(rem_non_rt)} 个（硬分区需 >=6 物理核且 >=2 非实时剩余线程），保持 HC_TOPOLOGY_MIN_CORES={min_cores_out} 与 HC_V23_CPU/HC_CONTROL_CPU=off 以使用共享调度"
             )
     env_map = {
         "HC_TOPOLOGY_MIN_CORES": min_cores_out,
