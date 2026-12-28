@@ -15,6 +15,31 @@ from .handover_hold import _HANDOVER_HOLD_SPEC, _HOLD_ATTR_BY_SOURCE
 from ..robot.action_hold import load_profile_action_schema, resolve_action_positions
 
 
+_DRAG_SIDE_KEYS = frozenset({"left", "right", "both"})
+_DRAG_ALLOWED_KEYS = frozenset({"left", "right", "both", "mode"})
+
+
+def is_drag_disable_payload(parsed: Any) -> bool:
+    """Return True iff *parsed* explicitly disables drag teaching without enabling any arm.
+
+    Accepts optional ``mode`` (e.g. ``{"mode": 1, "both": false}``) alongside one or
+    more side keys in ``{"left", "right", "both"}``, requiring every present side key
+    to be strictly ``False`` and rejecting unknown keys conservatively.
+    """
+    if not isinstance(parsed, dict) or not parsed:
+        return False
+    if not set(parsed).issubset(_DRAG_ALLOWED_KEYS):
+        return False
+    if "mode" in parsed:
+        mode = parsed["mode"]
+        if isinstance(mode, bool) or not isinstance(mode, (int, str)):
+            return False
+    side_keys = [k for k in parsed if k in _DRAG_SIDE_KEYS]
+    if not side_keys:
+        return False
+    return all(parsed[k] is False for k in side_keys)
+
+
 def _copy_actor_message(message: Any) -> Any:
     """浅层复制 JointState 目标消息，避免 deepcopy 遍历开销。"""
     name = getattr(message, "name", None)
@@ -943,9 +968,7 @@ class CommandDispatcher:
                     import json as _json
 
                     parsed_drag = _json.loads(str(data.get("data") or "{}"))
-                    if isinstance(parsed_drag, dict) and not any(
-                        bool(v) for v in parsed_drag.values()
-                    ):
+                    if is_drag_disable_payload(parsed_drag):
                         return True
                 except Exception:
                     return False
@@ -972,9 +995,7 @@ class CommandDispatcher:
                 import json as _json
 
                 parsed_drag = _json.loads(str(data.get("data") or "{}"))
-                if isinstance(parsed_drag, dict) and not any(
-                    bool(v) for v in parsed_drag.values()
-                ):
+                if is_drag_disable_payload(parsed_drag):
                     return True
             except Exception:
                 return False
@@ -1160,9 +1181,7 @@ class CommandDispatcher:
                                 import json as _json
 
                                 parsed_drag = _json.loads(str(data.get("data") or "{}"))
-                                requires_auto = not isinstance(parsed_drag, dict) or any(
-                                    bool(v) for v in parsed_drag.values()
-                                )
+                                requires_auto = not is_drag_disable_payload(parsed_drag)
                             except Exception:
                                 requires_auto = True
                         if requires_auto:

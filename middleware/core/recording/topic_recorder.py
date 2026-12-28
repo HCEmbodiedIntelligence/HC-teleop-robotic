@@ -383,7 +383,7 @@ class TopicRecorder(TopicRecorderCatalogMixin, CorrectionSupport):
                     self._capture_window.request_stop()
         return self._capture_window.snapshot()
 
-    def stop(self) -> dict[str, Any]:
+    def stop(self, *, start_export: bool = True) -> dict[str, Any]:
         with self._lifecycle_lock:
             self.request_capture_stop()
             capture = self.publication_capture
@@ -443,7 +443,16 @@ class TopicRecorder(TopicRecorderCatalogMixin, CorrectionSupport):
             # for a sentinel, nor can Queue.empty() finish before a feeder flushes.
             with self._ingress_lock:
                 self._accepting_event.clear()
-                takeover_write = self.takeovers.finish(self.path) if self.takeovers else None
+                takeover_write = None
+                if self.takeovers:
+                    try:
+                        takeover_write = self.takeovers.finish(self.path)
+                    except (RuntimeError, OSError, ValueError) as exc:
+                        with self._lock:
+                            self._last_error = (
+                                self._last_error
+                                or f"Failed to finish takeover times: {exc}"
+                            )
                 self._finish_event.set()
             if self._reusable:
                 while not self._finished_event.wait(timeout=0.1):
@@ -490,7 +499,7 @@ class TopicRecorder(TopicRecorderCatalogMixin, CorrectionSupport):
                     )
                 except OSError:
                     pass
-            if self.save_format in ("lerobot", "both") and not last_error:
+            if start_export and self.save_format in ("lerobot", "both") and not last_error:
                 self._start_lerobot_export()
             return self.status()
 
@@ -610,16 +619,46 @@ class TopicRecorder(TopicRecorderCatalogMixin, CorrectionSupport):
 
     def shutdown(self):
         if self.corrections:
-            self.stop_corrections()
+            try:
+                self.stop_corrections(force=True)
+            except Exception:
+                pass
         try:
-            result = self.stop()
+            try:
+                result = self.stop(start_export=False)
+            except (RuntimeError, ValueError, OSError):
+                result = self.status()
             if self.publication_capture is not None:
-                self.publication_capture.close()
+                try:
+                    self.publication_capture.close()
+                except Exception:
+                    pass
             return result
         finally:
+            if self._export_process is not None:
+                try:
+                    if self._export_process.poll() is None:
+                        self._export_process.terminate()
+                        try:
+                            self._export_process.wait(timeout=2)
+                        except subprocess.TimeoutExpired:
+                            self._export_process.kill()
+                            self._export_process.wait(timeout=2)
+                except Exception:
+                    pass
+                self._export_process = None
+            if self._export_log is not None:
+                try:
+                    self._export_log.close()
+                except Exception:
+                    pass
+                self._export_log = None
             if self._inspection_process is not None:
-                self._inspection_process.terminate()
-                self._inspection_process.join(timeout=2)
+                try:
+                    self._inspection_process.terminate()
+                    self._inspection_process.join(timeout=2)
+                except Exception:
+                    pass
                 self._inspection_process = None
             self._artifacts.shutdown()
             if self.takeovers and not self._reusable:

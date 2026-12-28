@@ -315,6 +315,22 @@ class QosEventObserver:
             mismatch_total=total,
         )
 
+    @staticmethod
+    def _is_graph_checked_native_mismatch(rec: dict) -> bool:
+        """Return True only when the graph inspector checks this native mismatch's QoS policy."""
+        policy = str(rec.get('last_policy_kind') or rec.get('policy_kind') or '').strip().upper()
+        if policy:
+            if '.' in policy:
+                policy = policy.rsplit('.', 1)[-1]
+            if policy.endswith('_QOS_POLICY'):
+                policy = policy[:-len('_QOS_POLICY')]
+            return policy in {'RELIABILITY', 'DURABILITY', 'LIVELINESS', 'UNKNOWN', 'INVALID'}
+        event_type = str(rec.get('event_type') or '').upper()
+        for non_graph in ('DEADLINE', 'LIFESPAN', 'OWNERSHIP'):
+            if non_graph in event_type:
+                return False
+        return True
+
     def inspect_graph(self):
         """Non-intrusive ROS 2 Graph API QoS compatibility scan across owned nodes.
 
@@ -324,7 +340,7 @@ class QosEventObserver:
         """
         from .qos_graph_inspector import (
             discover_node_topics_via_graph,
-            inspect_node_qos_mismatches,
+            inspect_node_qos_mismatches_with_scanned,
             qos_mismatch_key,
         )
 
@@ -355,23 +371,21 @@ class QosEventObserver:
                         discovered = discover_node_topics_via_graph(obs, node_name, node_ns)
                         if discovered:
                             target_topics.update(discovered)
-                    scanned_topics = set(target_topics)
-                    graph_scanned = True
-                    for item in inspect_node_qos_mismatches(obs, topics=target_topics):
+                    items, obs_scanned = inspect_node_qos_mismatches_with_scanned(
+                        obs, topics=target_topics
+                    )
+                    scanned_topics.update(obs_scanned)
+                    graph_scanned = bool(scanned_topics)
+                    for item in items:
                         found[qos_mismatch_key(item)] = item
 
         if not has_observer:
             for owner in self._nodes:
-                if (
-                    callable(getattr(owner, 'get_publishers_info_by_topic', None))
-                    and callable(getattr(owner, 'get_subscriptions_info_by_topic', None))
-                ):
+                items, owner_scanned = inspect_node_qos_mismatches_with_scanned(owner)
+                scanned_topics.update(owner_scanned)
+                if owner_scanned:
                     graph_scanned = True
-                    for ep in (*getattr(owner, 'publishers', ()), *getattr(owner, 'subscriptions', ())):
-                        tname = str(getattr(ep, 'topic_name', '') or getattr(ep, 'topic', '') or '').strip()
-                        if tname and tname not in {'/rosout', '/parameter_events'}:
-                            scanned_topics.add(tname)
-                for item in inspect_node_qos_mismatches(owner):
+                for item in items:
                     found[qos_mismatch_key(item)] = item
 
         to_report = []
@@ -383,11 +397,17 @@ class QosEventObserver:
             if graph_scanned:
                 for nkey, nrec in list(self._mismatches.items()):
                     ntopic = str(nrec.get('topic') or '')
+                    last_mono = nrec.get('last_seen_mono')
+                    if isinstance(last_mono, (int, float)):
+                        age_s = now_mono - float(last_mono)
+                    else:
+                        age_s = now_wall - float(nrec.get('last_seen') or 0.0)
                     if (
                         ntopic
                         and ntopic in scanned_topics
                         and ntopic not in found_topics
-                        and (now_wall - float(nrec.get('last_seen') or 0.0)) >= 2.5
+                        and self._is_graph_checked_native_mismatch(nrec)
+                        and age_s >= 2.5
                     ):
                         self._mismatches.pop(nkey, None)
                         self._last_reported.pop(nkey, None)
@@ -444,10 +464,17 @@ class QosEventObserver:
             now_mono = time.monotonic()
             rec = self._mismatches.get(key)
             if rec is None:
-                rec = {**meta, 'count': 0, 'first_seen': now_wall, 'last_seen': now_wall}
+                rec = {
+                    **meta,
+                    'count': 0,
+                    'first_seen': now_wall,
+                    'last_seen': now_wall,
+                    'last_seen_mono': now_mono,
+                }
                 self._mismatches[key] = rec
             rec['count'] += 1
             rec['last_seen'] = now_wall
+            rec['last_seen_mono'] = now_mono
             self._publish_mismatches_locked()
             callback = self._on_mismatch
             last_rep = self._last_reported.get(key, -1e9)

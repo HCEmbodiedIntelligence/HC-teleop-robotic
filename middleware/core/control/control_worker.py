@@ -681,11 +681,10 @@ class ControlWorkerHost:
             if isinstance(cmd_json, str) and cmd_json.strip():
                 try:
                     import json as _json
+                    from .command_dispatcher import is_drag_disable_payload
 
                     parsed = _json.loads(cmd_json)
-                    return isinstance(parsed, dict) and not any(
-                        bool(v) for v in parsed.values()
-                    )
+                    return is_drag_disable_payload(parsed)
                 except ValueError:
                     return False
         return False
@@ -1109,16 +1108,22 @@ class ControlWorkerHost:
                         pass
             for name in ("observers", "observer_ros", "status", "replay", "replies", "hooks", "hook_replies"):
                 if name in self.channels:
-                    if (
+                    flush_status = (
                         name == "status"
                         and terminal_error
                         and self.parent_liveness.is_alive()
-                    ):
+                    )
+                    flush_replies = (
+                        name == "replies"
+                        and not terminal_error
+                        and self.parent_liveness.is_alive()
+                    )
+                    if flush_status or flush_replies:
                         try:
-                            self.channels["status"].close()
-                            self.channels["status"].join_thread()
+                            self.channels[name].close()
+                            self.channels[name].join_thread()
                         except Exception:
-                            self.channels["status"].cancel_join_thread()
+                            self.channels[name].cancel_join_thread()
                     else:
                         self.channels[name].cancel_join_thread()
 

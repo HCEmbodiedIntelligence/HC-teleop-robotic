@@ -10,6 +10,7 @@ from dataclasses import asdict
 from datetime import datetime, timezone
 import json
 import multiprocessing as mp
+import os
 from pathlib import Path
 import queue
 from functools import partial
@@ -264,6 +265,27 @@ def correction_action_event(evidence, hand_names):
                 command_seq=evidence['command_seq'], action_boundary='hc_final'))
 
 
+def _resolve_parent_guard():
+    parent = None
+    try:
+        parent = mp.parent_process()
+    except Exception:
+        parent = None
+    return parent, os.getppid()
+
+
+def _parent_exited(parent, initial_ppid: int) -> bool:
+    if parent is not None:
+        try:
+            if not parent.is_alive():
+                return True
+        except Exception:
+            return True
+    if initial_ppid > 1 and os.getppid() != initial_ppid:
+        return True
+    return False
+
+
 def _capture_process(config, resources, shared_bounds, boundaries, actions, completed, health, stopped):
     import rclpy
     from rclpy.context import Context
@@ -353,7 +375,14 @@ def _capture_process(config, resources, shared_bounds, boundaries, actions, comp
             return event is not None and enqueue_record(resources[slot], event)
 
         last_health = 0.
+        parent_proc, initial_ppid = _resolve_parent_guard()
+        last_parent_check = time.monotonic()
         while not stopped.is_set() or router.windows:
+            now_mono = time.monotonic()
+            if now_mono - last_parent_check >= .25:
+                last_parent_check = now_mono
+                if _parent_exited(parent_proc, initial_ppid):
+                    break
             commands()
             while True:
                 try:
@@ -642,33 +671,66 @@ class CorrectionSession:
                     slot['job'].update(capture_state='failed', state='interrupted', error=self.error)
                     self._save(copy.deepcopy(slot['job']))
 
-    def stop(self):
+    def stop(self, *, force: bool = False):
+        interrupted_jobs = []
         with self.lock:
             if (self.manual_token if self.full_session else self.active):
-                raise ValueError('revoke manual control before stopping correction capture')
+                if not force:
+                    raise ValueError('revoke manual control before stopping correction capture')
+                self.manual_token = None
+                self.active = None
+                for slot in self.slots:
+                    if slot['state'] in {'capturing', 'draining'}:
+                        slot['state'] = 'interrupted'
+                        job = slot.get('job')
+                        if isinstance(job, dict):
+                            job.update(
+                                capture_state='failed',
+                                state='interrupted',
+                                error='correction capture force-stopped during shutdown',
+                            )
+                            interrupted_jobs.append(copy.deepcopy(job))
             if self.full_session and self.active:
                 stamp = time.time_ns()
                 self.bounds[1] = stamp
-                self.boundaries.put_nowait(dict(op='finish'))
+                try:
+                    self.boundaries.put_nowait(dict(op='finish'))
+                except queue.Full:
+                    pass
                 self.slots[0]['state'] = 'draining'
                 self.slots[0]['job'].update(state='stopping', capture_state='draining',
                     ended_at=datetime.fromtimestamp(stamp/1e9, timezone.utc).isoformat())
                 self.active = None
             self.closing, self.state = True, 'STOPPED'
+        for job in interrupted_jobs:
+            try:
+                self._save(job)
+            except Exception:
+                pass
+        if force:
+            self.stopped.set()
         if self.worker.ident is not None:
-            self.worker.join()
+            self.worker.join(timeout=5.0 if force else None)
         self.stopped.set()
         if self.process:
             self.process.join(timeout=5.)
             if self.process.is_alive():
                 self.process.terminate()
                 self.process.join(timeout=2.)
+            if self.process.is_alive() and hasattr(self.process, 'kill'):
+                self.process.kill()
+                self.process.join(timeout=1.)
         for slot in self.slots:
             writer = slot['recorder']
             # Empty preparation slots must never produce exports or uploads.
             if slot['state'] in {'preparing', 'prepared', 'waiting'}:
                 writer.save_format = 'mcap'
-            result = writer.stop()
+            try:
+                result = writer.stop(start_export=False) if force else writer.stop()
+            except Exception:
+                if not force:
+                    raise
+                result = {'messages': 0}
             job = slot['job']
             if job and slot['state'] in {'prepared', 'waiting'} and result['messages'] == 0:
                 writer.path.unlink(missing_ok=True)
@@ -676,5 +738,19 @@ class CorrectionSession:
                     with self.service.lock:
                         self.service.jobs.pop(job['recording_id'], None)
                         (self.service.state_dir/(job['recording_id']+'.json')).unlink(missing_ok=True)
-            writer.close_writer()
+            try:
+                writer.close_writer()
+            except Exception:
+                if not force:
+                    raise
+                proc = getattr(writer, '_process', None)
+                if proc is not None and proc.is_alive():
+                    try:
+                        proc.terminate()
+                        proc.join(timeout=1.0)
+                        if proc.is_alive() and hasattr(proc, 'kill'):
+                            proc.kill()
+                            proc.join(timeout=1.0)
+                    except Exception:
+                        pass
             writer._artifacts.shutdown()

@@ -14,6 +14,7 @@ from aiohttp import web
 from ..config import ConfigStore
 from ..protocol import envelope
 from ..robot.robot_api import GRIP_TARGETS, SERVO_J_COMMANDED_STATE
+from .command_dispatcher import is_drag_disable_payload
 from .safety_controller import SafetyController
 
 
@@ -45,7 +46,7 @@ def _is_safe_negative_publish(
     if topic == "/control/arms/drag" and msg_type == "std_msgs/msg/String":
         try:
             parsed = json.loads(str(data.get("data") or "{}"))
-            return isinstance(parsed, dict) and not any(bool(v) for v in parsed.values())
+            return is_drag_disable_payload(parsed)
         except ValueError:
             return False
     return False
@@ -649,13 +650,33 @@ def register_teleop_routes(
                 status=503,
             )
         status = ctrl.status() if ctrl is not None else {"state": "unmanaged"}
+        new_ros = getattr(runtime, "ros", None)
+        new_ros_status = (
+            new_ros.status()
+            if new_ros is not None and callable(getattr(new_ros, "status", None))
+            else {}
+        )
+        runtime_cfg = getattr(runtime, "config", None)
+        ros_cfg = runtime_cfg.get("ros") if isinstance(runtime_cfg, dict) else None
+        if not isinstance(ros_cfg, dict):
+            store_val = getattr(store, "value", None)
+            ros_cfg = store_val.get("ros") if isinstance(store_val, dict) else {}
+        ros_enabled = bool(ros_cfg.get("enabled", True)) if isinstance(ros_cfg, dict) else True
+        ros_ok = (not ros_enabled) or (
+            isinstance(new_ros_status, dict) and new_ros_status.get("state") == "running"
+        )
         if ctrl is not None and getattr(ctrl, "enabled", False):
-            ok = status.get("state") == "running"
+            ok = status.get("state") == "running" and ros_ok
         else:
-            new_ros = getattr(runtime, "ros", None)
-            new_ros_status = new_ros.status() if new_ros is not None and callable(getattr(new_ros, "status", None)) else {}
-            ok = isinstance(new_ros_status, dict) and new_ros_status.get("state") == "running"
-        restart_msg = "控制进程已重启，请人工确认安全后解除急停" if ok else (status.get("error") or "控制进程重启失败")
+            ok = ros_ok
+        err_detail = (
+            status.get("error")
+            or (new_ros_status.get("error") if isinstance(new_ros_status, dict) else None)
+            or "控制进程重启失败"
+        )
+        restart_msg = (
+            "控制进程已重启，请人工确认安全后解除急停" if ok else err_detail
+        )
         restart_out: dict[str, Any] = {
             "ok": ok,
             "control_runtime": status,

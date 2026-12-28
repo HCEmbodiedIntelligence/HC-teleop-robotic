@@ -52,9 +52,13 @@ class RemoteOwnership:
             raise RuntimeError("control clock unavailable")
         return stamp
 
+    def _ros_disabled(self) -> bool:
+        cfg = getattr(self._client, "config", None)
+        return isinstance(cfg, dict) and not cfg.get("enabled", True)
+
     @property
     def active(self) -> bool:
-        if self._client._failure:
+        if self._client._failure or self._ros_disabled():
             return False
         try:
             return bool(self._client._shared_value("ownership_active"))
@@ -64,6 +68,8 @@ class RemoteOwnership:
     def __getattr__(self, name: str) -> Any:
         if name in _OWNER_METHODS:
             def invoke(*args: Any, expected_fence: Any = None, **kwargs: Any) -> Any:
+                if self._ros_disabled():
+                    return False
                 urgent = name in {"disable", "hold", "fault", "input_lost"}
                 negative_generation = None
                 if name in {"disable", "hold", "fault"}:
@@ -283,14 +289,16 @@ class IsolatedRosBridge:
             "std_msgs/msg/Bool",
             {"data": True},
         )
+        closing = bool(getattr(self._client, "_closing", False))
 
         def log_failure() -> None:
-            hook = getattr(self, "_external_estop_hook", None)
-            if callable(hook):
-                try:
-                    hook(reason)
-                except Exception:
-                    pass
+            if not closing and not getattr(self._client, "_closing", False):
+                hook = getattr(self, "_external_estop_hook", None)
+                if callable(hook):
+                    try:
+                        hook(reason)
+                    except Exception:
+                        pass
             self.on_event(
                 {
                     "kind": "log",
@@ -414,15 +422,19 @@ class IsolatedRosBridge:
         if t == stop_topic or t == "/control/emergency_stop" or t.endswith("/emergency_stop"):
             if data.get("data") is True:
                 reason = "explicit emergency stop publication"
+                if self._ros_disabled():
+                    return self._telemetry.emergency_stop(t, reason)
                 hook = getattr(self, "_external_estop_hook", None)
                 if callable(hook):
                     hook(reason)
                     if t != stop_topic:
                         return self.emergency_stop(t, reason)
-                    return True
+                    return not bool(self._client._failure)
                 return self.emergency_stop(t, reason)
             return False
         if t.startswith(_CONTROL_PREFIXES) or t == "/io_teleop/joint_cmd":
+            if self._ros_disabled():
+                return self._telemetry.publish(t, msg_type, data)
             try:
                 return self._client.call(
                     "publish", t, msg_type, data, expected_fence=expected_fence
@@ -433,6 +445,8 @@ class IsolatedRosBridge:
 
     def publish_raw(self, topic: str, msg_type: str, raw_data: Any, *, expected_fence: Any = None) -> Any:
         if str(topic).startswith(_CONTROL_PREFIXES) or str(topic) == "/io_teleop/joint_cmd":
+            if self._ros_disabled():
+                return self._telemetry.publish_raw(topic, msg_type, raw_data)
             if expected_fence is not None:
                 return self._client.call(
                     "publish_raw", topic, msg_type, raw_data, expected_fence=expected_fence
@@ -445,14 +459,36 @@ class IsolatedRosBridge:
         return ControlWorkerHost._is_non_motion_jog_payload(payload)
 
     def submit_jog_command(self, payload: dict[str, Any], *, expected_fence: Any = None) -> bool:
+        if self._ros_disabled():
+            return False
         non_motion = self._is_non_motion_jog_payload(payload)
         fence = None if non_motion else (expected_fence or self.authorization_fence())
         try:
-            return bool(
-                self._client.call("submit_jog_command", payload, expected_fence=fence)
+            ok = bool(
+                self._client.call(
+                    "submit_jog_command",
+                    payload,
+                    expected_fence=fence,
+                    urgent=non_motion,
+                )
             )
         except (ValueError, RuntimeError):
-            return False
+            ok = False
+        if not ok and isinstance(payload, dict):
+            op = str(payload.get("op") or "").strip()
+            is_base_stop = op == "base_stop" or (op == "base" and non_motion)
+            if is_base_stop:
+                try:
+                    return bool(
+                        self._telemetry.publish(
+                            "/action/base/command",
+                            "std_msgs/msg/Float64MultiArray",
+                            {"data": [0.0, 0.0, 0.0]},
+                        )
+                    )
+                except Exception:
+                    return False
+        return ok
 
     _SIMPLE_FORWARD_OPS = frozenset(
         {

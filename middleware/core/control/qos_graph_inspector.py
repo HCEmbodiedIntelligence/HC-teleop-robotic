@@ -163,28 +163,30 @@ def discover_node_topics_via_graph(
     return topics if succeeded else None
 
 
-def inspect_node_qos_mismatches(
+def inspect_node_qos_mismatches_with_scanned(
     node: Any,
     topics: list[str] | tuple[str, ...] | set[str] | None = None,
     *,
     query_node: Any | None = None,
-) -> list[dict[str, Any]]:
-    """Query standard ROS 2 graph API for QoS incompatibilities across topics.
+) -> tuple[list[dict[str, Any]], set[str]]:
+    """Query standard ROS 2 graph API for QoS incompatibilities and return actually-scanned topics.
 
     When `query_node` is supplied, all graph RPCs execute on `query_node` rather than
     acquiring `node`'s handle. When `topics` is also supplied, `node.publishers` and
     `node.subscriptions` are never touched at all.
+    Only topics where BOTH `get_publishers_info_by_topic` and `get_subscriptions_info_by_topic`
+    succeeded without raising are included in the returned `scanned_topics` set.
     """
     graph_node = query_node if query_node is not None else node
     if graph_node is None:
-        return []
+        return [], set()
     get_pubs = getattr(graph_node, "get_publishers_info_by_topic", None)
     get_subs = getattr(graph_node, "get_subscriptions_info_by_topic", None)
     if not callable(get_pubs) or not callable(get_subs):
-        return []
+        return [], set()
     if topics is None:
         if node is None:
-            return []
+            return [], set()
         topic_set: set[str] = set()
         for attr in ("publishers", "subscriptions"):
             try:
@@ -206,12 +208,14 @@ def inspect_node_qos_mismatches(
 
     now_wall = time.time()
     all_findings: list[dict[str, Any]] = []
+    scanned_topics: set[str] = set()
     for topic in target_topics:
         try:
             pubs = list(get_pubs(topic) or ())
             subs = list(get_subs(topic) or ())
         except Exception:
             continue
+        scanned_topics.add(topic)
         if not pubs or not subs:
             continue
         for item in inspect_topic_qos_compatibility(pubs, subs, topic=topic):
@@ -219,4 +223,17 @@ def inspect_node_qos_mismatches(
             item["first_seen"] = now_wall
             item["last_seen"] = now_wall
             all_findings.append(item)
-    return all_findings
+    return all_findings, scanned_topics
+
+
+def inspect_node_qos_mismatches(
+    node: Any,
+    topics: list[str] | tuple[str, ...] | set[str] | None = None,
+    *,
+    query_node: Any | None = None,
+) -> list[dict[str, Any]]:
+    """Query standard ROS 2 graph API for QoS incompatibilities across topics."""
+    findings, _ = inspect_node_qos_mismatches_with_scanned(
+        node, topics=topics, query_node=query_node
+    )
+    return findings

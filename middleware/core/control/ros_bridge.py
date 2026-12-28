@@ -472,7 +472,9 @@ class RosBridge:
                 return False
             if not isinstance(parsed, dict):
                 return False
-            enabling = any(bool(v) for v in parsed.values())
+            from .command_dispatcher import is_drag_disable_payload
+
+            enabling = not is_drag_disable_payload(parsed)
             if enabling:
                 with self._lock:
                     if not _verify_auto_session_locked():
@@ -537,11 +539,11 @@ class RosBridge:
                 if not _verify_auto_session_locked():
                     return False
                 stamp_ns = int(self._boundary.clock_now_ns())
-                msg = JointState(name=clean_names, position=clean_pos)
-                msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(stamp_ns, 1_000_000_000)
-                msg.header.frame_id = "waist_jog_panel"
-                self._boundary.program(msg, "arms" if op == "joints" else side)
-            return True
+            msg = JointState(name=clean_names, position=clean_pos)
+            msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(stamp_ns, 1_000_000_000)
+            msg.header.frame_id = "waist_jog_panel"
+            result = self._boundary.program(msg, "arms" if op == "joints" else side)
+            return True if result is None else bool(result)
         return False
 
     def request_manual_home(self) -> bool:
