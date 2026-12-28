@@ -374,6 +374,9 @@ function openSafeDialog(dialog) {
     dialog.addEventListener('close', () => {
       _openSafeDialogs.delete(dialog);
       dialog.classList?.remove?.('hc-modal-dialog');
+      if (dialog.style) {
+        dialog.style.zIndex = '';
+      }
       _syncSafeDialogBackdrop();
     });
   }
@@ -419,9 +422,88 @@ function closeSafeDialog(dialog) {
   _syncSafeDialogBackdrop();
 }
 
+function openSafeConfirmDialog(message, options = {}) {
+  if (typeof document === 'undefined' || !document.body || typeof document.createElement !== 'function') {
+    if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
+      return Promise.resolve(Boolean(window.confirm(String(message || ''))));
+    }
+    return Promise.resolve(true);
+  }
+  const title = String(options.title || '请确认安全操作');
+  const confirmLabel = String(options.confirmLabel || '确认执行');
+  const cancelLabel = String(options.cancelLabel || '取消');
+  return new Promise(resolve => {
+    const existing = document.getElementById?.('hcSafeConfirmDialog');
+    if (existing) {
+      try { closeSafeDialog(existing); } catch (_) {}
+      try { existing.remove(); } catch (_) {}
+    }
+    const dialog = document.createElement('dialog');
+    dialog.id = 'hcSafeConfirmDialog';
+    dialog.className = 'modal';
+
+    const card = document.createElement('div');
+    card.className = 'modal-card';
+
+    const head = document.createElement('div');
+    head.className = 'modal-header';
+    const heading = document.createElement('h3');
+    heading.textContent = title;
+    head.appendChild(heading);
+
+    const body = document.createElement('p');
+    body.className = 'modal-body';
+    body.textContent = String(message || '');
+
+    const actions = document.createElement('div');
+    actions.className = 'modal-actions';
+
+    const cancelBtn = document.createElement('button');
+    cancelBtn.type = 'button';
+    cancelBtn.id = 'hcSafeConfirmCancel';
+    cancelBtn.className = 'secondary';
+    cancelBtn.textContent = cancelLabel;
+
+    const okBtn = document.createElement('button');
+    okBtn.type = 'button';
+    okBtn.id = 'hcSafeConfirmOk';
+    okBtn.className = options.danger ? 'danger' : 'primary';
+    okBtn.textContent = confirmLabel;
+
+    actions.appendChild(cancelBtn);
+    actions.appendChild(okBtn);
+    card.appendChild(head);
+    card.appendChild(body);
+    card.appendChild(actions);
+    dialog.appendChild(card);
+    document.body.appendChild(dialog);
+
+    let settled = false;
+    const finish = result => {
+      if (settled) return;
+      settled = true;
+      try { closeSafeDialog(dialog); } catch (_) {}
+      try { dialog.remove(); } catch (_) {}
+      resolve(Boolean(result));
+    };
+
+    cancelBtn.addEventListener('click', () => finish(false));
+    okBtn.addEventListener('click', () => finish(true));
+    dialog.addEventListener('cancel', event => {
+      event.preventDefault?.();
+      finish(false);
+    });
+    dialog.addEventListener('close', () => finish(false));
+
+    openSafeDialog(dialog);
+    try { okBtn.focus?.(); } catch (_) {}
+  });
+}
+
 if (typeof globalThis !== 'undefined') {
   globalThis.hcOpenDialog = openSafeDialog;
   globalThis.hcCloseDialog = closeSafeDialog;
+  globalThis.hcConfirmDialog = openSafeConfirmDialog;
 }
 if (typeof window !== 'undefined') {
   window.hcOpenDialog = openSafeDialog;
@@ -1084,14 +1166,18 @@ async function executeBlockerAction(actionId) {
   }
   if (isControlBusy()) return;
   if (actionId === 'clear_arms') {
-    if (typeof window.confirm === 'function' && !window.confirm('请确认机器人周围安全且实体急停已旋出。确定执行双臂清错吗？')) {
-      return;
-    }
+    const confirmed = await openSafeConfirmDialog(
+      '请确认机器人周围安全且实体急停已旋出。确定执行双臂清错吗？',
+      { title: '确认机械臂清错', confirmLabel: '执行清错' },
+    );
+    if (!confirmed) return;
   }
   if (actionId === 'restart_control') {
-    if (typeof window.confirm === 'function' && !window.confirm('确认重启托管控制进程？重启完成后需人工解除急停。')) {
-      return;
-    }
+    const confirmed = await openSafeConfirmDialog(
+      '确认重启托管控制进程？重启完成后需人工解除急停。',
+      { title: '确认重启控制进程', confirmLabel: '确认重启', danger: true },
+    );
+    if (!confirmed) return;
   }
   if (isControlBusy()) return;
   if (
@@ -1567,7 +1653,7 @@ async function toggleSafety() {
   if (Date.now() - safetyStatusReceivedAt > 3000) {
     renderSafetyButton({});
     try {
-      const fresh = await fetchStatusSnapshot({ background: true, timeoutMs: 4000 });
+      const fresh = await fetchStatusSnapshot({ timeoutMs: 4000 });
       if (fresh) renderStatus(fresh);
     } catch (error) {
       toast(error.message, true);
@@ -2167,6 +2253,7 @@ function connectWebSocket() {
   socket.onclose=()=>{
     if (ws !== socket) return;
     setWsConnected(false);
+    renderSafetyButton({});
     $('#connectionDot').className='offline';
     $('#connectionText').textContent='连接断开，正在重试';
     updateStatusPolling();

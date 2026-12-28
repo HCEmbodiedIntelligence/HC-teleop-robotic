@@ -252,6 +252,9 @@ export function openSafeDialog(dialog) {
     dialog.addEventListener('close', () => {
       _openSafeDialogs.delete(dialog);
       dialog.classList?.remove?.('hc-modal-dialog');
+      if (dialog.style) {
+        dialog.style.zIndex = '';
+      }
       _syncSafeDialogBackdrop();
     });
   }
@@ -297,9 +300,88 @@ export function closeSafeDialog(dialog) {
   _syncSafeDialogBackdrop();
 }
 
+export function openSafeConfirmDialog(message, options = {}) {
+  if (typeof document === 'undefined' || !document.body || typeof document.createElement !== 'function') {
+    if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
+      return Promise.resolve(Boolean(window.confirm(String(message || ''))));
+    }
+    return Promise.resolve(true);
+  }
+  const title = String(options.title || '请确认安全操作');
+  const confirmLabel = String(options.confirmLabel || '确认执行');
+  const cancelLabel = String(options.cancelLabel || '取消');
+  return new Promise(resolve => {
+    const existing = document.getElementById?.('hcSafeConfirmDialog');
+    if (existing) {
+      try { closeSafeDialog(existing); } catch (_) {}
+      try { existing.remove(); } catch (_) {}
+    }
+    const dialog = document.createElement('dialog');
+    dialog.id = 'hcSafeConfirmDialog';
+    dialog.className = 'modal';
+
+    const card = document.createElement('div');
+    card.className = 'modal-card';
+
+    const head = document.createElement('div');
+    head.className = 'modal-header';
+    const heading = document.createElement('h3');
+    heading.textContent = title;
+    head.appendChild(heading);
+
+    const body = document.createElement('p');
+    body.className = 'modal-body';
+    body.textContent = String(message || '');
+
+    const actions = document.createElement('div');
+    actions.className = 'modal-actions';
+
+    const cancelBtn = document.createElement('button');
+    cancelBtn.type = 'button';
+    cancelBtn.id = 'hcSafeConfirmCancel';
+    cancelBtn.className = 'secondary';
+    cancelBtn.textContent = cancelLabel;
+
+    const okBtn = document.createElement('button');
+    okBtn.type = 'button';
+    okBtn.id = 'hcSafeConfirmOk';
+    okBtn.className = options.danger ? 'danger' : 'primary';
+    okBtn.textContent = confirmLabel;
+
+    actions.appendChild(cancelBtn);
+    actions.appendChild(okBtn);
+    card.appendChild(head);
+    card.appendChild(body);
+    card.appendChild(actions);
+    dialog.appendChild(card);
+    document.body.appendChild(dialog);
+
+    let settled = false;
+    const finish = result => {
+      if (settled) return;
+      settled = true;
+      try { closeSafeDialog(dialog); } catch (_) {}
+      try { dialog.remove(); } catch (_) {}
+      resolve(Boolean(result));
+    };
+
+    cancelBtn.addEventListener('click', () => finish(false));
+    okBtn.addEventListener('click', () => finish(true));
+    dialog.addEventListener('cancel', event => {
+      event.preventDefault?.();
+      finish(false);
+    });
+    dialog.addEventListener('close', () => finish(false));
+
+    openSafeDialog(dialog);
+    try { okBtn.focus?.(); } catch (_) {}
+  });
+}
+
 if (typeof globalThis !== 'undefined') {
   globalThis.hcOpenDialog = openSafeDialog;
   globalThis.hcCloseDialog = closeSafeDialog;
+  globalThis.hcConfirmDialog = openSafeConfirmDialog;
 }
 if (typeof window !== 'undefined') {
   window.hcOpenDialog = openSafeDialog;

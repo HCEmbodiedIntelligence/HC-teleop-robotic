@@ -11,6 +11,7 @@ import {
   endControlMutation,
   latestRecordingActive,
   latestRecordingActiveSig,
+  openSafeConfirmDialog,
   profilesData,
   setControlMutationPending,
   setLatestRecordingActive,
@@ -394,14 +395,18 @@ export async function executeBlockerAction(actionId) {
   }
   if (isControlBusy()) return;
   if (actionId === 'clear_arms') {
-    if (typeof window.confirm === 'function' && !window.confirm('请确认机器人周围安全且实体急停已旋出。确定执行双臂清错吗？')) {
-      return;
-    }
+    const confirmed = await openSafeConfirmDialog(
+      '请确认机器人周围安全且实体急停已旋出。确定执行双臂清错吗？',
+      { title: '确认机械臂清错', confirmLabel: '执行清错' },
+    );
+    if (!confirmed) return;
   }
   if (actionId === 'restart_control') {
-    if (typeof window.confirm === 'function' && !window.confirm('确认重启托管控制进程？重启完成后需人工解除急停。')) {
-      return;
-    }
+    const confirmed = await openSafeConfirmDialog(
+      '确认重启托管控制进程？重启完成后需人工解除急停。',
+      { title: '确认重启控制进程', confirmLabel: '确认重启', danger: true },
+    );
+    if (!confirmed) return;
   }
   if (isControlBusy()) return;
   if (
@@ -877,7 +882,7 @@ export async function toggleSafety() {
   if (Date.now() - safetyStatusReceivedAt > 3000) {
     renderSafetyButton({});
     try {
-      const fresh = await fetchStatusSnapshot({ background: true, timeoutMs: 4000 });
+      const fresh = await fetchStatusSnapshot({ timeoutMs: 4000 });
       if (fresh) renderStatus(fresh);
     } catch (error) {
       toast(error.message, true);
@@ -1477,6 +1482,7 @@ export function connectWebSocket() {
   socket.onclose=()=>{
     if (ws !== socket) return;
     setWsConnected(false);
+    renderSafetyButton({});
     $('#connectionDot').className='offline';
     $('#connectionText').textContent='连接断开，正在重试';
     updateStatusPolling();
