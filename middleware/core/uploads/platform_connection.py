@@ -51,11 +51,14 @@ def _credential_filename(base, organization_id, robot_id, identity):
 
 class PlatformConnection:
     def __init__(self, config, config_dir, data_directory, *, identity_provider=None):
+        from ..host_state import resolve_runtime_path
+
         self.config, self.config_dir = copy.deepcopy(config), Path(config_dir)
         legacy = copy.deepcopy(config.get('uploads', {}))
-        queue = Path(legacy.get('queue_directory', '../runtime/upload_queue')).expanduser()
-        queue = queue if queue.is_absolute() else self.config_dir / queue
-        self.directory = queue.resolve()
+        self.directory = resolve_runtime_path(
+            legacy.get('queue_directory', '../runtime/upload_queue'),
+            self.config_dir,
+        )
         self._lock = threading.RLock()
         self._selection_lock = threading.Lock()
         self._connection_generation = 0
@@ -63,9 +66,12 @@ class PlatformConnection:
         self._heartbeat_thread = None
         self.activity_provider = lambda: 'IDLE'
         self.identity_provider = identity_provider or (lambda: local_robot(self.config, self.config_dir))
-        artifact_dir = config['ros']['recording'].get('artifact_state_dir')
-        artifact_dir = Path(artifact_dir) if artifact_dir else self.directory / 'artifacts'
-        if not artifact_dir.is_absolute(): artifact_dir = self.config_dir / artifact_dir
+        artifact_raw = config['ros']['recording'].get('artifact_state_dir')
+        artifact_dir = (
+            resolve_runtime_path(artifact_raw, self.config_dir)
+            if artifact_raw
+            else (self.directory / 'artifacts')
+        )
         self.legacy_auto = bool(legacy.get('enabled') and legacy.get('auto_enqueue'))
         self.upload = UploadService({**legacy, 'enabled': True, 'auto_enqueue': False,
                                     'queue_directory': str(self.directory)},

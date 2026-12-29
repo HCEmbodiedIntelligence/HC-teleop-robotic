@@ -36,16 +36,15 @@ async def start_runtime_uploads(runtime: Any) -> None:
     runtime.uploads = None
     runtime.upload_error = None
     try:
+        from ..host_state import resolve_runtime_path
         from .upload_service import UploadService
 
         upload_config = copy.deepcopy(runtime.config.get("uploads", {"enabled": False}))
-        queue_path = Path(
-            upload_config.get("queue_directory", "../runtime/upload_queue")
-        ).expanduser()
         upload_config["queue_directory"] = str(
-            (runtime.config_dir / queue_path).resolve()
-            if not queue_path.is_absolute()
-            else queue_path
+            resolve_runtime_path(
+                upload_config.get("queue_directory", "../runtime/upload_queue"),
+                runtime.config_dir,
+            )
         )
         service = UploadService(
             upload_config,

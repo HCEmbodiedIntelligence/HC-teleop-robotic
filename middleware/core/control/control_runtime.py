@@ -30,11 +30,17 @@ class ControlRuntime:
                 "pid": self.process.pid if self.process else None,
                 "error": self.error, "log_dir": str(self.log_dir or "")}
 
-    async def start(self, config, timeout=30.0):
+    async def start(self, config, timeout=None):
         if not self.enabled:
             return
         if self.process is not None:
             raise RuntimeError("old control process has not stopped")
+        if timeout is None:
+            raw_timeout = os.environ.get("HC_CONTROL_STARTUP_TIMEOUT_SEC", "45.0").strip()
+            try:
+                timeout = max(5.0, float(raw_timeout))
+            except ValueError:
+                timeout = 45.0
         self.state, self.error = "starting", ""
         self.profile_id = config["robot_profiles"]["active"]
         try:
@@ -46,7 +52,12 @@ class ControlRuntime:
             backend = arm.get("control", {}).get("backend", "v23")
             if backend != "v23":
                 raise ValueError(f"网页自动重启尚不支持 {backend} 后端；请使用 HC_MANAGED_CONTROL=0 手动启动入口")
-            base_log = Path(os.environ.get("HC_CONTROL_LOG_DIR", str(self.project / "runtime/control_logs")))
+            from ..host_state import resolve_runtime_root
+
+            base_log = Path(
+                os.environ.get("HC_CONTROL_LOG_DIR")
+                or str(resolve_runtime_root() / "control_logs")
+            )
             self.log_dir = base_log / f"reload_{time.time_ns()}"
             self.log_dir.mkdir(parents=True, mode=0o700)
             env = os.environ.copy()

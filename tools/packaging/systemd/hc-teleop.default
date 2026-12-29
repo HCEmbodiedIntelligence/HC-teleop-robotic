@@ -1,0 +1,17 @@
+# Site-specific runtime environment for hc-teleop.service (/etc/default/hc-teleop)
+# Preserved across .deb upgrades (listed in DEBIAN/conffiles).
+
+# Must match external hardware driver (e.g. HC_X1) ROS_DOMAIN_ID.
+ROS_DOMAIN_ID=14
+
+# Writable state, logs, recordings, and sparse profile overrides.
+HC_TELEOP_RUNTIME_DIR=/var/lib/hc-teleop-robotic
+
+# Optional: override active robot profile (otherwise persisted in local_state.yaml).
+# HC_ROBOT_NAME=x1l
+
+# Optional: explicit Fast DDS transport profile XML (defaults to $HOME/shm_profile.xml if present).
+# FASTRTPS_DEFAULT_PROFILES_FILE=/home/niic/shm_profile.xml
+
+# Safety default: start with robot control output disarmed until operator enables it.
+HC_CONTROL_START_DISABLED=1

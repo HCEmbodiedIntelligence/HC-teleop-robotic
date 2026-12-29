@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import copy
+import math
 import multiprocessing as mp
 import os
 import queue
@@ -495,11 +496,41 @@ class CoreProcessClient:
             if (
                 not self._closing
                 and self._cache.get("state") == "running"
-                and time.monotonic() - self._last_snapshot_received > 1.0
+                and time.monotonic() - self._last_snapshot_received > self._heartbeat_timeout_sec()
             ):
-                self._failed(
-                    "control process heartbeat timed out; explicit restart required"
-                )
+                self._drain_pending_status()
+                if time.monotonic() - self._last_snapshot_received > self._heartbeat_timeout_sec():
+                    self._failed(
+                        "control process heartbeat timed out; explicit restart required"
+                    )
+
+    def _drain_pending_status(self) -> None:
+        while True:
+            try:
+                self._cache_snapshot(self.channels["status"].get_nowait())
+            except (queue.Empty, ValueError, OSError, EOFError):
+                break
+
+    def _heartbeat_timeout_sec(self) -> float:
+        with self._lock:
+            mux = self._cache.get("command_mux") or {}
+            own = self._cache.get("ownership") or {}
+            armed = bool(mux.get("output_enabled", False)) or (
+                str(own.get("state") or "").upper() in {"AUTO", "MANUAL", "TAKEOVER", "HOLD"}
+            )
+        if armed:
+            raw = os.environ.get("HC_CONTROL_HEARTBEAT_TIMEOUT_SEC", "1.0").strip()
+            try:
+                val = float(raw)
+                return val if math.isfinite(val) and val >= 0.5 else 1.0
+            except ValueError:
+                return 1.0
+        raw_idle = os.environ.get("HC_CONTROL_IDLE_HEARTBEAT_TIMEOUT_SEC", "5.0").strip()
+        try:
+            val = float(raw_idle)
+            return val if math.isfinite(val) and val >= 1.0 else 5.0
+        except ValueError:
+            return 5.0
 
     def _capture_readiness(self):
         while not self._stopped.is_set():
@@ -521,11 +552,7 @@ class CoreProcessClient:
             if self._closing:
                 continue
             if self.process is not None and not self.process.is_alive():
-                while True:
-                    try:
-                        self._cache_snapshot(self.channels["status"].get_nowait())
-                    except (queue.Empty, ValueError, OSError, EOFError):
-                        break
+                self._drain_pending_status()
                 child_err = self._cache.get("error") if self._cache.get("state") == "error" else ""
                 msg = (
                     f"control process exited: {child_err}; explicit restart required"
@@ -535,11 +562,13 @@ class CoreProcessClient:
                 self._failed(msg)
             elif (
                 self._cache.get("state") == "running"
-                and time.monotonic() - self._last_snapshot_received > 1.0
+                and time.monotonic() - self._last_snapshot_received > self._heartbeat_timeout_sec()
             ):
-                self._failed(
-                    "control process heartbeat timed out; explicit restart required"
-                )
+                self._drain_pending_status()
+                if time.monotonic() - self._last_snapshot_received > self._heartbeat_timeout_sec():
+                    self._failed(
+                        "control process heartbeat timed out; explicit restart required"
+                    )
 
     def _observers(self):
         while not self._stopped.is_set():

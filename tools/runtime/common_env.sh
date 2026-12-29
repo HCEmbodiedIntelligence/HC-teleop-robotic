@@ -4,7 +4,15 @@
 hc_init_runtime_paths() {
   local root="$1"
   export HC_TELEOP_DEPS_DIR="${HC_TELEOP_DEPS_DIR:-${root}/.deps}"
-  export HC_TELEOP_RUNTIME_DIR="${HC_TELEOP_RUNTIME_DIR:-${root}/runtime}"
+  if [[ -z "${HC_TELEOP_RUNTIME_DIR:-}" ]]; then
+    if [[ -d "${root}/runtime" && -w "${root}/runtime" ]] || [[ ! -e "${root}/runtime" && -w "${root}" ]]; then
+      export HC_TELEOP_RUNTIME_DIR="${root}/runtime"
+    elif [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
+      export HC_TELEOP_RUNTIME_DIR="/var/lib/hc-teleop-robotic"
+    else
+      export HC_TELEOP_RUNTIME_DIR="${XDG_STATE_HOME:-${HOME}/.local/state}/hc-teleop-robotic"
+    fi
+  fi
   export HC_LEROBOT_VENV="${HC_LEROBOT_VENV:-${root}/.venv-lerobot}"
 }
 

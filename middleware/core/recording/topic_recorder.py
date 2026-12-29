@@ -106,10 +106,12 @@ class TopicRecorder(TopicRecorderCatalogMixin, CorrectionSupport):
             else tuple(pair for pair, ordinary_only in selected.items() if not ordinary_only)
         )
         self._recording_topics = self._ordinary_topics
-        directory = Path(str(config.get("directory", "runtime/topic_recordings"))).expanduser()
-        if not directory.is_absolute():
-            directory = config_dir / directory
-        self.directory = directory.resolve()
+        from ..host_state import resolve_runtime_path
+
+        self.directory = resolve_runtime_path(
+            config.get("directory", "runtime/topic_recordings"),
+            config_dir,
+        )
         from .recording_grips import hand_selection, hand_selection_label
 
         sides = hand_selection(config.get("record_hands", "none"))

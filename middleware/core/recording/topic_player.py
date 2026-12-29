@@ -34,7 +34,16 @@ _ARM_ACTION = '/action/joint_states'
 _PUBLISHED_ACTION = '/internal/recording/published_action'
 
 
-_PUBLICATION_RECEIPTS = Path(__file__).resolve().parents[3] / 'runtime' / 'publication_receipts'
+_DEFAULT_PUBLICATION_RECEIPTS = Path(__file__).resolve().parents[3] / 'runtime' / 'publication_receipts'
+_PUBLICATION_RECEIPTS = _DEFAULT_PUBLICATION_RECEIPTS
+
+
+def _publication_receipts_dir() -> Path:
+    if _PUBLICATION_RECEIPTS != _DEFAULT_PUBLICATION_RECEIPTS:
+        return _PUBLICATION_RECEIPTS
+    from ..host_state import resolve_runtime_root
+
+    return resolve_runtime_root() / 'publication_receipts'
 
 
 def _published_native_arm(stream, reader, active_profile, active_api):
@@ -52,7 +61,7 @@ def _published_native_arm(stream, reader, active_profile, active_api):
     recording_id = session.get('recording_id', '')
     if re.fullmatch('[0-9a-f]{32}', recording_id):
         try:
-            receipt = json.loads((_PUBLICATION_RECEIPTS / (recording_id + '.json')).read_text())
+            receipt = json.loads((_publication_receipts_dir() / (recording_id + '.json')).read_text())
         except FileNotFoundError:
             pass
     if receipt is None and proof is None:

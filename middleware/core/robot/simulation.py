@@ -239,7 +239,9 @@ class SimulationService:
         self.display_mode = 'local_viewer' if native_viewer else 'web'
         self.state, self.error = 'starting', ''
         self.logs.clear()
-        self.log_dir = self.project / 'runtime/simulation_logs' / uuid.uuid4().hex
+        from ..host_state import resolve_runtime_root
+
+        self.log_dir = resolve_runtime_root() / 'simulation_logs' / uuid.uuid4().hex
         self.log_dir.mkdir(parents=True, mode=0o700)
         self.demand_file = self.log_dir / "viewer.enabled"
         self._sync_viewer_demand()

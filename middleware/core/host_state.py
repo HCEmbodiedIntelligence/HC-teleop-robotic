@@ -11,6 +11,53 @@ import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 REPO_DEFAULT_CONFIG_PATH = (REPO_ROOT / "middleware" / "config.yaml").resolve()
+_REPO_RUNTIME_ROOTS = (
+    (REPO_ROOT / "runtime").resolve(),
+    (REPO_ROOT / "middleware" / "runtime").resolve(),
+)
+
+
+def _path_is_writable_or_creatable(path: Path) -> bool:
+    try:
+        probe = path
+        while not probe.exists() and probe != probe.parent:
+            probe = probe.parent
+        st = probe.stat()
+        return (st.st_mode & 0o222) != 0 and os.access(probe, os.W_OK)
+    except OSError:
+        return False
+
+
+def resolve_runtime_root() -> Path:
+    """Return writable runtime directory, respecting HC_TELEOP_RUNTIME_DIR and read-only .deb installs."""
+    runtime_env = os.environ.get("HC_TELEOP_RUNTIME_DIR", "").strip()
+    if runtime_env:
+        return Path(runtime_env).expanduser().resolve()
+    default_runtime = (REPO_ROOT / "runtime").resolve()
+    if _path_is_writable_or_creatable(default_runtime):
+        return default_runtime
+    geteuid = getattr(os, "geteuid", None)
+    if callable(geteuid) and geteuid() == 0:
+        return Path("/var/lib/hc-teleop-robotic")
+    xdg = os.environ.get("XDG_STATE_HOME", "").strip()
+    base = Path(xdg).expanduser() if xdg else (Path.home() / ".local" / "state")
+    return (base / "hc-teleop-robotic").resolve()
+
+
+def resolve_runtime_path(raw: str | Path, config_dir: Path) -> Path:
+    """Resolve a config path, remapping repo-local runtime/* defaults onto HC_TELEOP_RUNTIME_DIR."""
+    path = Path(str(raw)).expanduser()
+    if path.is_absolute():
+        return path.resolve()
+    candidate = (Path(config_dir) / path).resolve()
+    runtime_root = resolve_runtime_root()
+    if runtime_root != _REPO_RUNTIME_ROOTS[0]:
+        for repo_rt in _REPO_RUNTIME_ROOTS:
+            if candidate == repo_rt:
+                return runtime_root
+            if candidate.is_relative_to(repo_rt):
+                return (runtime_root / candidate.relative_to(repo_rt)).resolve()
+    return candidate
 
 
 def deep_merge_dicts(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
@@ -55,9 +102,7 @@ def resolve_local_state_path(config_path: str | Path) -> Path | None:
         return Path(env_override).expanduser().resolve()
     resolved = Path(config_path).expanduser().resolve()
     if resolved == REPO_DEFAULT_CONFIG_PATH:
-        runtime_dir = os.environ.get("HC_TELEOP_RUNTIME_DIR", "").strip()
-        base_runtime = Path(runtime_dir).expanduser().resolve() if runtime_dir else (REPO_ROOT / "runtime")
-        return (base_runtime / "local_state.yaml").resolve()
+        return (resolve_runtime_root() / "local_state.yaml").resolve()
     return None
 
 

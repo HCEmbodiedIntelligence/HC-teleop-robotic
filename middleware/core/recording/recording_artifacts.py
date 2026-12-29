@@ -17,9 +17,10 @@ from .export_progress import progress_path, read_progress
 
 class RecordingArtifacts:
     def __init__(self, config, config_dir, directory):
+        from ..host_state import resolve_runtime_path
+
         def resolve(key, default):
-            path = Path(config.get(key, default)).expanduser()
-            return (config_dir / path).resolve() if not path.is_absolute() else path.resolve()
+            return resolve_runtime_path(config.get(key, default), config_dir)
         self.state_dir = resolve('artifact_state_dir', '../runtime/artifact_state')
         self.job_dir = resolve('upload_job_state_dir', '../runtime/recording_uploads')
         self.directory = Path(directory).resolve()

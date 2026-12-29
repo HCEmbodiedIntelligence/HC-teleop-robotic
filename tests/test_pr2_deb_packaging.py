@@ -1,0 +1,247 @@
+"""Regression tests for .deb packaging, PACKAGE_MANIFEST verification, and read-only runtime paths."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import shutil
+import stat
+import subprocess
+import sys
+
+import pytest
+
+from middleware.core import host_state
+from middleware.core.config import ConfigStore
+from middleware.core.recording.recording_artifacts import RecordingArtifacts
+from middleware.core.recording.topic_recorder import TopicRecorder
+from tools.runtime import verify_checkout
+
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_resolve_runtime_path_remaps_repo_runtime_defaults(monkeypatch, tmp_path):
+    custom_rt = (tmp_path / "var_lib_runtime").resolve()
+    monkeypatch.setenv("HC_TELEOP_RUNTIME_DIR", str(custom_rt))
+
+    mw_dir = REPO_ROOT / "middleware"
+    assert host_state.resolve_runtime_root() == custom_rt
+    assert host_state.resolve_runtime_path("../runtime/topic_recordings", mw_dir) == (
+        custom_rt / "topic_recordings"
+    )
+    assert host_state.resolve_runtime_path("runtime/topic_recordings", mw_dir) == (
+        custom_rt / "topic_recordings"
+    )
+    assert host_state.resolve_runtime_path("../runtime/artifact_state", mw_dir) == (
+        custom_rt / "artifact_state"
+    )
+    assert host_state.resolve_runtime_path("../runtime/upload_queue", mw_dir) == (
+        custom_rt / "upload_queue"
+    )
+    # Explicit absolute path is preserved untouched
+    abs_dir = (tmp_path / "external_data").resolve()
+    assert host_state.resolve_runtime_path(str(abs_dir), mw_dir) == abs_dir
+    # Relative path outside repo runtime (e.g. pytest tmp_path) is not hijacked
+    assert host_state.resolve_runtime_path("recordings", tmp_path) == (tmp_path / "recordings").resolve()
+
+
+def test_topic_recorder_and_artifacts_use_hc_teleop_runtime_dir(monkeypatch, tmp_path):
+    custom_rt = (tmp_path / "deb_runtime").resolve()
+    monkeypatch.setenv("HC_TELEOP_RUNTIME_DIR", str(custom_rt))
+    mw_dir = REPO_ROOT / "middleware"
+
+    recorder = TopicRecorder({"directory": "../runtime/topic_recordings"}, mw_dir)
+    assert recorder.directory == custom_rt / "topic_recordings"
+    assert recorder.artifact_state_dir == custom_rt / "artifact_state"
+
+    artifacts = RecordingArtifacts(
+        {
+            "artifact_state_dir": "../runtime/artifact_state",
+            "upload_job_state_dir": "../runtime/recording_uploads",
+        },
+        mw_dir,
+        recorder.directory,
+    )
+    assert artifacts.state_dir == custom_rt / "artifact_state"
+    assert artifacts.job_dir == custom_rt / "recording_uploads"
+
+
+def test_verify_checkout_accepts_valid_package_manifest_without_git(tmp_path):
+    pkg_root = tmp_path / "opt_hc_teleop"
+    pkg_root.mkdir()
+    artifact = pkg_root / "adapters/v23/cpp/build/controller_v2_3_ros2_cpp"
+    artifact.parent.mkdir(parents=True)
+    artifact.write_bytes(b"ELF")
+    manifest = {
+        "schema_version": "hc-teleop-package-manifest/v1",
+        "package": "hc-teleop-robotic",
+        "package_version": "2.0.0+test",
+        "main_commit": "0123456789abcdef0123456789abcdef01234567",
+        "motion_server_commit": "fedcba9876543210fedcba9876543210fedcba98",
+        "required_artifacts": ["adapters/v23/cpp/build/controller_v2_3_ros2_cpp"],
+    }
+    (pkg_root / "PACKAGE_MANIFEST.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    res = verify_checkout.verify_checkout(pkg_root)
+    assert res["source"] == "package_manifest"
+    assert res["main_commit"] == manifest["main_commit"]
+    assert res["motion_server_commit"] == manifest["motion_server_commit"]
+    assert res["package_version"] == "2.0.0+test"
+
+    # Missing required artifact must fail
+    artifact.unlink()
+    with pytest.raises(ValueError, match="packaged artifact missing"):
+        verify_checkout.verify_checkout(pkg_root)
+
+    # Missing manifest entirely must fail
+    (pkg_root / "PACKAGE_MANIFEST.json").unlink()
+    with pytest.raises(ValueError, match="missing PACKAGE_MANIFEST.json"):
+        verify_checkout.verify_checkout(pkg_root)
+
+
+@pytest.mark.skipif(shutil.which("dpkg-deb") is None, reason="dpkg-deb not installed")
+def test_build_deb_produces_valid_readonly_installable_package(tmp_path):
+    out_dir = tmp_path / "dist"
+    cmd = [
+        "bash",
+        str(REPO_ROOT / "tools/packaging/build_deb.sh"),
+        "--output-dir",
+        str(out_dir),
+        "--version",
+        "2.0.0+pytest.1",
+        "--without-deps",
+        "--allow-missing-native",
+        "--service-user",
+        "niic",
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+
+    debs = list(out_dir.glob("hc-teleop-robotic_2.0.0+pytest.1_*.deb"))
+    assert len(debs) == 1
+    deb_path = debs[0]
+
+    info = subprocess.check_output(["dpkg-deb", "--info", str(deb_path)], text=True)
+    assert "Package: hc-teleop-robotic" in info
+    assert "Version: 2.0.0+pytest.1" in info
+
+    contents = subprocess.check_output(["dpkg-deb", "--contents", str(deb_path)], text=True)
+    assert "./opt/hc-teleop-robotic/run.sh" in contents
+    assert "./opt/hc-teleop-robotic/PACKAGE_MANIFEST.json" in contents
+    assert "./lib/systemd/system/hc-teleop.service" in contents
+    assert "./etc/default/hc-teleop" in contents
+    assert "./usr/bin/hc-teleop -> /opt/hc-teleop-robotic/run.sh" in contents
+
+    extract_dir = tmp_path / "extracted"
+    subprocess.run(["dpkg-deb", "-x", str(deb_path), str(extract_dir)], check=True)
+    installed_app = extract_dir / "opt/hc-teleop-robotic"
+    assert not (installed_app / ".git").exists()
+
+    # Make extracted prefix strictly read-only to simulate root-owned /opt install
+    def _chmod_ro(root: Path):
+        for p in sorted(root.rglob("*"), reverse=True):
+            if not p.is_symlink():
+                p.chmod(p.stat().st_mode & ~0o222)
+        root.chmod(root.stat().st_mode & ~0o222)
+
+    def _chmod_rw(root: Path):
+        root.chmod(root.stat().st_mode | stat.S_IWUSR)
+        for p in root.rglob("*"):
+            if not p.is_symlink():
+                p.chmod(p.stat().st_mode | stat.S_IWUSR)
+
+    runtime_dir = tmp_path / "writable_runtime"
+    _chmod_ro(installed_app)
+    try:
+        # 1. verify_checkout works without .git on read-only tree
+        vc = subprocess.run(
+            [sys.executable, str(installed_app / "tools/runtime/verify_checkout.py"), "--root", str(installed_app)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert vc.returncode == 0, vc.stdout + vc.stderr
+        assert "package_manifest" in vc.stdout
+
+        # 2. common_env.sh auto-selects writable runtime dir even when HC_TELEOP_RUNTIME_DIR is unset
+        env_clean = {k: v for k, v in os.environ.items() if k != "HC_TELEOP_RUNTIME_DIR"}
+        env_clean["XDG_STATE_HOME"] = str(tmp_path / "xdg_state")
+        sh = subprocess.run(
+            [
+                "bash",
+                "-c",
+                f'source "{installed_app}/tools/runtime/common_env.sh"; hc_init_runtime_paths "{installed_app}"; printf "%s" "$HC_TELEOP_RUNTIME_DIR"',
+            ],
+            env=env_clean,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert sh.stdout == str(tmp_path / "xdg_state/hc-teleop-robotic")
+
+        # 3. ConfigStore + TopicRecorder save sparse override and resolve paths to writable runtime_dir
+        py_check = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import os, sys; from pathlib import Path; "
+                    f"sys.path.insert(0, {str(installed_app)!r}); "
+                    "from middleware.core.config import ConfigStore; "
+                    "from middleware.core.recording.topic_recorder import TopicRecorder; "
+                    f"store = ConfigStore(Path({str(installed_app / 'middleware/config.yaml')!r})); "
+                    "cfg = store.load(); "
+                    "cfg['ros']['domain_id'] = 77; "
+                    "cfg['safety']['stop_on_startup'] = False; "
+                    "store.save(cfg); "
+                    "rec = TopicRecorder(cfg['ros']['recording'], store.path.parent); "
+                    f"assert rec.directory == Path({str(runtime_dir / 'topic_recordings')!r}), rec.directory; "
+                    f"assert (Path({str(runtime_dir)!r}) / 'local_state.yaml').is_file(); "
+                    f"assert any((Path({str(runtime_dir)!r}) / 'robot_overrides').rglob('middleware.yaml')); "
+                    "print('READONLY_DEB_RUNTIME_OK')"
+                ),
+            ],
+            env={**os.environ, "HC_TELEOP_RUNTIME_DIR": str(runtime_dir)},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert py_check.returncode == 0, py_check.stdout + py_check.stderr
+        assert "READONLY_DEB_RUNTIME_OK" in py_check.stdout
+    finally:
+        _chmod_rw(installed_app)
+
+
+def test_control_process_heartbeat_timeout_strict_when_armed_and_drains_status(monkeypatch):
+    from middleware.core.control.control_process import CoreProcessClient
+
+    monkeypatch.delenv("HC_CONTROL_HEARTBEAT_TIMEOUT_SEC", raising=False)
+    monkeypatch.delenv("HC_CONTROL_IDLE_HEARTBEAT_TIMEOUT_SEC", raising=False)
+    client = CoreProcessClient({"enabled": True}, on_event=lambda *_a: None)
+    try:
+        # Disarmed / startup state uses relaxed idle timeout (5.0s)
+        client._cache_snapshot({"state": "running", "command_mux": {"output_enabled": False}, "ownership": {"state": "OFF"}})
+        assert client._heartbeat_timeout_sec() == 5.0
+        # Armed state strictly enforces 1.0s fail-safe watchdog
+        client._cache_snapshot({"state": "running", "command_mux": {"output_enabled": True}, "ownership": {"state": "OFF"}})
+        assert client._heartbeat_timeout_sec() == 1.0
+        # Active ownership state also strictly enforces 1.0s
+        client._cache_snapshot({"state": "running", "command_mux": {"output_enabled": False}, "ownership": {"state": "MANUAL"}})
+        assert client._heartbeat_timeout_sec() == 1.0
+        # Pending status snapshot in queue refreshes _last_snapshot_received on drain
+        import time
+
+        client._last_snapshot_received = 0.0
+        client.channels["status"].put({"state": "running", "snapshot_monotonic_ns": 999})
+        deadline = time.monotonic() + 1.0
+        while client._last_snapshot_received == 0.0 and time.monotonic() < deadline:
+            client._drain_pending_status()
+            if client._last_snapshot_received == 0.0:
+                time.sleep(0.01)
+        assert client._last_snapshot_received > 0.0
+    finally:
+        for val in client.channels.values():
+            if hasattr(val, "close"):
+                val.close()
+

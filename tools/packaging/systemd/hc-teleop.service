@@ -1,0 +1,29 @@
+[Unit]
+Description=HC Teleop Robotic Middleware & Control Stack
+Documentation=file://@PREFIX@/README.md
+After=network-online.target systemd-journald.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=@SERVICE_USER@
+Group=@SERVICE_USER@
+WorkingDirectory=@PREFIX@
+EnvironmentFile=-/etc/default/hc-teleop
+Environment=HC_TELEOP_RUNTIME_DIR=/var/lib/hc-teleop-robotic
+Environment=HC_TELEOP_DEPS_DIR=@PREFIX@/.deps
+Environment=HC_MOTION_INSTALL=@PREFIX@/install_motion
+ExecStart=@PREFIX@/run.sh teleop
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=20
+KillMode=control-group
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=hc-teleop
+LimitRTPRIO=80
+LimitNICE=-20
+NoNewPrivileges=no
+
+[Install]
+WantedBy=multi-user.target

@@ -1302,8 +1302,10 @@ class DiagnosticLogs:
         self._terminal_recent: dict[tuple[str, str, str], float] = {}
         self._inproc_recent: dict[str, float] = {}
         if log_dir is None:
+            from .host_state import resolve_runtime_root
+
             label = datetime.now().strftime('session_%Y%m%d_%H%M%S') + '_' + os.urandom(3).hex()
-            log_dir = self.project / 'runtime/middleware_logs' / label
+            log_dir = resolve_runtime_root() / 'middleware_logs' / label
         path = Path(log_dir).absolute()
         if path.is_symlink() or any(p.is_symlink() for p in path.parents):
             raise ValueError('log directory must not contain symlinks')
@@ -1423,16 +1425,23 @@ class DiagnosticLogs:
         self._journald_writer.close()
 
     def _catalog(self):
+        from .host_state import resolve_runtime_root
+
         paths = {self.current_session_id: self.current_root}
         candidates = []
-        for name in ('teleop_logs', 'middleware_logs'):
-            base = self.project / 'runtime' / name
-            if not self._safe(base, self.project / 'runtime'):
-                continue
-            try:
-                candidates.extend(p for p in base.iterdir() if p.is_dir() and not p.is_symlink())
-            except OSError:
-                pass
+        runtime_roots = [resolve_runtime_root()]
+        repo_rt = (self.project / 'runtime').resolve()
+        if repo_rt not in runtime_roots:
+            runtime_roots.append(repo_rt)
+        for rt_root in runtime_roots:
+            for name in ('teleop_logs', 'middleware_logs'):
+                base = rt_root / name
+                if not self._safe(base, rt_root):
+                    continue
+                try:
+                    candidates.extend(p for p in base.iterdir() if p.is_dir() and not p.is_symlink())
+                except OSError:
+                    pass
         candidates.sort(key=lambda p: p.name, reverse=True)
         for path in candidates[:32]:
             if path == self.current_root:

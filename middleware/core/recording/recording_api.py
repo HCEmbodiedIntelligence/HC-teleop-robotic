@@ -332,10 +332,12 @@ def register_recording_routes(
         if not request.can_read_body:
             raise web.HTTPBadRequest(text="multipart form data required")
         reader = await request.multipart()
+        from ..host_state import resolve_runtime_path
+
         rec_dir = (
             runtime.recorder.directory
             if runtime.recorder
-            else store.path.parent / "runtime/topic_recordings"
+            else resolve_runtime_path("runtime/topic_recordings", store.path.parent)
         )
         rec_dir.mkdir(parents=True, exist_ok=True)
         max_bytes = _resolve_max_mcap_import_bytes(store)

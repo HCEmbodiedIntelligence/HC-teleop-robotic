@@ -239,16 +239,13 @@ class MiddlewareRuntime:
             self.storage_uploads = None
             return
         try:
+            from .host_state import resolve_runtime_path
             from .uploads.storage.manager import GenericUploadManager
 
             upload_cfg = self.config.get("uploads") or {}
-            queue_raw = Path(
-                upload_cfg.get("queue_directory", "../runtime/upload_queue")
-            ).expanduser()
-            queue_dir = (
-                (self.config_dir / queue_raw).resolve()
-                if not queue_raw.is_absolute()
-                else queue_raw.resolve()
+            queue_dir = resolve_runtime_path(
+                upload_cfg.get("queue_directory", "../runtime/upload_queue"),
+                self.config_dir,
             )
             storage_dir = queue_dir / "storage"
             manager = GenericUploadManager(
