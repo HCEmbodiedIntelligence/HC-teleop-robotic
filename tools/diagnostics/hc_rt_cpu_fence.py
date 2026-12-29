@@ -163,6 +163,7 @@ def _resolve_fence_policy() -> dict[str, object]:
         Path.home() / ".config" / "hc-robot" / "cpu_topology.env",
         Path("/home/niic/HC-teleop-robotic/runtime/cpu_topology.local.env"),
         Path("/home/niic/HC-teleop-robotic/tools/runtime/cpu_topology.env"),
+        Path("/opt/hc-teleop-robotic/tools/runtime/cpu_topology.env"),
     ]
     cfg: dict[str, str] = {}
     src = "<standalone-default>"
@@ -259,6 +260,7 @@ def sweep_once(policy: dict[str, object] | None = None) -> int:
     hc_markers: list[str] = [
         "/HC_X1/",
         "/HC-teleop-robotic/",
+        "/hc-teleop-robotic/",
         "middleware.core.",
         "multiprocessing.spawn",
         "multiprocessing.resource_tracker",

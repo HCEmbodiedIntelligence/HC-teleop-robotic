@@ -474,12 +474,18 @@ if [[ "\${1:-}" == "configure" ]]; then
 
   if [[ -x "${PREFIX}/tools/runtime/systemd/install_slices.sh" ]] && [[ -d /run/systemd/system ]]; then
     # Install hc-*.slice + hc-teleop.service RT limits drop-in without fencing active user sessions automatically.
+    SLICE_OK=0
     if id -u "${SERVICE_USER}" >/dev/null 2>&1; then
       "${PREFIX}/tools/runtime/systemd/install_slices.sh" \
-        --apply --allow-degraded --allow-user "${SERVICE_USER}" --service-unit hc-teleop.service || true
+        --apply --allow-degraded --allow-user "${SERVICE_USER}" --service-unit hc-teleop.service && SLICE_OK=1 || true
     else
       "${PREFIX}/tools/runtime/systemd/install_slices.sh" \
-        --apply --allow-degraded --no-allow-user --service-unit hc-teleop.service || true
+        --apply --allow-degraded --no-allow-user --service-unit hc-teleop.service && SLICE_OK=1 || true
+    fi
+    # Stop superseded user-space polling fence if present so it does not evict /opt/hc-teleop-robotic workers from hc-*.slice.
+    if [[ "\${SLICE_OK}" -eq 1 ]] && systemctl is-active --quiet hc-rt-cpu-fence.service 2>/dev/null; then
+      systemctl disable --now hc-rt-cpu-fence.service >/dev/null 2>&1 || true
+      echo "[hc-teleop-robotic] Stopped superseded hc-rt-cpu-fence.service (replaced by kernel hc-*.slice cgroups)."
     fi
     systemctl daemon-reload >/dev/null 2>&1 || true
   fi
