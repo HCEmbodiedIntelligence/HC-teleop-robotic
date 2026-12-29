@@ -11,6 +11,8 @@ import urllib.error
 import urllib.request
 import uuid
 
+_UNSET = object()
+
 
 class MiddlewareHttpError(RuntimeError):
     """HTTP error from robot middleware with a beginner-friendly Chinese message."""
@@ -225,13 +227,13 @@ class MiddlewareHttpClient:
             "ownership_state": str(own.get("state") or "").upper(),
         }
 
-    def safety_resume(self, *, safety_generation: int | None = None) -> dict[str, Any]:
+    def safety_resume(self, *, safety_generation: Any = _UNSET) -> dict[str, Any]:
         """Submit explicit safety resume bound to the operator-observed safety_generation (never re-fetching live)."""
         body: dict[str, Any] = {"reason": "waist_jog_panel_resume"}
         gen = (
-            safety_generation
-            if (isinstance(safety_generation, int) and not isinstance(safety_generation, bool))
-            else self._observed_safety_generation
+            getattr(self, "_observed_safety_generation", None)
+            if safety_generation is _UNSET
+            else safety_generation
         )
         if isinstance(gen, int) and not isinstance(gen, bool):
             body["safety_generation"] = gen

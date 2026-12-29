@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import deque
+import json
 import threading
 import time
 from typing import Any, Callable
@@ -40,22 +41,48 @@ class WaistJogWsBridge:
         self._latest_order: list[str] = []
         self._event_cmds: deque[dict[str, Any]] = deque(maxlen=64)
         self._wakeup_cb: Callable[[], None] | None = None
+        self._out_ws_connected: bool = False
+
+    @staticmethod
+    def _is_safety_stop_cmd(cmd: dict[str, Any]) -> bool:
+        op = str(cmd.get("op") or "")
+        if op in {"estop", "base_stop"}:
+            return True
+        if op == "drag":
+            raw = cmd.get("cmd_json") if "cmd_json" in cmd else cmd.get("data")
+            try:
+                parsed = json.loads(raw) if isinstance(raw, str) else raw
+                if (
+                    isinstance(parsed, dict)
+                    and parsed
+                    and set(parsed).issubset({"left", "right", "both", "mode"})
+                ):
+                    side_vals = [parsed[k] for k in ("left", "right", "both") if k in parsed]
+                    return bool(side_vals) and all(v is False for v in side_vals)
+            except Exception:
+                pass
+        return False
 
     def clear_pending_motion_commands(self) -> None:
-        """Purge queued motion/drag targets on WS disconnect so reconnect never replays stale commands."""
+        """Purge queued motion/drag-enable targets on WS disconnect so reconnect never replays stale commands."""
         with self._out_lock:
             self._latest_cmds.clear()
             self._latest_order.clear()
             self._event_cmds = deque(
-                (cmd for cmd in self._event_cmds if str(cmd.get("op") or "") in {"estop", "base_stop"}),
+                (cmd for cmd in self._event_cmds if self._is_safety_stop_cmd(cmd)),
                 maxlen=64,
             )
 
     def set_ws_wakeup(self, cb: Callable[[], None] | None) -> None:
         has_pending = False
-        if cb is None:
-            self.clear_pending_motion_commands()
         with self._out_lock:
+            if cb is None:
+                self._latest_cmds.clear()
+                self._latest_order.clear()
+                self._event_cmds = deque(
+                    (cmd for cmd in self._event_cmds if self._is_safety_stop_cmd(cmd)),
+                    maxlen=64,
+                )
             self._wakeup_cb = cb
             has_pending = bool(self._event_cmds or self._latest_cmds)
         if cb is not None and has_pending:
@@ -65,10 +92,20 @@ class WaistJogWsBridge:
                 pass
 
     def set_ws_connected(self, connected: bool) -> None:
+        flag = bool(connected)
         with self.lock:
-            self.ws_connected = bool(connected)
-        if not connected:
-            self.clear_pending_motion_commands()
+            self.ws_connected = flag
+            if not flag and hasattr(self.guard, "abort"):
+                self.guard.abort()
+        with self._out_lock:
+            self._out_ws_connected = flag
+            if not flag:
+                self._latest_cmds.clear()
+                self._latest_order.clear()
+                self._event_cmds = deque(
+                    (cmd for cmd in self._event_cmds if self._is_safety_stop_cmd(cmd)),
+                    maxlen=64,
+                )
 
     def set_remote_ws_control_supported(self, supported: bool) -> None:
         with self.lock:
@@ -79,11 +116,10 @@ class WaistJogWsBridge:
             return bool(self.ws_connected and self.remote_supports_ws_control)
 
     def _enqueue_latest(self, channel: str, cmd: dict[str, Any]) -> None:
-        with self.lock:
-            if not self.ws_connected:
-                return
         cb: Callable[[], None] | None
         with self._out_lock:
+            if not self._out_ws_connected:
+                return
             self._latest_cmds[channel] = cmd
             if channel not in self._latest_order:
                 self._latest_order.append(channel)
@@ -95,19 +131,35 @@ class WaistJogWsBridge:
                 pass
 
     def _enqueue_event(self, cmd: dict[str, Any], *, urgent: bool = False) -> None:
-        op = str(cmd.get("op") or "")
-        if op not in {"estop", "base_stop"}:
-            with self.lock:
-                if not self.ws_connected:
-                    return
+        is_stop = self._is_safety_stop_cmd(cmd)
         cb: Callable[[], None] | None
         with self._out_lock:
+            if not is_stop and not self._out_ws_connected:
+                return
             if urgent:
                 self._latest_cmds.clear()
                 self._latest_order.clear()
                 self._event_cmds.appendleft(cmd)
             else:
                 self._event_cmds.append(cmd)
+            cb = self._wakeup_cb
+        if cb is not None:
+            try:
+                cb()
+            except Exception:
+                pass
+
+    def requeue_safety_stop_commands(self, cmds: list[dict[str, Any]]) -> None:
+        """Re-enqueue unsent safety-stop commands to the front after a mid-batch send failure."""
+        stops = [cmd for cmd in cmds if isinstance(cmd, dict) and self._is_safety_stop_cmd(cmd)]
+        if not stops:
+            return
+        cb: Callable[[], None] | None
+        with self._out_lock:
+            cap = self._event_cmds.maxlen
+            to_push = stops[:cap] if cap is not None else stops
+            for cmd in reversed(to_push):
+                self._event_cmds.appendleft(cmd)
             cb = self._wakeup_cb
         if cb is not None:
             try:

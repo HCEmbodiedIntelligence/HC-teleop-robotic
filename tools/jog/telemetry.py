@@ -23,6 +23,7 @@ def ws_telemetry_worker(session_info: JogSession, ros_node, bg_stop: threading.E
     args = session_info.args
     is_ws_mode = bool(getattr(ros_node, "is_ws_transport", False))
     if robot_ip in ("127.0.0.1", "localhost") and not is_ws_mode:
+        # Local DDS mode receives ROS topics directly; safety_generation is synced on-demand via get_safety_snapshot().
         return
 
     async def _poll_ownership() -> None:
@@ -84,40 +85,54 @@ def ws_telemetry_worker(session_info: JogSession, ros_node, bg_stop: threading.E
                             ) as ws:
                                 connected = True
                                 set_conn = getattr(ros_node, "set_ws_connected", None)
-                                if callable(set_conn):
-                                    set_conn(True)
+                                set_wake = getattr(ros_node, "set_ws_wakeup", None)
                                 sender_task: asyncio.Task[None] | None = None
-                                if is_ws_mode:
-                                    loop = asyncio.get_running_loop()
-                                    out_event = asyncio.Event()
+                                try:
+                                    if is_ws_mode:
+                                        loop = asyncio.get_running_loop()
+                                        out_event = asyncio.Event()
 
-                                    def _wake() -> None:
-                                        with suppress(RuntimeError):
-                                            loop.call_soon_threadsafe(out_event.set)
+                                        def _wake() -> None:
+                                            with suppress(RuntimeError):
+                                                loop.call_soon_threadsafe(out_event.set)
 
-                                    async def _send_outbound() -> None:
-                                        while not bg_stop.is_set():
-                                            cmds = ros_node.drain_outbound_commands()
-                                            if not cmds:
-                                                out_event.clear()
+                                        async def _send_outbound() -> None:
+                                            while not bg_stop.is_set():
                                                 cmds = ros_node.drain_outbound_commands()
                                                 if not cmds:
+                                                    out_event.clear()
+                                                    cmds = ros_node.drain_outbound_commands()
+                                                    if not cmds:
+                                                        try:
+                                                            await asyncio.wait_for(
+                                                                out_event.wait(), timeout=0.2
+                                                            )
+                                                        except asyncio.TimeoutError:
+                                                            pass
+                                                        continue
+                                                for idx, cmd in enumerate(cmds):
                                                     try:
-                                                        await asyncio.wait_for(
-                                                            out_event.wait(), timeout=0.2
+                                                        await ws.send_json(
+                                                            {"kind": "jog_command", "payload": cmd}
                                                         )
-                                                    except asyncio.TimeoutError:
-                                                        pass
-                                                    continue
-                                            for cmd in cmds:
-                                                await ws.send_json(
-                                                    {"kind": "jog_command", "payload": cmd}
-                                                )
+                                                    except (Exception, asyncio.CancelledError):
+                                                        requeue = getattr(
+                                                            ros_node,
+                                                            "requeue_safety_stop_commands",
+                                                            None,
+                                                        )
+                                                        if callable(requeue):
+                                                            requeue(cmds[idx:])
+                                                        raise
 
-                                    ros_node.set_ws_wakeup(_wake)
-                                    sender_task = asyncio.create_task(_send_outbound())
+                                        if callable(set_wake):
+                                            set_wake(_wake)
+                                        if callable(set_conn):
+                                            set_conn(True)
+                                        sender_task = asyncio.create_task(_send_outbound())
+                                    elif callable(set_conn):
+                                        set_conn(True)
 
-                                try:
                                     while not bg_stop.is_set():
                                         if sender_task is not None and sender_task.done():
                                             break
@@ -227,6 +242,12 @@ def ws_telemetry_worker(session_info: JogSession, ros_node, bg_stop: threading.E
                                         ):
                                             ros_node.apply_ownership_dict(payload)
                                         elif pkt.get("kind") in ("safety_stop", "safety_resume"):
+                                            if isinstance(payload, dict) and "safety_generation" in payload:
+                                                obs_gen = getattr(
+                                                    http_client, "observe_safety_generation", None
+                                                )
+                                                if callable(obs_gen):
+                                                    obs_gen(payload.get("safety_generation"))
                                             ingest_safety = getattr(
                                                 ros_node, "ingest_safety_state", None
                                             )
@@ -238,15 +259,14 @@ def ws_telemetry_worker(session_info: JogSession, ros_node, bg_stop: threading.E
                                                 )
                                                 ingest_safety(pkt.get("kind") == "safety_stop", reason)
                                 finally:
-                                    set_wake = getattr(ros_node, "set_ws_wakeup", None)
+                                    if callable(set_conn):
+                                        set_conn(False)
                                     if callable(set_wake):
                                         set_wake(None)
                                     if sender_task is not None:
                                         sender_task.cancel()
-                                        with suppress(Exception):
+                                        with suppress(asyncio.CancelledError, Exception):
                                             await sender_task
-                                    if callable(set_conn):
-                                        set_conn(False)
                                     clear_pending = getattr(ros_node, "clear_pending_motion_commands", None)
                                     if callable(clear_pending):
                                         clear_pending()
