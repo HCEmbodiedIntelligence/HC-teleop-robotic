@@ -144,6 +144,7 @@ def _init_artifact_worker_scheduling(
             _detect_online_cpus,
             apply_process_role,
             current_systemd_slice,
+            is_hc_slice_or_fenced_cgroup,
         )
 
         with open(online_path, encoding='utf-8') as f:
@@ -163,21 +164,23 @@ def _init_artifact_worker_scheduling(
         online = set(host_online)
         if online_path == '/sys/devices/system/cpu/online' and not in_hc_slice:
             # Outside our own HC slices (e.g. a small Docker container cpuset),
-            # honor the container's cgroup ceiling when checking min_cores.
+            # honor the container's cgroup ceiling when checking min_cores,
+            # but never let --fence-system fenced user.slice/system.slice disable SCHED_IDLE.
             cg = _detect_cgroup_cpuset()
             real_online = _detect_online_cpus()
-            if cg and (not real_online or (cg & real_online) != real_online):
+            if (
+                cg
+                and (not real_online or (cg & real_online) != real_online)
+                and not is_hc_slice_or_fenced_cgroup(cgroup_set=cg, online_cpus=real_online or online)
+            ):
                 online = online & cg
 
         topo = load_cpu_topology(prefer_mode_specific=True)
         proc_name = mp.current_process().name if process_name is None else process_name
-        # When running inside hc-background.slice (or hc-media.slice on a host
-        # with >= min_cores online CPUs), never let the 4-core slice cpuset
-        # defeat the min_cores check and silently disable SCHED_IDLE transcoding.
-        enough_cores = (
-            (online_path == '/sys/devices/system/cpu/online' and (policy.applied_slice or active_slice == 'hc-background.slice'))
-            or len(online) >= topo.min_cores
-        )
+        # When running inside an HC slice (or fenced user/system slice), `online`
+        # keeps full `host_online` so the slice cpuset does not defeat `min_cores`,
+        # while degraded `<min_cores` hosts still skip hard partitioning.
+        enough_cores = len(online) >= topo.min_cores
         if proc_name == 'hc-artifact-worker' and enough_cores and hasattr(os, 'sched_getaffinity'):
             inherited = frozenset(os.sched_getaffinity(0)) & online
             launcher_media = frozenset(topo.media_cpus) & online

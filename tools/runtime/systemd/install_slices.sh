@@ -6,23 +6,29 @@
 # Usage:
 #   ./tools/runtime/systemd/install_slices.sh --dry-run
 #   ./tools/runtime/systemd/install_slices.sh --render-dir /tmp/hc-slices
-#   sudo ./tools/runtime/systemd/install_slices.sh --apply [--fence-system] [--allow-degraded] [--allow-user USER | --no-allow-user]
+#   sudo ./tools/runtime/systemd/install_slices.sh --apply [--fence-system] [--allow-degraded] [--allow-user USER | --no-allow-user] [--service-unit UNIT]
 #   sudo ./tools/runtime/systemd/install_slices.sh --unfence
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd -- "${SCRIPT_DIR}/../../.." && pwd)"
-PYTHON_BIN="${HC_CI_PYTHON:-/usr/bin/python3}"
+if [[ "${EUID}" -eq 0 ]]; then
+  PYTHON_BIN="/usr/bin/python3"
+else
+  PYTHON_BIN="${HC_CI_PYTHON:-/usr/bin/python3}"
+fi
 if [[ ! -x "${PYTHON_BIN}" ]]; then
   PYTHON_BIN="$(command -v python3)"
 fi
 
-MODE="dry-run"
+MODE=""
+MODE_FLAG=""
 RENDER_DIR=""
 FENCE_SYSTEM=0
 ALLOW_DEGRADED=0
 ALLOW_USER=""
 NO_ALLOW_USER=0
+SERVICE_UNITS=()
 if [[ "${EUID}" -eq 0 ]]; then
   SYSTEMCTL_BIN="systemctl"
   VISUDO_BIN="visudo"
@@ -35,26 +41,52 @@ else
   ONLINE_CPUS_OVERRIDE="${HC_INSTALL_ONLINE_CPUS:-}"
 fi
 
+_set_mode() {
+  local next_mode="$1"
+  local next_flag="$2"
+  if [[ -n "${MODE}" && "${MODE}" != "${next_mode}" ]]; then
+    echo "ERROR: conflicting mode flags: cannot combine ${MODE_FLAG} with ${next_flag}" >&2
+    exit 2
+  fi
+  MODE="${next_mode}"
+  MODE_FLAG="${next_flag}"
+}
+
+_render_service_dropin_body() {
+  cat <<'EOF'
+# Managed by HC-teleop-robotic tools/runtime/systemd/install_slices.sh
+# systemd services ignore /etc/security/limits.d; grant RTPRIO/NICE and allow
+# hc-move-to-slice sudo transitions for child workers.
+[Service]
+LimitRTPRIO=80
+LimitNICE=-20
+NoNewPrivileges=no
+EOF
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --dry-run)
-      MODE="dry-run"; shift ;;
+      _set_mode "dry-run" "--dry-run"; shift ;;
     --render-dir)
-      [[ $# -ge 2 ]] || { echo "ERROR: --render-dir requires a directory" >&2; exit 2; }
-      MODE="render"; RENDER_DIR="$2"; shift 2 ;;
+      [[ $# -ge 2 && -n "$2" ]] || { echo "ERROR: --render-dir requires a directory" >&2; exit 2; }
+      _set_mode "render" "--render-dir"; RENDER_DIR="$2"; shift 2 ;;
     --apply)
-      MODE="apply"; shift ;;
+      _set_mode "apply" "--apply"; RENDER_DIR=""; shift ;;
     --fence-system)
       FENCE_SYSTEM=1; shift ;;
     --unfence)
-      MODE="unfence"; shift ;;
+      _set_mode "unfence" "--unfence"; RENDER_DIR=""; shift ;;
     --allow-degraded)
       ALLOW_DEGRADED=1; shift ;;
     --allow-user)
-      [[ $# -ge 2 ]] || { echo "ERROR: --allow-user requires a username" >&2; exit 2; }
+      [[ $# -ge 2 && -n "$2" ]] || { echo "ERROR: --allow-user requires a username" >&2; exit 2; }
       ALLOW_USER="$2"; NO_ALLOW_USER=0; shift 2 ;;
     --no-allow-user)
       NO_ALLOW_USER=1; ALLOW_USER=""; shift ;;
+    --service-unit)
+      [[ $# -ge 2 && -n "$2" ]] || { echo "ERROR: --service-unit requires a systemd .service unit name" >&2; exit 2; }
+      SERVICE_UNITS+=("$2"); shift 2 ;;
     -h|--help)
       sed -n '2,10p' "${BASH_SOURCE[0]}"
       exit 0 ;;
@@ -64,7 +96,35 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-export PYTHONPATH="${PROJECT_ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
+if [[ -z "${MODE}" ]]; then
+  MODE="dry-run"
+fi
+
+# Validate all --service-unit and --allow-user arguments BEFORE touching any files.
+if [[ ${#SERVICE_UNITS[@]} -gt 0 ]]; then
+  for _svc_unit in "${SERVICE_UNITS[@]}"; do
+    if [[ ! "${_svc_unit}" =~ ^[A-Za-z0-9@_.-]+\.service$ || "${_svc_unit}" == *".."* ]]; then
+      echo "ERROR: invalid systemd service unit name for --service-unit: ${_svc_unit}" >&2
+      exit 2
+    fi
+  done
+fi
+
+if [[ "${MODE}" == "apply" && "${NO_ALLOW_USER}" -eq 0 && -z "${ALLOW_USER}" && -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
+  ALLOW_USER="${SUDO_USER}"
+fi
+if [[ -n "${ALLOW_USER}" ]]; then
+  if [[ ! "${ALLOW_USER}" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; then
+    echo "ERROR: invalid username for --allow-user: ${ALLOW_USER}" >&2
+    exit 2
+  fi
+fi
+
+if [[ "${EUID}" -eq 0 ]]; then
+  export PYTHONPATH="${PROJECT_ROOT}"
+else
+  export PYTHONPATH="${PROJECT_ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
+fi
 
 if [[ "${MODE}" == "unfence" ]]; then
   if [[ -z "${INSTALL_ROOT}" && "${EUID}" -ne 0 ]]; then
@@ -98,13 +158,28 @@ for name, body in sorted(plan.units.items()):
     print(body.rstrip())
     print()
 PY
+  if [[ ${#SERVICE_UNITS[@]} -gt 0 ]]; then
+    for _svc_unit in "${SERVICE_UNITS[@]}"; do
+      printf '=== %s.d/10-hc-rt-limits.conf ===\n' "${_svc_unit}"
+      _render_service_dropin_body
+      printf '\n'
+    done
+  fi
   exit 0
 fi
 
-TARGET_DIR="${RENDER_DIR:-${INSTALL_ROOT}/etc/systemd/system}"
+if [[ "${MODE}" == "render" ]]; then
+  TARGET_DIR="${RENDER_DIR}"
+else
+  TARGET_DIR="${INSTALL_ROOT}/etc/systemd/system"
+fi
 if [[ "${MODE}" == "apply" && -z "${INSTALL_ROOT}" && "${EUID}" -ne 0 ]]; then
   echo "ERROR: --apply requires root privileges (use sudo or --render-dir)" >&2
   exit 1
+fi
+if [[ "${MODE}" == "apply" && -n "${ALLOW_USER}" && -z "${INSTALL_ROOT}" ]] && ! id -u "${ALLOW_USER}" >/dev/null 2>&1; then
+  echo "ERROR: user does not exist: ${ALLOW_USER}" >&2
+  exit 2
 fi
 
 # Validate host online CPUs against min_cores and slice pools BEFORE touching
@@ -181,6 +256,17 @@ for name, body in sorted(units.items()):
     print(f"Wrote {dest}")
 PY
 
+if [[ ${#SERVICE_UNITS[@]} -gt 0 ]]; then
+  for _svc_unit in "${SERVICE_UNITS[@]}"; do
+    _dropin_dir="${TARGET_DIR}/${_svc_unit}.d"
+    _dropin_dst="${_dropin_dir}/10-hc-rt-limits.conf"
+    mkdir -p "${_dropin_dir}"
+    _render_service_dropin_body > "${_dropin_dst}"
+    chmod 0644 "${_dropin_dst}"
+    echo "Installed ${_dropin_dst}"
+  done
+fi
+
 if [[ "${MODE}" == "apply" ]]; then
   # Install locked-down PID-to-slice mover helper so runtime launchers and spawned
   # Python workers (control-actor, solver, recorder, artifact worker) can enter
@@ -196,18 +282,7 @@ if [[ "${MODE}" == "apply" ]]; then
     echo "Installed ${HELPER_DST}"
   fi
 
-  if [[ "${NO_ALLOW_USER}" -eq 0 && -z "${ALLOW_USER}" && -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
-    ALLOW_USER="${SUDO_USER}"
-  fi
   if [[ -n "${ALLOW_USER}" ]]; then
-    if [[ ! "${ALLOW_USER}" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; then
-      echo "ERROR: invalid username for --allow-user: ${ALLOW_USER}" >&2
-      exit 2
-    fi
-    if [[ -z "${INSTALL_ROOT}" ]] && ! id -u "${ALLOW_USER}" >/dev/null 2>&1; then
-      echo "ERROR: user does not exist: ${ALLOW_USER}" >&2
-      exit 2
-    fi
     SUDOERS_DIR="${INSTALL_ROOT}/etc/sudoers.d"
     SUDOERS_DST="${SUDOERS_DIR}/hc-teleop-slices"
     mkdir -p "${SUDOERS_DIR}"
@@ -243,6 +318,9 @@ ${ALLOW_USER} - nice -20
 EOF
     chmod 0644 "${LIMITS_DST}"
     echo "Installed ${LIMITS_DST} (rtprio=80, nice=-20 for ${ALLOW_USER}; re-login if ulimit -r is 0)"
+    if [[ ${#SERVICE_UNITS[@]} -eq 0 ]]; then
+      echo "Note: systemd .service units ignore /etc/security/limits.d; pass --service-unit <unit>.service (or set LimitRTPRIO=80, LimitNICE=-20, NoNewPrivileges=no in the unit)."
+    fi
   fi
 
   if command -v "${SYSTEMCTL_BIN}" >/dev/null 2>&1; then
@@ -251,13 +329,27 @@ EOF
     "${SYSTEMCTL_BIN}" start hc-rt.slice hc-support.slice hc-media.slice hc-background.slice
     echo "Activated hc-rt.slice, hc-support.slice, hc-media.slice, hc-background.slice."
     if [[ "${FENCE_SYSTEM}" -eq 1 && -n "${SAFE_CPUS}" ]]; then
-      # Protect external HC_X1 1 kHz EtherCAT / Marvin RT drivers before fencing
-      # user.slice / system.slice so they are never evicted off RT cores.
+      # Protect external HC_X1 1 kHz EtherCAT / Marvin RT drivers AND any already-running
+      # HC teleop RT solvers/control workers before fencing user.slice / system.slice so
+      # they are never evicted off RT cores.
       _ext_rt_pids=""
       _proc_root="/proc"
       _mover_bin="${INSTALL_ROOT}/usr/local/libexec/hc-move-to-slice"
       if [[ -z "${INSTALL_ROOT}" ]]; then
-        _ext_rt_pids="$(pgrep -f '[j]oint_driver_redis|(^|/)[t]est_redis([[:space:]]|$)|[h]c_tj_marvin_bridge|[h]c_x1_joint_command_smoother' 2>/dev/null || true)"
+        _ext_rt_pids="$(
+          {
+            pgrep -f '[j]oint_driver_redis|(^|/|[[:space:]])[t]est_redis([[:space:]]|$)|[h]c_tj_marvin_bridge|[h]c_x1_joint_command_smoother|[h]umanoid_motion_control_node|[h]umanoid_driver_runtime_node|[c]ontroller_v2_3_ros2_cpp|[c]ontrol_v2_3_ros2\.py|[o]penarmx_hc_robot_adapter' 2>/dev/null || true
+            for _comm in /proc/[0-9]*/task/[0-9]*/comm; do
+              [[ -r "${_comm}" ]] || continue
+              _tcomm=""
+              { read -r _tcomm < "${_comm}"; } 2>/dev/null || continue
+              if [[ "${_tcomm}" == "control-actor" ]]; then
+                _pid_seg="${_comm#/proc/}"
+                printf '%s\n' "${_pid_seg%%/*}"
+              fi
+            done
+          } | sort -u
+        )"
       elif [[ -n "${HC_INSTALL_EXT_RT_PIDS:-}" ]]; then
         _ext_rt_pids="${HC_INSTALL_EXT_RT_PIDS}"
         _proc_root="${HC_INSTALL_PROC_ROOT:-/proc}"
@@ -272,6 +364,8 @@ EOF
           if [[ -x "${_mover_bin}" ]]; then
             if env -u SUDO_UID "${_mover_bin}" hc-rt.slice "${_rt_pid}" "hc-ext-rt" </dev/null >/dev/null 2>&1; then
               echo "Moved external RT driver PID ${_rt_pid} into hc-rt.slice before fencing system slices."
+            elif [[ ! -d "${_proc_root}/${_rt_pid}" ]]; then
+              continue
             else
               echo "ERROR: failed to move external HC_X1 RT driver PID ${_rt_pid} into hc-rt.slice; refusing --fence-system to avoid evicting it off RT cores." >&2
               exit 1
