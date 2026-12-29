@@ -431,16 +431,16 @@ class TopicRecorder(TopicRecorderCatalogMixin, CorrectionSupport):
                 min_deadline = time.monotonic() + self._capture_window.late_remaining_seconds()
                 raw_extra = self.config.get(
                     "max_stop_backlog_drain_sec",
-                    os.environ.get("HC_RECORDING_MAX_STOP_DRAIN_SEC", "0.60"),
+                    os.environ.get("HC_RECORDING_MAX_STOP_DRAIN_SEC", "1.0"),
                 )
                 try:
                     max_extra = max(0.0, float(raw_extra))
                 except (TypeError, ValueError):
-                    max_extra = 0.60
+                    max_extra = 1.0
                 hard_deadline = min_deadline + max_extra
                 last_accepted = _counter_get(self._accepted)
                 last_advance = time.monotonic()
-                quiescent_sec = 0.06
+                quiescent_sec = 0.15
                 while process.is_alive():
                     now_mono = time.monotonic()
                     cur_accepted = _counter_get(self._accepted)

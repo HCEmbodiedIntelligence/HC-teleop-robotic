@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import math
+import time
 
 
 def _has_subscribers(pub) -> bool:
@@ -23,7 +24,7 @@ class DatasetTopics:
             reliability=ReliabilityPolicy.BEST_EFFORT,
         )
         joint_sub_qos = QoSProfile(
-            depth=64,
+            depth=128,
             history=HistoryPolicy.KEEP_LAST,
             reliability=ReliabilityPolicy.BEST_EFFORT,
         )
@@ -43,6 +44,7 @@ class DatasetTopics:
         except ImportError:
             use_raw = False
         self._use_raw = use_raw
+        self._sub_count_cache: dict[int, tuple[float, bool]] = {}
         self._reusable_obs_poses = (
             {'left': PoseStamped(), 'right': PoseStamped()} if use_raw else None
         )
@@ -59,15 +61,35 @@ class DatasetTopics:
             sub_qos = dataset_sub_qos if qos is None else qos
             if use_raw and target_pubs:
                 targets = tuple(target_pubs)
-                def filtered(msg_or_raw, _cls=cls, _cb=callback, _targets=targets):
+                sub_holder: list = [None]
+
+                def _process_one(msg_or_raw):
                     self.callbacks_handled += 1
-                    if not any(_has_subscribers(pub) for pub in _targets):
+                    if not any(self._pub_has_subscribers(pub) for pub in targets):
                         return
                     if isinstance(msg_or_raw, (bytes, bytearray, memoryview)):
-                        msg_or_raw = deserialize_message(msg_or_raw, _cls)
-                    _cb(msg_or_raw)
-                self.subscriptions.append(node.create_subscription(
-                    cls, topic, filtered, sub_qos, raw=True))
+                        msg_or_raw = deserialize_message(msg_or_raw, cls)
+                    callback(msg_or_raw)
+
+                def filtered(msg_or_raw, _cls=cls, _holder=sub_holder):
+                    _process_one(msg_or_raw)
+                    sub_obj = _holder[0]
+                    sub_handle = getattr(sub_obj, 'handle', None)
+                    if sub_handle is None or not callable(getattr(sub_handle, 'take_message', None)):
+                        return
+                    for _ in range(31):
+                        try:
+                            with sub_handle:
+                                extra = sub_handle.take_message(_cls, True)
+                        except Exception:
+                            break
+                        if not extra:
+                            break
+                        _process_one(extra[0])
+
+                sub = node.create_subscription(cls, topic, filtered, sub_qos, raw=True)
+                sub_holder[0] = sub
+                self.subscriptions.append(sub)
                 return
             def counted(msg, _cb=callback):
                 self.callbacks_handled += 1
@@ -142,6 +164,18 @@ class DatasetTopics:
         subscribe(PoseArray, '/status/head/tracking_poses', self.robot_head, head_pubs)
 
 
+    def _pub_has_subscribers(self, pub) -> bool:
+        if not self._use_raw:
+            return _has_subscribers(pub)
+        now = time.monotonic()
+        key = id(pub)
+        cached = self._sub_count_cache.get(key)
+        if cached is not None and (now - cached[0]) < 0.2:
+            return cached[1]
+        active = _has_subscribers(pub)
+        self._sub_count_cache[key] = (now, active)
+        return active
+
     def publisher(self, topic, cls):
         pub = self.node.create_publisher(cls, topic, 64)
         self.publishers[topic] = pub
@@ -159,7 +193,7 @@ class DatasetTopics:
         name_count = len(msg.name)
         for group, names in self.groups.items():
             pub = self.publishers[f'/{category}/{group}/joint_states']
-            if not _has_subscribers(pub):
+            if not self._pub_has_subscribers(pub):
                 continue
             if indices is None:
                 indices = {name: i for i, name in enumerate(msg.name)}
@@ -185,14 +219,14 @@ class DatasetTopics:
         right_pose_pub = self.publishers['/observation/right_arm/pose']
         left_twist_pub = self.publishers['/observation/left_arm/twist']
         right_twist_pub = self.publishers['/observation/right_arm/twist']
-        want_l_pose = _has_subscribers(left_pose_pub)
-        want_r_pose = _has_subscribers(right_pose_pub)
-        want_l_twist = _has_subscribers(left_twist_pub)
-        want_r_twist = _has_subscribers(right_twist_pub)
+        want_l_pose = self._pub_has_subscribers(left_pose_pub)
+        want_r_pose = self._pub_has_subscribers(right_pose_pub)
+        want_l_twist = self._pub_has_subscribers(left_twist_pub)
+        want_r_twist = self._pub_has_subscribers(right_twist_pub)
         need_obs_kin = want_l_pose or want_r_pose or want_l_twist or want_r_twist
         need_act_kin = (
-            _has_subscribers(self.publishers['/action/left_arm/pose'])
-            or _has_subscribers(self.publishers['/action/right_arm/pose'])
+            self._pub_has_subscribers(self.publishers['/action/left_arm/pose'])
+            or self._pub_has_subscribers(self.publishers['/action/right_arm/pose'])
         )
         if not (need_obs_kin or need_act_kin):
             return
@@ -284,8 +318,8 @@ class DatasetTopics:
             return
         left_pose_pub = self.publishers['/action/left_arm/pose']
         right_pose_pub = self.publishers['/action/right_arm/pose']
-        want_l = _has_subscribers(left_pose_pub)
-        want_r = _has_subscribers(right_pose_pub)
+        want_l = self._pub_has_subscribers(left_pose_pub)
+        want_r = self._pub_has_subscribers(right_pose_pub)
         if not (want_l or want_r):
             return
         PoseStamped = getattr(self, '_PoseStamped', None)
