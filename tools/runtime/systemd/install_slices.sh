@@ -58,7 +58,7 @@ _render_service_dropin_body() {
 # systemd services ignore /etc/security/limits.d; grant RTPRIO/NICE and allow
 # hc-move-to-slice sudo transitions for child workers.
 [Service]
-LimitRTPRIO=80
+LimitRTPRIO=60:80
 LimitNICE=-20
 NoNewPrivileges=no
 EOF
