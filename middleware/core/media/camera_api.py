@@ -152,13 +152,32 @@ def register_camera_routes(app: web.Application, runtime: Any) -> None:
             )
         try:
             body = await request.json()
+        except (json.JSONDecodeError, ValueError) as exc:
+            runtime._log("warning", f"Rejected invalid WebRTC JSON from {peer_ip}: {exc}")
+            raise web.HTTPBadRequest(text=f"invalid WebRTC offer JSON: {exc}") from exc
+        if (
+            not isinstance(body, dict)
+            or not isinstance(body.get("sdp"), str)
+            or not body["sdp"].strip()
+            or not isinstance(body.get("type"), str)
+            or not body["type"].strip()
+        ):
+            runtime._log("warning", f"Rejected malformed WebRTC offer from {peer_ip}: missing sdp/type")
+            raise web.HTTPBadRequest(text="WebRTC offer requires non-empty string fields: sdp, type")
+        try:
             print(f"[WebRTC:{camera_id}] Offer received from {peer_ip}", flush=True)
             runtime._log("info", f"WebRTC {camera_id} offer received from {peer_ip}")
             answer = await camera.offer(body)
             print(f"[WebRTC:{camera_id}] Answer generated for {peer_ip}", flush=True)
             runtime._log("info", f"WebRTC {camera_id} answer generated for {peer_ip}")
             return web.json_response(answer)
+        except ValueError as exc:
+            runtime._log("warning", f"Rejected invalid WebRTC offer from {peer_ip}: {exc}")
+            raise web.HTTPBadRequest(text=f"invalid WebRTC offer: {exc}") from exc
         except Exception as exc:
+            if isinstance(exc, RuntimeError) and str(exc).startswith("ValueError:"):
+                runtime._log("warning", f"Rejected invalid WebRTC offer from {peer_ip}: {exc}")
+                raise web.HTTPBadRequest(text=f"invalid WebRTC offer: {exc}") from exc
             tb = traceback.format_exc()
             print(f"[WebRTC] Offer failed for {peer_ip}: {exc}\n{tb}", flush=True)
             runtime._log("error", f"WebRTC offer failed for {peer_ip}: {exc}\n{tb}")

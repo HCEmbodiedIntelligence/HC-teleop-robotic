@@ -1,17 +1,32 @@
 # Site-specific runtime environment for hc-teleop.service (/etc/default/hc-teleop)
 # Preserved across .deb upgrades (listed in DEBIAN/conffiles).
 
-# Must match external hardware driver (e.g. HC_X1) ROS_DOMAIN_ID.
-ROS_DOMAIN_ID=14
+# Must match external hardware driver (e.g. HC_X1) ROS_DOMAIN_ID (HC_X1 defaults to 0).
+ROS_DOMAIN_ID=0
 
 # Writable state, logs, recordings, and sparse profile overrides.
 HC_TELEOP_RUNTIME_DIR=/var/lib/hc-teleop-robotic
 
+# LAN Dashboard / WebRTC authentication:
+#   - When enabled (default in code), non-loopback LAN clients require a bearer/session token.
+#   - Under systemd, ephemeral tokens are redacted from journald and written (chmod 600) to:
+#       /var/lib/hc-teleop-robotic/lan_session_token
+#   - On dedicated trusted robot LANs, keep HC_AUTH_ENABLED=false, or enable auth with a fixed
+#     HC_AUTH_TOKEN=<your-secret> below.
+# HC_AUTH_TOKEN=
+HC_AUTH_ENABLED=false
+
 # Optional: override active robot profile (otherwise persisted in local_state.yaml).
 # HC_ROBOT_NAME=x1l
 
-# Optional: explicit Fast DDS transport profile XML (defaults to $HOME/shm_profile.xml if present).
-# FASTRTPS_DEFAULT_PROFILES_FILE=/home/niic/shm_profile.xml
+# Optional: isolated LeRobot v3 export venv (defaults to /var/lib/hc-teleop-robotic/.venv-lerobot
+# on read-only /opt installs; install via /opt/hc-teleop-robotic/tools/setup_lerobot.sh).
+# HC_LEROBOT_VENV=/var/lib/hc-teleop-robotic/.venv-lerobot
+
+# Optional: explicit Fast DDS transport profile XML.
+# Auto-falls back to /etc/hc-robot/shm_profile.xml -> $HOME/shm_profile.xml ->
+# /opt/hc-teleop-robotic/tools/runtime/shm_profile.default.xml.
+# FASTRTPS_DEFAULT_PROFILES_FILE=/etc/hc-robot/shm_profile.xml
 
 # Safety default: start with robot control output disarmed until operator enables it.
 HC_CONTROL_START_DISABLED=1

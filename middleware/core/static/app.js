@@ -2619,7 +2619,7 @@ function exportProgressText(progress={}) {
 }
 
 function datasetUnavailable(file) {
-  return Boolean(file.is_current) || (isLeRobotDataset(file) && ['pending','queued','running','exporting','error','failed'].includes(file.export_state));
+  return Boolean(file.is_current) || ((isLeRobotDataset(file) || file.format === 'CAPTURE_BUNDLE') && ['pending','queued','running','exporting','error','failed'].includes(file.export_state));
 }
 
 function renderDatasetExportProgress(cell, file) {

@@ -78,21 +78,44 @@ from middleware.core.recording.lerobot_export_writer import (
 )
 
 
+def _install_command_hint() -> str:
+    script = ROOT / "tools/setup_lerobot.sh"
+    try:
+        if ROOT.resolve() == Path.cwd().resolve():
+            return INSTALL_COMMAND
+    except OSError:
+        pass
+    return str(script) if script.is_file() else INSTALL_COMMAND
+
+
 def writer_python() -> Path:
     explicit = os.environ.get("LEROBOT_PYTHON")
     if explicit:
         return Path(explicit)
-    venv_dir = os.environ.get("HC_LEROBOT_VENV")
+    from middleware.core.host_state import resolve_runtime_root
+
+    candidates: list[Path] = []
+    venv_dir = os.environ.get("HC_LEROBOT_VENV", "").strip()
     if venv_dir:
-        return Path(venv_dir) / "bin" / "python"
-    return ROOT / ".venv-lerobot/bin/python"
+        candidates.append(Path(venv_dir) / "bin" / "python")
+    root_py = ROOT / ".venv-lerobot/bin/python"
+    if root_py not in candidates:
+        candidates.append(root_py)
+    runtime_py = resolve_runtime_root() / ".venv-lerobot/bin/python"
+    if runtime_py not in candidates:
+        candidates.append(runtime_py)
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return candidates[0]
 
 
 def ensure_export_available() -> str:
     """Cheap dependency check; deliberately does not import torch."""
     executable = writer_python()
+    hint = _install_command_hint()
     if not executable.is_file():
-        raise RuntimeError(f"LeRobot 导出环境未安装，请运行 {INSTALL_COMMAND}")
+        raise RuntimeError(f"LeRobot 导出环境未安装，请运行 {hint}")
     check_env = {
         key: value for key, value in os.environ.items() if key not in ("PYTHONPATH", "PYTHONHOME")
     }
@@ -107,7 +130,7 @@ def ensure_export_available() -> str:
         env=check_env,
     )
     if check.returncode:
-        raise RuntimeError(f"LeRobot 导出依赖不完整，请运行 {INSTALL_COMMAND}")
+        raise RuntimeError(f"LeRobot 导出依赖不完整，请运行 {hint}")
     return str(executable)
 
 

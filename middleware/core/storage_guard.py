@@ -453,8 +453,11 @@ def _safe_unlink(path: Path) -> int:
         return 0
 
 
-def _inspection_cache_for_source(source_path: Path) -> Path:
-    return source_path.parent / f".{source_path.name}.inspect.json"
+def _inspection_caches_for_source(source_path: Path) -> tuple[Path, Path]:
+    return (
+        source_path.parent / f".{source_path.name}.inspection.json",
+        source_path.parent / f".{source_path.name}.inspect.json",
+    )
 
 
 def reclaim_verified_bundle_source(
@@ -497,7 +500,8 @@ def reclaim_verified_bundle_source(
         }
 
     freed = _safe_unlink(src)
-    freed += _safe_unlink(_inspection_cache_for_source(src))
+    for cache_path in _inspection_caches_for_source(src):
+        freed += _safe_unlink(cache_path)
     if remove_sidecars:
         for suffix in _SIDECAR_SUFFIXES:
             freed += _safe_unlink(src.with_suffix(suffix))
@@ -527,7 +531,9 @@ def _cleanup_orphaned_bundle_sidecars(
                 continue
             name = entry.name
             matched_stem: str | None = None
-            if name.startswith(".") and name.endswith(".mcap.inspect.json"):
+            if name.startswith(".") and name.endswith(".mcap.inspection.json"):
+                matched_stem = name[1 : -len(".mcap.inspection.json")]
+            elif name.startswith(".") and name.endswith(".mcap.inspect.json"):
                 matched_stem = name[1 : -len(".mcap.inspect.json")]
             else:
                 for suffix in _SIDECAR_SUFFIXES:

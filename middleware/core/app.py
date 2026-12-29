@@ -1476,9 +1476,45 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
 
     ephemeral_auth_token = secrets.token_urlsafe(24)
     initial_security = resolve_server_security(config)
+    ephemeral_token_file: Path | None = None
+    _manage_token_file = bool(
+        os.environ.get("HC_TELEOP_RUNTIME_DIR", "").strip()
+        or not os.environ.get("PYTEST_CURRENT_TEST")
+    )
+    if _manage_token_file:
+        from .host_state import resolve_runtime_root
+
+        _candidate_token_file = resolve_runtime_root() / "lan_session_token"
+        if initial_security["auth_enabled"] and not initial_security["auth_token"]:
+            try:
+                _candidate_token_file.parent.mkdir(parents=True, exist_ok=True)
+                _tmp_tok = _candidate_token_file.with_name(
+                    f".{_candidate_token_file.name}.{os.getpid()}.tmp"
+                )
+                _fd = os.open(str(_tmp_tok), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                try:
+                    os.write(_fd, f"{ephemeral_auth_token}\n".encode("utf-8"))
+                finally:
+                    os.close(_fd)
+                os.chmod(_tmp_tok, 0o600)
+                os.replace(_tmp_tok, _candidate_token_file)
+                ephemeral_token_file = _candidate_token_file
+            except OSError:
+                ephemeral_token_file = None
+        else:
+            try:
+                if _candidate_token_file.is_file() and not _candidate_token_file.is_symlink():
+                    _candidate_token_file.unlink()
+            except OSError:
+                pass
     if initial_security["auth_enabled"] and not initial_security["auth_token"]:
         msg = f"[auth] LAN session token (use to log in): {ephemeral_auth_token}"
         print(msg, flush=True)
+        if ephemeral_token_file is not None:
+            print(
+                f"[auth] Ephemeral token file (mode 0600): {ephemeral_token_file}",
+                flush=True,
+            )
 
     def get_security_config() -> dict[str, Any]:
         return resolve_server_security(store.value)
@@ -2084,6 +2120,12 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
         await runtime.stop()
         if platform_local is not None:
             await platform_local.close()
+        if ephemeral_token_file is not None:
+            try:
+                if ephemeral_token_file.is_file() and not ephemeral_token_file.is_symlink():
+                    ephemeral_token_file.unlink()
+            except OSError:
+                pass
 
     async def close_diagnostics(_app: web.Application) -> None:
         status_executor.shutdown(wait=False, cancel_futures=True)

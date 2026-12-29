@@ -205,9 +205,39 @@ class TopicRecorderCatalogMixin:
                 "转换失败", 0, state="error", error=str(exc), force=True
             )
 
+    def _mark_bundle_export_pending(self) -> None:
+        from .export_progress import ExportProgress, progress_path
+
+        if self.path is None:
+            return
+        destination = self.directory / "bundles" / self.path.stem
+        with self._lock:
+            self._bundle_export_path = str(destination)
+            self._export_state = "exporting"
+            self._export_error = None
+        try:
+            ExportProgress(progress_path(destination)).update(
+                "等待打包", 0, state="exporting", force=True, reset=True
+            )
+        except OSError:
+            pass
+
     def _poll_export(self) -> None:
         process = self._export_process
         if process is None:
+            bundle_path = getattr(self, "_bundle_export_path", "")
+            if bundle_path and not self._lerobot_path:
+                target = Path(bundle_path)
+                if (target / "session.json").is_file():
+                    self._export_state, self._export_error = "completed", None
+                    return
+                progress = self.export_progress()
+                state = progress.get("state")
+                if state == "exporting":
+                    self._export_state, self._export_error = "exporting", None
+                elif state == "error":
+                    self._export_state, self._export_error = "error", progress.get("error")
+                return
             # A preserved source can be retried by the export CLI. Its progress
             # must replace the cached failure from the original managed worker.
             progress = self.export_progress()
@@ -248,11 +278,19 @@ class TopicRecorderCatalogMixin:
             )
 
     def export_progress(self) -> dict:
-        if not self._lerobot_path:
-            return {}
         from .export_progress import progress_path, read_progress
 
-        return read_progress(progress_path(Path(self._lerobot_path)))
+        if self._lerobot_path:
+            return read_progress(progress_path(Path(self._lerobot_path)))
+        bundle_path = getattr(self, "_bundle_export_path", "")
+        if bundle_path:
+            target = Path(bundle_path)
+            data = read_progress(progress_path(target))
+            if data:
+                return data
+            if (target / "session.json").is_file():
+                return {"state": "completed", "stage": "打包完成", "percent": 100.0}
+        return {}
 
     def _mark_path(self, recording_path: Path) -> Path:
         return self.directory / f".{recording_path.name}.mark.json"
@@ -396,21 +434,24 @@ class TopicRecorderCatalogMixin:
                     and not path.name.startswith(".")
                     and (path / marker).is_file()
                 )
-        progress_dir = self.directory / "lerobot"
-        if progress_dir.is_dir() and not progress_dir.is_symlink():
-            from .export_progress import read_progress
+        from .export_progress import read_progress
 
-            ready = {
-                path.name
-                for path in progress_dir.iterdir()
-                if path.is_dir() and (path / "meta/info.json").is_file()
-            }
-            counts["lerobot"] += sum(
-                1
-                for path in progress_dir.glob(".*.progress.json")
-                if path.name[1 : -len(".progress.json")] not in ready
-                and read_progress(path).get("state") in {"exporting", "error"}
-            )
+        for key, progress_dir, marker in (
+            ("lerobot", self.directory / "lerobot", Path("meta/info.json")),
+            ("bundle", self.directory / "bundles", Path("session.json")),
+        ):
+            if progress_dir.is_dir() and not progress_dir.is_symlink():
+                ready = {
+                    path.name
+                    for path in progress_dir.iterdir()
+                    if path.is_dir() and (path / marker).is_file()
+                }
+                counts[key] += sum(
+                    1
+                    for path in progress_dir.glob(".*.progress.json")
+                    if path.name[1 : -len(".progress.json")] not in ready
+                    and read_progress(path).get("state") in {"exporting", "error"}
+                )
         return counts
 
     def list_recordings(
@@ -577,6 +618,15 @@ class TopicRecorderCatalogMixin:
                         files.append(apply_dataset_metadata(entry, bundle))
                     except (OSError, ValueError, KeyError, TypeError):
                         continue
+            pending_bundles = pending_datasets(
+                bundles_dir,
+                {item.get("id") for item in files},
+                prefix="bundle:",
+                format_label="CAPTURE_BUNDLE",
+            )
+            files.extend(
+                item for item in pending_bundles if not identifier or item.get("id") == identifier
+            )
         if compact_index_queue:
             self._schedule_compact_index(compact_index_queue)
         files.sort(key=lambda x: x["timestamp"], reverse=True)
@@ -713,6 +763,22 @@ class TopicRecorderCatalogMixin:
 
             shutil.rmtree(target)
             remove_dataset_metadata(target)
+            try:
+                progress_path(target).unlink(missing_ok=True)
+            except OSError:
+                pass
+            if filename.startswith("bundle:"):
+                src_dir = self.directory / ".bundle_sources"
+                for cache_name in (
+                    f".{target.name}.mcap.inspection.json",
+                    f".{target.name}.mcap.inspect.json",
+                ):
+                    try:
+                        cache_file = src_dir / cache_name
+                        if cache_file.is_file() and not cache_file.is_symlink():
+                            cache_file.unlink()
+                    except OSError:
+                        pass
             return
         active_path = (
             self.path.resolve() if (self.path and self.is_recording()) else None

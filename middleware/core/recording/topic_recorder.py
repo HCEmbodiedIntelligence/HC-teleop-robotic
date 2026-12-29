@@ -140,6 +140,7 @@ class TopicRecorder(TopicRecorderCatalogMixin, CorrectionSupport):
         self._export_error = None
         self._export_log = None
         self._lerobot_path = ""
+        self._bundle_export_path = ""
         self.path: Path | None = None
         self.takeovers = None
         self._mp = mp.get_context("spawn")
@@ -256,7 +257,12 @@ class TopicRecorder(TopicRecorderCatalogMixin, CorrectionSupport):
 
                 ensure_available()
             with self._lock:
-                self._export_state, self._export_error, self._lerobot_path = "idle", None, ""
+                self._export_state, self._export_error, self._lerobot_path, self._bundle_export_path = (
+                    "idle",
+                    None,
+                    "",
+                    "",
+                )
             self.directory.mkdir(parents=True, exist_ok=True)
             stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
             fname = filename.strip() if filename else f"ros2_{stamp}.mcap"
@@ -561,6 +567,8 @@ class TopicRecorder(TopicRecorderCatalogMixin, CorrectionSupport):
                     pass
             if start_export and self.save_format in ("lerobot", "both") and not last_error:
                 self._start_lerobot_export()
+            elif self.save_format == "mcap_mp4" and self.path is not None and not last_error:
+                self._mark_bundle_export_pending()
             return self.status()
 
     def close_writer(self):

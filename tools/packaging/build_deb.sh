@@ -472,6 +472,15 @@ if [[ "\${1:-}" == "configure" ]]; then
   fi
   chmod 0755 "\${RUNTIME_DIR}"
 
+  # Ensure /etc/hc-robot/cpu_topology.env exists as a real packaged file if missing or dangling.
+  if [[ -f "${PREFIX}/tools/runtime/cpu_topology.env" ]]; then
+    mkdir -p /etc/hc-robot
+    if [[ ! -e /etc/hc-robot/cpu_topology.env ]]; then
+      rm -f /etc/hc-robot/cpu_topology.env 2>/dev/null || true
+      install -m 0644 "${PREFIX}/tools/runtime/cpu_topology.env" /etc/hc-robot/cpu_topology.env
+    fi
+  fi
+
   if [[ -x "${PREFIX}/tools/runtime/systemd/install_slices.sh" ]] && [[ -d /run/systemd/system ]]; then
     # Install hc-*.slice + hc-teleop.service RT limits drop-in without fencing active user sessions automatically.
     SLICE_OK=0
@@ -491,6 +500,7 @@ if [[ "\${1:-}" == "configure" ]]; then
   fi
 
   echo "[hc-teleop-robotic] Installed to ${PREFIX} (runtime state: \${RUNTIME_DIR})."
+  echo "[hc-teleop-robotic] Review site config in /etc/default/hc-teleop (ROS_DOMAIN_ID, HC_AUTH_ENABLED/HC_AUTH_TOKEN, HC_ROBOT_NAME)."
   echo "[hc-teleop-robotic] Recommended on dedicated robot hosts: enable RT CPU fencing & start service:"
   echo "  sudo ${PREFIX}/tools/runtime/systemd/install_slices.sh --apply --fence-system --allow-user ${SERVICE_USER} --service-unit hc-teleop.service"
   echo "  sudo systemctl enable --now hc-teleop.service"

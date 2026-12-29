@@ -88,6 +88,7 @@ def find_topology_env_file(repo_root: Path | None = None) -> Path | None:
     candidates.append(Path(__file__).resolve().with_name("cpu_topology.env"))
     candidates.append(self_repo / ".." / "HC-teleop-robotic" / "runtime" / "cpu_topology.local.env")
     candidates.append(self_repo / ".." / "HC-teleop-robotic" / "tools" / "runtime" / "cpu_topology.env")
+    candidates.append(Path("/opt/hc-teleop-robotic/tools/runtime/cpu_topology.env"))
     candidates.append(Path("/home/niic/HC-teleop-robotic/runtime/cpu_topology.local.env"))
     candidates.append(Path("/home/niic/HC-teleop-robotic/tools/runtime/cpu_topology.env"))
     for path in candidates:

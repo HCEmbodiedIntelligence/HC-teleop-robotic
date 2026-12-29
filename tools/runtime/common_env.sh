@@ -13,7 +13,17 @@ hc_init_runtime_paths() {
       export HC_TELEOP_RUNTIME_DIR="${XDG_STATE_HOME:-${HOME}/.local/state}/hc-teleop-robotic"
     fi
   fi
-  export HC_LEROBOT_VENV="${HC_LEROBOT_VENV:-${root}/.venv-lerobot}"
+  if [[ -z "${HC_LEROBOT_VENV:-}" ]]; then
+    if [[ -x "${root}/.venv-lerobot/bin/python" ]]; then
+      export HC_LEROBOT_VENV="${root}/.venv-lerobot"
+    elif [[ -x "${HC_TELEOP_RUNTIME_DIR}/.venv-lerobot/bin/python" ]]; then
+      export HC_LEROBOT_VENV="${HC_TELEOP_RUNTIME_DIR}/.venv-lerobot"
+    elif [[ -w "${root}" ]]; then
+      export HC_LEROBOT_VENV="${root}/.venv-lerobot"
+    else
+      export HC_LEROBOT_VENV="${HC_TELEOP_RUNTIME_DIR}/.venv-lerobot"
+    fi
+  fi
 }
 
 hc_setup_pythonpath() {
@@ -54,6 +64,21 @@ hc_configure_rmw() {
 
   if [[ "${RMW_IMPLEMENTATION}" != "rmw_cyclonedds_cpp" ]]; then
     unset CYCLONEDDS_URI
+    if [[ -z "${FASTRTPS_DEFAULT_PROFILES_FILE:-}" ]]; then
+      local _env_dir _env_root _shm_cand
+      _env_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || true)"
+      _env_root="$(cd -- "${_env_dir}/../.." 2>/dev/null && pwd || true)"
+      for _shm_cand in \
+        "/etc/hc-robot/shm_profile.xml" \
+        "${HOME:+${HOME}/shm_profile.xml}" \
+        "${_env_root:+${_env_root}/tools/runtime/shm_profile.default.xml}"; do
+        if [[ -n "${_shm_cand}" && -f "${_shm_cand}" ]]; then
+          export FASTRTPS_DEFAULT_PROFILES_FILE="${_shm_cand}"
+          export FASTDDS_DEFAULT_PROFILES_FILE="${FASTDDS_DEFAULT_PROFILES_FILE:-${_shm_cand}}"
+          break
+        fi
+      done
+    fi
   fi
 
   if [[ -n "${HC_ROS_DOMAIN_ID:-}" ]]; then
@@ -142,6 +167,7 @@ hc_find_cpu_topology_file() {
     "${self_repo:+$self_repo/tools/runtime/cpu_topology.env}" \
     "${self_repo:+$self_repo/../HC-teleop-robotic/runtime/cpu_topology.local.env}" \
     "${self_repo:+$self_repo/../HC-teleop-robotic/tools/runtime/cpu_topology.env}" \
+    "/opt/hc-teleop-robotic/tools/runtime/cpu_topology.env" \
     "/home/niic/HC-teleop-robotic/runtime/cpu_topology.local.env" \
     "/home/niic/HC-teleop-robotic/tools/runtime/cpu_topology.env"; do
     if [[ -n "${cand}" && -f "${cand}" ]]; then

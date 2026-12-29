@@ -150,14 +150,20 @@ def dataset_video(target: Path, relative: str) -> Path:
     return candidate
 
 
-def pending_datasets(directory: Path, existing_ids: set) -> list[dict]:
+def pending_datasets(
+    directory: Path,
+    existing_ids: set,
+    *,
+    prefix: str = 'lerobot:',
+    format_label: str = 'LeRobot',
+) -> list[dict]:
     from .export_progress import read_progress
     entries = []
     for path in directory.glob('.*.progress.json'):
         if path.is_symlink():
             continue
         name = path.name[1:-len('.progress.json')]
-        identifier = 'lerobot:' + name
+        identifier = prefix + name
         if identifier in existing_ids or not name or name.startswith('.'):
             continue
         progress = read_progress(path)
@@ -166,12 +172,13 @@ def pending_datasets(directory: Path, existing_ids: set) -> list[dict]:
             try:
                 os.kill(int(progress['pid']), 0)
             except ProcessLookupError:
-                progress = {**progress, 'state': 'error', 'stage': '转换中断', 'error': '转换进程已退出，原始 MCAP 已保留'}
+                err_msg = '打包进程已退出，原始 MCAP 已保留' if prefix == 'bundle:' else '转换进程已退出，原始 MCAP 已保留'
+                progress = {**progress, 'state': 'error', 'stage': '转换中断', 'error': err_msg}
             except (PermissionError, ValueError):
                 pass
         if progress.get('state') not in ('exporting', 'error'):
             continue
-        entries.append({'id': identifier, 'filename': name, 'format': 'LeRobot',
+        entries.append({'id': identifier, 'filename': name, 'format': format_label,
                         'export_state': progress['state'], 'export_progress': progress,
                         'export_error': progress.get('error', ''), 'is_current': True,
                         'size_bytes': 0, 'size_human': '--', 'duration_human': '--',

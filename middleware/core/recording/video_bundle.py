@@ -336,6 +336,15 @@ def prepare(source, target, job, *, read_bytes_per_second=256*1024**2):
     else:
         # A failed staging directory is retained as evidence, and a retry gets a new one.
         from uuid import uuid4
+        from .export_progress import ExportProgress, progress_path
+        source_size = 0
+        try:
+            source_size = max(0, int(source.stat().st_size))
+        except OSError:
+            source_size = 0
+        progress_file = progress_path(target)
+        progress = ExportProgress(progress_file)
+        progress.update('正在准备录制包', 2, 0, source_size, 'B', state='exporting', force=True, reset=True)
         staging = target.parent / ('.export-' + uuid4().hex)
         staging.mkdir(parents=True)
         lock_path = staging / _EXPORT_LOCK_NAME
@@ -372,7 +381,16 @@ def prepare(source, target, job, *, read_bytes_per_second=256*1024**2):
                 # before yielding a message. Read physical records once instead, so
                 # memory follows chunk/encoder size, not the full capture size.
                 try:
+                    _record_idx = 0
                     for record in StreamReader(original, validate_crcs=True).records:
+                        _record_idx += 1
+                        if source_size > 0 and (_record_idx & 63) == 0:
+                            try:
+                                pos = original.tell()
+                            except OSError:
+                                pos = 0
+                            pct = 5.0 + 80.0 * min(1.0, pos / source_size)
+                            progress.update('正在封装视频与传感器数据', pct, pos, source_size, 'B')
                         if abort_event.is_set():
                             err = first_worker_error()
                             if err is not None:
@@ -533,14 +551,17 @@ def prepare(source, target, job, *, read_bytes_per_second=256*1024**2):
                                 schemas[schema.id] = writer.register_schema(schema.name, schema.encoding, schema.data)
                             channels[key] = writer.register_channel(channel.topic, encoding, schemas.get(channel.schema_id, 0), channel.metadata)
                         writer.add_message(channels[key], message.log_time, payload, message.publish_time, message.sequence)
-                except BaseException:
+                except BaseException as _exc:
                     for worker in workers.values():
                         worker.close(abort=True)
+                    progress.update('打包失败', 0, state='error', error=str(_exc), force=True)
                     raise
+                progress.update('正在完成视频编码与校验', 88, source_size, source_size, 'B', force=True)
                 for worker in workers.values():
                     worker.close(abort=False)
                 err = first_worker_error()
                 if err is not None:
+                    progress.update('打包失败', 0, state='error', error=str(err), force=True)
                     raise err
                 writer.finish()
         finally:
@@ -597,10 +618,15 @@ def prepare(source, target, job, *, read_bytes_per_second=256*1024**2):
             fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
             try: os.fsync(fd)
             finally: os.close(fd)
+        progress.update('正在校验并提交录制包', 96, source_size, source_size, 'B', force=True)
         staging.rename(target)
         fd = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY)
         try: os.fsync(fd)
         finally: os.close(fd)
+        try:
+            progress_file.unlink(missing_ok=True)
+        except OSError:
+            pass
         cleanup_stale_exports(target.parent)
     if not job.get('binding'):
         return target

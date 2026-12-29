@@ -1,7 +1,7 @@
 [Unit]
 Description=HC Teleop Robotic Middleware & Control Stack
 Documentation=file://@PREFIX@/README.md
-After=network-online.target systemd-journald.service
+After=network-online.target systemd-journald.service watchdog-camera-driver.service hc-x1.service
 Wants=network-online.target
 
 [Service]
