@@ -758,6 +758,7 @@ class JournaldLogSource:
         self._has_backlog = False
         self._ingested_count = 0
         self._last_error = ''
+        self._supports_forward_lines = True
 
     @property
     def has_backlog(self) -> bool:
@@ -932,26 +933,55 @@ class JournaldLogSource:
         }
         return cursor, record
 
-    def poll(self) -> list[dict[str, Any]]:
-        self._has_backlog = False
-        if not self.enabled:
-            return []
-        prio_range = '0..7' if self._min_rank <= _LEVELS['debug'] else '0..6'
+    def _build_poll_cmd(self, prio_range: str, lines_arg: str, had_cursor: bool) -> list[str]:
         cmd = [
             'journalctl',
             '--no-pager',
             '--quiet',
             '--output=json',
             f'--priority={prio_range}',
-            f'--lines={self.max_lines}',
+            lines_arg,
         ]
         cmd.extend(self._build_match_args(self.units, self.identifiers))
-        if self._cursor:
+        if had_cursor:
             cmd.append(f'--after-cursor={self._cursor}')
         else:
             since_ts = max(0, int(self.since_epoch - self.since_grace_seconds))
             cmd.append(f'--since=@{since_ts}')
+        return cmd
+
+    @staticmethod
+    def _looks_like_forward_lines_unsupported(stderr_text: str) -> bool:
+        low = str(stderr_text or '').strip().lower()
+        if not low:
+            return True
+        return any(tok in low for tok in ('lines', 'invalid', 'unrecognized', 'parse', 'option'))
+
+    def poll(self) -> list[dict[str, Any]]:
+        self._has_backlog = False
+        if not self.enabled:
+            return []
+        prio_range = '0..7' if self._min_rank <= _LEVELS['debug'] else '0..6'
+        had_cursor = bool(self._cursor)
+        use_forward_lines = (not had_cursor) and self._supports_forward_lines
+        lines_arg = f'--lines=+{self.max_lines}' if use_forward_lines else f'--lines={self.max_lines}'
+        cmd = self._build_poll_cmd(prio_range, lines_arg, had_cursor)
+        used_forward_order = had_cursor or use_forward_lines
         proc, run_err = self._run_journalctl(cmd, timeout=1.5)
+        if (
+            use_forward_lines
+            and proc is not None
+            and getattr(proc, 'returncode', 1) != 0
+            and self._looks_like_forward_lines_unsupported(getattr(proc, 'stderr', ''))
+        ):
+            # Older systemd (< 248) rejects `--lines=+N`; verify whether plain `--lines=N`
+            # succeeds and cache the fallback to avoid double-spawning on future polls.
+            fallback_cmd = self._build_poll_cmd(prio_range, f'--lines={self.max_lines}', had_cursor)
+            fb_proc, fb_err = self._run_journalctl(fallback_cmd, timeout=1.5)
+            if fb_proc is not None and getattr(fb_proc, 'returncode', 1) == 0:
+                self._supports_forward_lines = False
+                used_forward_order = False
+                proc, run_err = fb_proc, fb_err
         if proc is None:
             if run_err:
                 self._last_error = run_err
@@ -986,7 +1016,7 @@ class JournaldLogSource:
                 self._cursor = cursor
             if record is not None:
                 records.append(record)
-        self._has_backlog = raw_records >= self.max_lines
+        self._has_backlog = used_forward_order and bool(self._cursor) and (raw_records >= self.max_lines)
         self._ingested_count += len(records)
         return records
 
@@ -1108,11 +1138,17 @@ class JournaldLogSource:
             base_meta['error'] = err_text
             return base_meta
 
-        def _parse_rows(stdout_text: str) -> tuple[list[dict[str, Any]], int, str, str]:
+        def _parse_rows(
+            stdout_text: str,
+            *,
+            max_ts: float | None = None,
+            strict_before_ts: bool = False,
+        ) -> tuple[list[dict[str, Any]], int, str, str, float]:
             parsed_items: list[dict[str, Any]] = []
             parsed_raw = 0
             row_last_cursor = cursor_norm
             row_newest_cursor = ''
+            row_newest_ts = 0.0
             for raw_line in stdout_text.splitlines():
                 line = raw_line.strip()
                 if not line:
@@ -1134,10 +1170,23 @@ class JournaldLogSource:
                     if reverse_fetch:
                         if not row_newest_cursor:
                             row_newest_cursor = cursor
+                            try:
+                                rt_raw = obj.get('__REALTIME_TIMESTAMP')
+                                if rt_raw is not None:
+                                    row_newest_ts = float(rt_raw) / 1_000_000.0
+                            except (TypeError, ValueError):
+                                pass
                     else:
                         row_last_cursor = cursor
                 if rec is None:
                     continue
+                if max_ts is not None and max_ts > 0.0:
+                    rec_ts = float(rec['timestamp'])
+                    if strict_before_ts:
+                        if rec_ts >= max_ts:
+                            continue
+                    elif rec_ts > max_ts:
+                        continue
                 payload = rec['payload']
                 item = {
                     'cursor': cursor,
@@ -1160,25 +1209,34 @@ class JournaldLogSource:
                 parsed_items.append(item)
                 if len(parsed_items) >= limit:
                     break
-            return parsed_items, parsed_raw, row_last_cursor, row_newest_cursor
+            return parsed_items, parsed_raw, row_last_cursor, row_newest_cursor, row_newest_ts
 
-        entries, raw_count, last_cursor, newest_cursor = _parse_rows(getattr(proc, 'stdout', '') or '')
+        entries, raw_count, last_cursor, newest_cursor, newest_ts = _parse_rows(getattr(proc, 'stdout', '') or '')
 
-        # If high-volume INFO lines saturated the post-filter window before filling `limit`
+        # If high-volume INFO lines saturated the initial reverse window before filling `limit`
         # error/warning results, issue one targeted native-priority fallback so genuine
         # syslog errors/warnings from earlier in the window are never truncated away.
+        # Incremental forward (`after_cursor`) polls already scan priority 0..6 chronologically
+        # (a superset of native 0..4); skipping fallback there prevents returning entries past
+        # `last_cursor` (which would cause duplicates on the next poll or skip interleaved
+        # systemd-cat errors if `last_cursor` jumped ahead).
         if (
-            scope_norm != 'kernel'
+            reverse_fetch
+            and scope_norm != 'kernel'
             and prio_norm in {'critical', 'error', 'warning'}
             and len(entries) < limit
             and raw_count >= fetch_limit
         ):
             native_prio = _JOURNAL_PRIORITY_MAP[prio_norm]
-            native_lines = max(limit, 500) if q_norm else limit
+            native_lines = max(limit * 4, 500) if q_norm else max(limit * 4, 200)
             fb_cmd = [*base_cmd, f'--priority={native_prio}', f'--lines={native_lines}', *filter_args]
             fb_proc, _ = self._run_journalctl(fb_cmd, timeout=2.5)
             if fb_proc is not None and getattr(fb_proc, 'returncode', 1) == 0:
-                fb_items, _, _, _ = _parse_rows(getattr(fb_proc, 'stdout', '') or '')
+                fb_items, _, _, _, _ = _parse_rows(
+                    getattr(fb_proc, 'stdout', '') or '',
+                    max_ts=newest_ts if newest_ts > 0.0 else None,
+                    strict_before_ts=True,
+                )
                 seen_keys = {
                     (e['cursor'] if e.get('cursor') else (e['time'], e['source'], e['message']))
                     for e in entries
@@ -1387,6 +1445,7 @@ class DiagnosticLogs:
                               'current': key == self.current_session_id}
                              for key, path in self._catalog().items()],
                 'current_session_id': self.current_session_id,
+                'current_session_started_at': self._started_at,
                 'journald': self.journald_status()}
 
     @staticmethod
@@ -1627,16 +1686,26 @@ class DiagnosticLogs:
         candidate = norm_first
         if self._is_generic_dedup_line(norm_first):
             # Never deduplicate unrelated stack traces just because both start with
-            # "Traceback (most recent call last):". Match on the substantive final
-            # exception line when present, and never drop a bare header line.
-            concrete = [
+            # "Traceback (most recent call last):". Prefer the last warning/error line
+            # (matching _record_inproc_fingerprint) before falling back to the final
+            # non-generic line, and never drop a bare header line.
+            warning_or_higher = [
                 _normalize_dedup_line(ln)
                 for ln in reversed(lines[1:])
-                if not self._is_generic_dedup_line(_normalize_dedup_line(ln))
+                if _LEVELS.get(_infer_text_level(ln), 20) >= _LEVELS['warning']
+                and not self._is_generic_dedup_line(_normalize_dedup_line(ln))
             ]
-            if not concrete:
-                return False
-            candidate = concrete[0]
+            if warning_or_higher:
+                candidate = warning_or_higher[0]
+            else:
+                concrete = [
+                    _normalize_dedup_line(ln)
+                    for ln in reversed(lines[1:])
+                    if not self._is_generic_dedup_line(_normalize_dedup_line(ln))
+                ]
+                if not concrete:
+                    return False
+                candidate = concrete[0]
         if not candidate:
             return False
         expired = []
@@ -1914,7 +1983,9 @@ class DiagnosticLogs:
         cursor = scanned[-1]['id'] if scanned else after
         if priority:
             selected.sort(key=lambda e: (-_LEVELS.get(e['level'], 20), -e['id']))
-        return {'session_id': session, 'entries': selected, 'priority_entries': priority_entries,
+        return {'session_id': session,
+                'session_started_at': self._started_at if session == self.current_session_id else None,
+                'entries': selected, 'priority_entries': priority_entries,
                 'incidents': incidents, 'summary': summary,
                 'journald': self.journald_status(),
                 'cursor': cursor, 'has_more': bool(remaining and cursor < remaining[-1]['id']),
