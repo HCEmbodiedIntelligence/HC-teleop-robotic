@@ -9,8 +9,64 @@ from typing import Any
 import yaml
 
 from adapters.core.runtime_config import unified_profile
+from ..recording.recording_grips import hand_selection
 from ..recording.x1_recording import X1_JOINT_CONTRACT_KEY, native_joint_contract
 from .robot_api import RobotApiProfile, selected_profile
+
+_KNOWN_CAMERA_IDS = ("head", "left_wrist", "right_wrist")
+
+
+def _extract_recording_contract_metadata(config: dict[str, Any]) -> dict[str, str]:
+    ros_cfg = config.get("ros") if isinstance(config, dict) else None
+    if not isinstance(ros_cfg, dict):
+        return {}
+    subs = ros_cfg.get("subscriptions") or []
+    expected_topics: dict[str, str] = {}
+    for item in subs:
+        if not isinstance(item, dict) or not item.get("enabled", True):
+            continue
+        outputs = item.get("outputs") or []
+        if "record" not in outputs:
+            continue
+        topic = str(item.get("topic") or "").strip()
+        msg_type = str(item.get("type") or "").strip()
+        if topic and msg_type:
+            expected_topics[topic] = msg_type
+    if not expected_topics:
+        return {}
+
+    enabled_cameras = [
+        cam
+        for cam in _KNOWN_CAMERA_IDS
+        if f"/observation/cameras/{cam}/color/compressed" in expected_topics
+    ]
+    enabled_hands: list[str] = []
+    if "/action/left_hand/joint_states" in expected_topics:
+        enabled_hands.append("left")
+    if "/action/right_hand/joint_states" in expected_topics:
+        enabled_hands.append("right")
+
+    rec_cfg = ros_cfg.get("recording")
+    if isinstance(rec_cfg, dict) and rec_cfg.get("record_hands") is not None:
+        try:
+            selected = set(hand_selection(rec_cfg.get("record_hands")))
+            enabled_hands = [side for side in enabled_hands if side in selected]
+        except ValueError:
+            pass
+
+    hand_feedback = "/observation/hands/joint_states" in expected_topics and bool(enabled_hands)
+    return {
+        "expected_record_topics": json.dumps(
+            expected_topics, ensure_ascii=False, separators=(",", ":")
+        ),
+        "enabled_cameras": json.dumps(
+            enabled_cameras, ensure_ascii=False, separators=(",", ":")
+        ),
+        "enabled_hands": json.dumps(
+            enabled_hands, ensure_ascii=False, separators=(",", ":")
+        ),
+        "hand_feedback_recorded": "true" if hand_feedback else "false",
+    }
 
 
 def load_session_profile_metadata(
@@ -72,5 +128,6 @@ def load_session_profile_metadata(
             metadata[X1_JOINT_CONTRACT_KEY] = json.dumps(
                 native_joint_contract(api.teleop), separators=(",", ":")
             )
+    metadata.update(_extract_recording_contract_metadata(config))
     return metadata
 

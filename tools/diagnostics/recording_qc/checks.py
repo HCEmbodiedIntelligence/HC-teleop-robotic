@@ -16,9 +16,10 @@ from .metrics import (
     _stamp_stats,
 )
 from .schema import (
-    CAMERA_INFO_FOR_COLOR, CAMERA_INFO_FOR_DEPTH, CAMERA_META_TOPICS, CAMERA_TOPICS,
-    CORE_100HZ_TOPICS, HAND_ACTION_TOPICS, HAND_OBS_TOPIC, HEAD_COLOR_TOPIC,
-    LEFT_HAND_JOINTS, RIGHT_HAND_JOINTS, VIDEO_ENCODING,
+    ALL_CAMERAS, ALL_HANDS, CAMERA_INFO_FOR_COLOR, CAMERA_INFO_FOR_DEPTH,
+    CAMERA_META_TOPICS, CAMERA_TOPICS, CORE_100HZ_TOPICS, HAND_ACTION_TOPICS,
+    HAND_JOINTS_BY_SIDE, HAND_OBS_TOPIC, HEAD_COLOR_TOPIC, LEFT_HAND_JOINTS,
+    QcHardwareSpec, RIGHT_HAND_JOINTS, VIDEO_ENCODING,
 )
 
 
@@ -188,7 +189,13 @@ def check_bundle(scan: RecordingScan, mcap_path: Path, bundle_dir: Path | None,
     return result, session_json
 
 
-def check_topics(scan: RecordingScan, required_topics, resolved_profile) -> GateResult:
+def check_topics(
+    scan: RecordingScan,
+    required_topics,
+    resolved_profile,
+    *,
+    spec: QcHardwareSpec | None = None,
+) -> GateResult:
     # ---- Gate 2: Topic completeness & schema types ----
     g2_fail: list[str] = []
     g2_warn: list[str] = []
@@ -209,18 +216,25 @@ def check_topics(scan: RecordingScan, required_topics, resolved_profile) -> Gate
     if extra_topics:
         g2_warn.append(f"extra non-spec topics recorded: {', '.join(extra_topics)}")
 
-    return GateResult(
-        "2_topic_completeness",
-        g2_fail,
-        {
-            "profile": resolved_profile,
-            "required_count": len(required_topics),
-            "present_required_count": len(required_topics) - len(missing_topics),
-            "missing_topics": missing_topics,
-            "extra_topics": extra_topics,
-        },
-        g2_warn,
-    )
+    details: dict[str, Any] = {
+        "profile": resolved_profile,
+        "required_count": len(required_topics),
+        "present_required_count": len(required_topics) - len(missing_topics),
+        "missing_topics": missing_topics,
+        "extra_topics": extra_topics,
+    }
+    if spec is not None:
+        details.update(
+            {
+                "spec_source": spec.spec_source,
+                "enabled_cameras": list(spec.enabled_cameras),
+                "disabled_cameras": list(spec.disabled_cameras),
+                "enabled_hands": list(spec.enabled_hands),
+                "disabled_hands": list(spec.disabled_hands),
+                "hand_feedback_required": spec.hand_feedback_required,
+            }
+        )
+    return GateResult("2_topic_completeness", g2_fail, details, g2_warn)
 
 
 def check_sources(scan: RecordingScan) -> GateResult:
@@ -277,7 +291,14 @@ def check_sources(scan: RecordingScan) -> GateResult:
     )
 
 
-def check_schema(scan: RecordingScan, expected_body_joints, resolved_profile) -> GateResult:
+def check_schema(
+    scan: RecordingScan,
+    expected_body_joints,
+    resolved_profile,
+    *,
+    enabled_hands: tuple[str, ...] | None = None,
+    hand_feedback_required: bool | None = None,
+) -> GateResult:
     # ---- Gate 4: Numeric integrity & joint/pose/camera schema sanity ----
     g4_fail: list[str] = []
     g4_warn: list[str] = []
@@ -316,11 +337,29 @@ def check_schema(scan: RecordingScan, expected_body_joints, resolved_profile) ->
         if scan.hand_bin_invalid.get(topic, 0):
             g4_fail.append(f"{topic}: {scan.hand_bin_invalid[topic]} frames have gripper_bin not in {{0.0, 1.0}}")
 
-    if resolved_profile == "x1l" and scan.msg_counts.get(HAND_OBS_TOPIC, 0) > 0:
-        expected_hand_obs = set(LEFT_HAND_JOINTS) | set(RIGHT_HAND_JOINTS)
-        for names in scan.joint_names_seen.get(HAND_OBS_TOPIC, Counter()):
-            if len(names) != 20 or set(names) != expected_hand_obs:
-                g4_fail.append(f"{HAND_OBS_TOPIC}: unexpected 20-DOF hand feedback joints ({len(names)}: {list(names)[:4]}...)")
+    effective_hands = ALL_HANDS if enabled_hands is None else tuple(enabled_hands)
+    check_hand_obs = (
+        hand_feedback_required
+        if hand_feedback_required is not None
+        else (resolved_profile == "x1l")
+    )
+    hand_obs_seen = scan.joint_names_seen.get(HAND_OBS_TOPIC, Counter())
+    if scan.msg_counts.get(HAND_OBS_TOPIC, 0) > 0 and (check_hand_obs or effective_hands):
+        if len(hand_obs_seen) > 1:
+            g4_fail.append(
+                f"{HAND_OBS_TOPIC}: hand feedback joint layout changed mid-recording ({len(hand_obs_seen)} layouts)"
+            )
+        expected_hand_obs: set[str] = set()
+        for side in effective_hands:
+            expected_hand_obs.update(HAND_JOINTS_BY_SIDE.get(side, ()))
+        expected_dof = len(expected_hand_obs)
+        if expected_dof > 0:
+            for names in hand_obs_seen:
+                if len(names) != expected_dof or set(names) != expected_hand_obs:
+                    g4_fail.append(
+                        f"{HAND_OBS_TOPIC}: unexpected {expected_dof}-DOF hand feedback joints "
+                        f"for enabled_hands={list(effective_hands)} (got {len(names)}: {list(names)[:4]}...)"
+                    )
 
     for topic, cnt in sorted(scan.quat_bad_norm.items()):
         if cnt:
@@ -338,6 +377,7 @@ def check_schema(scan: RecordingScan, expected_body_joints, resolved_profile) ->
             "quat_bad_norm_total": sum(scan.quat_bad_norm.values()),
             "obs_joint_count": len(next(iter(scan.joint_names_seen.get("/observation/joint_states", {})), ())),
             "act_joint_count": len(next(iter(scan.joint_names_seen.get("/action/joint_states", {})), ())),
+            "hand_obs_joint_count": len(next(iter(hand_obs_seen), ())),
             "hand_bin_distributions": {k: dict(v) for k, v in scan.hand_bin_values.items()},
             "camera_info_dims": {k: sorted(list(v)) for k, v in scan.camera_info_dims.items()},
         },
@@ -530,17 +570,25 @@ def check_coverage(scan: RecordingScan, required_topics, head_tail_ms) -> GateRe
     return GateResult("7_capture_window_coverage", g7_fail, cw_details, g7_warn)
 
 
-def check_alignment(scan: RecordingScan, required_topics) -> GateResult:
-    # ---- Gate 8: Cross-topic header.stamp alignment vs head color ----
+def check_alignment(
+    scan: RecordingScan,
+    required_topics,
+    *,
+    reference_topic: str = HEAD_COLOR_TOPIC,
+) -> GateResult:
+    # ---- Gate 8: Cross-topic header.stamp alignment vs reference camera ----
     g8_fail: list[str] = []
     g8_warn: list[str] = []
-    ref_stamps = sorted(scan.hdr_stamps.get(HEAD_COLOR_TOPIC, []))
     align_details: dict[str, Any] = {}
+    if not reference_topic:
+        g8_warn.append("no reference camera enabled; cross-topic alignment skipped")
+        return GateResult("8_cross_topic_alignment", g8_fail, align_details, g8_warn)
+    ref_stamps = sorted(scan.hdr_stamps.get(reference_topic, []))
     if not ref_stamps:
-        g8_fail.append(f"reference topic {HEAD_COLOR_TOPIC} has no valid header stamps")
+        g8_fail.append(f"reference topic {reference_topic} has no valid header stamps")
     else:
         for topic in sorted(required_topics):
-            if topic == HEAD_COLOR_TOPIC or not scan.hdr_stamps.get(topic):
+            if topic == reference_topic or not scan.hdr_stamps.get(topic):
                 continue
             if topic in CORE_100HZ_TOPICS:
                 budget_ms = 20.0
@@ -560,14 +608,31 @@ def check_alignment(scan: RecordingScan, required_topics) -> GateResult:
     return GateResult("8_cross_topic_alignment", g8_fail, align_details, g8_warn)
 
 
-def check_videos(scan: RecordingScan, bundle_dir, session_json, verify_videos) -> GateResult:
-    # ---- Gate 9: 6-stream video bundle decode & content sanity ----
+def check_videos(
+    scan: RecordingScan,
+    bundle_dir,
+    session_json,
+    verify_videos,
+    *,
+    video_topics: tuple[str, ...] | None = None,
+    enabled_cameras: tuple[str, ...] | None = None,
+) -> GateResult:
+    # ---- Gate 9: Enabled camera video bundle decode & content sanity ----
     g9_fail: list[str] = []
     g9_warn: list[str] = []
     video_details: dict[str, Any] = {}
+    expected_video_topics = CAMERA_TOPICS if video_topics is None else tuple(video_topics)
+    expected_cameras = ALL_CAMERAS if enabled_cameras is None else tuple(enabled_cameras)
+    if not expected_video_topics:
+        return GateResult(
+            "9_video_streams",
+            g9_fail,
+            {"skipped": True, "reason": "no_video_streams_expected"},
+            g9_warn,
+        )
     if bundle_dir is not None and session_json is not None:
         session_videos = {v["topic"]: v for v in (session_json.get("videos") or [])}
-        for topic in CAMERA_TOPICS:
+        for topic in expected_video_topics:
             mcap_n = scan.msg_counts.get(topic, 0)
             sv = session_videos.get(topic)
             if sv is None:
@@ -605,7 +670,7 @@ def check_videos(scan: RecordingScan, bundle_dir, session_json, verify_videos) -
         import cv2
         import numpy as np
 
-        for topic in CAMERA_TOPICS:
+        for topic in expected_video_topics:
             samples = scan.raw_image_samples.get(topic, [])
             ok_samples = 0
             for fmt, blob in samples:
@@ -630,8 +695,8 @@ def check_videos(scan: RecordingScan, bundle_dir, session_json, verify_videos) -
             if not samples or ok_samples != len(samples):
                 g9_fail.append(f"{topic}: embedded image decode failed ({ok_samples}/{len(samples)} ok)")
 
-    # Check exact RGB-Depth frame count & timestamp pairing per camera
-    for cam in ("head", "left_wrist", "right_wrist"):
+    # Check exact RGB-Depth frame count & timestamp pairing per enabled camera
+    for cam in expected_cameras:
         ct = f"/observation/cameras/{cam}/color/compressed"
         dt = f"/observation/cameras/{cam}/depth/compressed"
         c_cnt = Counter(scan.hdr_stamps.get(ct, []))

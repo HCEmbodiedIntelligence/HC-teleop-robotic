@@ -37,7 +37,7 @@ for _candidate in (PROJECT_ROOT, PROJECT_ROOT / ".deps"):
 from tools.diagnostics.recording_qc import checks
 from tools.diagnostics.recording_qc.reader import RecordingScan, read_recording
 from tools.diagnostics.recording_qc.schema import (
-    BASE_REQUIRED_TOPICS, CAMERA_TOPICS, X1_JOINTS, X1L_JOINTS, X1L_REQUIRED_TOPICS,
+    CAMERA_TOPICS, X1_JOINTS, X1L_JOINTS, resolve_hardware_spec,
 )
 
 
@@ -99,6 +99,10 @@ def run_qc(
     *,
     latest: bool = False,
     profile: str = "auto",
+    cameras: str = "auto",
+    hands: str = "auto",
+    hand_feedback: str = "auto",
+    middleware_config: Path | None = None,
     verify_sha256: bool = True,
     verify_videos: bool = True,
     sawtooth_rad: float = 0.02,
@@ -115,20 +119,42 @@ def run_qc(
     all_warnings: list[str] = []
     scan = read_recording(mcap_path)
     resolved_profile = _resolve_profile(scan, profile)
-    required_topics = X1L_REQUIRED_TOPICS if resolved_profile == "x1l" else BASE_REQUIRED_TOPICS
+    spec = resolve_hardware_spec(
+        scan.metadata,
+        resolved_profile,
+        cameras=cameras,
+        hands=hands,
+        hand_feedback=hand_feedback,
+        middleware_config=middleware_config,
+        project_root=PROJECT_ROOT,
+    )
+    required_topics = spec.required_topics
     expected_body_joints = X1L_JOINTS if resolved_profile == "x1l" else X1_JOINTS
 
     integrity, session_json = checks.check_bundle(scan, mcap_path, bundle_dir, verify_sha256)
     results = [
         integrity,
-        checks.check_topics(scan, required_topics, resolved_profile),
+        checks.check_topics(scan, required_topics, resolved_profile, spec=spec),
         checks.check_sources(scan),
-        checks.check_schema(scan, expected_body_joints, resolved_profile),
+        checks.check_schema(
+            scan,
+            expected_body_joints,
+            resolved_profile,
+            enabled_hands=spec.enabled_hands,
+            hand_feedback_required=spec.hand_feedback_required,
+        ),
         checks.check_trajectory(scan, expected_body_joints, sawtooth_rad, max_step_rad),
         checks.check_timing(scan, required_topics, resolved_profile, action_gap_ms, obs_gap_ms, cam_gap_ms),
         checks.check_coverage(scan, required_topics, head_tail_ms),
-        checks.check_alignment(scan, required_topics),
-        checks.check_videos(scan, bundle_dir, session_json, verify_videos),
+        checks.check_alignment(scan, required_topics, reference_topic=spec.reference_camera_topic),
+        checks.check_videos(
+            scan,
+            bundle_dir,
+            session_json,
+            verify_videos,
+            video_topics=spec.video_topics,
+            enabled_cameras=spec.enabled_cameras,
+        ),
     ]
     for result in results:
         name, failures, warnings = result.name, result.failures, result.warnings
@@ -146,6 +172,16 @@ def run_qc(
     return {
         "verdict": overall,
         "profile": resolved_profile,
+        "hardware_spec": {
+            "source": spec.spec_source,
+            "enabled_cameras": list(spec.enabled_cameras),
+            "disabled_cameras": list(spec.disabled_cameras),
+            "enabled_hands": list(spec.enabled_hands),
+            "disabled_hands": list(spec.disabled_hands),
+            "hand_feedback_required": spec.hand_feedback_required,
+            "reference_camera_topic": spec.reference_camera_topic,
+            "video_topics": list(spec.video_topics),
+        },
         "target": str(bundle_dir or mcap_path),
         "mcap_path": str(mcap_path),
         "failure_count": len(all_failures),
@@ -162,6 +198,14 @@ def format_report(report: dict[str, Any]) -> str:
     banner = "=== PASS ===" if verdict == "PASS" else "=== FAIL ==="
     lines.append(f"{banner}  Recording Hard-Gate QC ({report['profile'].upper()})")
     lines.append(f"Target   : {report['target']}")
+    hw = report.get("hardware_spec")
+    if isinstance(hw, dict):
+        cams_s = ",".join(hw.get("enabled_cameras") or []) or "none"
+        hands_s = ",".join(hw.get("enabled_hands") or []) or "none"
+        hfb_s = "required" if hw.get("hand_feedback_required") else "none"
+        lines.append(
+            f"Hardware : cameras={cams_s} | hands={hands_s} | hand_obs={hfb_s} (source={hw.get('source')})"
+        )
     lines.append(f"Verdict  : {verdict} (failures={report['failure_count']}, warnings={report['warning_count']})")
     lines.append("")
     lines.append("Gate Summary:")
@@ -230,7 +274,8 @@ def format_report(report: dict[str, Any]) -> str:
     vids = report["gates"]["9_video_streams"]["details"]
     lines.append("")
     lines.append("Video Streams:")
-    for topic in CAMERA_TOPICS:
+    video_list = (report.get("hardware_spec") or {}).get("video_topics") or CAMERA_TOPICS
+    for topic in video_list:
         v = vids.get(topic)
         if not v:
             continue
@@ -272,6 +317,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("path", nargs="?", type=Path, help="Bundle directory or .mcap path")
     parser.add_argument("--latest", action="store_true", help="Check latest bundle or .mcap in runtime/topic_recordings")
     parser.add_argument("--profile", choices=("auto", "x1l", "x1"), default="auto", help="Robot profile (default: auto)")
+    parser.add_argument("--cameras", default="auto", help="Expected camera modules: auto|none|comma-separated subset of head,left_wrist,right_wrist")
+    parser.add_argument("--hands", default="auto", help="Expected hand modules: auto|both|left|right|none")
+    parser.add_argument("--hand-feedback", choices=("auto", "required", "none"), default="auto", help="Whether /observation/hands/joint_states is required (default: auto)")
+    parser.add_argument("--middleware-config", type=Path, default=None, help="Explicit middleware.yaml whose enabled record topics define the expected contract")
     parser.add_argument("--skip-sha256", action="store_true", help="Skip SHA-256 verification of committed bundle files")
     parser.add_argument("--skip-videos", action="store_true", help="Skip PyAV full video frame decode verification")
     parser.add_argument("--sawtooth-rad", type=float, default=0.02, help="Sawtooth reversal threshold in rad (default: 0.02)")
@@ -288,6 +337,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.path,
         latest=args.latest or args.path is None,
         profile=args.profile,
+        cameras=args.cameras,
+        hands=args.hands,
+        hand_feedback=args.hand_feedback,
+        middleware_config=args.middleware_config,
         verify_sha256=not args.skip_sha256,
         verify_videos=not args.skip_videos,
         sawtooth_rad=args.sawtooth_rad,
