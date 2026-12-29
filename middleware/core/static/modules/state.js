@@ -252,6 +252,9 @@ export function openSafeDialog(dialog) {
     dialog.addEventListener('close', () => {
       _openSafeDialogs.delete(dialog);
       dialog.classList?.remove?.('hc-modal-dialog');
+      if (dialog.style) {
+        dialog.style.zIndex = '';
+      }
       _syncSafeDialogBackdrop();
     });
   }
@@ -297,13 +300,114 @@ export function closeSafeDialog(dialog) {
   _syncSafeDialogBackdrop();
 }
 
+export function openSafeConfirmDialog(message, options = {}) {
+  const canRenderDialog = (
+    typeof document !== 'undefined'
+    && Boolean(document.body)
+    && typeof document.body.appendChild === 'function'
+    && typeof document.createElement === 'function'
+  );
+  if (!canRenderDialog) {
+    const confirmFn = (typeof window !== 'undefined' && typeof window.confirm === 'function')
+      ? window.confirm.bind(window)
+      : (typeof confirm === 'function' ? confirm : null);
+    if (confirmFn) {
+      return Promise.resolve(Boolean(confirmFn(String(message || ''))));
+    }
+    return Promise.resolve(false);
+  }
+  const title = String(options.title || '请确认安全操作');
+  const confirmLabel = String(options.confirmLabel || '确认执行');
+  const cancelLabel = String(options.cancelLabel || '取消');
+  return new Promise(resolve => {
+    const existing = document.getElementById?.('hcSafeConfirmDialog');
+    if (existing) {
+      try { existing._hcSafeConfirmCancel?.(); } catch (_) {}
+      try { closeSafeDialog(existing); } catch (_) {}
+      try { existing.remove(); } catch (_) {}
+    }
+    const dialog = document.createElement('dialog');
+    dialog.id = 'hcSafeConfirmDialog';
+    dialog.setAttribute?.('aria-labelledby', 'hcSafeConfirmTitle');
+    dialog.style.width = 'min(440px, calc(100vw - 32px))';
+    dialog.style.maxWidth = '440px';
+
+    const form = document.createElement('form');
+    form.setAttribute?.('method', 'dialog');
+    form.addEventListener?.('submit', event => {
+      event.preventDefault?.();
+    });
+
+    const head = document.createElement('div');
+    head.className = 'dialog-title';
+    const heading = document.createElement('h2');
+    heading.id = 'hcSafeConfirmTitle';
+    heading.textContent = title;
+    head.appendChild(heading);
+
+    const body = document.createElement('p');
+    body.className = 'form-help';
+    body.style.margin = '14px 0 0';
+    body.style.fontSize = '13px';
+    body.style.lineHeight = '1.6';
+    body.style.whiteSpace = 'pre-line';
+    body.textContent = String(message || '');
+
+    const actions = document.createElement('div');
+    actions.className = 'dialog-actions';
+
+    const cancelBtn = document.createElement('button');
+    cancelBtn.type = 'button';
+    cancelBtn.id = 'hcSafeConfirmCancel';
+    cancelBtn.textContent = cancelLabel;
+
+    const okBtn = document.createElement('button');
+    okBtn.type = 'button';
+    okBtn.id = 'hcSafeConfirmOk';
+    okBtn.className = options.danger ? 'danger' : 'primary';
+    okBtn.textContent = confirmLabel;
+
+    actions.appendChild(cancelBtn);
+    actions.appendChild(okBtn);
+    form.appendChild(head);
+    form.appendChild(body);
+    form.appendChild(actions);
+    dialog.appendChild(form);
+    document.body.appendChild(dialog);
+
+    let settled = false;
+    const finish = result => {
+      if (settled) return;
+      settled = true;
+      delete dialog._hcSafeConfirmCancel;
+      try { closeSafeDialog(dialog); } catch (_) {}
+      try { dialog.remove(); } catch (_) {}
+      resolve(Boolean(result));
+    };
+    dialog._hcSafeConfirmCancel = () => finish(false);
+
+    cancelBtn.addEventListener('click', () => finish(false));
+    okBtn.addEventListener('click', () => finish(true));
+    dialog.addEventListener('cancel', event => {
+      event.preventDefault?.();
+      finish(false);
+    });
+    dialog.addEventListener('close', () => finish(false));
+
+    openSafeDialog(dialog);
+    try { cancelBtn.focus?.(); } catch (_) {}
+  });
+}
+
 if (typeof globalThis !== 'undefined') {
   globalThis.hcOpenDialog = openSafeDialog;
   globalThis.hcCloseDialog = closeSafeDialog;
+  globalThis.hcConfirmDialog = openSafeConfirmDialog;
 }
 if (typeof window !== 'undefined') {
   window.hcOpenDialog = openSafeDialog;
   window.hcCloseDialog = closeSafeDialog;
+  window.hcConfirmDialog = openSafeConfirmDialog;
 }
 export function syncControlSourceState(source, { forceInput = false } = {}) {
   const normalized = String(source || '').trim().toLowerCase();

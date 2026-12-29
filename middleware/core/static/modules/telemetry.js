@@ -11,6 +11,7 @@ import {
   endControlMutation,
   latestRecordingActive,
   latestRecordingActiveSig,
+  openSafeConfirmDialog,
   profilesData,
   setControlMutationPending,
   setLatestRecordingActive,
@@ -121,6 +122,7 @@ let blockerResumeInFlight = false;
 let latestReplayWaiting = false;
 let latestSafetyGeneration = null;
 let latestSafetySessionId = '';
+let latestSafetySessionStartedAt = null;
 const retiredSafetySessions = new Set();
 let activeSafetyResumeAbort = null;
 let clientSafetyStopSeq = 0;
@@ -128,6 +130,54 @@ let statusMutationSeq = 0;
 let nextStatusFetchId = 0;
 let latestAppliedStatusFetchId = 0;
 let wsReconnectTimer = null;
+let safetyFreshnessTimer = null;
+
+export function getSafetyGuardSnapshot() {
+  return {
+    stopSeq: clientSafetyStopSeq,
+    safetyGen: latestSafetyGeneration,
+    sessionId: latestSafetySessionId,
+  };
+}
+
+export function hasSafetyGuardChanged(snapshot) {
+  if (!snapshot) return false;
+  return (
+    clientSafetyStopSeq !== snapshot.stopSeq
+    || latestSafetyGeneration !== snapshot.safetyGen
+    || latestSafetySessionId !== snapshot.sessionId
+  );
+}
+
+function stopSafetyFreshnessTimer() {
+  if (safetyFreshnessTimer !== null && typeof clearInterval === 'function') {
+    clearInterval(safetyFreshnessTimer);
+  }
+  safetyFreshnessTimer = null;
+}
+
+function ensureSafetyFreshnessTimer() {
+  if (safetyFreshnessTimer !== null || typeof setInterval !== 'function') return;
+  safetyFreshnessTimer = setInterval(syncSafetyFreshness, 1000);
+  if (safetyFreshnessTimer && typeof safetyFreshnessTimer.unref === 'function') {
+    safetyFreshnessTimer.unref();
+  }
+}
+
+export function syncSafetyFreshness() {
+  if (
+    safetyOutputEnabled === false
+    && safetyStatusReceivedAt > 0
+    && Date.now() - safetyStatusReceivedAt > 3000
+  ) {
+    renderSafetyButton({});
+    return false;
+  }
+  if (safetyOutputEnabled !== false) {
+    stopSafetyFreshnessTimer();
+  }
+  return true;
+}
 
 function bumpStatusMutationSeq() {
   statusMutationSeq += 1;
@@ -394,12 +444,26 @@ export async function executeBlockerAction(actionId) {
   }
   if (isControlBusy()) return;
   if (actionId === 'clear_arms') {
-    if (typeof window.confirm === 'function' && !window.confirm('请确认机器人周围安全且实体急停已旋出。确定执行双臂清错吗？')) {
+    const preGuard = getSafetyGuardSnapshot();
+    const confirmed = await openSafeConfirmDialog(
+      '请确认机器人周围安全且实体急停已旋出。确定执行双臂清错吗？',
+      { title: '确认机械臂清错', confirmLabel: '执行清错' },
+    );
+    if (!confirmed) return;
+    if (hasSafetyGuardChanged(preGuard)) {
+      toast('确认期间发生了新的急停或会话切换，已取消操作，请重新确认现场安全', true);
       return;
     }
   }
   if (actionId === 'restart_control') {
-    if (typeof window.confirm === 'function' && !window.confirm('确认重启托管控制进程？重启完成后需人工解除急停。')) {
+    const preGuard = getSafetyGuardSnapshot();
+    const confirmed = await openSafeConfirmDialog(
+      '确认重启托管控制进程？重启完成后需人工解除急停。',
+      { title: '确认重启控制进程', confirmLabel: '确认重启', danger: true },
+    );
+    if (!confirmed) return;
+    if (hasSafetyGuardChanged(preGuard)) {
+      toast('确认期间发生了新的急停或会话切换，已取消操作，请重新确认现场安全', true);
       return;
     }
   }
@@ -420,6 +484,7 @@ export async function executeBlockerAction(actionId) {
     try {
       const fresh = await fetchStatusSnapshot({ timeoutMs: 4000 });
       if (fresh) renderStatus(fresh);
+      toast('安全状态已过期，已重新同步当前状态，请确认后再操作');
     } catch (error) {
       toast(error.message, true);
     }
@@ -828,6 +893,11 @@ export function renderSafetyButton(ros, replayWaiting = false) {
   safetyOutputEnabled=ros?.state==='running'&&typeof effectiveEnabled==='boolean'?effectiveEnabled:null;
   safetyOutputEnabledSig.value=safetyOutputEnabled;
   safetyStatusReceivedAt=safetyOutputEnabled!==null?Date.now():0;
+  if (safetyOutputEnabled === false) {
+    ensureSafetyFreshnessTimer();
+  } else {
+    stopSafetyFreshnessTimer();
+  }
   syncSafetyButtonDisabled();
   button.title='状态来自中间件命令输出开关，不代表实体硬件急停按钮状态';
 }
@@ -835,6 +905,7 @@ export function renderSafetyButton(ros, replayWaiting = false) {
 export async function toggleSafety() {
   const emergencyStop = isEmergencyStopMode();
   if (emergencyStop) {
+    try { document.getElementById?.('hcSafeConfirmDialog')?._hcSafeConfirmCancel?.(); } catch (_) {}
     if (safetyStopInFlight) return;
     clientSafetyStopSeq += 1;
     bumpStatusMutationSeq();
@@ -877,8 +948,9 @@ export async function toggleSafety() {
   if (Date.now() - safetyStatusReceivedAt > 3000) {
     renderSafetyButton({});
     try {
-      const fresh = await fetchStatusSnapshot({ background: true, timeoutMs: 4000 });
+      const fresh = await fetchStatusSnapshot({ timeoutMs: 4000 });
       if (fresh) renderStatus(fresh);
+      toast('安全状态已过期，已重新同步当前状态，请确认后再操作');
     } catch (error) {
       toast(error.message, true);
     }
@@ -1144,15 +1216,31 @@ export function renderPerformanceMonitor(perf) {
   setCellTone('#perfCellIo', tones.disk_io || '', 'disk_io');
 }
 
-export function renderStatus(data) {
+export function renderStatus(data, { authoritativeSession = false } = {}) {
   const incomingSessionId = typeof data?.active_blockers?.session_id === 'string'
-    ? data.active_blockers.session_id
+    ? data.active_blockers.session_id.trim()
     : '';
-  if (incomingSessionId && retiredSafetySessions.has(incomingSessionId)) {
+  const rawStartedAt = data?.active_blockers?.session_started_at ?? data?.session_started_at;
+  const incomingStartedAt = (typeof rawStartedAt === 'number' && Number.isFinite(rawStartedAt))
+    ? rawStartedAt
+    : null;
+  if (authoritativeSession && incomingSessionId) {
+    retiredSafetySessions.delete(incomingSessionId);
+  }
+  if (!authoritativeSession && incomingSessionId && retiredSafetySessions.has(incomingSessionId)) {
     // Drop late out-of-order /api/status responses from an older retired middleware session.
     return;
   }
   if (incomingSessionId && incomingSessionId !== latestSafetySessionId) {
+    if (
+      !authoritativeSession
+      && incomingStartedAt !== null
+      && latestSafetySessionStartedAt !== null
+      && incomingStartedAt < latestSafetySessionStartedAt
+    ) {
+      // Drop older snapshot directly without retiring the live session.
+      return;
+    }
     if (latestSafetySessionId) {
       retiredSafetySessions.add(latestSafetySessionId);
       if (retiredSafetySessions.size > 32) {
@@ -1161,17 +1249,29 @@ export function renderStatus(data) {
       }
     }
     latestSafetySessionId = incomingSessionId;
+    latestSafetySessionStartedAt = incomingStartedAt;
     latestSafetyGeneration = typeof data?.safety_generation === 'number' ? data.safety_generation : null;
     setSafetyGeneration(latestSafetyGeneration);
-  } else if (typeof data?.safety_generation === 'number') {
-    if (typeof latestSafetyGeneration === 'number' && data.safety_generation < latestSafetyGeneration) {
-      // Drop out-of-order status snapshots from an older safety generation in the same session.
-      return;
+  } else {
+    if (incomingStartedAt !== null && (authoritativeSession || latestSafetySessionStartedAt === null)) {
+      latestSafetySessionStartedAt = incomingStartedAt;
     }
-    latestSafetyGeneration = data.safety_generation;
-    setSafetyGeneration(latestSafetyGeneration);
+    if (typeof data?.safety_generation === 'number') {
+      if (!authoritativeSession && typeof latestSafetyGeneration === 'number' && data.safety_generation < latestSafetyGeneration) {
+        // Drop out-of-order status snapshots from an older safety generation in the same session.
+        return;
+      }
+      latestSafetyGeneration = data.safety_generation;
+      setSafetyGeneration(latestSafetyGeneration);
+    }
   }
   if (incomingSessionId) {
+    if (authoritativeSession) {
+      globalThis.TeleopAlerts?.setSessionId?.(incomingSessionId, {
+        authoritative: true,
+        startedAt: incomingStartedAt,
+      });
+    }
     globalThis.TeleopDiagnosticLogs?.panel?.notifySessionId?.(incomingSessionId);
   }
   renderGlobalBlockers(data.active_blockers);
@@ -1431,6 +1531,7 @@ export function connectWebSocket() {
   setWs(socket);
   socket.onopen=()=>{
     if (ws !== socket) return;
+    bumpStatusMutationSeq();
     setWsConnected(true);
     $('#connectionDot').className='online';
     $('#connectionText').textContent='网页已连接中间件';
@@ -1450,7 +1551,14 @@ export function connectWebSocket() {
         return;
       }
       if(value.type==='simulation_viewer_ack') return;
-      if(value.kind==='connected')renderStatus(value.payload);
+      if(value.kind==='connected') {
+        const connStatus = value.payload || value.status;
+        const connSessionId = typeof connStatus?.active_blockers?.session_id === 'string'
+          ? connStatus.active_blockers.session_id.trim()
+          : '';
+        if (connSessionId) retiredSafetySessions.delete(connSessionId);
+        renderStatus(connStatus, { authoritativeSession: true });
+      }
       else if(value.kind==='status'){if(isPageVisible())renderStatus(value.payload);}
       else if(value.kind==='vr_pose')queueVrPose(value.payload||{});
       else if(value.kind==='ros_message'&&value.topic==='/status/teleop')renderTeleopStatus(value);
@@ -1477,6 +1585,7 @@ export function connectWebSocket() {
   socket.onclose=()=>{
     if (ws !== socket) return;
     setWsConnected(false);
+    renderSafetyButton({});
     $('#connectionDot').className='offline';
     $('#connectionText').textContent='连接断开，正在重试';
     updateStatusPolling();

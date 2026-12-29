@@ -3,6 +3,7 @@ import {
   $$,
   closeSafeDialog,
   datasetFormat,
+  openSafeConfirmDialog,
   openSafeDialog,
   profilesData,
 } from './state.js';
@@ -682,7 +683,11 @@ export function renderDatasetTable(preservedSelected = null) {
     deleteBtn.disabled = datasetUnavailable(file);
     deleteBtn.onclick = async () => {
       if (datasetUnavailable(file)) return;
-      if (!confirm(`确认删除数据集 “${file.filename}”${isLeRobotDataset(file) ? ' 及其全部视频和数据' : ''}？`)) return;
+      const confirmed = await openSafeConfirmDialog(
+        `确认删除数据集 “${file.filename}”${isLeRobotDataset(file) ? ' 及其全部视频和数据' : ''}？`,
+        { title: '确认删除数据集', confirmLabel: '确认删除', danger: true },
+      );
+      if (!confirmed) return;
       try {
         await api(`/api/recordings/${encodeURIComponent(datasetIdentifier(file))}`, { method: 'DELETE' });
         toast(`已删除数据集：${file.filename}`);
