@@ -516,3 +516,54 @@ test('dataset browser modules and the existing facade expose the same live bindi
   assert.equal(datasets.datasetFormatBadge({format: 'CAPTURE_BUNDLE', has_depth_mkv: true}), 'MCAP＋MP4＋MKV');
   assert.equal(datasets.filterAndSortDatasets([]).length, 0);
 });
+
+test('CAPTURE_BUNDLE pending export renders live progress bar in MB instead of stuck writing badge', async () => {
+  const bundlePending = {
+    id: 'bundle:teleop_20261229_175751',
+    filename: 'teleop_20261229_175751',
+    format: 'CAPTURE_BUNDLE',
+    is_current: true,
+    export_state: 'exporting',
+    export_progress: {
+      state: 'exporting',
+      stage: '正在封装视频与传感器数据',
+      percent: 42,
+      current: 210 * 1024 * 1024,
+      total: 500 * 1024 * 1024,
+      unit: 'B',
+    },
+    size_human: '--',
+    duration_human: '--',
+    created_at: '2026-12-29 17:58:23',
+    channels: [],
+    videos: [],
+    message_count: 0,
+    topic_count: 0,
+  };
+  const { ctx, fields } = setup([bundlePending]);
+  await vm.runInContext('loadDatasets()', ctx);
+  const cells = fields['#datasetRows'].children[0].children;
+  assert.equal(cells[5].textContent, '打包中…');
+  assert.equal(cells[6].textContent, '打包中…');
+  const statusBox = cells[8].children[0];
+  assert.equal(statusBox.className, 'dataset-export-progress');
+  assert.match(statusBox.children[0].textContent, /正在封装视频与传感器数据 · 42% · 210\.0 \/ 500\.0 MB/);
+  assert.equal(statusBox.children[1].value, 42);
+});
+
+test('loadDatasets with queueIfBusy schedules follow-up refresh when called during in-flight fetch', async () => {
+  const { ctx } = setup([dataset]);
+  let resolvers = [];
+  let calls = 0;
+  ctx.api = () => {
+    calls++;
+    return new Promise(done => { resolvers.push(done); });
+  };
+  const first = vm.runInContext('loadDatasets()', ctx);
+  await vm.runInContext('loadDatasets({ queueIfBusy: true })', ctx);
+  assert.equal(calls, 1);
+  resolvers[0]({ files: [dataset] });
+  await first;
+  assert.equal(calls, 2);
+  resolvers[1]({ files: [dataset] });
+});

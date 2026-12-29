@@ -37,6 +37,7 @@ let statusPollTimer = null;
 let pendingVrPose = null;
 let vrPoseFramePending = false;
 let interventionPending = false;
+let lastDatasetSyncKey = null;
 const interventionPendingSig = signal(false);
 const blockerActionPendingSig = signal(false);
 const safetyStopInFlightSig = signal(false);
@@ -1374,8 +1375,14 @@ export function renderStatus(data, { authoritativeSession = false } = {}) {
       ? `正在录制：已写入 ${recording.messages||0} 条消息到 ${recording.path||''}`
       : `未录制 · 保存目录：${config?.ros?.recording?.directory || 'runtime/topic_recordings'}`) + diskSuffix;
   }
-  renderRecordingExport(recording.status || recording);
-  if (typeof window !== "undefined") window.platformRecordingStatus?.(recording.status || recording);
+  const recPayload = recording.status || recording;
+  renderRecordingExport(recPayload);
+  if (typeof window !== "undefined") window.platformRecordingStatus?.(recPayload);
+  const nextDatasetSyncKey = `${Boolean(recPayload.recording)}|${String(recPayload.export_state || '')}|${String(recPayload.path || recPayload.active_file || '')}`;
+  if (lastDatasetSyncKey !== null && nextDatasetSyncKey !== lastDatasetSyncKey && datasetPageVisible()) {
+    loadDatasets({ queueIfBusy: true }).catch(() => {});
+  }
+  lastDatasetSyncKey = nextDatasetSyncKey;
   setText('#vrPeer',vr.peer ? `${vr.peer[0]}:${vr.peer[1]}` : 'VR 未连接');
   for (const name of ['Head','Left','Right']) {
     const indicator=$('#track'+name);
@@ -1611,7 +1618,10 @@ export function connectWebSocket() {
       }
       else if(value.kind==='recording_marked' || value.kind==='recording_mark_error') {
         if(value.payload?.message) toast(value.payload.message, value.kind==='recording_mark_error');
-        if(datasetPageVisible()) loadDatasets().catch(()=>{});
+        if(datasetPageVisible()) loadDatasets({ queueIfBusy: true }).catch(()=>{});
+      }
+      else if(value.kind==='recording_started' || value.kind==='recording_stopped' || value.kind==='recording_status') {
+        if(datasetPageVisible()) loadDatasets({ queueIfBusy: true }).catch(()=>{});
       }
     } catch (_) {}
   };

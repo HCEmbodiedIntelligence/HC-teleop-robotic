@@ -184,7 +184,7 @@ class _StreamEncodeWorker:
                 video.codec_context.thread_count = self.thread_count
                 video.codec_context.gop_size = max(1, int(round(float(self.fps))))
                 video.time_base = video.codec_context.time_base = Fraction(1, 1_000_000)
-                video.options = {'preset': 'veryfast', 'crf': '18', 'bf': '0'}
+                video.options = {'preset': 'superfast', 'crf': '18', 'bf': '0'}
             else:
                 container = av.open(str(self.out_path), 'w', format='matroska')
                 video = container.add_stream(DEPTH_MKV_CODEC, rate=self.fps)
@@ -192,7 +192,7 @@ class _StreamEncodeWorker:
                 video.pix_fmt = DEPTH_MKV_PIX_FMT
                 video.codec_context.thread_count = self.thread_count
                 video.time_base = video.codec_context.time_base = Fraction(1, 1_000_000)
-                video.options = {'level': '3', 'coder': '0', 'g': '1'}
+                video.options = {'level': '3', 'coder': '0', 'g': '1', 'slices': '4'}
 
             while not self.abort_event.is_set():
                 try:

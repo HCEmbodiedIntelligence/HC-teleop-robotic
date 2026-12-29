@@ -830,6 +830,7 @@ let statusPollTimer = null;
 let pendingVrPose = null;
 let vrPoseFramePending = false;
 let interventionPending = false;
+let lastDatasetSyncKey = null;
 const interventionPendingSig = signal(false);
 const blockerActionPendingSig = signal(false);
 const safetyStopInFlightSig = signal(false);
@@ -2167,8 +2168,14 @@ function renderStatus(data, { authoritativeSession = false } = {}) {
       ? `正在录制：已写入 ${recording.messages||0} 条消息到 ${recording.path||''}`
       : `未录制 · 保存目录：${config?.ros?.recording?.directory || 'runtime/topic_recordings'}`) + diskSuffix;
   }
-  renderRecordingExport(recording.status || recording);
-  if (typeof window !== "undefined") window.platformRecordingStatus?.(recording.status || recording);
+  const recPayload = recording.status || recording;
+  renderRecordingExport(recPayload);
+  if (typeof window !== "undefined") window.platformRecordingStatus?.(recPayload);
+  const nextDatasetSyncKey = `${Boolean(recPayload.recording)}|${String(recPayload.export_state || '')}|${String(recPayload.path || recPayload.active_file || '')}`;
+  if (lastDatasetSyncKey !== null && nextDatasetSyncKey !== lastDatasetSyncKey && datasetPageVisible()) {
+    loadDatasets({ queueIfBusy: true }).catch(() => {});
+  }
+  lastDatasetSyncKey = nextDatasetSyncKey;
   setText('#vrPeer',vr.peer ? `${vr.peer[0]}:${vr.peer[1]}` : 'VR 未连接');
   for (const name of ['Head','Left','Right']) {
     const indicator=$('#track'+name);
@@ -2404,7 +2411,10 @@ function connectWebSocket() {
       }
       else if(value.kind==='recording_marked' || value.kind==='recording_mark_error') {
         if(value.payload?.message) toast(value.payload.message, value.kind==='recording_mark_error');
-        if(datasetPageVisible()) loadDatasets().catch(()=>{});
+        if(datasetPageVisible()) loadDatasets({ queueIfBusy: true }).catch(()=>{});
+      }
+      else if(value.kind==='recording_started' || value.kind==='recording_stopped' || value.kind==='recording_status') {
+        if(datasetPageVisible()) loadDatasets({ queueIfBusy: true }).catch(()=>{});
       }
     } catch (_) {}
   };
@@ -2613,13 +2623,22 @@ if (typeof window !== 'undefined') {
 
 function exportProgressText(progress={}) {
   const percent = Math.max(0, Math.min(100, Number(progress.percent) || 0));
-  const count = Number.isFinite(Number(progress.current)) && Number(progress.total) > 0
-    ? ` · ${Number(progress.current).toLocaleString()} / ${Number(progress.total).toLocaleString()} ${progress.unit || ''}` : '';
+  const cur = Number(progress.current);
+  const tot = Number(progress.total);
+  let count = '';
+  if (Number.isFinite(cur) && tot > 0) {
+    if (progress.unit === 'B' && tot >= 1024 * 1024) {
+      const mb = 1024 * 1024;
+      count = ` · ${(cur / mb).toFixed(1)} / ${(tot / mb).toFixed(1)} MB`;
+    } else {
+      count = ` · ${cur.toLocaleString()} / ${tot.toLocaleString()} ${progress.unit || ''}`;
+    }
+  }
   return `${progress.stage || '正在生成'} · ${percent.toFixed(0)}%${count}`;
 }
 
 function datasetUnavailable(file) {
-  return Boolean(file.is_current) || ((isLeRobotDataset(file) || file.format === 'CAPTURE_BUNDLE') && ['pending','queued','running','exporting','error','failed'].includes(file.export_state));
+  return Boolean(file.is_current) || ((isLeRobotDataset(file) || file.format === 'CAPTURE_BUNDLE') && ['pending','queued','running','exporting','paused','draining','error','failed'].includes(file.export_state));
 }
 
 function renderDatasetExportProgress(cell, file) {
@@ -2634,7 +2653,7 @@ function renderDatasetExportProgress(cell, file) {
     const bar = document.createElement('progress');
     bar.max = 100;
     bar.value = Math.max(0, Math.min(100, Number(progress.percent) || 0));
-    bar.setAttribute('aria-label', progress.stage || 'LeRobot 导出进度');
+    bar.setAttribute('aria-label', progress.stage || (file.format === 'CAPTURE_BUNDLE' ? '视频打包进度' : 'LeRobot 导出进度'));
     box.append(bar);
   }
   cell.append(box);
@@ -2643,11 +2662,12 @@ function renderDatasetExportProgress(cell, file) {
 function recordingExportSummary(status={}) {
   const state=status.export_progress?.state || status.export_state;
   const error=status.export_progress?.state ? status.export_progress.error : status.export_error;
-  if(error) return `LeRobot 导出失败：${error}`;
+  const prefix = status.format === 'mcap_mp4' ? '视频打包' : 'LeRobot';
+  if(error) return `${prefix} 导出失败：${error}`;
   if(!state || state==='idle' || state==='disabled') return '';
-  const labels={pending:'等待生成',queued:'等待生成',running:'正在生成',exporting:'正在生成',completed:'已生成',complete:'已生成',done:'已生成',failed:'导出失败',error:'导出失败'};
+  const labels={pending:'等待生成',queued:'等待生成',running:'正在生成',exporting:'正在生成',paused:'已暂停（录制优先）',completed:'已生成',complete:'已生成',done:'已生成',failed:'导出失败',error:'导出失败'};
   const progress = status.export_progress ? ` · ${exportProgressText(status.export_progress)}` : '';
-  return `LeRobot ${labels[state] || state}${progress}${status.lerobot_path ? ` · ${status.lerobot_path}` : ''}`;
+  return `${prefix} ${labels[state] || state}${progress}${status.lerobot_path ? ` · ${status.lerobot_path}` : ''}`;
 }
 
 function renderRecordingExport(status) {
@@ -4091,7 +4111,7 @@ function filterAndSortDatasets(files, filters = datasetFilters, nowMs = Date.now
       if (s === 'quality:unset' && file.quality) return false;
       if (s === 'annotated' && !(file.task || file.notes || (Array.isArray(file.tags) && file.tags.length))) return false;
       if (s === 'ready' && datasetUnavailable(file)) return false;
-      if (s === 'active' && !(file.is_current || file.export_state === 'exporting')) return false;
+      if (s === 'active' && !(file.is_current || ['pending', 'queued', 'running', 'exporting', 'paused', 'draining'].includes(file.export_state))) return false;
       if (s === 'error' && !['error', 'failed'].includes(file.export_state)) return false;
     }
 
@@ -4218,7 +4238,9 @@ function syncDatasetFilterOptions(files) {
 
 let datasetsData = { files: [] };
 let datasetLoading = false;
+let datasetReloadQueued = false;
 let datasetPollTimer = null;
+const ACTIVE_DATASET_EXPORT_STATES = new Set(['pending', 'queued', 'running', 'exporting', 'paused', 'draining']);
 const datasetFormatLabels = {mcap: 'MCAP', lerobot: 'LeRobot', bundle: 'MCAP＋MP4＋MKV'};
 const DATASET_PRESET_TAGS = ['高质量', '待复查', 'DAgger', '测试', '异常'];
 let datasetEditTags = [];
@@ -4241,7 +4263,7 @@ function scheduleDatasetPolling(files, failed=false) {
   if (datasetPollTimer !== null) clearTimeout(datasetPollTimer);
   datasetPollTimer = null;
   if (!datasetPageVisible()) return;
-  const busy = files.some(file => file.is_current || file.export_state === 'exporting' || file.inspection_pending);
+  const busy = files.some(file => file.is_current || ACTIVE_DATASET_EXPORT_STATES.has(file.export_state) || file.inspection_pending);
   datasetPollTimer = setTimeout(() => {
     datasetPollTimer = null;
     if (datasetPageVisible()) loadDatasets();
@@ -4761,7 +4783,9 @@ function renderDatasetTable(preservedSelected = null) {
     const msgCountCell = document.createElement('td');
     msgCountCell.style.font = '12px monospace';
     msgCountCell.style.color = 'var(--cyan)';
-    msgCountCell.textContent = isLeRobotDataset(file) ? `${Number(file.frames ?? file.total_frames ?? 0).toLocaleString()} 帧 · ${file.total_episodes || 0} episode` : file.message_count ? `${file.message_count.toLocaleString()} 条` : (file.is_current ? '录制中…' : file.inspection_pending ? '分析中…' : '--');
+    const isExportBackedEntry = (isLeRobotDataset(file) || file.format === 'CAPTURE_BUNDLE') && datasetUnavailable(file);
+    const isPackingBundle = file.format === 'CAPTURE_BUNDLE' && isExportBackedEntry && !['error', 'failed'].includes(file.export_state);
+    msgCountCell.textContent = isLeRobotDataset(file) ? `${Number(file.frames ?? file.total_frames ?? 0).toLocaleString()} 帧 · ${file.total_episodes || 0} episode` : file.message_count ? `${file.message_count.toLocaleString()} 条` : (isPackingBundle ? '打包中…' : file.is_current ? '录制中…' : file.inspection_pending ? '分析中…' : '--');
 
     const topicsCell = document.createElement('td');
     topicsCell.style.fontSize = '12px';
@@ -4770,7 +4794,7 @@ function renderDatasetTable(preservedSelected = null) {
     } else if (file.topic_count) {
       topicsCell.textContent = `${file.topic_count} 个话题 (${file.avg_rate_hz || 0} Hz)`;
     } else {
-      topicsCell.textContent = file.is_current ? '录制中…' : file.inspection_pending ? '分析中…' : '--';
+      topicsCell.textContent = isPackingBundle ? '打包中…' : file.is_current ? '录制中…' : file.inspection_pending ? '分析中…' : '--';
     }
 
     const timeCell = document.createElement('td');
@@ -4778,7 +4802,7 @@ function renderDatasetTable(preservedSelected = null) {
     timeCell.textContent = formatDatasetCreatedAt(file);
 
     const statusCell = document.createElement('td');
-    if (isLeRobotDataset(file) && datasetUnavailable(file)) {
+    if (isExportBackedEntry) {
       renderDatasetExportProgress(statusCell, file);
     } else {
       const statusWrap = document.createElement('div');
@@ -4901,13 +4925,24 @@ function renderDatasetTable(preservedSelected = null) {
   updateSelectedDatasetCount();
 }
 
-async function loadDatasets() {
+async function loadDatasets(options = {}) {
   const body = $('#datasetRows');
   const summary = $('#datasetsSummary');
-  if (!body || datasetLoading) return;
+  if (!body) return;
+  if (datasetLoading) {
+    if (options && options.queueIfBusy) datasetReloadQueued = true;
+    return;
+  }
   datasetLoading = true;
+  datasetReloadQueued = false;
+  const requestedFormat = datasetFormat;
   try {
-    datasetsData = await api(`/api/recordings?format=${encodeURIComponent(datasetFormat)}&compact=1`);
+    const nextData = await api(`/api/recordings?format=${encodeURIComponent(requestedFormat)}&compact=1`);
+    if (requestedFormat !== datasetFormat) {
+      datasetReloadQueued = true;
+      return;
+    }
+    datasetsData = nextData;
     renderDatasetFormatTabs(datasetsData.format_counts);
     syncDatasetFilterOptions(datasetsData.files || []);
     renderDatasetTable();
@@ -4916,7 +4951,12 @@ async function loadDatasets() {
     toast(`加载数据集失败：${error.message}`, true);
   } finally {
     datasetLoading = false;
-    scheduleDatasetPolling(datasetsData.files || [], Boolean(summary?.textContent?.startsWith('读取数据集列表失败')));
+    if (datasetReloadQueued) {
+      datasetReloadQueued = false;
+      void loadDatasets();
+    } else {
+      scheduleDatasetPolling(datasetsData.files || [], Boolean(summary?.textContent?.startsWith('读取数据集列表失败')));
+    }
   }
 }
 
@@ -5716,7 +5756,7 @@ async function init() {
       setDatasetFormat(selected);
       renderDatasetFormatTabs(datasetsData.format_counts);
       if ($('#datasetsSummary')) $('#datasetsSummary').textContent = `正在加载 ${datasetFormatLabels[selected]} 数据集…`;
-      await loadDatasets();
+      await loadDatasets({ queueIfBusy: true });
     };
   });
   if($('#selectAllDatasets')) {

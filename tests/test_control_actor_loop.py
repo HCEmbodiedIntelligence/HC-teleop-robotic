@@ -580,10 +580,36 @@ def test_parse_cpu_list_and_pin_control_actor_cpu(monkeypatch):
     set_calls = []
     if hasattr(os, 'sched_setaffinity'):
         monkeypatch.setattr(os, 'sched_setaffinity', lambda pid, mask: set_calls.append((pid, set(mask))))
+    from tools.runtime import process_policy
+
+    monkeypatch.setattr(process_policy, 'hc_rt_slice_is_isolated', lambda **_kw: (False, 'outside slice'))
     for val in ('off', 'invalid', '0', 'auto'):
         monkeypatch.setenv('HC_CONTROL_CPU', val)
         assert control_process._pin_control_actor_cpu() == (None, None, None)
     assert set_calls == []
+
+    # Inside kernel-isolated hc-rt.slice (1-6 with isolcpus=1-3): pin aux threads to {5, 6}
+    # (avoiding CPU 4 marvin FF 45 + OS) and target actor to CPU 3; legacy 1-4 falls back to {4}.
+    if hasattr(os, 'sched_getaffinity') and hasattr(os, 'sched_setaffinity'):
+        monkeypatch.setattr(process_policy, 'hc_rt_slice_is_isolated', lambda **_kw: (True, ''))
+        from middleware.core.control import control_worker
+        monkeypatch.setattr(control_worker, '_read_isolated_cpus', lambda: {1, 2, 3})
+        monkeypatch.setenv('HC_CONTROL_CPU', '3')
+        monkeypatch.setenv('HC_SUPPORT_CPUS', '5-6')
+
+        monkeypatch.setattr(os, 'sched_getaffinity', lambda _pid: {1, 2, 3, 4, 5, 6})
+        orig, aux, target = control_process._pin_control_actor_cpu()
+        assert orig == {1, 2, 3, 4, 5, 6}
+        assert aux == {5, 6}
+        assert target == 3
+        assert set_calls[-1] == (0, {5, 6})
+
+        monkeypatch.setattr(os, 'sched_getaffinity', lambda _pid: {1, 2, 3, 4})
+        orig4, aux4, target4 = control_process._pin_control_actor_cpu()
+        assert orig4 == {1, 2, 3, 4}
+        assert aux4 == {4}
+        assert target4 == 3
+        assert set_calls[-1] == (0, {4})
 
 
 def test_actor_checkpoint_separates_hot_path_from_snapshot_and_copies_joint_state():

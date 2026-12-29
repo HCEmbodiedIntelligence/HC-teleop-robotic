@@ -110,16 +110,16 @@ if [[ "${USE_V23_CPP}" != "0" && ( -x "${MOTION_CPP_BIN}" || -x "${V23_CPP_BIN}"
     if [[ "${HC_TOPOLOGY_ACTIVE:-0}" != "1" ]] && _in_hc_rt_slice; then
       hc_load_cpu_topology "${PROJECT_ROOT}"
     fi
-    # Disable user-space thread pinning inside humanoid_motion_control_node so
-    # kernel systemd slices (`hc-rt.slice`) remain the single source of CPU isolation.
-    # Pass the exact inherited Cpus_allowed_list to HC_SUPPORT_CPUS so rt_thread_utils.hpp
-    # preserves the current slice mask instead of falling back to hardcoded {4, 5}.
-    export HC_V23_CPU="off"
-    _inherited_cpus="$(awk '/^Cpus_allowed_list:/{print $2; exit}' "${_HC_PROC_STATUS_FILE:-/proc/self/status}" 2>/dev/null || true)"
-    export HC_SUPPORT_CPUS="${_inherited_cpus:-off}"
-    if ! _hc_rt_slice_is_isolated && ( [[ -z "${_HC_CALLER_V23_RTPRIO_SET}" ]] || hc_is_auto_exported_topology_var "HC_V23_RTPRIO" "${HC_V23_RTPRIO:-}" ); then
+    # Keep systemd `hc-rt.slice` as the outer CPU boundary, and within an isolated
+    # `hc-rt.slice` assign v23 main thread vs FastDDS aux threads onto distinct slice
+    # cores (avoiding isolcpus=1 / ecat_task pile-up and nohz_full RCU stalls).
+    _slice_isolated=0
+    if _hc_rt_slice_is_isolated; then
+      _slice_isolated=1
+    elif [[ -z "${_HC_CALLER_V23_RTPRIO_SET}" ]] || hc_is_auto_exported_topology_var "HC_V23_RTPRIO" "${HC_V23_RTPRIO:-}"; then
       export HC_V23_RTPRIO="0"
     fi
+    hc_configure_rt_slice_v23_cpus "${_slice_isolated}"
     exec "${CONTROLLER_COMMAND[@]}"
   fi
   hc_enter_systemd_slice "hc-rt.slice" "$$" "hc-v23-solver" || true

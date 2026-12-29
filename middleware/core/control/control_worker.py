@@ -188,18 +188,166 @@ def _set_linux_thread_name(name: bytes) -> None:
         pass
 
 
+def _read_isolated_cpus() -> set[int]:
+    path = os.environ.get("_HC_CPU_ISOLATED_FILE", "/sys/devices/system/cpu/isolated")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return _parse_cpu_list(fh.read())
+    except OSError:
+        return set()
+
+
 def _fence_control_worker_aux_threads(
     actor_tid: int,
     support_cpus: set[int] | None,
 ) -> int:
-    """CPU isolation is enforced solely by systemd slices; never call sched_setaffinity."""
-    _ = (actor_tid, support_cpus)
-    return 0
+    """Keep non-actor FastDDS/helper threads on non-isolated support CPUs and SCHED_OTHER."""
+    if (
+        actor_tid <= 0
+        or not support_cpus
+        or not hasattr(os, "sched_setaffinity")
+    ):
+        return 0
+    try:
+        entries = os.listdir("/proc/self/task")
+    except OSError:
+        return 0
+    moved = 0
+    sched_other = getattr(os, "SCHED_OTHER", 0)
+    rt_policies = {
+        getattr(os, "SCHED_FIFO", 1),
+        getattr(os, "SCHED_RR", 2),
+    }
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        tid = int(entry)
+        if tid <= 0 or tid == actor_tid:
+            continue
+        try:
+            cur = os.sched_getaffinity(tid) if hasattr(os, "sched_getaffinity") else None
+            if cur != support_cpus:
+                os.sched_setaffinity(tid, support_cpus)
+                moved += 1
+        except OSError:
+            pass
+        if hasattr(os, "sched_getscheduler") and hasattr(os, "sched_setscheduler"):
+            try:
+                if os.sched_getscheduler(tid) in rt_policies:
+                    os.sched_setscheduler(tid, sched_other, os.sched_param(0))
+            except OSError:
+                pass
+    return moved
 
 
 def _pin_control_actor_cpu() -> tuple[set[int] | None, set[int] | None, int | None]:
-    """CPU isolation is enforced solely by systemd slices (`hc-rt.slice`); never pin in user space."""
-    return None, None, None
+    """Slice-bounded intra-RT placement inside kernel-isolated `hc-rt.slice`.
+
+    When `hc-rt.slice` spans `isolcpus` (e.g. AllowedCPUs=1-6 with isolcpus=1,2,3),
+    leaving threads unpinned parks all FastDDS/helper threads onto CPU 1 (alongside
+    1 kHz ecat_task) because `isolcpus` disables SMP load-balancing, while confining
+    them to single-core CPU 4 contends with `hc_tj_marvin_bridge` (FF 45) + OS.
+    Inside an isolated `hc-rt.slice`, pin the actor main thread to `control_cpu`
+    (CPU 3) and prefer topology `support_cpus` (CPU 5-6) for FastDDS/helper threads.
+    Outside an isolated `hc-rt.slice`, never call `sched_setaffinity` in user space.
+    """
+    if not hasattr(os, "sched_getaffinity") or not hasattr(os, "sched_setaffinity"):
+        return None, None, None
+    raw = os.environ.get("HC_CONTROL_CPU", "auto").strip().lower()
+    if raw in {"off", "none", "false"}:
+        return None, None, None
+    requested_cpu: int | None = None
+    if raw not in {"", "auto"}:
+        try:
+            requested_cpu = int(raw)
+        except ValueError:
+            return None, None, None
+        if requested_cpu <= 0:
+            return None, None, None
+    try:
+        from tools.runtime.process_policy import hc_rt_slice_is_isolated
+
+        isolated_rt, _reason = hc_rt_slice_is_isolated()
+        if not isolated_rt:
+            return None, None, None
+    except Exception:
+        return None, None, None
+    try:
+        orig = set(os.sched_getaffinity(0))
+    except OSError:
+        return None, None, None
+    if not orig:
+        return None, None, None
+
+    topo = None
+    try:
+        from tools.runtime.cpu_topology import load_cpu_topology
+
+        topo = load_cpu_topology(prefer_mode_specific=True)
+    except Exception:
+        topo = None
+
+    if requested_cpu is not None:
+        if requested_cpu not in orig:
+            return None, None, None
+        target = requested_cpu
+    else:
+        topo_ctrl = (
+            int(topo.control_cpu)
+            if topo is not None and getattr(topo, "control_cpu", None)
+            else None
+        )
+        if topo_ctrl is not None and topo_ctrl in orig and topo_ctrl > 0:
+            target = topo_ctrl
+        elif 3 in orig:
+            target = 3
+        else:
+            non_zero = sorted(orig - {0})
+            if not non_zero:
+                return None, None, None
+            target = non_zero[-1]
+
+    isolated = _read_isolated_cpus()
+    non_iso = (orig - isolated) - {0, target}
+    # Prefer explicit HC_SUPPORT_CPUS or topology support_cpus (e.g. {5, 6}) strictly
+    # inside hc-rt.slice and off isolcpus/nohz_full, avoiding CPU 4 (marvin FF 45 + OS).
+    env_sup_raw = os.environ.get("HC_SUPPORT_CPUS", "").strip()
+    env_sup: set[int] = set()
+    if env_sup_raw and env_sup_raw.lower() not in {"off", "none", "false", "auto"}:
+        try:
+            env_sup = _parse_cpu_list(env_sup_raw) & non_iso
+        except ValueError:
+            env_sup = set()
+    topo_sup = (
+        (set(topo.support_cpus) & non_iso)
+        if topo is not None and getattr(topo, "support_cpus", None)
+        else set()
+    )
+    marvin_cpu = (
+        int(topo.marvin_rt_cpu)
+        if topo is not None and getattr(topo, "marvin_rt_cpu", None) is not None
+        else None
+    )
+    non_iso_no_marvin = non_iso - ({marvin_cpu} if marvin_cpu is not None else set())
+    aux_cpus = env_sup or topo_sup or non_iso_no_marvin or non_iso
+    if not aux_cpus:
+        # All slice CPUs are isolated (e.g. 1-3 w/ isolcpus=1-3): avoid CPU 1 (ECAT) & CPU 2 (v23).
+        ecat_cpu = (
+            int(topo.ecat_cpu)
+            if topo is not None and getattr(topo, "ecat_cpu", None) is not None
+            else 1
+        )
+        aux_cpus = (
+            (orig - {0, target, ecat_cpu, 2})
+            or (orig - {0, target, ecat_cpu})
+            or (orig - {0, target})
+            or set(orig)
+        )
+    try:
+        os.sched_setaffinity(0, aux_cpus)
+    except OSError:
+        return None, None, None
+    return orig, aux_cpus, target
 
 
 def _elevate_control_rtprio() -> bool:
@@ -318,7 +466,7 @@ class ControlWorkerHost:
         self.child_selected = True
         self.non_isolated_cpus: set[int] | None = None
         self._actor_os_tid: int = 0
-        self._seen_task_count: int = 0
+        self._seen_task_tids: frozenset[str] = frozenset()
 
         core_config = copy.deepcopy(config)
         # Keep recording discovery available while isolating the control node from camera payloads.
@@ -544,11 +692,11 @@ class ControlWorkerHost:
             self.last_snapshot = time.monotonic()
             if self._actor_os_tid > 0 and self.non_isolated_cpus:
                 try:
-                    tcount = len(os.listdir("/proc/self/task"))
+                    tids_now = frozenset(os.listdir("/proc/self/task"))
                 except OSError:
-                    tcount = 0
-                if tcount != self._seen_task_count:
-                    self._seen_task_count = tcount
+                    tids_now = frozenset()
+                if tids_now != self._seen_task_tids:
+                    self._seen_task_tids = tids_now
                     _fence_control_worker_aux_threads(
                         self._actor_os_tid, self.non_isolated_cpus
                     )
@@ -1030,17 +1178,40 @@ class ControlWorkerHost:
         gc_was_enabled = gc.isenabled()
 
         def _apply_actor_affinity(pin_actor: bool) -> None:
-            if pin_actor:
-                self._actor_os_tid = (
-                    os.gettid() if hasattr(os, "gettid") else os.getpid()
+            if not pin_actor:
+                if self.non_isolated_cpus and hasattr(os, "sched_setaffinity"):
+                    try:
+                        os.sched_setaffinity(0, self.non_isolated_cpus)
+                    except OSError:
+                        pass
+                return
+            self._actor_os_tid = (
+                os.gettid() if hasattr(os, "gettid") else os.getpid()
+            )
+            if self.non_isolated_cpus:
+                _fence_control_worker_aux_threads(
+                    self._actor_os_tid, self.non_isolated_cpus
                 )
-                _set_linux_thread_name(b"control-actor")
-                _elevate_control_rtprio()
-                gc.collect()
-                if hasattr(gc, "freeze"):
-                    gc.freeze()
-                if os.environ.get("HC_CONTROL_DISABLE_GC", "1").strip() != "0":
-                    gc.disable()
+            if _actor_target_cpu is not None and hasattr(os, "sched_setaffinity"):
+                try:
+                    os.sched_setaffinity(self._actor_os_tid, {_actor_target_cpu})
+                except OSError:
+                    pass
+            _set_linux_thread_name(b"control-actor")
+            _elevate_control_rtprio()
+            if self.non_isolated_cpus:
+                try:
+                    self._seen_task_tids = frozenset(os.listdir("/proc/self/task"))
+                except OSError:
+                    self._seen_task_tids = frozenset()
+                _fence_control_worker_aux_threads(
+                    self._actor_os_tid, self.non_isolated_cpus
+                )
+            gc.collect()
+            if hasattr(gc, "freeze"):
+                gc.freeze()
+            if os.environ.get("HC_CONTROL_DISABLE_GC", "1").strip() != "0":
+                gc.disable()
 
         self.bridge._actor_setup_affinity = _apply_actor_affinity
         terminal_error = False

@@ -11,7 +11,7 @@ import time
 from typing import Any
 
 from mcap.well_known import MessageEncoding, SchemaEncoding
-from mcap.writer import Writer as McapWriter
+from mcap.writer import CompressionType, Writer as McapWriter
 
 from ..robot.robot_api import GRIP_TARGETS, SERVO_J_HAND_STATE
 from .background_process import background_environment
@@ -179,8 +179,23 @@ def _resolve_recording_cpu_affinity(
     return candidate
 
 
+def _resolve_mcap_compression() -> CompressionType:
+    """Select MCAP chunk compression.
+
+    Default to NONE because live camera topics are already JPEG/PNG compressed;
+    re-compressing 15-20 MB/s of JPEG+PNG with ZSTD burns ~50% extra CPU on arm64
+    for ~0.1% size savings and starves the writer queue during multi-episode runs.
+    """
+    raw = os.environ.get("HC_MCAP_COMPRESSION", "none").strip().lower()
+    if raw == "zstd":
+        return CompressionType.ZSTD
+    if raw == "lz4":
+        return CompressionType.LZ4
+    return CompressionType.NONE
+
+
 def _apply_recording_cpu_affinity() -> set[int] | None:
-    """Enter `hc-media.slice` via systemd cgroup v2; never call user-space sched_setaffinity."""
+    """Enter `hc-support.slice` via systemd cgroup v2; never call user-space sched_setaffinity."""
     try:
         from tools.runtime.process_policy import apply_process_role
 
@@ -207,7 +222,7 @@ def _resolve_recording_nice(nice_delta: int | None = None) -> int:
             return max(0, min(19, int(policy.nice)))
     except Exception:
         pass
-    return 5
+    return 0
 
 
 def _lower_recording_priority(nice_delta: int | None = None) -> None:
@@ -588,7 +603,7 @@ def _mcap_writer_process(
     intervals = {topic: JointSourceIntervals() for topic in interval_topics}
     try:
         with Path(path).open("wb") as stream:
-            writer = McapWriter(stream)
+            writer = McapWriter(stream, compression=_resolve_mcap_compression())
             writer.start(profile="ros2")
             if metadata:
                 writer.add_metadata(RECORDING_METADATA_NAME, metadata)

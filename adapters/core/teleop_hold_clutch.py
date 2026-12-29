@@ -109,10 +109,24 @@ class TeleopHoldClutchMixin:
     def _latched_arm_hold_values(self) -> dict[str, float]:
         # Latch a fixed target once per idle interval so soft impedance arms
         # keep holding stiffness instead of chasing gravity sag at 100 Hz.
+        # Ramp smoothly from last_command toward the latched measured pose
+        # (<= 0.08 rad / 10 ms tick) to avoid >0.15 rad single-step jumps on
+        # clutch release when command lagged or saturated at a joint limit.
+        max_step = 0.08
         held: dict[str, float] = {}
         for side, arm in self.arms.items():
             held.update(self.idle_holds.hold_for(side, arm.joint_names, self.joint_state))
-        return {name: held[name] for name in self.arm_joint_names}
+        last_cmd = getattr(self, "last_command", None) or {}
+        out: dict[str, float] = {}
+        for name in self.arm_joint_names:
+            target = float(held[name])
+            prev = last_cmd.get(name)
+            if prev is not None and math.isfinite(float(prev)):
+                diff = target - float(prev)
+                if abs(diff) > max_step:
+                    target = float(prev) + (max_step if diff > 0.0 else -max_step)
+            out[name] = target
+        return out
 
     def _measured_arm_hold_max_age_ns(self) -> int:
         raw_ms = self.control.get("measured_arm_hold_max_age_ms")

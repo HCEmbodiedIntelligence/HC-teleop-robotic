@@ -79,10 +79,11 @@ hc_enter_systemd_slice "hc-rt.slice" "$$" "hc-motion-solver" || true
 if [[ "${HC_TOPOLOGY_ACTIVE:-0}" != "1" ]] && _motion_in_hc_rt_slice; then
   hc_load_cpu_topology "${PROJECT_ROOT}"
 fi
-export HC_V23_CPU="off"
-_inherited_cpus="$(awk '/^Cpus_allowed_list:/{print $2; exit}' "${_HC_PROC_STATUS_FILE:-/proc/self/status}" 2>/dev/null || true)"
-export HC_SUPPORT_CPUS="${_inherited_cpus:-off}"
-if ! _motion_in_isolated_rt_slice && ( [[ -z "${_HC_CALLER_V23_RTPRIO_SET}" ]] || hc_is_auto_exported_topology_var "HC_V23_RTPRIO" "${HC_V23_RTPRIO:-}" ); then
+_motion_slice_isolated=0
+if _motion_in_isolated_rt_slice; then
+  _motion_slice_isolated=1
+elif [[ -z "${_HC_CALLER_V23_RTPRIO_SET}" ]] || hc_is_auto_exported_topology_var "HC_V23_RTPRIO" "${HC_V23_RTPRIO:-}"; then
   export HC_V23_RTPRIO="0"
 fi
+hc_configure_rt_slice_v23_cpus "${_motion_slice_isolated}"
 exec ros2 launch "${PROJECT_ROOT}/tools/motion.launch.py" "${ARGS[@]}" "$@"

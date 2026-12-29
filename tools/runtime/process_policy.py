@@ -846,7 +846,10 @@ def plan_systemd_slices(
     enough_cores = len(online) >= topo.min_cores
 
     raw_slices: dict[str, set[int]] = {
-        "hc-rt.slice": set(topo.rt_exclusive_cpus),
+        # Include support_cpus (e.g. 5-6 -> AllowedCPUs=1-6) so v23 and control-actor
+        # can place their FastDDS helper threads on dual-core SMP support CPUs instead
+        # of piling onto isolcpus=1 (ecat_task) or contending with marvin (FF 45) on CPU 4.
+        "hc-rt.slice": set(topo.rt_exclusive_cpus) | set(topo.support_cpus),
         "hc-support.slice": set(topo.support_cpus) | set(topo.dataset_cpus),
         "hc-media.slice": set(topo.media_cpus),
         "hc-background.slice": set(topo.recording_cpus) or set(topo.media_cpus),

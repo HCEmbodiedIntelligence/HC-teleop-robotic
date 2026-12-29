@@ -545,7 +545,7 @@ def load_cpu_topology(
             _explicit_env("HC_CAMERA_NICE"), cfg.get("HC_CAMERA_NICE"), _auto_env("HC_CAMERA_NICE"), default=-3, min_val=-20, max_val=19
         ),
         recording_nice=_pick_valid_int(
-            _explicit_env("HC_RECORDING_NICE"), cfg.get("HC_RECORDING_NICE"), _auto_env("HC_RECORDING_NICE"), default=5, min_val=-20, max_val=19
+            _explicit_env("HC_RECORDING_NICE"), cfg.get("HC_RECORDING_NICE"), _auto_env("HC_RECORDING_NICE"), default=0, min_val=-20, max_val=19
         ),
         webrtc_nice=_pick_valid_int(
             _explicit_env("HC_WEBRTC_NICE"), cfg.get("HC_WEBRTC_NICE"), _auto_env("HC_WEBRTC_NICE"), default=-2, min_val=-20, max_val=19

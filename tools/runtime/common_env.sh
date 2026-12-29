@@ -481,7 +481,7 @@ hc_load_cpu_topology() {
   HC_X1_CAMERA_NICE="${_ov_x1_cam_nice}"
   [[ "${HC_X1_CAMERA_NICE}" == "__UNSET__" ]] && HC_X1_CAMERA_NICE="${HC_CAMERA_NICE}"
   [[ "${_ov_webrtc_nice}" != "__UNSET__" ]] && HC_WEBRTC_NICE="${_ov_webrtc_nice}" || HC_WEBRTC_NICE="${HC_WEBRTC_NICE:--2}"
-  [[ "${_ov_rec_nice}" != "__UNSET__" ]] && HC_RECORDING_NICE="${_ov_rec_nice}" || HC_RECORDING_NICE="${HC_RECORDING_NICE:-5}"
+  [[ "${_ov_rec_nice}" != "__UNSET__" ]] && HC_RECORDING_NICE="${_ov_rec_nice}" || HC_RECORDING_NICE="${HC_RECORDING_NICE:-0}"
   [[ "${_ov_min_cores}" != "__UNSET__" ]] && HC_TOPOLOGY_MIN_CORES="${_ov_min_cores}" || HC_TOPOLOGY_MIN_CORES="${HC_TOPOLOGY_MIN_CORES:-12}"
   [[ "${_ov_x1l_ecat}" != "__UNSET__" ]] && HC_X1L_ECAT_CPU="${_ov_x1l_ecat}"
   [[ "${_ov_vid_threads}" != "__UNSET__" ]] && HC_VIDEO_ENCODE_THREADS="${_ov_vid_threads}"
@@ -816,4 +816,124 @@ hc_enter_systemd_slice() {
   fi
   _cur_cg="$(_hc_cgroup_primary_path "${cgroup_file}" 2>/dev/null || true)"
   [[ -n "${_cur_cg}" && "${_cur_cg}" =~ ${slice_re} ]]
+}
+
+hc_configure_rt_slice_v23_cpus() {
+  # Slice-bounded intra-RT thread placement for humanoid_motion_control_node.
+  # When hc-rt.slice spans kernel isolcpus (e.g. AllowedCPUs=1-6 with isolcpus=1,2,3),
+  # leaving threads unpinned parks all FastDDS auxiliary threads onto CPU 1 (ecat_task),
+  # while packing them onto single-core CPU 4 contends with hc_tj_marvin_bridge (FF 45)
+  # and OS/softirqs. Pin v23 main RT thread to HC_V23_CPU (CPU 2) and prefer topology
+  # support CPUs (CPU 5-6) inside hc-rt.slice for FastDDS auxiliary threads.
+  local slice_isolated="${1:-0}"
+  local status_file="${_HC_PROC_STATUS_FILE:-/proc/self/status}"
+  local isolated_file="${_HC_CPU_ISOLATED_FILE:-/sys/devices/system/cpu/isolated}"
+  local inherited_spec=""
+  inherited_spec="$(awk '/^Cpus_allowed_list:/{print $2; exit}' "${status_file}" 2>/dev/null || true)"
+
+  if [[ "${slice_isolated}" != "1" || -z "${inherited_spec}" ]]; then
+    export HC_V23_CPU="off"
+    export HC_SUPPORT_CPUS="${inherited_spec:-off}"
+    return 0
+  fi
+
+  local parsed_allowed=""
+  parsed_allowed="$(_hc_parse_cpu_spec "${inherited_spec}" 2>/dev/null || true)"
+  if [[ -z "${parsed_allowed}" ]]; then
+    export HC_V23_CPU="off"
+    export HC_SUPPORT_CPUS="${inherited_spec:-off}"
+    return 0
+  fi
+
+  local -A allowed_set=()
+  local -a allowed_list=()
+  local cpu=""
+  while IFS= read -r cpu; do
+    [[ -n "${cpu}" ]] || continue
+    allowed_set["${cpu}"]=1
+    allowed_list+=("${cpu}")
+  done <<< "${parsed_allowed}"
+
+  local -A isolated_set=()
+  local iso_spec=""
+  if [[ -r "${isolated_file}" ]]; then
+    iso_spec="$(tr -d '[:space:]' < "${isolated_file}" 2>/dev/null || true)"
+  fi
+  if [[ -n "${iso_spec}" ]]; then
+    local parsed_iso=""
+    parsed_iso="$(_hc_parse_cpu_spec "${iso_spec}" 2>/dev/null || true)"
+    while IFS= read -r cpu; do
+      [[ -n "${cpu}" ]] && isolated_set["${cpu}"]=1
+    done <<< "${parsed_iso}"
+  fi
+
+  local -A pref_support_set=()
+  local pref_sup_spec="${HC_SUPPORT_CPUS:-}"
+  case "${pref_sup_spec,,}" in
+    ""|off|none|false|auto) ;;
+    *)
+      local parsed_pref=""
+      parsed_pref="$(_hc_parse_cpu_spec "${pref_sup_spec}" 2>/dev/null || true)"
+      while IFS= read -r cpu; do
+        [[ -n "${cpu}" ]] && pref_support_set["${cpu}"]=1
+      done <<< "${parsed_pref}"
+      ;;
+  esac
+
+  local requested_v23="${HC_V23_CPU:-2}"
+  local target_v23="off"
+  case "${requested_v23,,}" in
+    off|none|false)
+      target_v23="off"
+      ;;
+    auto|"")
+      if [[ -n "${allowed_set[2]:-}" ]]; then
+        target_v23="2"
+      fi
+      ;;
+    *)
+      if [[ "${requested_v23}" =~ ^[0-9]+$ && -n "${allowed_set[${requested_v23}]:-}" ]]; then
+        target_v23="${requested_v23}"
+      elif [[ -n "${allowed_set[2]:-}" ]]; then
+        target_v23="2"
+      fi
+      ;;
+  esac
+
+  # Aux CPU selection strictly inside hc-rt.slice (never CPU 0, never target_v23):
+  #   1. Preferred HC_SUPPORT_CPUS (e.g. 5,6) that are non-isolated inside hc-rt.slice
+  #   2. Non-isolated CPUs avoiding marvin_rt_cpu (e.g. CPU 4 on X1/X1L)
+  #   3. Any non-isolated CPUs inside hc-rt.slice (e.g. CPU 4 on legacy 1-4 slice)
+  #   4. Fallback excluding ecat_cpu (CPU 1) when all slice CPUs are isolated
+  local marvin_cpu="${HC_MARVIN_RT_CPU:-${HC_X1L_MARVIN_RT_CPU:-4}}"
+  local ecat_cpu="${HC_X1L_ECAT_CPU:-1}"
+  local -a sup_aux=() non_iso_no_marvin=() non_iso_aux=() fallback_no_ecat=() fallback_any=()
+  for cpu in "${allowed_list[@]}"; do
+    [[ "${cpu}" == "${target_v23}" || "${cpu}" == "0" ]] && continue
+    fallback_any+=("${cpu}")
+    [[ "${cpu}" != "${ecat_cpu}" ]] && fallback_no_ecat+=("${cpu}")
+    if [[ -z "${isolated_set[${cpu}]:-}" ]]; then
+      non_iso_aux+=("${cpu}")
+      [[ "${cpu}" != "${marvin_cpu}" ]] && non_iso_no_marvin+=("${cpu}")
+      [[ -n "${pref_support_set[${cpu}]:-}" ]] && sup_aux+=("${cpu}")
+    fi
+  done
+
+  local aux_spec=""
+  if (( ${#sup_aux[@]} > 0 )); then
+    aux_spec="$(IFS=,; echo "${sup_aux[*]}")"
+  elif (( ${#non_iso_no_marvin[@]} > 0 )); then
+    aux_spec="$(IFS=,; echo "${non_iso_no_marvin[*]}")"
+  elif (( ${#non_iso_aux[@]} > 0 )); then
+    aux_spec="$(IFS=,; echo "${non_iso_aux[*]}")"
+  elif (( ${#fallback_no_ecat[@]} > 0 )); then
+    aux_spec="$(IFS=,; echo "${fallback_no_ecat[*]}")"
+  elif (( ${#fallback_any[@]} > 0 )); then
+    aux_spec="$(IFS=,; echo "${fallback_any[*]}")"
+  else
+    aux_spec="${inherited_spec}"
+  fi
+
+  export HC_V23_CPU="${target_v23}"
+  export HC_SUPPORT_CPUS="${aux_spec}"
 }

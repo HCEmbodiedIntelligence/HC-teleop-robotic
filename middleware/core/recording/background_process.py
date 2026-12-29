@@ -96,15 +96,30 @@ def background_environment():
 
 def _signal_process(process, sig):
     if os.name == 'posix':
-        try:
-            os.killpg(process.pid, sig)
-            return
-        except ProcessLookupError:
-            pass  # A child still starting may not have called setsid yet.
+        pid = getattr(process, 'pid', None)
+        if pid:
+            try:
+                pgid = os.getpgid(pid)
+            except ProcessLookupError:
+                return
+            except OSError:
+                pgid = None
+            if pgid == pid and pgid != os.getpgrp():
+                try:
+                    os.killpg(pgid, sig)
+                    return
+                except ProcessLookupError:
+                    return
+            if sig not in (signal.SIGTERM, signal.SIGKILL):
+                try:
+                    os.kill(pid, sig)
+                except ProcessLookupError:
+                    pass
+                return
     if process.is_alive():
         if sig == signal.SIGTERM:
             process.terminate()
-        else:
+        elif sig == signal.SIGKILL:
             process.kill()
 
 
@@ -243,6 +258,9 @@ class BackgroundProcess:
         self._closed = False
         self._busy = False
         self._broken = False
+        self._paused = False
+        self._unpaused = threading.Event()
+        self._unpaused.set()
 
     @property
     def closed(self):
@@ -279,12 +297,41 @@ class BackgroundProcess:
         self._process, self._connection, self._stop = process, parent, stop
         self._broken = False
 
+    def pause(self):
+        """Suspend background CPU/I/O work while a live recording is capturing."""
+        with self._state:
+            if self._closed or self._paused:
+                return
+            self._paused = True
+            self._unpaused.clear()
+            process = self._process
+        if os.name == 'posix' and process is not None and process.is_alive():
+            _signal_process(process, signal.SIGSTOP)
+
+    def resume(self):
+        """Resume suspended background work after live recording stops."""
+        with self._state:
+            was_paused = self._paused
+            self._paused = False
+            self._unpaused.set()
+            process = self._process
+        if os.name == 'posix' and was_paused and process is not None and process.is_alive():
+            _signal_process(process, signal.SIGCONT)
+
     def call(self, function, *args, **kwargs):
         with self._calls:
+            while not self._unpaused.wait(0.1):
+                if self._closed:
+                    raise BackgroundProcessStopped(self.name + ' stopped')
             with self._state:
+                if self._closed:
+                    raise BackgroundProcessStopped(self.name + ' stopped')
                 self._start_locked()
                 process, connection = self._process, self._connection
                 self._busy = True
+                paused_now = self._paused
+            if paused_now and os.name == 'posix' and process.is_alive():
+                _signal_process(process, signal.SIGSTOP)
             try:
                 connection.send((function, args, kwargs))
                 while not connection.poll(.1):
@@ -311,7 +358,7 @@ class BackgroundProcess:
         with self._state:
             running = bool(self._process is not None and self._process.is_alive())
             return {'pid': self._process.pid if running else None, 'running': running,
-                    'busy': self._busy, 'priority': 'low', 'native_threads': 1}
+                    'busy': self._busy, 'paused': self._paused, 'priority': 'low', 'native_threads': 1}
 
     def close(self, timeout=3):
         with self._shutdown:
@@ -320,10 +367,15 @@ class BackgroundProcess:
     def _close(self, timeout):
         with self._state:
             self._closed = True
+            was_paused = self._paused
+            self._paused = False
+            self._unpaused.set()
             process = self._process
             if process is None:
                 return
             self._stop.set()
+        if os.name == 'posix' and was_paused and process.is_alive():
+            _signal_process(process, signal.SIGCONT)
         # Do not wait for the RPC lock: its owner may be in a long upload.
         process.join(timeout)
         if process.is_alive():

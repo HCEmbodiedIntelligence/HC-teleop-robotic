@@ -97,12 +97,79 @@ def test_run_generic_controller_rt_guard_fails_closed_on_isolcpus_and_missing_st
     assert run_check(str(status_pinned)) == 0
 
 
-def test_run_motion_script_applies_rt_slice_and_degraded_rtprio_guards():
+def test_run_motion_script_applies_rt_slice_and_degraded_rtprio_guards(tmp_path: Path):
     text = (REPO_ROOT / "tools/run_motion.sh").read_text(encoding="utf-8")
     assert 'hc_enter_systemd_slice "hc-rt.slice"' in text
-    assert 'export HC_V23_CPU="off"' in text
-    assert 'export HC_SUPPORT_CPUS="${_inherited_cpus:-off}"' in text
+    assert 'hc_configure_rt_slice_v23_cpus' in text
     assert 'export HC_V23_RTPRIO="0"' in text
+
+    # Verify slice-bounded intra-RT placement prefers support CPUs (5,6) on hc-rt.slice=1-6
+    # (avoiding isolcpus=1-3 AND CPU 4 marvin FF 45) and falls back to CPU 4 on legacy 1-4.
+    status_1_6 = tmp_path / "status_1_6"
+    status_1_6.write_text("Cpus_allowed_list:\t1-6\n", encoding="utf-8")
+    status_1_4 = tmp_path / "status_1_4"
+    status_1_4.write_text("Cpus_allowed_list:\t1-4\n", encoding="utf-8")
+    iso_1_3 = tmp_path / "iso_1_3"
+    iso_1_3.write_text("1-3\n", encoding="utf-8")
+    res_1_6 = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f'source "{REPO_ROOT}/tools/runtime/common_env.sh" && '
+            'HC_V23_CPU=2 HC_SUPPORT_CPUS=5-6 hc_configure_rt_slice_v23_cpus 1 && '
+            'printf "V23=%s SUP=%s" "${HC_V23_CPU}" "${HC_SUPPORT_CPUS}"',
+        ],
+        env={
+            "PATH": "/usr/bin:/bin",
+            "_HC_PROC_STATUS_FILE": str(status_1_6),
+            "_HC_CPU_ISOLATED_FILE": str(iso_1_3),
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert res_1_6.stdout == "V23=2 SUP=5,6"
+
+    res_iso = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f'source "{REPO_ROOT}/tools/runtime/common_env.sh" && '
+            'HC_V23_CPU=2 HC_SUPPORT_CPUS=5-6 hc_configure_rt_slice_v23_cpus 1 && '
+            'printf "V23=%s SUP=%s" "${HC_V23_CPU}" "${HC_SUPPORT_CPUS}"',
+        ],
+        env={
+            "PATH": "/usr/bin:/bin",
+            "_HC_PROC_STATUS_FILE": str(status_1_4),
+            "_HC_CPU_ISOLATED_FILE": str(iso_1_3),
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert res_iso.stdout == "V23=2 SUP=4"
+
+    # Unpinned / degraded slice stays off and preserves inherited CPUs
+    status_all = tmp_path / "status_all"
+    status_all.write_text("Cpus_allowed_list:\t0-11\n", encoding="utf-8")
+    res_deg = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f'source "{REPO_ROOT}/tools/runtime/common_env.sh" && '
+            'HC_V23_CPU=2 hc_configure_rt_slice_v23_cpus 0 && '
+            'printf "V23=%s SUP=%s" "${HC_V23_CPU}" "${HC_SUPPORT_CPUS}"',
+        ],
+        env={
+            "PATH": "/usr/bin:/bin",
+            "_HC_PROC_STATUS_FILE": str(status_all),
+            "_HC_CPU_ISOLATED_FILE": str(iso_1_3),
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert res_deg.stdout == "V23=off SUP=0-11"
 
 
 def test_hc_rt_cpu_fence_stays_active_under_fence_system(monkeypatch):

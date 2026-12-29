@@ -111,7 +111,7 @@ export function filterAndSortDatasets(files, filters = datasetFilters, nowMs = D
       if (s === 'quality:unset' && file.quality) return false;
       if (s === 'annotated' && !(file.task || file.notes || (Array.isArray(file.tags) && file.tags.length))) return false;
       if (s === 'ready' && datasetUnavailable(file)) return false;
-      if (s === 'active' && !(file.is_current || file.export_state === 'exporting')) return false;
+      if (s === 'active' && !(file.is_current || ['pending', 'queued', 'running', 'exporting', 'paused', 'draining'].includes(file.export_state))) return false;
       if (s === 'error' && !['error', 'failed'].includes(file.export_state)) return false;
     }
 

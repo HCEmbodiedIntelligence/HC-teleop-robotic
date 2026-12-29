@@ -39,7 +39,9 @@ export * from './dataset_filters.js';
 
 export let datasetsData = { files: [] };
 export let datasetLoading = false;
+export let datasetReloadQueued = false;
 export let datasetPollTimer = null;
+const ACTIVE_DATASET_EXPORT_STATES = new Set(['pending', 'queued', 'running', 'exporting', 'paused', 'draining']);
 export const datasetFormatLabels = {mcap: 'MCAP', lerobot: 'LeRobot', bundle: 'MCAP＋MP4＋MKV'};
 export const DATASET_PRESET_TAGS = ['高质量', '待复查', 'DAgger', '测试', '异常'];
 export let datasetEditTags = [];
@@ -62,7 +64,7 @@ export function scheduleDatasetPolling(files, failed=false) {
   if (datasetPollTimer !== null) clearTimeout(datasetPollTimer);
   datasetPollTimer = null;
   if (!datasetPageVisible()) return;
-  const busy = files.some(file => file.is_current || file.export_state === 'exporting' || file.inspection_pending);
+  const busy = files.some(file => file.is_current || ACTIVE_DATASET_EXPORT_STATES.has(file.export_state) || file.inspection_pending);
   datasetPollTimer = setTimeout(() => {
     datasetPollTimer = null;
     if (datasetPageVisible()) loadDatasets();
@@ -582,7 +584,9 @@ export function renderDatasetTable(preservedSelected = null) {
     const msgCountCell = document.createElement('td');
     msgCountCell.style.font = '12px monospace';
     msgCountCell.style.color = 'var(--cyan)';
-    msgCountCell.textContent = isLeRobotDataset(file) ? `${Number(file.frames ?? file.total_frames ?? 0).toLocaleString()} 帧 · ${file.total_episodes || 0} episode` : file.message_count ? `${file.message_count.toLocaleString()} 条` : (file.is_current ? '录制中…' : file.inspection_pending ? '分析中…' : '--');
+    const isExportBackedEntry = (isLeRobotDataset(file) || file.format === 'CAPTURE_BUNDLE') && datasetUnavailable(file);
+    const isPackingBundle = file.format === 'CAPTURE_BUNDLE' && isExportBackedEntry && !['error', 'failed'].includes(file.export_state);
+    msgCountCell.textContent = isLeRobotDataset(file) ? `${Number(file.frames ?? file.total_frames ?? 0).toLocaleString()} 帧 · ${file.total_episodes || 0} episode` : file.message_count ? `${file.message_count.toLocaleString()} 条` : (isPackingBundle ? '打包中…' : file.is_current ? '录制中…' : file.inspection_pending ? '分析中…' : '--');
 
     const topicsCell = document.createElement('td');
     topicsCell.style.fontSize = '12px';
@@ -591,7 +595,7 @@ export function renderDatasetTable(preservedSelected = null) {
     } else if (file.topic_count) {
       topicsCell.textContent = `${file.topic_count} 个话题 (${file.avg_rate_hz || 0} Hz)`;
     } else {
-      topicsCell.textContent = file.is_current ? '录制中…' : file.inspection_pending ? '分析中…' : '--';
+      topicsCell.textContent = isPackingBundle ? '打包中…' : file.is_current ? '录制中…' : file.inspection_pending ? '分析中…' : '--';
     }
 
     const timeCell = document.createElement('td');
@@ -599,7 +603,7 @@ export function renderDatasetTable(preservedSelected = null) {
     timeCell.textContent = formatDatasetCreatedAt(file);
 
     const statusCell = document.createElement('td');
-    if (isLeRobotDataset(file) && datasetUnavailable(file)) {
+    if (isExportBackedEntry) {
       renderDatasetExportProgress(statusCell, file);
     } else {
       const statusWrap = document.createElement('div');
@@ -722,13 +726,24 @@ export function renderDatasetTable(preservedSelected = null) {
   updateSelectedDatasetCount();
 }
 
-export async function loadDatasets() {
+export async function loadDatasets(options = {}) {
   const body = $('#datasetRows');
   const summary = $('#datasetsSummary');
-  if (!body || datasetLoading) return;
+  if (!body) return;
+  if (datasetLoading) {
+    if (options && options.queueIfBusy) datasetReloadQueued = true;
+    return;
+  }
   datasetLoading = true;
+  datasetReloadQueued = false;
+  const requestedFormat = datasetFormat;
   try {
-    datasetsData = await api(`/api/recordings?format=${encodeURIComponent(datasetFormat)}&compact=1`);
+    const nextData = await api(`/api/recordings?format=${encodeURIComponent(requestedFormat)}&compact=1`);
+    if (requestedFormat !== datasetFormat) {
+      datasetReloadQueued = true;
+      return;
+    }
+    datasetsData = nextData;
     renderDatasetFormatTabs(datasetsData.format_counts);
     syncDatasetFilterOptions(datasetsData.files || []);
     renderDatasetTable();
@@ -737,7 +752,12 @@ export async function loadDatasets() {
     toast(`加载数据集失败：${error.message}`, true);
   } finally {
     datasetLoading = false;
-    scheduleDatasetPolling(datasetsData.files || [], Boolean(summary?.textContent?.startsWith('读取数据集列表失败')));
+    if (datasetReloadQueued) {
+      datasetReloadQueued = false;
+      void loadDatasets();
+    } else {
+      scheduleDatasetPolling(datasetsData.files || [], Boolean(summary?.textContent?.startsWith('读取数据集列表失败')));
+    }
   }
 }
 

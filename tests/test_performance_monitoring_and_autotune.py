@@ -588,7 +588,7 @@ def test_step1_systemd_slices_and_slice_managed_affinity(monkeypatch):
         "hc-media.slice",
         "hc-background.slice",
     }
-    assert "AllowedCPUs=" in units["hc-rt.slice"]
+    assert "AllowedCPUs=1-6" in units["hc-rt.slice"]
     assert "AllowedCPUs=4-7" in units["hc-support.slice"]
     assert "CPUWeight=20" in units["hc-background.slice"]
     assert "IOWeight=20" in units["hc-background.slice"]
@@ -691,6 +691,7 @@ def test_systemd_slice_placement_mover_install_fence_and_rtprio_activation(tmp_p
         "HOME": str(tmp_path),
         "HC_INSTALL_ROOT": str(install_root),
         "HC_INSTALL_ONLINE_CPUS": "0-11",
+        "HC_HAS_ETHERCAT_MASTER": "0",
         "HC_INSTALL_SYSTEMCTL_BIN": str(stub_systemctl),
         "HC_INSTALL_VISUDO_BIN": str(stub_visudo),
     }
@@ -873,7 +874,7 @@ def test_systemd_slice_placement_mover_install_fence_and_rtprio_activation(tmp_p
     (fake_proj / "adapters/robots/x1/controller_v23.yml").write_text("joints: []\n", encoding="utf-8")
     stub_solver = fake_proj / "install_motion/humanoid_motion_server/lib/humanoid_motion_server/humanoid_motion_control_node"
     stub_solver.write_text(
-        '#!/usr/bin/env bash\nprintf "V23=%s RT=%s\\n" "${HC_V23_CPU:-}" "${HC_V23_RTPRIO:-}"\n',
+        '#!/usr/bin/env bash\nprintf "V23=%s SUP=%s RT=%s\\n" "${HC_V23_CPU:-}" "${HC_SUPPORT_CPUS:-}" "${HC_V23_RTPRIO:-}"\n',
         encoding="utf-8",
     )
     stub_solver.chmod(0o755)
@@ -882,7 +883,9 @@ def test_systemd_slice_placement_mover_install_fence_and_rtprio_activation(tmp_p
     online_12 = tmp_path / "online_12"
     online_12.write_text("0-11\n", encoding="utf-8")
     status_pinned = tmp_path / "status_pinned"
-    status_pinned.write_text("Cpus_allowed_list:\t1-3\n", encoding="utf-8")
+    status_pinned.write_text("Cpus_allowed_list:\t1-4\n", encoding="utf-8")
+    iso_1_3 = tmp_path / "iso_1_3"
+    iso_1_3.write_text("1-3\n", encoding="utf-8")
     status_unpinned = tmp_path / "status_unpinned"
     status_unpinned.write_text("Cpus_allowed_list:\t0-11\n", encoding="utf-8")
     base_v23_env = {
@@ -894,6 +897,7 @@ def test_systemd_slice_placement_mover_install_fence_and_rtprio_activation(tmp_p
         "HC_CONTROLLER_CONFIG": str(fake_proj / "adapters/robots/x1/controller_v23.yml"),
         "_HC_PROC_CGROUP_FILE": str(cg_in_rt),
         "_HC_CPU_ONLINE_FILE": str(online_12),
+        "_HC_CPU_ISOLATED_FILE": str(iso_1_3),
     }
     res_in_rt = subprocess.run(
         [str(fake_proj / "run_generic_controller.sh"), "--run"],
@@ -902,7 +906,7 @@ def test_systemd_slice_placement_mover_install_fence_and_rtprio_activation(tmp_p
         text=True,
         check=True,
     )
-    assert "V23=off RT=42" in res_in_rt.stdout, res_in_rt.stdout
+    assert "V23=2 SUP=4 RT=42" in res_in_rt.stdout, res_in_rt.stdout
     res_unpinned = subprocess.run(
         [str(fake_proj / "run_generic_controller.sh"), "--run"],
         env={**base_v23_env, "_HC_PROC_STATUS_FILE": str(status_unpinned)},
@@ -910,7 +914,7 @@ def test_systemd_slice_placement_mover_install_fence_and_rtprio_activation(tmp_p
         text=True,
         check=True,
     )
-    assert "V23=off RT=0" in res_unpinned.stdout, res_unpinned.stdout
+    assert "V23=off SUP=0-11 RT=0" in res_unpinned.stdout, res_unpinned.stdout
 
     # 6. Launchers wire --slice flags into process_supervisor.py.
     adapters_sh = (repo_root / "adapters/start.sh").read_text(encoding="utf-8")
@@ -932,7 +936,7 @@ def test_systemd_slice_placement_mover_install_fence_and_rtprio_activation(tmp_p
 
     topo_x1l = load_cpu_topology(repo_root, has_ethercat_master=True, prefer_mode_specific=True)
     plan_x1l = process_policy.plan_systemd_slices(topology=topo_x1l, online_cpus=set(range(12)))
-    assert plan_x1l.slice_cpus["hc-rt.slice"] == frozenset({1, 2, 3, 4})
+    assert plan_x1l.slice_cpus["hc-rt.slice"] == frozenset({1, 2, 3, 4, 5, 6})
     assert plan_x1l.slice_cpus["hc-support.slice"] == frozenset({5, 6, 7})
     assert "AllowedCPUs=5-7" in plan_x1l.units["hc-support.slice"]
 

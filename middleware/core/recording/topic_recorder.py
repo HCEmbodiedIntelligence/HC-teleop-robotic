@@ -7,6 +7,7 @@ import multiprocessing as mp
 import os
 from pathlib import Path
 import queue
+import signal
 import subprocess
 import threading
 import time
@@ -141,6 +142,7 @@ class TopicRecorder(TopicRecorderCatalogMixin, CorrectionSupport):
         self._export_log = None
         self._lerobot_path = ""
         self._bundle_export_path = ""
+        self._bg_exports_paused = False
         self.path: Path | None = None
         self.takeovers = None
         self._mp = mp.get_context("spawn")
@@ -236,6 +238,55 @@ class TopicRecorder(TopicRecorderCatalogMixin, CorrectionSupport):
     def ensure_disk_space_for_start(self) -> dict[str, Any]:
         return self.storage_monitor.ensure_can_start_recording()
 
+    def _signal_export_subprocess(self, sig: int) -> None:
+        if os.name != "posix":
+            return
+        proc = self._export_process
+        if proc is None or proc.poll() is not None:
+            return
+        pid = getattr(proc, "pid", None)
+        if not pid:
+            return
+        try:
+            pgid = os.getpgid(pid)
+        except OSError:
+            return
+        try:
+            if pgid == pid and pgid != os.getpgrp():
+                os.killpg(pgid, sig)
+            else:
+                os.kill(pid, sig)
+        except OSError:
+            pass
+
+    def _pause_background_exports(self) -> None:
+        """Pause background video/LeRobot export while live capture writes to disk."""
+        if self._bg_exports_paused:
+            return
+        self._bg_exports_paused = True
+        upload = getattr(self, "upload_service", None)
+        artifact_proc = getattr(upload, "artifact_process", None) if upload is not None else None
+        if artifact_proc is not None and callable(getattr(artifact_proc, "pause", None)):
+            try:
+                artifact_proc.pause()
+            except Exception:
+                pass
+        self._signal_export_subprocess(signal.SIGSTOP)
+
+    def _resume_background_exports(self) -> None:
+        """Resume background video/LeRobot export once live capture stops."""
+        if not self._bg_exports_paused:
+            return
+        self._bg_exports_paused = False
+        upload = getattr(self, "upload_service", None)
+        artifact_proc = getattr(upload, "artifact_process", None) if upload is not None else None
+        if artifact_proc is not None and callable(getattr(artifact_proc, "resume", None)):
+            try:
+                artifact_proc.resume()
+            except Exception:
+                pass
+        self._signal_export_subprocess(signal.SIGCONT)
+
     def start(
         self,
         filename: str = "",
@@ -327,9 +378,14 @@ class TopicRecorder(TopicRecorderCatalogMixin, CorrectionSupport):
             )
             with self._lock:
                 self._capture_evidence = {}
-            prepare_window = getattr(self, "prepare_capture_window", None)
-            if prepare_window is not None:
-                prepare_window()
+            self._pause_background_exports()
+            try:
+                prepare_window = getattr(self, "prepare_capture_window", None)
+                if prepare_window is not None:
+                    prepare_window()
+            except BaseException:
+                self._resume_background_exports()
+                raise
             with self._lock:
                 self._drain_queue(self._queue)
                 self._drain_queue(self._bulk_queue)
@@ -401,6 +457,7 @@ class TopicRecorder(TopicRecorderCatalogMixin, CorrectionSupport):
                     process.join(timeout=1.0)
                 with self._lock:
                     self._process = None
+                self._resume_background_exports()
                 raise TimeoutError(
                     f"MCAP writer did not become ready within {ready_timeout:g} seconds"
                 )
@@ -412,6 +469,7 @@ class TopicRecorder(TopicRecorderCatalogMixin, CorrectionSupport):
                 with self._lock:
                     self._last_error = last_error
                     self._process = None
+                self._resume_background_exports()
                 raise RuntimeError(last_error)
             with self._lock:
                 self._process = process
@@ -458,8 +516,10 @@ class TopicRecorder(TopicRecorderCatalogMixin, CorrectionSupport):
             with self._lock:
                 process = self._process
             if process is None:
+                self._resume_background_exports()
                 return self.status()
             if self._reusable and self._finished_event.is_set():
+                self._resume_background_exports()
                 return self.status()
             # This intent precedes draining and sealing. New actuator publications
             # were fenced above; only the recorder's sensor ingress remains open.
@@ -565,6 +625,7 @@ class TopicRecorder(TopicRecorderCatalogMixin, CorrectionSupport):
                     )
                 except OSError:
                     pass
+            self._resume_background_exports()
             if start_export and self.save_format in ("lerobot", "both") and not last_error:
                 self._start_lerobot_export()
             elif self.save_format == "mcap_mp4" and self.path is not None and not last_error:
@@ -704,9 +765,11 @@ class TopicRecorder(TopicRecorderCatalogMixin, CorrectionSupport):
                     pass
             return result
         finally:
+            self._resume_background_exports()
             if self._export_process is not None:
                 try:
                     if self._export_process.poll() is None:
+                        self._signal_export_subprocess(signal.SIGCONT)
                         self._export_process.terminate()
                         try:
                             self._export_process.wait(timeout=2)

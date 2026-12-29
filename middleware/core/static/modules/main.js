@@ -649,7 +649,7 @@ export async function init() {
       setDatasetFormat(selected);
       renderDatasetFormatTabs(datasetsData.format_counts);
       if ($('#datasetsSummary')) $('#datasetsSummary').textContent = `正在加载 ${datasetFormatLabels[selected]} 数据集…`;
-      await loadDatasets();
+      await loadDatasets({ queueIfBusy: true });
     };
   });
   if($('#selectAllDatasets')) {

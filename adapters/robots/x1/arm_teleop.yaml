@@ -398,6 +398,9 @@ control:
   pose_timeout: 0.5
   input_timeout: 0.5
   joint_state_timeout: 0.5
+  # 与 X1L 对齐：150 ms 保持态反馈容忍度严格低于 250 ms 超时/看门狗，防止偶发 30ms+ DDS 抖动导致 /action/joint_states 断流。
+  measured_arm_hold_max_age_ms: 150.0
+  measured_arm_hold_solver_stall_ms: 120.0
   # 每次右 Grip 重新对齐头显水平朝向与底座，按住期间固定参考。
   arm_reference_frame: base_at_clutch
   # 手柄位移映射矩阵：矩阵三行依次生成机器人 X/Y/Z 位移。

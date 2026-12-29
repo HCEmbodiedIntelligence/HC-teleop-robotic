@@ -36,13 +36,22 @@ if (typeof window !== 'undefined') {
 
 export function exportProgressText(progress={}) {
   const percent = Math.max(0, Math.min(100, Number(progress.percent) || 0));
-  const count = Number.isFinite(Number(progress.current)) && Number(progress.total) > 0
-    ? ` · ${Number(progress.current).toLocaleString()} / ${Number(progress.total).toLocaleString()} ${progress.unit || ''}` : '';
+  const cur = Number(progress.current);
+  const tot = Number(progress.total);
+  let count = '';
+  if (Number.isFinite(cur) && tot > 0) {
+    if (progress.unit === 'B' && tot >= 1024 * 1024) {
+      const mb = 1024 * 1024;
+      count = ` · ${(cur / mb).toFixed(1)} / ${(tot / mb).toFixed(1)} MB`;
+    } else {
+      count = ` · ${cur.toLocaleString()} / ${tot.toLocaleString()} ${progress.unit || ''}`;
+    }
+  }
   return `${progress.stage || '正在生成'} · ${percent.toFixed(0)}%${count}`;
 }
 
 export function datasetUnavailable(file) {
-  return Boolean(file.is_current) || ((isLeRobotDataset(file) || file.format === 'CAPTURE_BUNDLE') && ['pending','queued','running','exporting','error','failed'].includes(file.export_state));
+  return Boolean(file.is_current) || ((isLeRobotDataset(file) || file.format === 'CAPTURE_BUNDLE') && ['pending','queued','running','exporting','paused','draining','error','failed'].includes(file.export_state));
 }
 
 export function renderDatasetExportProgress(cell, file) {
@@ -57,7 +66,7 @@ export function renderDatasetExportProgress(cell, file) {
     const bar = document.createElement('progress');
     bar.max = 100;
     bar.value = Math.max(0, Math.min(100, Number(progress.percent) || 0));
-    bar.setAttribute('aria-label', progress.stage || 'LeRobot 导出进度');
+    bar.setAttribute('aria-label', progress.stage || (file.format === 'CAPTURE_BUNDLE' ? '视频打包进度' : 'LeRobot 导出进度'));
     box.append(bar);
   }
   cell.append(box);
@@ -66,11 +75,12 @@ export function renderDatasetExportProgress(cell, file) {
 export function recordingExportSummary(status={}) {
   const state=status.export_progress?.state || status.export_state;
   const error=status.export_progress?.state ? status.export_progress.error : status.export_error;
-  if(error) return `LeRobot 导出失败：${error}`;
+  const prefix = status.format === 'mcap_mp4' ? '视频打包' : 'LeRobot';
+  if(error) return `${prefix} 导出失败：${error}`;
   if(!state || state==='idle' || state==='disabled') return '';
-  const labels={pending:'等待生成',queued:'等待生成',running:'正在生成',exporting:'正在生成',completed:'已生成',complete:'已生成',done:'已生成',failed:'导出失败',error:'导出失败'};
+  const labels={pending:'等待生成',queued:'等待生成',running:'正在生成',exporting:'正在生成',paused:'已暂停（录制优先）',completed:'已生成',complete:'已生成',done:'已生成',failed:'导出失败',error:'导出失败'};
   const progress = status.export_progress ? ` · ${exportProgressText(status.export_progress)}` : '';
-  return `LeRobot ${labels[state] || state}${progress}${status.lerobot_path ? ` · ${status.lerobot_path}` : ''}`;
+  return `${prefix} ${labels[state] || state}${progress}${status.lerobot_path ? ` · ${status.lerobot_path}` : ''}`;
 }
 
 export function renderRecordingExport(status) {
