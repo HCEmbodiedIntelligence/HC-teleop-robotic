@@ -19,6 +19,7 @@ err() { echo -e "\033[1;31m[HC-Control ERR]\033[0m $*" >&2; }
 cleanup() {
   if [[ "${_CLEANED}" -eq 1 ]]; then return; fi
   _CLEANED=1
+  trap '' HUP INT TERM
   warn "正在关闭通用逆解与遥操作控制节点..."
   hc_stop_pids "${PIDS[@]}"
   log "通用控制层已退出；外部硬件适配项目未被触碰。"
@@ -154,10 +155,10 @@ fi
 SOLVER_LOG="${LOG_DIR}/${CONTROL_BACKEND}_solver.log"
 if [[ "${_HC_JOURNAL_MODE}" == "systemd" ]]; then
   setsid "${SOLVER_NICE_PREFIX[@]}" /usr/bin/python3 "${PROJECT_ROOT}/tools/runtime/process_supervisor.py" --parent "$$" --slice hc-rt.slice --slice-tag "hc-${CONTROL_BACKEND}-solver" -- "${CONTROLLER_COMMAND[@]}" \
-    > >(tee --output-error=warn "${SOLVER_LOG}" /dev/null 2>/dev/null) 2>&1 &
+    > >(trap '' HUP INT TERM; exec tee --output-error=warn "${SOLVER_LOG}" /dev/null 2>/dev/null) 2>&1 &
 elif [[ "${_HC_JOURNAL_MODE}" == "pipe" ]]; then
   setsid "${SOLVER_NICE_PREFIX[@]}" /usr/bin/python3 "${PROJECT_ROOT}/tools/runtime/process_supervisor.py" --parent "$$" --slice hc-rt.slice --slice-tag "hc-${CONTROL_BACKEND}-solver" -- "${CONTROLLER_COMMAND[@]}" \
-    > >(tee --output-error=warn "${SOLVER_LOG}" >(systemd-cat -t "hc-${CONTROL_BACKEND}-solver") >/dev/null 2>/dev/null) 2>&1 &
+    > >(trap '' HUP INT TERM; exec tee --output-error=warn "${SOLVER_LOG}" >(trap '' HUP INT TERM; exec systemd-cat -t "hc-${CONTROL_BACKEND}-solver") >/dev/null 2>/dev/null) 2>&1 &
 else
   setsid "${SOLVER_NICE_PREFIX[@]}" /usr/bin/python3 "${PROJECT_ROOT}/tools/runtime/process_supervisor.py" --parent "$$" --slice hc-rt.slice --slice-tag "hc-${CONTROL_BACKEND}-solver" -- "${CONTROLLER_COMMAND[@]}" \
     >"${SOLVER_LOG}" 2>&1 &
@@ -169,10 +170,10 @@ hc_source_motion_setup "${MOTION_INSTALL}"
 if [[ "${CONTROL_BACKEND}" == motion ]]; then
   if [[ "${_HC_JOURNAL_MODE}" == "systemd" ]]; then
     setsid /usr/bin/python3 "${PROJECT_ROOT}/tools/runtime/process_supervisor.py" --parent "$$" --slice hc-support.slice --slice-tag hc-motion-bridge -- /usr/bin/python3 -u "${PROJECT_ROOT}/adapters/nodes/motion_teleop_bridge.py" \
-      > >(tee --output-error=warn "${LOG_DIR}/motion_bridge.log" /dev/null 2>/dev/null) 2>&1 &
+      > >(trap '' HUP INT TERM; exec tee --output-error=warn "${LOG_DIR}/motion_bridge.log" /dev/null 2>/dev/null) 2>&1 &
   elif [[ "${_HC_JOURNAL_MODE}" == "pipe" ]]; then
     setsid /usr/bin/python3 "${PROJECT_ROOT}/tools/runtime/process_supervisor.py" --parent "$$" --slice hc-support.slice --slice-tag hc-motion-bridge -- /usr/bin/python3 -u "${PROJECT_ROOT}/adapters/nodes/motion_teleop_bridge.py" \
-      > >(tee --output-error=warn "${LOG_DIR}/motion_bridge.log" >(systemd-cat -t hc-motion-bridge) >/dev/null 2>/dev/null) 2>&1 &
+      > >(trap '' HUP INT TERM; exec tee --output-error=warn "${LOG_DIR}/motion_bridge.log" >(trap '' HUP INT TERM; exec systemd-cat -t hc-motion-bridge) >/dev/null 2>/dev/null) 2>&1 &
   else
     setsid /usr/bin/python3 "${PROJECT_ROOT}/tools/runtime/process_supervisor.py" --parent "$$" --slice hc-support.slice --slice-tag hc-motion-bridge -- /usr/bin/python3 -u "${PROJECT_ROOT}/adapters/nodes/motion_teleop_bridge.py" \
       >"${LOG_DIR}/motion_bridge.log" 2>&1 &
@@ -193,10 +194,10 @@ TELEOP_COMMAND=(
 log "启动 VR 到标准机器人接口控制节点 (journal=${_HC_JOURNAL_MODE})..."
 if [[ "${_HC_JOURNAL_MODE}" == "systemd" ]]; then
   setsid /usr/bin/python3 "${PROJECT_ROOT}/tools/runtime/process_supervisor.py" --parent "$$" --slice hc-support.slice --slice-tag hc-teleop-ctrl -- "${TELEOP_COMMAND[@]}" \
-    > >(tee --output-error=warn "${LOG_DIR}/teleop_controller.log" /dev/null 2>/dev/null) 2>&1 &
+    > >(trap '' HUP INT TERM; exec tee --output-error=warn "${LOG_DIR}/teleop_controller.log" /dev/null 2>/dev/null) 2>&1 &
 elif [[ "${_HC_JOURNAL_MODE}" == "pipe" ]]; then
   setsid /usr/bin/python3 "${PROJECT_ROOT}/tools/runtime/process_supervisor.py" --parent "$$" --slice hc-support.slice --slice-tag hc-teleop-ctrl -- "${TELEOP_COMMAND[@]}" \
-    > >(tee --output-error=warn "${LOG_DIR}/teleop_controller.log" >(systemd-cat -t hc-teleop-controller) >/dev/null 2>/dev/null) 2>&1 &
+    > >(trap '' HUP INT TERM; exec tee --output-error=warn "${LOG_DIR}/teleop_controller.log" >(trap '' HUP INT TERM; exec systemd-cat -t hc-teleop-controller) >/dev/null 2>/dev/null) 2>&1 &
 else
   setsid /usr/bin/python3 "${PROJECT_ROOT}/tools/runtime/process_supervisor.py" --parent "$$" --slice hc-support.slice --slice-tag hc-teleop-ctrl -- "${TELEOP_COMMAND[@]}" \
     >"${LOG_DIR}/teleop_controller.log" 2>&1 &
