@@ -23,7 +23,24 @@ hc_setup_pythonpath() {
   export PYTHONPATH="${root}:${root}/upload_client:${HC_TELEOP_DEPS_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
 }
 
+hc_cap_fastdds_rtprio() {
+  # Custom ros2-fdds-ec builds spawn busy-wait FastDDS async/transport threads at
+  # hardcoded SCHED_FIFO 80, which livelocks Python/ROS workers if RLIMIT_RTPRIO >= 80.
+  # Cap soft RLIMIT_RTPRIO below 80 (default 60) while keeping all HC RT roles (40-45) enabled.
+  local cap="${HC_RLIMIT_RTPRIO_CAP:-60}"
+  case "${cap,,}" in
+    off|none|false|0) return 0 ;;
+  esac
+  [[ "${cap}" =~ ^[0-9]+$ ]] || return 0
+  local cur_soft=""
+  cur_soft="$(ulimit -Sr 2>/dev/null || true)"
+  if [[ "${cur_soft}" == "unlimited" ]] || ( [[ "${cur_soft}" =~ ^[0-9]+$ ]] && (( cur_soft > cap )) ); then
+    ulimit -Sr "${cap}" 2>/dev/null || true
+  fi
+}
+
 hc_configure_rmw() {
+  hc_cap_fastdds_rtprio
   local inherited_rmw="${RMW_IMPLEMENTATION:-}"
   local inherited_cyclone_uri="${CYCLONEDDS_URI:-}"
   if [[ -n "${HC_RMW_IMPLEMENTATION:-}" ]]; then

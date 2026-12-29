@@ -1128,6 +1128,39 @@ class ControlWorkerHost:
                         self.channels[name].cancel_join_thread()
 
 
+def _cap_soft_rtprio_for_fastdds() -> int | None:
+    """Keep soft RLIMIT_RTPRIO below 80 so custom ros2-fdds-ec async threads cannot livelock at FIFO 80."""
+    try:
+        import resource
+    except ImportError:
+        return None
+    rlim_rtprio = getattr(resource, "RLIMIT_RTPRIO", None)
+    if rlim_rtprio is None:
+        return None
+    raw_cap = os.environ.get("HC_RLIMIT_RTPRIO_CAP", "60").strip().lower()
+    if raw_cap in {"off", "none", "false", "", "0"}:
+        return None
+    try:
+        cap = int(raw_cap)
+    except ValueError:
+        return None
+    try:
+        ctrl_prio = int(os.environ.get("HC_CONTROL_RTPRIO", "40").strip() or "40")
+    except ValueError:
+        ctrl_prio = 40
+    if 1 <= ctrl_prio < 80:
+        cap = max(cap, ctrl_prio)
+    cap = max(1, min(cap, 79))
+    try:
+        soft, hard = resource.getrlimit(rlim_rtprio)
+        if soft == resource.RLIM_INFINITY or soft > cap:
+            resource.setrlimit(rlim_rtprio, (cap, hard))
+            return cap
+        return soft
+    except (OSError, ValueError):
+        return None
+
+
 def run_control_worker(
     config: dict[str, Any],
     channels: dict[str, Any],
@@ -1138,6 +1171,7 @@ def run_control_worker(
 ) -> None:
     """运行隔离控制子进程宿主循环（CPU 隔离完全由 systemd `hc-rt.slice` 托管）。"""
     os.environ.setdefault("RMW_FASTRTPS_PUBLICATION_MODE", "ASYNCHRONOUS")
+    _cap_soft_rtprio_for_fastdds()
     try:
         from tools.runtime.process_policy import apply_process_role
 

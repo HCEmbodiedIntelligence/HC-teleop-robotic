@@ -264,3 +264,25 @@ def test_control_process_heartbeat_timeout_strict_when_armed_and_drains_status(m
             if hasattr(val, "close"):
                 val.close()
 
+
+def test_cap_soft_rtprio_for_fastdds_blocks_fifo80_while_allowing_hc_rtprio(monkeypatch):
+    import resource
+    from middleware.core.control import control_worker
+
+    recorded: list[tuple[int, int]] = []
+    monkeypatch.delenv("HC_RLIMIT_RTPRIO_CAP", raising=False)
+    monkeypatch.setenv("HC_CONTROL_RTPRIO", "40")
+    monkeypatch.setattr(resource, "getrlimit", lambda _k: (80, 80))
+    monkeypatch.setattr(resource, "setrlimit", lambda _k, lim: recorded.append(lim))
+
+    res = control_worker._cap_soft_rtprio_for_fastdds()
+    assert res == 60
+    assert recorded == [(60, 80)]
+
+    # Already below cap (e.g. 50) is left untouched
+    recorded.clear()
+    monkeypatch.setattr(resource, "getrlimit", lambda _k: (50, 80))
+    res2 = control_worker._cap_soft_rtprio_for_fastdds()
+    assert res2 == 50
+    assert recorded == []
+
