@@ -166,3 +166,123 @@ def test_vr_gateway_elevate_thread_nice_runs_without_error():
 
     # Calling with current/lower priority must execute cleanly with os imported.
     VrGateway._elevate_vr_thread_nice(19)
+
+
+def test_control_pipeline_topics_use_reliable_depth_32_and_route_to_vr_node():
+    for topic, msg_type in (
+        ("/control/solver/joint_targets", "sensor_msgs/msg/JointState"),
+        ("/control/vr/joint_states", "sensor_msgs/msg/JointState"),
+        ("/status/hardware/ready", "std_msgs/msg/Bool"),
+    ):
+        qos = subscription_qos({"topic": topic, "type": msg_type})
+        assert qos.reliability == ReliabilityPolicy.RELIABLE
+        assert qos.depth == 32
+
+    vr_subs = []
+    tel_subs = []
+
+    class _MockNode:
+        def __init__(self, bucket):
+            self.bucket = bucket
+
+        def create_subscription(self, cls, topic, callback, qos, **kwargs):
+            self.bucket.append((topic, qos, kwargs.get("raw", False)))
+            return topic
+
+    fake_bridge = SimpleNamespace(
+        _control_actor_mode=False,
+        _telemetry_callback_group="tel-group",
+        on_frame=None,
+        on_event=lambda *a, **kw: None,
+        camera_topics=set(),
+        config={
+            "subscriptions": [
+                {"topic": "/control/solver/joint_targets", "type": "sensor_msgs/msg/JointState", "enabled": True, "outputs": ["websocket"], "event_max_hz": 10.0},
+                {"topic": "/control/vr/joint_states", "type": "sensor_msgs/msg/JointState", "enabled": False, "outputs": ["websocket"], "event_max_hz": 10.0},
+                {"topic": "/status/hardware/ready", "type": "std_msgs/msg/Bool", "enabled": True, "outputs": ["websocket"], "event_max_hz": 20.0},
+                {"topic": "/status/arms/drag", "type": "std_msgs/msg/String", "enabled": True, "outputs": ["websocket"], "event_max_hz": 10.0},
+                {"topic": "/observation/ee_wrenches", "type": "geometry_msgs/msg/WrenchStamped", "enabled": False, "outputs": ["websocket"], "event_max_hz": 10.0},
+            ]
+        },
+        _timed_callback=lambda name, fn: fn,
+        _count_telemetry_message=lambda: None,
+    )
+    runner = RosBridgeRunner(fake_bridge)
+    runner.telemetry_node = _MockNode(tel_subs)
+    runner.vr_node = _MockNode(vr_subs)
+    runner.camera_node = None
+    runner._setup_telemetry_subscriptions(lambda _kind: object, lambda _msg: {})
+
+    vr_topics = {t: raw for t, _, raw in vr_subs}
+    assert "/control/solver/joint_targets" in vr_topics and vr_topics["/control/solver/joint_targets"] is True
+    assert "/control/vr/joint_states" in vr_topics and vr_topics["/control/vr/joint_states"] is True
+    assert "/status/hardware/ready" in vr_topics and vr_topics["/status/hardware/ready"] is True
+    tel_map = {t: raw for t, _, raw in tel_subs}
+    assert tel_map["/observation/ee_wrenches"] is True
+    assert tel_map["/status/arms/drag"] is False
+
+
+def test_live_raw_telemetry_lazy_deserialization_with_cached_waitset_executor():
+    import time
+    import rclpy
+    from rclpy.context import Context
+    from rclpy.executors import SingleThreadedExecutor
+    from rclpy.qos import QoSProfile
+    from sensor_msgs.msg import JointState
+    from middleware.core.control.ros_executor import create_single_threaded_executor
+
+    context = Context()
+    rclpy.init(context=context, domain_id=198)
+    node = rclpy.create_node("raw_lazy_telemetry_test", context=context)
+    executor = create_single_threaded_executor(SingleThreadedExecutor, context=context)
+    executor.add_node(node)
+    events = []
+    fake_bridge = SimpleNamespace(
+        _control_actor_mode=False,
+        _telemetry_callback_group=None,
+        on_frame=None,
+        on_event=lambda ev, _outs: events.append(ev),
+        camera_topics=set(),
+        config={
+            "subscriptions": [
+                {
+                    "topic": "/control/solver/joint_targets",
+                    "type": "sensor_msgs/msg/JointState",
+                    "enabled": True,
+                    "outputs": ["websocket"],
+                    "event_max_hz": 5.0,
+                }
+            ]
+        },
+        _timed_callback=lambda name, fn: fn,
+        _count_telemetry_message=lambda: None,
+    )
+    runner = RosBridgeRunner(fake_bridge)
+    runner.telemetry_node = node
+    runner.vr_node = node
+    runner.camera_node = None
+    pub = node.create_publisher(JointState, "/control/solver/joint_targets", QoSProfile(depth=64))
+    try:
+        runner._setup_telemetry_subscriptions(lambda _k: JointState, lambda _m: {})
+        deadline = time.monotonic() + 5.0
+        while pub.get_subscription_count() < 1 and time.monotonic() < deadline:
+            executor.spin_once(timeout_sec=0.01)
+        assert pub.get_subscription_count() >= 1
+        for i in range(20):
+            msg = JointState()
+            msg.name = ["Joint1_R"]
+            msg.position = [float(i) * 0.1]
+            pub.publish(msg)
+            executor.spin_once(timeout_sec=0.005)
+        deadline = time.monotonic() + 1.0
+        tracker = runner.trackers["/control/solver/joint_targets"]
+        while tracker.status(time.monotonic())["messages"] < 20 and time.monotonic() < deadline:
+            executor.spin_once(timeout_sec=0.005)
+        assert tracker.status(time.monotonic())["messages"] == 20
+        assert 1 <= len(events) <= 3
+        assert events[0]["payload"]["name"] == ["Joint1_R"]
+        assert events[0]["payload"]["position"] == [0.0]
+    finally:
+        executor.shutdown()
+        node.destroy_node()
+        context.try_shutdown()

@@ -12,7 +12,48 @@ from typing import Any
 from ..protocol import envelope
 from .topic_health import TopicHealthTracker
 
-_VR_TELEMETRY_TOPICS = frozenset({"/vrdata", "/vrhand", "/observation/headset/pose"})
+_VR_TELEMETRY_TOPICS = frozenset(
+    {
+        "/vrdata",
+        "/vrhand",
+        "/observation/headset/pose",
+        "/control/solver/joint_targets",
+        "/control/vr/joint_states",
+        "/status/hardware/ready",
+    }
+)
+
+
+def _create_telemetry_subscription(
+    node: Any,
+    message_type: Any,
+    topic: str,
+    callback: Any,
+    qos: Any,
+    *,
+    callback_group: Any = None,
+    raw: bool = False,
+) -> Any:
+    """Create a ROS 2 subscription with optional raw=True, falling back for simple test mocks."""
+    if raw:
+        try:
+            return node.create_subscription(
+                message_type,
+                topic,
+                callback,
+                qos,
+                callback_group=callback_group,
+                raw=True,
+            )
+        except TypeError:
+            pass
+    return node.create_subscription(
+        message_type,
+        topic,
+        callback,
+        qos,
+        callback_group=callback_group,
+    )
 
 
 def _elevate_thread_nice(target_nice: int) -> None:
@@ -498,6 +539,11 @@ class RosBridgeRunner:
         )
         from .ros_qos import subscription_qos
 
+        try:
+            from rclpy.serialization import deserialize_message as _deserialize_message
+        except Exception:
+            _deserialize_message = None
+
         bridge = self.bridge
         if bridge._control_actor_mode:
             return
@@ -530,11 +576,18 @@ class RosBridgeRunner:
             )
             self.trackers[topic] = tracker
 
+            use_raw = (
+                _deserialize_message is not None
+                and not is_webrtc_color
+                and topic not in {"/status/arms/drag", "/status/teleop"}
+            )
+
             def callback(
                 message: Any,
                 *,
                 topic: str = topic,
                 msg_type_name: str = msg_type_name,
+                message_type: Any = message_type,
                 event_outputs: list[str] = event_outputs,
                 is_webrtc_color: bool = is_webrtc_color,
                 max_hz: float = event_max_hz,
@@ -542,8 +595,22 @@ class RosBridgeRunner:
             ) -> None:
                 now = time.monotonic()
                 tracker.record_message(now)
+                is_raw_bytes = isinstance(message, (bytes, bytearray, memoryview))
                 if topic == "/observation/joint_states":
-                    _ingest_observed_joints(bridge, message, now)
+                    if is_raw_bytes:
+                        bridge._latest_observed_joints_mono = now
+                        if (
+                            _deserialize_message is not None
+                            and not getattr(bridge, "_latest_observed_joint_names", None)
+                        ):
+                            try:
+                                message = _deserialize_message(bytes(message), message_type)
+                                is_raw_bytes = False
+                                _ingest_observed_joints(bridge, message, now)
+                            except Exception:
+                                pass
+                    else:
+                        _ingest_observed_joints(bridge, message, now)
                 elif topic == "/status/arms/drag":
                     _ingest_drag_status(bridge, message)
                 elif topic == "/status/teleop":
@@ -562,6 +629,10 @@ class RosBridgeRunner:
                 payload: dict[str, Any] = {}
                 if "CompressedImage" not in msg_type_name and "Image" not in msg_type_name:
                     try:
+                        if is_raw_bytes and _deserialize_message is not None:
+                            message = _deserialize_message(bytes(message), message_type)
+                            if topic == "/observation/joint_states":
+                                _ingest_observed_joints(bridge, message, now)
                         payload = _telemetry_message_payload(
                             message, msg_type_name, message_to_ordereddict
                         )
@@ -588,12 +659,14 @@ class RosBridgeRunner:
                 target_node = self.telemetry_node
                 cb_group = bridge._telemetry_callback_group
             self.subscriptions.append(
-                target_node.create_subscription(
+                _create_telemetry_subscription(
+                    target_node,
                     message_type,
                     topic,
                     bridge._timed_callback("telemetry:" + topic, callback),
                     subscription_qos(item),
                     callback_group=cb_group,
+                    raw=use_raw,
                 )
             )
             self.subscription_names.append(topic)
@@ -607,7 +680,8 @@ class RosBridgeRunner:
             self.trackers["/vrdata"] = vr_tracker
             vr_target_node = self.vr_node if self.vr_node is not None else self.telemetry_node
             self.subscriptions.append(
-                vr_target_node.create_subscription(
+                _create_telemetry_subscription(
+                    vr_target_node,
                     String,
                     "/vrdata",
                     lambda _message: vr_tracker.record_message(time.monotonic()),
@@ -617,6 +691,7 @@ class RosBridgeRunner:
                     callback_group=(
                         None if vr_target_node is self.vr_node else bridge._telemetry_callback_group
                     ),
+                    raw=_deserialize_message is not None,
                 )
             )
             self.subscription_names.append("/vrdata")

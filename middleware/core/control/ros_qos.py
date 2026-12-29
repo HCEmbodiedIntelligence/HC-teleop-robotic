@@ -12,9 +12,15 @@ def subscription_qos(item: dict[str, Any]):
                           durability=DurabilityPolicy.TRANSIENT_LOCAL)
 
     topic = str(item.get("topic") or "").strip()
-    if topic in {"/vrdata", "/vrhand"}:
-        # 60 Hz VR pose/hand telemetry streams must survive short GIL or media
-        # scheduling pauses without overflowing a shallow BEST_EFFORT depth=5 queue.
+    if topic in {
+        "/vrdata",
+        "/vrhand",
+        "/control/solver/joint_targets",
+        "/control/vr/joint_states",
+        "/status/hardware/ready",
+    }:
+        # 60-100 Hz VR and control-pipeline telemetry streams must survive short GIL
+        # or media scheduling pauses without overflowing a shallow BEST_EFFORT depth=5 queue.
         reliability = (
             ReliabilityPolicy.BEST_EFFORT
             if item.get("qos_reliability") == "best_effort"

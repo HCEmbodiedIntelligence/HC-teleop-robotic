@@ -290,6 +290,7 @@ ros:
     - websocket
     max_hz: 100.0
     event_max_hz: 20.0
+    qos_reliability: reliable
   - topic: /status/teleop
     description: 遥操作状态，包括离合、反馈有效性及控制状态
     type: std_msgs/msg/String
@@ -324,6 +325,7 @@ ros:
     - websocket
     max_hz: 0.0
     event_max_hz: 10.0
+    qos_reliability: reliable
   - topic: /control/solver/ee_targets
     description: 发送到求解器任务坐标系的末端目标位姿
     type: geometry_msgs/msg/PoseArray
@@ -468,6 +470,7 @@ ros:
     - record
     max_hz: 0.0
     event_max_hz: 10.0
+    qos_reliability: reliable
   - topic: /observation/ee_wrenches
     description: 左右机械臂末端六维力反馈
     type: std_msgs/msg/Float64MultiArray
