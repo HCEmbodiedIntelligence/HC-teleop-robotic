@@ -159,3 +159,10 @@ def test_telemetry_message_payload_fast_paths_avoid_reflection():
     assert pose_dict["header"] == {"stamp": {"sec": 1, "nanosec": 2}, "frame_id": "base"}
     assert pose_dict["pose"]["position"] == {"x": 1.0, "y": 2.0, "z": 3.0}
     assert called == []
+
+
+def test_vr_gateway_elevate_thread_nice_runs_without_error():
+    from middleware.core.media.vr_gateway import VrGateway
+
+    # Calling with current/lower priority must execute cleanly with os imported.
+    VrGateway._elevate_vr_thread_nice(19)
