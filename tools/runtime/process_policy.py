@@ -79,14 +79,28 @@ def current_systemd_slice(proc_cgroup_path: Path = Path("/proc/self/cgroup")) ->
         lines = Path(proc_cgroup_path).read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
         return ""
+    v2_slice = ""
+    systemd_slice = ""
+    fallback_slice = ""
     for line in lines:
         parts = line.split(":", 2)
         if len(parts) != 3:
             continue
-        for seg in reversed(parts[2].strip().split("/")):
+        hierarchy, controllers, cg_path = parts[0].strip(), parts[1].strip(), parts[2].strip()
+        found = ""
+        for seg in reversed(cg_path.split("/")):
             if seg.endswith(".slice"):
-                return seg
-    return ""
+                found = seg
+                break
+        if not found:
+            continue
+        if hierarchy == "0" and controllers == "":
+            v2_slice = found
+        elif controllers == "name=systemd" and not systemd_slice:
+            systemd_slice = found
+        elif not fallback_slice:
+            fallback_slice = found
+    return v2_slice or systemd_slice or fallback_slice
 
 
 def enter_systemd_slice(
@@ -158,6 +172,11 @@ def enter_systemd_slice(
         if runner is not None:
             proc = runner(cmd)
         else:
+            run_env = (
+                {k: v for k, v in os.environ.items() if k != "SUDO_UID"}
+                if is_root and "SUDO_UID" in os.environ
+                else None
+            )
             proc = subprocess.run(
                 cmd,
                 stdin=subprocess.DEVNULL,
@@ -165,6 +184,7 @@ def enter_systemd_slice(
                 text=True,
                 timeout=3.0,
                 check=False,
+                env=run_env,
             )
     except (OSError, subprocess.SubprocessError) as exc:
         _warn_slice_once(
@@ -211,6 +231,8 @@ def is_hc_slice_or_fenced_cgroup(
     online_cpus: set[int] | None = None,
     topology: CpuTopology | None = None,
     repo_root: Path | None = None,
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
+    runtime_control_dir: Path = Path("/run/systemd/system.control"),
 ) -> bool:
     """Return True when the process is inside an HC slice or a --fence-system fenced slice.
 
@@ -233,12 +255,28 @@ def is_hc_slice_or_fenced_cgroup(
             pass
     if in_user_or_system:
         online = set(online_cpus) if online_cpus is not None else _detect_online_cpus()
-        cg = set(cgroup_set) if cgroup_set is not None else _detect_cgroup_cpuset(proc_cgroup_path=proc_cgroup_path)
+        cg = (
+            set(cgroup_set)
+            if cgroup_set is not None
+            else _detect_cgroup_cpuset(proc_cgroup_path=proc_cgroup_path, cgroup_root=cgroup_root)
+        )
         if cg and cg < online:
             topo = topology if topology is not None else load_cpu_topology(repo_root, prefer_mode_specific=True)
             fenced_expected = set(topo.safe_system_cpus) & online
             if fenced_expected and cg == fenced_expected:
                 return True
+            if (cgroup_root / "hc-rt.slice").is_dir():
+                if (
+                    (runtime_control_dir / "user.slice.d" / "50-AllowedCPUs.conf").is_file()
+                    or (runtime_control_dir / "system.slice.d" / "50-AllowedCPUs.conf").is_file()
+                ):
+                    return True
+                root_eff = _read_cpu_file(str(cgroup_root / "cpuset.cpus.effective"))
+                if root_eff and root_eff >= online:
+                    for slice_name in ("user.slice", "system.slice"):
+                        pinned = _read_cpu_file(str(cgroup_root / slice_name / "cpuset.cpus"))
+                        if pinned and pinned < online:
+                            return True
     return False
 
 
@@ -262,18 +300,33 @@ def hc_rt_slice_is_isolated(
     topo = topology if topology is not None else load_cpu_topology(repo_root, prefer_mode_specific=True)
     if len(online) < topo.min_cores:
         return False, f"degraded host ({len(online)} online CPUs < min_cores={topo.min_cores})"
+    rt_pinned_file = cgroup_root / "hc-rt.slice" / "cpuset.cpus"
+    if rt_pinned_file.is_file():
+        try:
+            if not rt_pinned_file.read_text(encoding="utf-8", errors="replace").strip():
+                return False, "hc-rt.slice has empty cpuset.cpus (unpinned/degraded slice)"
+        except OSError:
+            pass
     cg_set = _detect_cgroup_cpuset(proc_cgroup_path=proc_cgroup_path, cgroup_root=cgroup_root)
-    if not cg_set or not (cg_set < online):
-        # Fallback to process sched_getaffinity when unit tests mock current_systemd_slice
-        # outside a real /sys/fs/cgroup/hc-rt.slice hierarchy.
-        aff: set[int] = set()
-        if hasattr(os, "sched_getaffinity"):
-            try:
-                aff = set(os.sched_getaffinity(0)) & online
-            except OSError:
-                aff = set()
-        if not (aff and aff < online):
+    rt_allows_cpu0 = 0 in set(topo.rt_exclusive_cpus)
+    if cg_set:
+        if not (cg_set < online):
             return False, "hc-rt.slice has no AllowedCPUs isolation (unpinned/degraded slice)"
+        if 0 in cg_set and 0 in online and not rt_allows_cpu0:
+            return False, "hc-rt.slice includes CPU 0 (shared housekeeping core)"
+        return True, ""
+    # Fallback to process sched_getaffinity ONLY when no cgroup cpuset file is readable
+    # (e.g. unit tests mocking current_systemd_slice outside /sys/fs/cgroup).
+    aff: set[int] = set()
+    if hasattr(os, "sched_getaffinity"):
+        try:
+            aff = set(os.sched_getaffinity(0)) & online
+        except OSError:
+            aff = set()
+    if not (aff and aff < online):
+        return False, "hc-rt.slice has no AllowedCPUs isolation (unpinned/degraded slice)"
+    if 0 in aff and 0 in online and not rt_allows_cpu0:
+        return False, "process affinity includes CPU 0 (isolcpus/shared housekeeping core)"
     return True, ""
 
 
@@ -307,6 +360,8 @@ def _detect_cgroup_cpuset(
     except OSError:
         lines = []
 
+    v2_rels: list[str] = []
+    v1_rels: list[str] = []
     for line in lines:
         parts = line.split(":", 2)
         if len(parts) != 3:
@@ -314,26 +369,32 @@ def _detect_cgroup_cpuset(
         _hid, controllers, rel_path = parts
         rel = rel_path.strip().lstrip("/")
         if controllers == "":
-            cur = (cgroup_root / rel) if rel else cgroup_root
-            while True:
-                for fname in ("cpuset.cpus.effective", "cpuset.cpus"):
-                    parsed = _read_cpu_file(str(cur / fname))
-                    if parsed:
-                        return parsed
-                if cur == cgroup_root or cgroup_root not in cur.parents:
-                    break
-                cur = cur.parent
+            v2_rels.append(rel)
         elif "cpuset" in controllers.split(","):
-            v1_base = cgroup_root / "cpuset"
-            cur = (v1_base / rel) if rel else v1_base
-            while True:
-                for fname in ("cpuset.effective_cpus", "cpuset.cpus"):
-                    parsed = _read_cpu_file(str(cur / fname))
-                    if parsed:
-                        return parsed
-                if cur == v1_base or v1_base not in cur.parents:
-                    break
-                cur = cur.parent
+            v1_rels.append(rel)
+
+    for rel in v2_rels:
+        cur = (cgroup_root / rel) if rel else cgroup_root
+        while True:
+            for fname in ("cpuset.cpus.effective", "cpuset.cpus"):
+                parsed = _read_cpu_file(str(cur / fname))
+                if parsed:
+                    return parsed
+            if cur == cgroup_root or cgroup_root not in cur.parents:
+                break
+            cur = cur.parent
+
+    for rel in v1_rels:
+        v1_base = cgroup_root / "cpuset"
+        cur = (v1_base / rel) if rel else v1_base
+        while True:
+            for fname in ("cpuset.effective_cpus", "cpuset.cpus"):
+                parsed = _read_cpu_file(str(cur / fname))
+                if parsed:
+                    return parsed
+            if cur == v1_base or v1_base not in cur.parents:
+                break
+            cur = cur.parent
 
     v2_root = _read_cpu_file(str(cgroup_root / "cpuset.cpus.effective"))
     if v2_root:

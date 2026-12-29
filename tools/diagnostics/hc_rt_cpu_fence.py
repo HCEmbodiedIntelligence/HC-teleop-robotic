@@ -34,11 +34,25 @@ PROTECTED_CMDLINE_TOKENS = (
 )
 
 
-def _is_protected_rt_tid(pid: int, tid: int, comm: str, cmdline: str) -> bool:
+def _is_protected_rt_tid(
+    pid: int,
+    tid: int,
+    comm: str,
+    cmdline: str,
+    *,
+    proc_root: Path = Path("/proc"),
+) -> bool:
     if comm in PROTECTED_COMMS:
         return True
-    if tid == pid and cmdline and any(tok in cmdline for tok in PROTECTED_CMDLINE_TOKENS):
+    if cmdline and any(tok in cmdline for tok in PROTECTED_CMDLINE_TOKENS):
         return True
+    try:
+        from tools.runtime.process_policy import current_systemd_slice
+
+        if current_systemd_slice(proc_root / str(pid) / "cgroup") == "hc-rt.slice":
+            return True
+    except Exception:
+        pass
     if hasattr(os, "sched_getscheduler"):
         try:
             sched = os.sched_getscheduler(tid)
@@ -96,10 +110,16 @@ def _format_cpu_set_fallback(cpus: set[int]) -> str:
 def _detect_effective_online_cpus() -> set[int]:
     """Return effective online & cgroup-permitted CPU IDs."""
     try:
-        from tools.runtime.process_policy import _detect_cgroup_cpuset, _detect_online_cpus
+        from tools.runtime.process_policy import (
+            _detect_cgroup_cpuset,
+            _detect_online_cpus,
+            is_hc_slice_or_fenced_cgroup,
+        )
 
         online = _detect_online_cpus()
         cg = _detect_cgroup_cpuset()
+        if online and cg and is_hc_slice_or_fenced_cgroup(cgroup_set=cg, online_cpus=online):
+            return online
         return (online & cg) if (online and cg) else (online or cg)
     except Exception:
         pass

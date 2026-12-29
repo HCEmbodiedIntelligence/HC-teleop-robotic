@@ -42,7 +42,16 @@ _resolve_v23_cpu() {
 
 _in_hc_rt_slice() {
   local cg_file="${_HC_PROC_CGROUP_FILE:-/proc/self/cgroup}"
-  [[ -r "${cg_file}" ]] && grep -qE '(^|/)hc-rt\.slice(/|$)' "${cg_file}" 2>/dev/null
+  [[ -r "${cg_file}" ]] || return 1
+  local cg_path=""
+  if declare -F _hc_cgroup_primary_path >/dev/null 2>&1; then
+    cg_path="$(_hc_cgroup_primary_path "${cg_file}" 2>/dev/null || true)"
+  else
+    cg_path="$(awk -F: '$1=="0" && $2=="" {print $3; found=1; exit} END{if(!found) exit 1}' "${cg_file}" 2>/dev/null || true)"
+    [[ -n "${cg_path}" ]] || cg_path="$(awk -F: '$2=="name=systemd" {print $3; exit}' "${cg_file}" 2>/dev/null || true)"
+    [[ -n "${cg_path}" ]] || cg_path="$(cat "${cg_file}" 2>/dev/null || true)"
+  fi
+  [[ -n "${cg_path}" && "${cg_path}" =~ (^|/)hc-rt\.slice(/|$) ]]
 }
 
 _hc_rt_slice_is_isolated() {
@@ -50,11 +59,32 @@ _hc_rt_slice_is_isolated() {
   [[ "${HC_TOPOLOGY_ACTIVE:-0}" == "1" ]] || return 1
   local online_file="${_HC_CPU_ONLINE_FILE:-/sys/devices/system/cpu/online}"
   local status_file="${_HC_PROC_STATUS_FILE:-/proc/self/status}"
-  local allowed_list online_list
+  local cg_root="${_HC_CGROUP_ROOT:-/sys/fs/cgroup}"
+  local allowed_list online_list cg_eff cg_pinned
   allowed_list="$(awk '/^Cpus_allowed_list:/{print $2; exit}' "${status_file}" 2>/dev/null || true)"
   online_list="$(cat "${online_file}" 2>/dev/null | tr -d '[:space:]' || true)"
-  if [[ -n "${allowed_list}" && -n "${online_list}" && "${allowed_list}" == "${online_list}" ]]; then
+  if [[ -z "${allowed_list}" || -z "${online_list}" ]]; then
+    return 1
+  fi
+  if [[ "${allowed_list}" == "${online_list}" ]]; then
     # Unpinned / --allow-degraded hc-rt.slice spans all host CPUs -> refuse SCHED_FIFO on shared cores.
+    return 1
+  fi
+  if [[ -r "${cg_root}/hc-rt.slice/cpuset.cpus" ]]; then
+    cg_pinned="$(cat "${cg_root}/hc-rt.slice/cpuset.cpus" 2>/dev/null | tr -d '[:space:]' || true)"
+    if [[ -z "${cg_pinned}" ]]; then
+      # Unpinned / --allow-degraded cgroup v2 slice has empty cpuset.cpus even inside container cpusets.
+      return 1
+    fi
+  fi
+  if [[ -r "${cg_root}/hc-rt.slice/cpuset.cpus.effective" ]]; then
+    cg_eff="$(cat "${cg_root}/hc-rt.slice/cpuset.cpus.effective" 2>/dev/null | tr -d '[:space:]' || true)"
+    if [[ -n "${cg_eff}" && ( "${cg_eff}" == "${online_list}" || "${cg_eff}" =~ (^|,)0($|,|-) ) ]]; then
+      return 1
+    fi
+  fi
+  # hc-rt.slice never includes CPU 0 (OS/IRQ housekeeping); reject isolcpus fallback masks like 0,4-11.
+  if [[ "${allowed_list}" =~ (^|,)0($|,|-) ]]; then
     return 1
   fi
   return 0
@@ -77,12 +107,15 @@ if [[ "${USE_V23_CPP}" != "0" && ( -x "${MOTION_CPP_BIN}" || -x "${V23_CPP_BIN}"
     # Enter `hc-rt.slice` BEFORE reading Cpus_allowed_list or checking _in_hc_rt_slice
     # so standalone launches also receive kernel CPU isolation and SCHED_FIFO.
     hc_enter_systemd_slice "hc-rt.slice" "$$" "hc-v23-solver" || true
+    if [[ "${HC_TOPOLOGY_ACTIVE:-0}" != "1" ]] && _in_hc_rt_slice; then
+      hc_load_cpu_topology "${PROJECT_ROOT}"
+    fi
     # Disable user-space thread pinning inside humanoid_motion_control_node so
     # kernel systemd slices (`hc-rt.slice`) remain the single source of CPU isolation.
     # Pass the exact inherited Cpus_allowed_list to HC_SUPPORT_CPUS so rt_thread_utils.hpp
     # preserves the current slice mask instead of falling back to hardcoded {4, 5}.
     export HC_V23_CPU="off"
-    _inherited_cpus="$(awk '/^Cpus_allowed_list:/{print $2; exit}' /proc/self/status 2>/dev/null || true)"
+    _inherited_cpus="$(awk '/^Cpus_allowed_list:/{print $2; exit}' "${_HC_PROC_STATUS_FILE:-/proc/self/status}" 2>/dev/null || true)"
     export HC_SUPPORT_CPUS="${_inherited_cpus:-off}"
     if ! _hc_rt_slice_is_isolated && ( [[ -z "${_HC_CALLER_V23_RTPRIO_SET}" ]] || hc_is_auto_exported_topology_var "HC_V23_RTPRIO" "${HC_V23_RTPRIO:-}" ); then
       export HC_V23_RTPRIO="0"

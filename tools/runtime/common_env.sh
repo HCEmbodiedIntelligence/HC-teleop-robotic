@@ -264,11 +264,24 @@ hc_load_cpu_topology() {
   local _ov_dep_threads="${HC_DEPTH_ENCODE_THREADS-__UNSET__}"
 
   local topo_file=""
+  unset HC_X1L_MARVIN_RT_CPU HC_X1L_RT_EXCLUSIVE_CPUS HC_X1L_SUPPORT_CPUS \
+        HC_STD_MARVIN_RT_CPU HC_STD_RT_EXCLUSIVE_CPUS HC_STD_SUPPORT_CPUS \
+        HC_MARVIN_RT_CPU HC_RT_EXCLUSIVE_CPUS HC_SUPPORT_CPUS HC_X1_SUPPORT_CPUS
   if topo_file="$(hc_find_cpu_topology_file "${root}")"; then
     # shellcheck disable=SC1090
     source "${topo_file}"
     export HC_CPU_TOPOLOGY_RESOLVED="${topo_file}"
   fi
+  local _file_x1l_marvin="${HC_X1L_MARVIN_RT_CPU-__UNSET__}"
+  local _file_x1l_rt_excl="${HC_X1L_RT_EXCLUSIVE_CPUS-__UNSET__}"
+  local _file_x1l_support="${HC_X1L_SUPPORT_CPUS-__UNSET__}"
+  local _file_std_marvin="${HC_STD_MARVIN_RT_CPU-__UNSET__}"
+  local _file_std_rt_excl="${HC_STD_RT_EXCLUSIVE_CPUS-__UNSET__}"
+  local _file_std_support="${HC_STD_SUPPORT_CPUS-__UNSET__}"
+  local _file_marvin_cpu="${HC_MARVIN_RT_CPU-__UNSET__}"
+  local _file_rt_excl="${HC_RT_EXCLUSIVE_CPUS-__UNSET__}"
+  local _file_support="${HC_SUPPORT_CPUS-__UNSET__}"
+  local _file_x1_support="${HC_X1_SUPPORT_CPUS-__UNSET__}"
   [[ "${_ov_x1l_marvin}" != "__UNSET__" ]] && HC_X1L_MARVIN_RT_CPU="${_ov_x1l_marvin}"
   [[ "${_ov_x1l_rt_excl}" != "__UNSET__" ]] && HC_X1L_RT_EXCLUSIVE_CPUS="${_ov_x1l_rt_excl}"
   [[ "${_ov_x1l_support}" != "__UNSET__" ]] && HC_X1L_SUPPORT_CPUS="${_ov_x1l_support}"
@@ -283,7 +296,7 @@ hc_load_cpu_topology() {
     has_ecat=1
   elif [[ "${ecat_raw}" == "0" || "${ecat_raw}" == "false" || "${ecat_raw}" == "no" || "${ecat_raw}" == "off" ]]; then
     has_ecat=0
-  elif pgrep -f "[j]oint_driver_redis|(^|/)[t]est_redis([[:space:]]|$)" >/dev/null 2>&1; then
+  elif pgrep -f "[j]oint_driver_redis|(^|/|[[:space:]])[t]est_redis([[:space:]]|$)" >/dev/null 2>&1; then
     has_ecat=1
   fi
 
@@ -298,16 +311,44 @@ hc_load_cpu_topology() {
     export HC_TOPOLOGY_DERIVED_MODE="std"
   fi
 
+  local _ov_mode_marvin _ov_mode_rt_excl _ov_mode_support
+  local _file_mode_marvin _file_mode_rt_excl _file_mode_support
   local def_marvin def_support def_rt_excl
   if [[ "${has_ecat}" -eq 1 ]]; then
-    def_marvin="${HC_X1L_MARVIN_RT_CPU:-4}"
-    def_support="${HC_X1L_SUPPORT_CPUS:-5-6}"
-    def_rt_excl="${HC_X1L_RT_EXCLUSIVE_CPUS:-1-4}"
+    _ov_mode_marvin="${_ov_x1l_marvin}"
+    _ov_mode_rt_excl="${_ov_x1l_rt_excl}"
+    _ov_mode_support="${_ov_x1l_support}"
+    _file_mode_marvin="${_file_x1l_marvin}"
+    _file_mode_rt_excl="${_file_x1l_rt_excl}"
+    _file_mode_support="${_file_x1l_support}"
+    def_marvin="4"
+    def_support="5-6"
+    def_rt_excl="1-4"
   else
-    def_marvin="${HC_STD_MARVIN_RT_CPU:-1}"
-    def_support="${HC_STD_SUPPORT_CPUS:-4-6}"
-    def_rt_excl="${HC_STD_RT_EXCLUSIVE_CPUS:-1-3}"
+    _ov_mode_marvin="${_ov_std_marvin}"
+    _ov_mode_rt_excl="${_ov_std_rt_excl}"
+    _ov_mode_support="${_ov_std_support}"
+    _file_mode_marvin="${_file_std_marvin}"
+    _file_mode_rt_excl="${_file_std_rt_excl}"
+    _file_mode_support="${_file_std_support}"
+    def_marvin="1"
+    def_support="4-6"
+    def_rt_excl="1-3"
   fi
+
+  _hc_pick_non_auto() {
+    local cand="" trimmed="" lower=""
+    for cand in "$@"; do
+      [[ "${cand}" == "__UNSET__" ]] && continue
+      trimmed="$(_hc_trim_ws "${cand}")"
+      lower="${trimmed,,}"
+      if [[ -n "${lower}" && "${lower}" != "auto" ]]; then
+        printf '%s' "${trimmed}"
+        return 0
+      fi
+    done
+    return 1
+  }
 
   if [[ "${_ov_v23_cpu}" != "__UNSET__" ]]; then
     HC_V23_CPU="${_ov_v23_cpu}"
@@ -323,22 +364,18 @@ hc_load_cpu_topology() {
   fi
   HC_CONTROL_CPU="$(_hc_normalize_single_cpu_spec "${HC_CONTROL_CPU}")"
 
-  [[ "${_ov_marvin_cpu}" != "__UNSET__" ]] && HC_MARVIN_RT_CPU="${_ov_marvin_cpu}" || HC_MARVIN_RT_CPU="${def_marvin}"
-  [[ "${_ov_rt_excl}" != "__UNSET__" ]] && HC_RT_EXCLUSIVE_CPUS="${_ov_rt_excl}" || HC_RT_EXCLUSIVE_CPUS="${def_rt_excl}"
+  # Precedence aligned with tools/runtime/cpu_topology.py (prefer_mode_specific=True):
+  # caller active-mode env > caller generic env > file active-mode > file generic > builtin default.
+  HC_MARVIN_RT_CPU="$(_hc_pick_non_auto "${_ov_mode_marvin}" "${_ov_marvin_cpu}" "${_file_mode_marvin}" "${_file_marvin_cpu}" "${def_marvin}" || printf '%s' "${def_marvin}")"
+  HC_RT_EXCLUSIVE_CPUS="$(_hc_pick_non_auto "${_ov_mode_rt_excl}" "${_ov_rt_excl}" "${_file_mode_rt_excl}" "${_file_rt_excl}" "${def_rt_excl}" || printf '%s' "${def_rt_excl}")"
+  HC_RT_EXCLUSIVE_CPUS="$(_hc_normalize_pool_spec "${HC_RT_EXCLUSIVE_CPUS}" "${def_rt_excl}")"
 
-  if [[ "${_ov_support}" != "__UNSET__" ]]; then
-    HC_SUPPORT_CPUS="${_ov_support}"
-  elif [[ "${_ov_x1_support}" != "__UNSET__" ]]; then
-    HC_SUPPORT_CPUS="${_ov_x1_support}"
-  else
-    HC_SUPPORT_CPUS="${def_support}"
-  fi
+  HC_SUPPORT_CPUS="$(_hc_pick_non_auto "${_ov_mode_support}" "${_ov_support}" "${_ov_x1_support}" "${_file_mode_support}" "${_file_support}" "${_file_x1_support}" "${def_support}" || printf '%s' "${def_support}")"
   HC_SUPPORT_CPUS="$(_hc_normalize_pool_spec "${HC_SUPPORT_CPUS}" "${def_support}")"
-  HC_X1_SUPPORT_CPUS="${_ov_x1_support}"
-  if [[ "${HC_X1_SUPPORT_CPUS}" == "__UNSET__" ]]; then
-    HC_X1_SUPPORT_CPUS="${HC_SUPPORT_CPUS}"
+  if [[ "${_ov_x1_support}" != "__UNSET__" ]]; then
+    HC_X1_SUPPORT_CPUS="$(_hc_normalize_pool_spec "${_ov_x1_support}" "${HC_SUPPORT_CPUS}")"
   else
-    HC_X1_SUPPORT_CPUS="$(_hc_normalize_pool_spec "${HC_X1_SUPPORT_CPUS}" "${HC_SUPPORT_CPUS}")"
+    HC_X1_SUPPORT_CPUS="${HC_SUPPORT_CPUS}"
   fi
   # Keep adapters/start.sh unmodified: when HC_SUPPORT_CPUS is "off", its _resolve_teleop_cpu()
   # falls back to printing HC_SUPPORT_CPUS ("off") for HC_TELEOP_CPU=auto or 1..4 unless
@@ -525,6 +562,25 @@ _hc_read_cgroup_cpuset_spec() {
   return 0
 }
 
+_hc_cgroup_primary_path() {
+  local proc_cg="${1:-/proc/self/cgroup}"
+  [[ -r "${proc_cg}" ]] || return 1
+  local v2_path="" systemd_path="" fallback_path="" _hid _ctls _rel
+  while IFS=':' read -r _hid _ctls _rel || [[ -n "${_hid}${_ctls}${_rel}" ]]; do
+    [[ -n "${_rel}" ]] || continue
+    if [[ "${_hid}" == "0" && -z "${_ctls}" ]]; then
+      v2_path="${_rel}"
+    elif [[ "${_ctls}" == "name=systemd" && -z "${systemd_path}" ]]; then
+      systemd_path="${_rel}"
+    elif [[ -z "${fallback_path}" ]]; then
+      fallback_path="${_rel}"
+    fi
+  done < "${proc_cg}"
+  local chosen="${v2_path:-${systemd_path:-${fallback_path}}}"
+  [[ -n "${chosen}" ]] || return 1
+  printf '%s\n' "${chosen}"
+}
+
 _hc_topology_cpus_satisfy_min_cores() {
   local min_cores="$1"
   local media_spec="${2:-}"
@@ -544,8 +600,13 @@ _hc_topology_cpus_satisfy_min_cores() {
   fi
 
   local proc_cg="${_HC_PROC_CGROUP_FILE:-/proc/self/cgroup}"
+  local cg_root="${_HC_CGROUP_ROOT_DIR:-/sys/fs/cgroup}"
+  cg_root="${cg_root%/}"
+  local ctrl_dir="${_HC_SYSTEMD_CONTROL_DIR:-/run/systemd/system.control}"
+  local cg_primary=""
+  cg_primary="$(_hc_cgroup_primary_path "${proc_cg}" 2>/dev/null || true)"
   local in_hc_or_fenced_slice=0
-  if [[ -r "${proc_cg}" ]] && grep -qE '(^|/)(hc-rt|hc-support|hc-media|hc-background)\.slice(/|$)' "${proc_cg}" 2>/dev/null; then
+  if [[ -n "${cg_primary}" && "${cg_primary}" =~ (^|/)(hc-rt|hc-support|hc-media|hc-background)\.slice(/|$) ]]; then
     in_hc_or_fenced_slice=1
   fi
 
@@ -557,25 +618,61 @@ _hc_topology_cpus_satisfy_min_cores() {
         [[ -n "${cpu}" ]] && cgroup_set["${cpu}"]=1
       done <<< "${parsed}"
     fi
-    # When install_slices.sh --fence-system fenced user.slice/system.slice to
-    # HC_SAFE_SYSTEM_CPUS, do not treat that intentional OS fence as a small container.
-    if (( has_cgroup && has_online )) && [[ -n "${HC_SAFE_SYSTEM_CPUS:-}" ]] \
-      && [[ -r "${proc_cg}" ]] && grep -qE '(^|/)(user|system)\.slice(/|$)' "${proc_cg}" 2>/dev/null; then
-      local -A _safe_set=()
-      local _safe_parsed _s_cpu _same=1
-      if _safe_parsed="$(_hc_parse_cpu_spec "${HC_SAFE_SYSTEM_CPUS}" 2>/dev/null)" && [[ -n "${_safe_parsed}" ]]; then
-        while IFS= read -r _s_cpu; do
-          [[ -n "${_s_cpu}" && -n "${online_set[${_s_cpu}]:-}" ]] && _safe_set["${_s_cpu}"]=1
-        done <<< "${_safe_parsed}"
-        if (( ${#_safe_set[@]} > 0 && ${#_safe_set[@]} == ${#cgroup_set[@]} )); then
-          for _s_cpu in "${!_safe_set[@]}"; do
-            if [[ -z "${cgroup_set[${_s_cpu}]:-}" ]]; then
-              _same=0; break
+    # When install_slices.sh --fence-system fenced user.slice/system.slice,
+    # do not treat that intentional OS fence as a small container even if
+    # HC_SAFE_SYSTEM_CPUS drifted after running auto_tune_hardware.py.
+    if (( has_cgroup && has_online )) && [[ -n "${cg_primary}" && "${cg_primary}" =~ (^|/)(user|system)\.slice(/|$) ]]; then
+      if [[ -n "${HC_SAFE_SYSTEM_CPUS:-}" ]]; then
+        local -A _safe_set=()
+        local _safe_parsed _s_cpu _same=1
+        if _safe_parsed="$(_hc_parse_cpu_spec "${HC_SAFE_SYSTEM_CPUS}" 2>/dev/null)" && [[ -n "${_safe_parsed}" ]]; then
+          while IFS= read -r _s_cpu; do
+            [[ -n "${_s_cpu}" && -n "${online_set[${_s_cpu}]:-}" ]] && _safe_set["${_s_cpu}"]=1
+          done <<< "${_safe_parsed}"
+          if (( ${#_safe_set[@]} > 0 && ${#_safe_set[@]} == ${#cgroup_set[@]} )); then
+            for _s_cpu in "${!_safe_set[@]}"; do
+              if [[ -z "${cgroup_set[${_s_cpu}]:-}" ]]; then
+                _same=0; break
+              fi
+            done
+            if (( _same == 1 )); then
+              in_hc_or_fenced_slice=1
+              has_cgroup=0
             fi
-          done
-          if (( _same == 1 )); then
-            in_hc_or_fenced_slice=1
-            has_cgroup=0
+          fi
+        fi
+      fi
+      if (( in_hc_or_fenced_slice == 0 )) && [[ -d "${cg_root}/hc-rt.slice" ]]; then
+        if [[ -f "${ctrl_dir}/user.slice.d/50-AllowedCPUs.conf" || -f "${ctrl_dir}/system.slice.d/50-AllowedCPUs.conf" ]]; then
+          in_hc_or_fenced_slice=1
+          has_cgroup=0
+        elif [[ -r "${cg_root}/cpuset.cpus.effective" ]]; then
+          local _root_eff_raw _root_eff_parsed _r_cpu _root_all=1
+          local -A _root_set=()
+          _root_eff_raw="$(<"${cg_root}/cpuset.cpus.effective")"
+          if _root_eff_parsed="$(_hc_parse_cpu_spec "${_root_eff_raw}" 2>/dev/null)" && [[ -n "${_root_eff_parsed}" ]]; then
+            while IFS= read -r _r_cpu; do
+              [[ -n "${_r_cpu}" ]] && _root_set["${_r_cpu}"]=1
+            done <<< "${_root_eff_parsed}"
+            for _r_cpu in "${!online_set[@]}"; do
+              if [[ -z "${_root_set[${_r_cpu}]:-}" ]]; then
+                _root_all=0; break
+              fi
+            done
+            if (( _root_all == 1 )); then
+              local _pinned_slice _pinned_raw=""
+              for _pinned_slice in user.slice system.slice; do
+                if [[ -r "${cg_root}/${_pinned_slice}/cpuset.cpus" ]]; then
+                  _pinned_raw="$(<"${cg_root}/${_pinned_slice}/cpuset.cpus")"
+                  _pinned_raw="${_pinned_raw//[[:space:]]/}"
+                  if [[ -n "${_pinned_raw}" ]]; then
+                    in_hc_or_fenced_slice=1
+                    has_cgroup=0
+                    break
+                  fi
+                fi
+              done
+            fi
           fi
         fi
       fi
@@ -645,7 +742,9 @@ hc_enter_systemd_slice() {
   [[ "${HC_SYSTEMD_SLICE_ENTER:-1}" != "0" ]] || return 1
   local cgroup_file="${_HC_PROC_CGROUP_FILE:-/proc/${pid}/cgroup}"
   local slice_re="(^|/)${slice//./\\.}(/|$)"
-  if [[ -r "${cgroup_file}" ]] && grep -qE "${slice_re}" "${cgroup_file}" 2>/dev/null; then
+  local _cur_cg=""
+  _cur_cg="$(_hc_cgroup_primary_path "${cgroup_file}" 2>/dev/null || true)"
+  if [[ -n "${_cur_cg}" && "${_cur_cg}" =~ ${slice_re} ]]; then
     return 0
   fi
 
@@ -657,12 +756,13 @@ hc_enter_systemd_slice() {
       helper="${PROJECT_ROOT}/tools/runtime/systemd/hc-move-to-slice"
     fi
     [[ -n "${helper}" ]] || return 1
-    "${helper}" "${slice}" "${pid}" "${tag}" </dev/null >/dev/null 2>&1 || return 1
+    env -u SUDO_UID "${helper}" "${slice}" "${pid}" "${tag}" </dev/null >/dev/null 2>&1 || return 1
   else
     helper="${HC_SYSTEMD_SLICE_HELPER:-/usr/local/libexec/hc-move-to-slice}"
     [[ -x "${helper}" ]] || return 1
     command -v sudo >/dev/null 2>&1 || return 1
     sudo -n "${helper}" "${slice}" "${pid}" "${tag}" </dev/null >/dev/null 2>&1 || return 1
   fi
-  [[ -r "${cgroup_file}" ]] && grep -qE "${slice_re}" "${cgroup_file}" 2>/dev/null
+  _cur_cg="$(_hc_cgroup_primary_path "${cgroup_file}" 2>/dev/null || true)"
+  [[ -n "${_cur_cg}" && "${_cur_cg}" =~ ${slice_re} ]]
 }
