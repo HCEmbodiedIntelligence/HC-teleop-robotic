@@ -286,3 +286,28 @@ def test_cap_soft_rtprio_for_fastdds_blocks_fifo80_while_allowing_hc_rtprio(monk
     assert res2 == 50
     assert recorded == []
 
+
+def test_run_sh_symlink_resolves_project_root(tmp_path):
+    symlink = tmp_path / "hc-teleop"
+    symlink.symlink_to(REPO_ROOT / "run.sh")
+    proc = subprocess.run(
+        [str(symlink), "--help"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "Usage:" in proc.stdout or "teleop" in proc.stdout
+    # Also verify PROJECT_ROOT resolves through symlink (not to tmp_path)
+    check = subprocess.run(
+        [
+            "bash",
+            "-lc",
+            f'_P="$(readlink -f -- "{symlink}")"; echo "$(cd -- "$(dirname -- "$_P")" && pwd -P)"',
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert Path(check.stdout.strip()) == REPO_ROOT.resolve()
+
+

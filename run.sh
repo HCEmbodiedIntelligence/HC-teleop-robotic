@@ -21,8 +21,9 @@ set -euo pipefail
 # ------------------------------------------------------------------------------
 # 1. 默认配置与全局变量初始化
 # ------------------------------------------------------------------------------
-# 解析脚本自身所在目录的绝对路径作为项目根目录，避免受执行时的当前工作目录影响
-PROJECT_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+# 解析脚本自身所在目录的绝对路径作为项目根目录，先展开符号链接（支持 /usr/bin/hc-teleop -> /opt/hc-teleop-robotic/run.sh）
+_RUN_SH_PATH="$(readlink -f -- "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")"
+PROJECT_ROOT="$(cd -- "$(dirname -- "${_RUN_SH_PATH}")" && pwd -P)"
 if [[ -f "${PROJECT_ROOT}/tools/runtime/common_env.sh" ]]; then
   source "${PROJECT_ROOT}/tools/runtime/common_env.sh"
   hc_init_runtime_paths "${PROJECT_ROOT}"
