@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import multiprocessing as mp
 import os
 import queue
@@ -36,6 +37,7 @@ from ..control.topic_health import evaluate_clock_offset
 from ..control.control_worker import _offer_latest as _put_latest
 
 _LOG = logging.getLogger(__name__)
+_DEFAULT_PREPARE_READY_TIMEOUT_SEC = 15.0
 
 
 _CDR_HEADER_TYPES = {
@@ -1299,19 +1301,38 @@ class RosRecordingExecutor:
                 preroll_recorded=0,
                 topic_health={},
             )
-        deadline = time.monotonic()+5.
+        prepare_timeout = self._resolve_prepare_timeout_sec()
+        deadline = time.monotonic() + prepare_timeout
         for worker in self._workers:
-            if not worker['ready'].wait(timeout=max(0., deadline-time.monotonic())):
+            if not worker['ready'].wait(timeout=max(0., deadline - time.monotonic())):
                 self._refresh_status()
                 error = self._status.get('error')
-                raise TimeoutError(f"ROS {worker['name']} recording subscriptions did not become ready within 5 seconds"
-                    + (f": {error}" if error else ''))
+                raise TimeoutError(
+                    f"ROS {worker['name']} recording subscriptions did not become ready within {prepare_timeout:g} seconds"
+                    + (f": {error}" if error else '')
+                )
             with self._refresh_lock:
                 worker['last_prepare_gen'] = max(
                     int(worker.get('last_prepare_gen', 0)),
                     int(worker.get('expected_prepare_gen', 0)),
                 )
         self._refresh_status()
+
+    def _resolve_prepare_timeout_sec(self) -> float:
+        raw = self.config.get("prepare_ready_timeout_sec")
+        if raw is None or raw == "":
+            raw = os.environ.get("HC_RECORDING_PREPARE_TIMEOUT_SEC", "").strip()
+            if not raw:
+                return _DEFAULT_PREPARE_READY_TIMEOUT_SEC
+        if isinstance(raw, bool):
+            return _DEFAULT_PREPARE_READY_TIMEOUT_SEC
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            return _DEFAULT_PREPARE_READY_TIMEOUT_SEC
+        if not math.isfinite(value) or value <= 0.0:
+            return _DEFAULT_PREPARE_READY_TIMEOUT_SEC
+        return value
 
     def _resolve_ready_timeout_sec(self, override: float | None = None) -> float:
         if override is not None:

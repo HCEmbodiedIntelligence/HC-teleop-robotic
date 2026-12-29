@@ -385,3 +385,54 @@ def test_raw_recording_process_exits_when_parent_process_dies():
         )
     assert not stop.is_set()
     assert not statuses.empty()
+
+
+def test_prepare_recording_timeout_defaults_to_15s_and_supports_overrides(monkeypatch):
+    import pytest
+
+    monkeypatch.delenv("HC_RECORDING_PREPARE_TIMEOUT_SEC", raising=False)
+    recorder = SimpleNamespace(is_recording=lambda: False)
+
+    ex_default = rec_mod.RosRecordingExecutor({"enabled": True, "subscriptions": []}, recorder)
+    assert ex_default._resolve_prepare_timeout_sec() == 15.0
+
+    ex_bad = rec_mod.RosRecordingExecutor(
+        {"enabled": True, "subscriptions": [], "prepare_ready_timeout_sec": float("nan")},
+        recorder,
+    )
+    assert ex_bad._resolve_prepare_timeout_sec() == 15.0
+
+    ex_bool = rec_mod.RosRecordingExecutor(
+        {"enabled": True, "subscriptions": [], "prepare_ready_timeout_sec": True},
+        recorder,
+    )
+    assert ex_bool._resolve_prepare_timeout_sec() == 15.0
+
+    monkeypatch.setenv("HC_RECORDING_PREPARE_TIMEOUT_SEC", "22")
+    assert ex_default._resolve_prepare_timeout_sec() == 22.0
+
+    ex_short = rec_mod.RosRecordingExecutor(
+        {"enabled": True, "subscriptions": [], "prepare_ready_timeout_sec": 0.05},
+        recorder,
+    )
+    assert ex_short._resolve_prepare_timeout_sec() == 0.05
+    alive_proc = SimpleNamespace(is_alive=lambda: True, exitcode=None)
+    ex_short._process = alive_proc
+    ex_short._workers = [
+        {
+            "name": "all",
+            "subscriptions": [],
+            "process": alive_proc,
+            "status_queue": queue.Queue(),
+            "status": {},
+            "expected_prepare_gen": 0,
+            "last_prepare_gen": 0,
+            "reset": threading.Event(),
+            "ready": threading.Event(),
+        }
+    ]
+    t0 = time.monotonic()
+    with pytest.raises(TimeoutError, match=r"within 0\.05 seconds"):
+        ex_short.prepare_recording()
+    assert time.monotonic() - t0 < 1.5
+
