@@ -12,6 +12,21 @@ from typing import Any
 from ..protocol import envelope
 from .topic_health import TopicHealthTracker
 
+_VR_TELEMETRY_TOPICS = frozenset({"/vrdata", "/vrhand", "/observation/headset/pose"})
+
+
+def _elevate_thread_nice(target_nice: int) -> None:
+    """Best-effort per-thread CFS priority boost on Linux (never raises)."""
+    if not hasattr(os, "setpriority") or not hasattr(threading, "get_native_id"):
+        return
+    try:
+        tid = threading.get_native_id()
+        current = os.getpriority(os.PRIO_PROCESS, tid)
+        if current > target_nice:
+            os.setpriority(os.PRIO_PROCESS, tid, target_nice)
+    except OSError:
+        pass
+
 
 def _ingest_observed_joints(
     bridge: Any, message: Any, now: float | None = None
@@ -56,22 +71,77 @@ def _ingest_teleop_caps(bridge: Any, message: Any) -> None:
         bridge._latest_teleop_capabilities_mono = time.monotonic()
 
 
+def _safe_float(value: Any) -> float | None:
+    val = float(value)
+    return val if math.isfinite(val) else None
+
+
+def _header_dict(header: Any) -> dict[str, Any]:
+    stamp = header.stamp
+    return {
+        "stamp": {"sec": int(stamp.sec), "nanosec": int(stamp.nanosec)},
+        "frame_id": str(header.frame_id),
+    }
+
+
+def _pose_dict(pose: Any) -> dict[str, Any]:
+    p = pose.position
+    o = pose.orientation
+    return {
+        "position": {"x": _safe_float(p.x), "y": _safe_float(p.y), "z": _safe_float(p.z)},
+        "orientation": {
+            "x": _safe_float(o.x),
+            "y": _safe_float(o.y),
+            "z": _safe_float(o.z),
+            "w": _safe_float(o.w),
+        },
+    }
+
+
 def _telemetry_message_payload(
     message: Any, msg_type_name: str, to_ordereddict: Any
 ) -> dict[str, Any]:
-    """Build telemetry JSON dicts, avoiding rosidl_runtime_py reflection for JointState."""
+    """Build telemetry JSON dicts without expensive rosidl_runtime_py reflection on hot topics."""
     if msg_type_name == "sensor_msgs/msg/JointState":
-        header = message.header
-        stamp = header.stamp
         return {
-            "header": {
-                "stamp": {"sec": int(stamp.sec), "nanosec": int(stamp.nanosec)},
-                "frame_id": str(header.frame_id),
-            },
+            "header": _header_dict(message.header),
             "name": list(message.name),
-            "position": [float(v) if math.isfinite(v) else None for v in message.position],
-            "velocity": [float(v) if math.isfinite(v) else None for v in message.velocity],
-            "effort": [float(v) if math.isfinite(v) else None for v in message.effort],
+            "position": [_safe_float(v) for v in message.position],
+            "velocity": [_safe_float(v) for v in message.velocity],
+            "effort": [_safe_float(v) for v in message.effort],
+        }
+    if msg_type_name == "std_msgs/msg/String":
+        return {"data": str(message.data)}
+    if msg_type_name == "std_msgs/msg/Bool":
+        return {"data": bool(message.data)}
+    if msg_type_name == "std_msgs/msg/Float64MultiArray":
+        return {"data": [_safe_float(v) for v in message.data]}
+    if msg_type_name == "geometry_msgs/msg/PoseStamped":
+        return {"header": _header_dict(message.header), "pose": _pose_dict(message.pose)}
+    if msg_type_name == "geometry_msgs/msg/PoseArray":
+        return {
+            "header": _header_dict(message.header),
+            "poses": [_pose_dict(pose) for pose in message.poses],
+        }
+    if msg_type_name == "geometry_msgs/msg/TwistStamped":
+        lin = message.twist.linear
+        ang = message.twist.angular
+        return {
+            "header": _header_dict(message.header),
+            "twist": {
+                "linear": {"x": _safe_float(lin.x), "y": _safe_float(lin.y), "z": _safe_float(lin.z)},
+                "angular": {"x": _safe_float(ang.x), "y": _safe_float(ang.y), "z": _safe_float(ang.z)},
+            },
+        }
+    if msg_type_name == "geometry_msgs/msg/WrenchStamped":
+        frc = message.wrench.force
+        trq = message.wrench.torque
+        return {
+            "header": _header_dict(message.header),
+            "wrench": {
+                "force": {"x": _safe_float(frc.x), "y": _safe_float(frc.y), "z": _safe_float(frc.z)},
+                "torque": {"x": _safe_float(trq.x), "y": _safe_float(trq.y), "z": _safe_float(trq.z)},
+            },
         }
     return to_ordereddict(message)
 
@@ -89,6 +159,9 @@ class RosBridgeRunner:
         self.telemetry_node: Any = None
         self.telemetry_executor: Any = None
         self.telemetry_executor_thread: threading.Thread | None = None
+        self.vr_node: Any = None
+        self.vr_executor: Any = None
+        self.vr_executor_thread: threading.Thread | None = None
         self.control_node: Any = None
         self.control_executor: Any = None
         self.control_executor_thread: threading.Thread | None = None
@@ -100,6 +173,7 @@ class RosBridgeRunner:
         self.hand_executor_thread: threading.Thread | None = None
         self.executor_thread: threading.Thread | None = None
         self.diagnostics_thread: threading.Thread | None = None
+        self.discovery_thread: threading.Thread | None = None
         self._diagnostics_stop = threading.Event()
         self.context: Any = None
         self.robot_api_boundary: Any = None
@@ -187,6 +261,28 @@ class RosBridgeRunner:
                     ex.add_node(n)
                 setattr(self, attr_node, n)
                 setattr(self, attr_exec, ex)
+
+        if not bridge._control_actor_mode:
+            self.vr_node = rclpy.create_node(
+                base_name + "_vr_telemetry",
+                context=self.context,
+                enable_rosout=False,
+                start_parameter_services=False,
+            )
+            self.vr_executor = create_single_threaded_executor(
+                SingleThreadedExecutor, context=self.context
+            )
+            self.vr_executor.add_node(self.vr_node)
+            try:
+                from std_msgs.msg import String as _VrString
+
+                vr_pub = bridge._publisher(
+                    self.node, self.publishers, "/vrdata", "std_msgs/msg/String", _VrString
+                )
+                with bridge._direct_publish_lock:
+                    bridge._direct_string_publishers["/vrdata"] = (vr_pub, _VrString)
+            except Exception:
+                pass
 
         if bridge.camera_topics and not bridge._control_actor_mode:
             self.camera_node = rclpy.create_node(
@@ -482,20 +578,22 @@ class RosBridgeRunner:
                 bridge.on_event(event, event_outputs)
                 bridge._count_telemetry_message()
 
-            target_node = (
-                self.camera_node
-                if is_webrtc_color and self.camera_node is not None
-                else self.telemetry_node
-            )
+            if is_webrtc_color and self.camera_node is not None:
+                target_node = self.camera_node
+                cb_group = None
+            elif topic in _VR_TELEMETRY_TOPICS and self.vr_node is not None:
+                target_node = self.vr_node
+                cb_group = None
+            else:
+                target_node = self.telemetry_node
+                cb_group = bridge._telemetry_callback_group
             self.subscriptions.append(
                 target_node.create_subscription(
                     message_type,
                     topic,
                     bridge._timed_callback("telemetry:" + topic, callback),
                     subscription_qos(item),
-                    callback_group=(
-                        bridge._telemetry_callback_group if not is_webrtc_color else None
-                    ),
+                    callback_group=cb_group,
                 )
             )
             self.subscription_names.append(topic)
@@ -507,13 +605,18 @@ class RosBridgeRunner:
 
             vr_tracker = TopicHealthTracker("/vrdata", "std_msgs/msg/String")
             self.trackers["/vrdata"] = vr_tracker
+            vr_target_node = self.vr_node if self.vr_node is not None else self.telemetry_node
             self.subscriptions.append(
-                self.telemetry_node.create_subscription(
+                vr_target_node.create_subscription(
                     String,
                     "/vrdata",
                     lambda _message: vr_tracker.record_message(time.monotonic()),
-                    qos_profile_sensor_data,
-                    callback_group=bridge._telemetry_callback_group,
+                    subscription_qos(
+                        {"topic": "/vrdata", "type": "std_msgs/msg/String", "qos_reliability": "reliable"}
+                    ),
+                    callback_group=(
+                        None if vr_target_node is self.vr_node else bridge._telemetry_callback_group
+                    ),
                 )
             )
             self.subscription_names.append("/vrdata")
@@ -723,6 +826,7 @@ class RosBridgeRunner:
         for candidate in (
             self.node,
             self.telemetry_node,
+            self.vr_node,
             self.control_node,
             self.command_node,
             self.hand_node,
@@ -743,6 +847,17 @@ class RosBridgeRunner:
             daemon=True,
         )
         self.telemetry_executor_thread.start()
+        if self.vr_executor is not None:
+            def _spin_vr_telemetry() -> None:
+                _elevate_thread_nice(-4)
+                self.vr_executor.spin()
+
+            self.vr_executor_thread = threading.Thread(
+                target=_spin_vr_telemetry,
+                name="ros-vr-telemetry-executor",
+                daemon=True,
+            )
+            self.vr_executor_thread.start()
         for ex, thread_attr, name in (
             (self.control_executor, "control_executor_thread", "ros-control-executor"),
             (self.command_executor, "command_executor_thread", "ros-command-executor"),
@@ -757,8 +872,8 @@ class RosBridgeRunner:
             target=self.executor.spin, name="ros-bridge-executor", daemon=True
         )
         self.executor_thread.start()
+        self._diagnostics_stop.clear()
         if diag_pub is not None:
-            self._diagnostics_stop.clear()
             self.diagnostics_thread = threading.Thread(
                 target=self._diagnostics_publish_loop,
                 args=(diag_pub,),
@@ -767,8 +882,31 @@ class RosBridgeRunner:
             )
             self.diagnostics_thread.start()
 
-        last_discovery = 0.0
-        last_discovered: list[dict[str, Any]] | None = None
+        discovery_node = self.telemetry_node if self.telemetry_node is not None else self.node
+
+        def _discovery_loop() -> None:
+            last_discovered: list[dict[str, Any]] | None = None
+            while not self._diagnostics_stop.is_set() and not bridge._stop.is_set():
+                try:
+                    discovered = [
+                        {"topic": name, "types": types}
+                        for name, types in discovery_node.get_topic_names_and_types()
+                    ]
+                    if discovered != last_discovered:
+                        bridge._set_status(discovered_topics=discovered)
+                        last_discovered = discovered
+                except Exception:
+                    pass
+                self._diagnostics_stop.wait(2.0)
+
+        self.discovery_thread = threading.Thread(
+            target=_discovery_loop,
+            name="ros-discovery-monitor",
+            daemon=True,
+        )
+        self.discovery_thread.start()
+
+        last_dataset_check = 0.0
         try:
             while not bridge._stop.is_set():
                 bridge._drain_commands(
@@ -776,23 +914,21 @@ class RosBridgeRunner:
                 )
                 bridge._tick_replay_alignment(self.node, self.publishers, get_message)
                 now = time.monotonic()
-                if now - last_discovery >= 2.0:
+                if now - last_dataset_check >= 2.0:
                     if self.dataset_process is not None:
                         self.dataset_process.check()
-                    discovered = [
-                        {"topic": name, "types": types}
-                        for name, types in self.node.get_topic_names_and_types()
-                    ]
-                    if discovered != last_discovered:
-                        bridge._set_status(discovered_topics=discovered)
-                        last_discovered = discovered
-                    last_discovery = now
+                    last_dataset_check = now
         finally:
             self._diagnostics_stop.set()
 
     def _teardown(self) -> None:
         bridge = self.bridge
+        with bridge._direct_publish_lock:
+            bridge._direct_string_publishers.clear()
         self._diagnostics_stop.set()
+        if self.discovery_thread is not None:
+            self.discovery_thread.join(timeout=3.0)
+            self.discovery_thread = None
         if self.diagnostics_thread is not None:
             self.diagnostics_thread.join(timeout=5.0)
             self.diagnostics_thread = None
@@ -860,6 +996,7 @@ class RosBridgeRunner:
         # onto node callback_groups/waitables, and before removing or destroying nodes.
         for ex, thread in (
             (self.telemetry_executor, self.telemetry_executor_thread),
+            (self.vr_executor, self.vr_executor_thread),
             (self.control_executor, self.control_executor_thread),
             (self.command_executor, self.command_executor_thread),
             (self.hand_executor, self.hand_executor_thread),
@@ -904,6 +1041,7 @@ class RosBridgeRunner:
         destroyed_nodes: set[int] = set()
         for ex, n in (
             (self.telemetry_executor, self.telemetry_node),
+            (self.vr_executor, self.vr_node),
             (self.camera_executor, self.camera_node),
             (self.command_executor, self.command_node),
             (self.hand_executor, self.hand_node),

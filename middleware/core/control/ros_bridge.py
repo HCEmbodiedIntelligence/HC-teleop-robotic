@@ -93,6 +93,8 @@ class RosBridge:
         self._commands: queue.Queue[tuple[str, Any]] = queue.Queue(maxsize=1000)
         self._thread: threading.Thread | None = None
         self._lock = threading.RLock()
+        self._direct_publish_lock = threading.Lock()
+        self._direct_string_publishers: dict[str, tuple[Any, Any]] = {}
         self._callback_timing_lock = threading.Lock()
         self._telemetry_count_lock = threading.Lock()
         self._telemetry_messages = 0
@@ -396,6 +398,24 @@ class RosBridge:
         with self._lock:
             if self._publish_blocked_by_safety_locked(topic, msg_type, data):
                 return False
+        if (
+            not self._control_actor_mode
+            and msg_type == "std_msgs/msg/String"
+            and len(data) == 1
+            and isinstance(data.get("data"), str)
+        ):
+            with self._direct_publish_lock:
+                entry = self._direct_string_publishers.get(topic)
+                if entry is not None and not self._stop.is_set():
+                    publisher, message_type = entry
+                    try:
+                        publisher.publish(message_type(data=data["data"]))
+                        return True
+                    except Exception as exc:
+                        self._set_status(
+                            error=f"publish failed: {type(exc).__name__}: {exc}"
+                        )
+                        return False
         return self._enqueue("publish", (topic, msg_type, data))
 
     def submit_jog_command(self, payload: dict[str, Any]) -> bool:

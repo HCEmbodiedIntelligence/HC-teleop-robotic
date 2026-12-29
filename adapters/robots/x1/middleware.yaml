@@ -315,6 +315,7 @@ ros:
     - websocket
     max_hz: 0.0
     event_max_hz: 10.0
+    qos_reliability: reliable
   - topic: /control/solver/joint_targets
     description: 逆解控制器输出的关节目标，尚未经过最终命令仲裁
     type: sensor_msgs/msg/JointState
@@ -447,6 +448,7 @@ ros:
     - record
     max_hz: 0.0
     event_max_hz: 10.0
+    qos_reliability: reliable
   - topic: /control/joint_cmd
     description: smoother 实际下发给机器人的最终关节指令
     type: sensor_msgs/msg/JointState

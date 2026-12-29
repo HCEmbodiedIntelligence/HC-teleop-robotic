@@ -1196,8 +1196,16 @@ class CommandDispatcher:
                     publisher = bridge._publisher(
                         node, publishers, topic, msg_type_name, message_type
                     )
-                    message = message_type()
-                    set_message_fields(message, data)
+                    if (
+                        msg_type_name == "std_msgs/msg/String"
+                        and isinstance(data, dict)
+                        and len(data) == 1
+                        and isinstance(data.get("data"), str)
+                    ):
+                        message = message_type(data=data["data"])
+                    else:
+                        message = message_type()
+                        set_message_fields(message, data)
                     bridge._actor_checkpoint()
                     if not bridge._actor_queue_item_allowed(item):
                         continue
@@ -1367,6 +1375,14 @@ class CommandDispatcher:
                         if topic == "/status/control/ownership"
                         else DurabilityPolicy.VOLATILE
                     ),
+                )
+            elif topic in {"/vrdata", "/vrhand"}:
+                from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+
+                qos = QoSProfile(
+                    depth=32,
+                    reliability=ReliabilityPolicy.RELIABLE,
+                    durability=DurabilityPolicy.VOLATILE,
                 )
             publishers[key] = node.create_publisher(message_type, topic, qos)
         return publishers[key]

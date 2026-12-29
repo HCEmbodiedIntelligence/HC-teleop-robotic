@@ -709,7 +709,11 @@ class MiddlewareRuntime:
         if "udp" in outputs and self.vr is not None:
             self.vr.send_event(event)
         if "websocket" in outputs and self.loop is not None:
-            self.loop.call_soon_threadsafe(self._schedule_broadcast, event)
+            # Skip cross-thread asyncio wakeups for high-rate streaming frames when no browser is connected.
+            broadcaster = getattr(self, "broadcaster", None)
+            has_clients = bool(getattr(broadcaster, "clients", True))
+            if has_clients or event.get("kind") not in ("ros_message", "vr_pose"):
+                self.loop.call_soon_threadsafe(self._schedule_broadcast, event)
 
     def _schedule_broadcast(self, event: dict[str, Any]) -> None:
         self.broadcaster.schedule(event)

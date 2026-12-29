@@ -581,8 +581,21 @@ class VrGateway:
             )
             self.on_timeout(f"VR pose sample stale for {sample_elapsed * 1000:.0f} ms")
 
+    @staticmethod
+    def _elevate_vr_thread_nice(target_nice: int = -5) -> None:
+        """Best-effort Linux per-thread nice elevation for low-jitter 60 Hz VR ingress."""
+        if not hasattr(os, "setpriority") or not hasattr(threading, "get_native_id"):
+            return
+        try:
+            tid = threading.get_native_id()
+            if os.getpriority(os.PRIO_PROCESS, tid) > target_nice:
+                os.setpriority(os.PRIO_PROCESS, tid, target_nice)
+        except OSError:
+            pass
+
     def _run(self) -> None:
         """网络主循环线程入口：创建套接字、多路复用收包及派发看门狗检查。"""
+        self._elevate_vr_thread_nice(-5)
         pose_socket = discovery_socket = hand_socket = None
         try:
             pose_socket, pose_packet_info = self._open_udp_socket(
@@ -728,6 +741,7 @@ class VrGateway:
 
     def _process_poses(self) -> None:
         """位姿消费处理线程：在独立线程中执行下游 ROS 控制发布、Web 广播和手柄事件解析。"""
+        self._elevate_vr_thread_nice(-5)
         web_interval = 1.0 / max(1.0, float(self.config.get("web_pose_hz", 30.0)))
         last_web_emit = 0.0
         while not self._stop.is_set():

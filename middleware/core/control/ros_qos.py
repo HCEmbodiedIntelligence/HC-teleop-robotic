@@ -11,14 +11,30 @@ def subscription_qos(item: dict[str, Any]):
         return QoSProfile(depth=100, reliability=ReliabilityPolicy.RELIABLE,
                           durability=DurabilityPolicy.TRANSIENT_LOCAL)
 
+    topic = str(item.get("topic") or "").strip()
+    if topic in {"/vrdata", "/vrhand"}:
+        # 60 Hz VR pose/hand telemetry streams must survive short GIL or media
+        # scheduling pauses without overflowing a shallow BEST_EFFORT depth=5 queue.
+        reliability = (
+            ReliabilityPolicy.BEST_EFFORT
+            if item.get("qos_reliability") == "best_effort"
+            else ReliabilityPolicy.RELIABLE
+        )
+        return QoSProfile(depth=32, reliability=reliability)
+
     if item.get("qos_reliability") == "reliable":
         # A single latest sample avoids building a stale-video backlog.
         # State telemetry topics need a modest buffer to prevent dropping during JSON/WS dispatch.
-        depth = 10 if item.get("type") in {
+        if topic == "/observation/headset/pose":
+            depth = 32
+        elif item.get("type") in {
             "sensor_msgs/msg/JointState",
             "geometry_msgs/msg/PoseArray",
             "geometry_msgs/msg/PoseStamped",
-        } else 1
+        }:
+            depth = 10
+        else:
+            depth = 1
         return QoSProfile(depth=depth, reliability=ReliabilityPolicy.RELIABLE)
     return qos_profile_sensor_data
 
