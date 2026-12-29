@@ -138,6 +138,25 @@ def test_build_deb_produces_valid_readonly_installable_package(tmp_path):
     installed_app = extract_dir / "opt/hc-teleop-robotic"
     assert not (installed_app / ".git").exists()
 
+    # Verify zero build-host paths remain in relocated install_motion text files (including extensionless ament_index)
+    install_motion = installed_app / "install_motion"
+    if install_motion.is_dir():
+        repo_str = str(REPO_ROOT.resolve())
+        leaked = []
+        for fpath in install_motion.rglob("*"):
+            if not fpath.is_file() or fpath.is_symlink():
+                continue
+            blob = fpath.read_bytes()
+            if b"\x00" in blob:
+                continue
+            try:
+                text = blob.decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+            if repo_str in text:
+                leaked.append(str(fpath.relative_to(installed_app)))
+        assert not leaked, f"Leaked build-host path in packaged text files: {leaked}"
+
     # Make extracted prefix strictly read-only to simulate root-owned /opt install
     def _chmod_ro(root: Path):
         for p in sorted(root.rglob("*"), reverse=True):

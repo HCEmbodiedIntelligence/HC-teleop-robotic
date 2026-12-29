@@ -24,7 +24,7 @@ class DatasetTopics:
             reliability=ReliabilityPolicy.BEST_EFFORT,
         )
         joint_sub_qos = QoSProfile(
-            depth=128,
+            depth=64,
             history=HistoryPolicy.KEEP_LAST,
             reliability=ReliabilityPolicy.BEST_EFFORT,
         )
@@ -77,7 +77,7 @@ class DatasetTopics:
                     sub_handle = getattr(sub_obj, 'handle', None)
                     if sub_handle is None or not callable(getattr(sub_handle, 'take_message', None)):
                         return
-                    for _ in range(31):
+                    for _ in range(3):
                         try:
                             with sub_handle:
                                 extra = sub_handle.take_message(_cls, True)

@@ -266,7 +266,7 @@ if [[ -n "${MOTION_INSTALL_SRC}" && -d "${MOTION_INSTALL_SRC}" ]]; then
     --exclude='*.pyc' \
     -cf - . | tar -C "${APP_DST}/install_motion" -xf -
 
-  # Relocate any absolute build-host prefix paths inside colcon setup/package scripts
+  # Relocate any absolute build-host prefix paths inside colcon setup/package/ament_index files
   /usr/bin/python3 - "${APP_DST}/install_motion" "${MOTION_INSTALL_REAL}" "${PREFIX}/install_motion" <<'PY'
 from pathlib import Path
 import sys
@@ -274,13 +274,21 @@ import sys
 root = Path(sys.argv[1])
 old_prefix = sys.argv[2]
 new_prefix = sys.argv[3]
-text_exts = {".sh", ".bash", ".zsh", ".ps1", ".dsv", ".cmake", ".pc"}
+text_exts = {".sh", ".bash", ".zsh", ".ps1", ".dsv", ".cmake", ".pc", ".txt", ".py", ".xml", ".json", ".yaml", ".yml"}
 for path in root.rglob("*"):
-    if not path.is_file() or path.suffix not in text_exts:
+    if not path.is_file() or path.is_symlink():
+        continue
+    if path.suffix not in text_exts and "ament_index" not in path.parts:
         continue
     try:
-        raw = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
+        blob = path.read_bytes()
+    except OSError:
+        continue
+    if b"\x00" in blob:
+        continue
+    try:
+        raw = blob.decode("utf-8")
+    except UnicodeDecodeError:
         continue
     if old_prefix in raw:
         path.write_text(raw.replace(old_prefix, new_prefix), encoding="utf-8")
@@ -298,7 +306,7 @@ PY
     done
   fi
 
-  # Normalize RUNPATH on motion executables if patchelf is available
+  # Normalize RUNPATH on motion executables and Python interface libraries if patchelf is available
   if command -v patchelf >/dev/null 2>&1; then
     for bin_rel in \
       "install_motion/humanoid_motion_server/lib/humanoid_motion_server/humanoid_motion_control_node" \
@@ -308,6 +316,11 @@ PY
           "${APP_DST}/${bin_rel}" 2>/dev/null || true
       fi
     done
+    while IFS= read -r so_file; do
+      [[ -f "${so_file}" ]] || continue
+      patchelf --set-rpath '$ORIGIN:$ORIGIN/../../../../lib:/opt/ros/humble/lib:/opt/ros/humble/lib/aarch64-linux-gnu:/opt/ros/humble/lib/x86_64-linux-gnu' \
+        "${so_file}" 2>/dev/null || true
+    done < <(find "${APP_DST}/install_motion/humanoid_motion_interfaces" -type f -name '*.so*' 2>/dev/null || true)
   fi
 fi
 
