@@ -244,7 +244,11 @@ class SafetyController:
                 envelope(
                     "safety_stop",
                     "middleware",
-                    {"reason": reason, "cause_event_id": cause["event_id"]},
+                    {
+                        "reason": reason,
+                        "cause_event_id": cause["event_id"],
+                        "safety_generation": int(getattr(runtime, "_safety_event_generation", 0)),
+                    },
                 ),
                 ["websocket", "udp"],
             )

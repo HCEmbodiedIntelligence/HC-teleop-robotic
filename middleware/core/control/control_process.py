@@ -144,6 +144,7 @@ class CoreProcessClient:
             command_mux=dict(output_enabled=False),
         )
         self._lock, self._pending_lock = threading.RLock(), threading.Lock()
+        self._stop_lock = threading.Lock()
         self._pending, self._request_seq = {}, 0
         self._failure = ""
         self._fallback_completed = threading.Event()
@@ -156,6 +157,11 @@ class CoreProcessClient:
         self._last_hook_done = 0
         self._hook_context = threading.local()
         self._last_snapshot_received = time.monotonic()
+        self._partial_field_mono = {
+            "ownership": 0,
+            "recovery_pending": 0,
+            "authorization_fence": 0,
+        }
 
     def snapshot(self):
         with self._lock:
@@ -175,6 +181,10 @@ class CoreProcessClient:
         if failure:
             result.update(state="error", error=failure)
             result.setdefault("command_mux", {})["output_enabled"] = False
+            own = result.setdefault("ownership", {})
+            if isinstance(own, dict) and str(own.get("state") or "").upper() not in {"", "OFF"}:
+                own["state"] = "ESTOP"
+                own["reason"] = failure
         result["isolated_control_process"] = True
         return result
 
@@ -275,10 +285,16 @@ class CoreProcessClient:
         if value:
             with self._lock:
                 self._last_snapshot_received = time.monotonic()
-                if value.get("snapshot_monotonic_ns", 0) >= self._cache.get(
-                    "snapshot_monotonic_ns", 0
-                ):
-                    self._cache = value
+                new_mono = int(value.get("snapshot_monotonic_ns") or 0)
+                cur_mono = int(self._cache.get("snapshot_monotonic_ns") or 0)
+                if new_mono >= cur_mono:
+                    merged = dict(value)
+                    for key, key_mono in self._partial_field_mono.items():
+                        if key_mono > new_mono and key in self._cache:
+                            merged[key] = self._cache[key]
+                        else:
+                            self._partial_field_mono[key] = max(key_mono, new_mono)
+                    self._cache = merged
 
     def start(self, timeout=15.0):
         if self.process is not None:
@@ -425,20 +441,21 @@ class CoreProcessClient:
                 with self._lock:
                     cur_mono = int(self._cache.get("snapshot_monotonic_ns") or 0)
                     reply_mono = int(reply.get("snapshot_monotonic_ns") or 0)
-                    if reply_mono >= cur_mono:
-                        updates = {}
-                        if "ownership" in reply:
-                            updates["ownership"] = reply["ownership"]
-                        if "recovery_pending" in reply:
-                            updates["recovery_pending"] = bool(reply["recovery_pending"])
-                        if "authorization_fence" in reply:
-                            updates["authorization_fence"] = reply["authorization_fence"]
-                        if "snapshot_monotonic_ns" in reply:
-                            updates["snapshot_monotonic_ns"] = reply_mono
-                        elif "snapshot_monotonic_ns" not in self._cache:
-                            updates["snapshot_monotonic_ns"] = 0
-                        if updates:
-                            self._cache = {**self._cache, **updates}
+                    updates = {}
+                    for key in ("ownership", "recovery_pending", "authorization_fence"):
+                        if key in reply:
+                            key_watermark = max(cur_mono, self._partial_field_mono[key])
+                            if reply_mono >= key_watermark:
+                                updates[key] = (
+                                    bool(reply[key])
+                                    if key == "recovery_pending"
+                                    else reply[key]
+                                )
+                                self._partial_field_mono[key] = max(
+                                    self._partial_field_mono[key], reply_mono
+                                )
+                    if updates:
+                        self._cache = {**self._cache, **updates}
                 with self._pending_lock:
                     pending = self._pending.get(reply["id"])
                     if pending is not None:
@@ -446,16 +463,28 @@ class CoreProcessClient:
                         pending[0].set()
             except queue.Empty:
                 pass
+            except (ValueError, OSError, EOFError):
+                if self._stopped.is_set():
+                    break
             while True:
                 try:
                     self._cache_snapshot(self.channels["status"].get_nowait())
                 except queue.Empty:
+                    break
+                except (ValueError, OSError, EOFError):
+                    if self._stopped.is_set():
+                        return
                     break
             if (
                 not self._closing
                 and self.process is not None
                 and not self.process.is_alive()
             ):
+                while True:
+                    try:
+                        self._cache_snapshot(self.channels["status"].get_nowait())
+                    except (queue.Empty, ValueError, OSError, EOFError):
+                        break
                 child_err = self._cache.get("error") if self._cache.get("state") == "error" else ""
                 msg = (
                     f"control process exited: {child_err}; explicit restart required"
@@ -495,7 +524,7 @@ class CoreProcessClient:
                 while True:
                     try:
                         self._cache_snapshot(self.channels["status"].get_nowait())
-                    except queue.Empty:
+                    except (queue.Empty, ValueError, OSError, EOFError):
                         break
                 child_err = self._cache.get("error") if self._cache.get("state") == "error" else ""
                 msg = (
@@ -519,6 +548,9 @@ class CoreProcessClient:
                 self.on_event(event, outputs)
             except queue.Empty:
                 pass
+            except (ValueError, OSError, EOFError):
+                if self._stopped.is_set():
+                    break
             except Exception:
                 pass
 
@@ -535,6 +567,12 @@ class CoreProcessClient:
                         )
             except queue.Empty:
                 continue
+            except (ValueError, OSError, EOFError) as exc:
+                if self._stopped.is_set():
+                    break
+                with self._lock:
+                    self._observer_ros_errors += 1
+                    self._observer_ros_last_error = str(exc)
             except Exception as exc:
                 with self._lock:
                     self._observer_ros_errors += 1
@@ -546,6 +584,10 @@ class CoreProcessClient:
             try:
                 item = self.channels["hooks"].get(timeout=0.05)
             except queue.Empty:
+                continue
+            except (ValueError, OSError, EOFError):
+                if self._stopped.is_set():
+                    break
                 continue
             sequence, kind, name = item["sequence"], item["kind"], item["name"]
             self._hook_context.clock_ns = item["clock_ns"]
@@ -608,24 +650,45 @@ class CoreProcessClient:
                 self._hook_condition.wait(remaining)
 
     def stop(self):
-        if self.process is None:
-            return
-        self._closing = True
-        try:
-            if self.process.is_alive():
-                if not self._failure:
-                    try:
-                        self.call("shutdown", urgent=True)
-                    except RuntimeError as exc:
-                        self._failed(str(exc))
-                self.process.join(3.0)
-            if self.process.is_alive():
-                self.process.terminate()
-                self.process.join(2.0)
-        finally:
-            self._stopped.set()
-            for value in self.channels.values():
-                if hasattr(value, "cancel_join_thread"):
-                    value.cancel_join_thread()
-            for thread in self._threads:
-                thread.join(1.0)
+        with self._stop_lock:
+            proc = self.process
+            self._closing = True
+            try:
+                if proc is not None:
+                    if proc.is_alive():
+                        if not self._failure:
+                            try:
+                                self.call("shutdown", urgent=True)
+                            except RuntimeError:
+                                # Intentional shutdown: do not trigger spurious
+                                # failure/fallback E-Stop if the child exited first.
+                                pass
+                        proc.join(3.0)
+                    if proc.is_alive():
+                        proc.terminate()
+                        proc.join(2.0)
+                    if proc.is_alive() and hasattr(proc, "kill"):
+                        proc.kill()
+                        proc.join(1.0)
+            finally:
+                self._stopped.set()
+                for value in self.channels.values():
+                    if hasattr(value, "cancel_join_thread"):
+                        try:
+                            value.cancel_join_thread()
+                        except Exception:
+                            pass
+                still_alive = []
+                for thread in list(self._threads):
+                    thread.join(1.0)
+                    if thread.is_alive():
+                        still_alive.append(thread)
+                self._threads = still_alive
+                if not still_alive:
+                    for value in self.channels.values():
+                        if hasattr(value, "close"):
+                            try:
+                                value.close()
+                            except Exception:
+                                pass
+                self.process = None

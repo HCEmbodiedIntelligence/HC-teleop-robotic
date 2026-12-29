@@ -42,6 +42,9 @@ class RemoteOwnership:
         stamp = getattr(self._client._hook_context, "clock_ns", None)
         if stamp is not None:
             return stamp
+        cfg = getattr(self._client, "config", None)
+        if isinstance(cfg, dict) and not cfg.get("enabled", True):
+            return time.time_ns()
         if not self._client._closing and not self._client._failure:
             return self._client.call("clock")
         stamp = self.snapshot().get("published_stamp_ns")
@@ -49,9 +52,13 @@ class RemoteOwnership:
             raise RuntimeError("control clock unavailable")
         return stamp
 
+    def _ros_disabled(self) -> bool:
+        cfg = getattr(self._client, "config", None)
+        return isinstance(cfg, dict) and not cfg.get("enabled", True)
+
     @property
     def active(self) -> bool:
-        if self._client._failure:
+        if self._client._failure or self._ros_disabled():
             return False
         try:
             return bool(self._client._shared_value("ownership_active"))
@@ -61,6 +68,8 @@ class RemoteOwnership:
     def __getattr__(self, name: str) -> Any:
         if name in _OWNER_METHODS:
             def invoke(*args: Any, expected_fence: Any = None, **kwargs: Any) -> Any:
+                if self._ros_disabled():
+                    return False
                 urgent = name in {"disable", "hold", "fault", "input_lost"}
                 negative_generation = None
                 if name in {"disable", "hold", "fault"}:
@@ -146,9 +155,19 @@ class RemotePublicationCapture:
             result["error"] = self._error or self.client._failure
         return result
 
+    def _ros_disabled(self) -> bool:
+        cfg = getattr(self.client, "config", None)
+        return isinstance(cfg, dict) and not cfg.get("enabled", True)
+
     def begin_generation(self, **kwargs: Any) -> Any:
         if self._closed:
             raise RuntimeError("publication capture is closed")
+        if self._ros_disabled():
+            gen = int(self._last.get("generation", 0)) + 1
+            self._last["generation"] = gen
+            self._admission_fence = None
+            self._error = ""
+            return gen
         generation = self.client.call(
             "capture_begin", selected=bool(self.selected()), **kwargs
         )
@@ -159,7 +178,7 @@ class RemotePublicationCapture:
     def close_admission(self) -> tuple[int, int]:
         if self._admission_fence is not None:
             return self._admission_fence
-        if self._closed:
+        if self._closed or self._ros_disabled():
             self._admission_fence = time.time_ns(), time.monotonic_ns()
             return self._admission_fence
         try:
@@ -175,6 +194,8 @@ class RemotePublicationCapture:
 
     def end_generation(self, timeout: float = 10.0) -> None:
         self.close_admission()
+        if self._ros_disabled():
+            return
         deadline = time.monotonic() + timeout
         while not self._closed:
             try:
@@ -197,7 +218,8 @@ class RemotePublicationCapture:
             return
         self.end_generation()
         if (
-            not self._error
+            not self._ros_disabled()
+            and not self._error
             and not self._last["inflight"]
             and not self._last["pending_ingress"]
         ):
@@ -267,8 +289,16 @@ class IsolatedRosBridge:
             "std_msgs/msg/Bool",
             {"data": True},
         )
+        closing = bool(getattr(self._client, "_closing", False))
 
         def log_failure() -> None:
+            if not closing and not getattr(self._client, "_closing", False):
+                hook = getattr(self, "_external_estop_hook", None)
+                if callable(hook):
+                    try:
+                        hook(reason)
+                    except Exception:
+                        pass
             self.on_event(
                 {
                     "kind": "log",
@@ -294,6 +324,9 @@ class IsolatedRosBridge:
         return self._publication_capture
 
     def start(self) -> None:
+        if not self.config.get("enabled", True):
+            self._telemetry.start()
+            return
         self._telemetry.start()
         try:
             self._client.start()
@@ -318,6 +351,10 @@ class IsolatedRosBridge:
 
     def status(self) -> dict[str, Any]:
         result = self._telemetry.status()
+        cfg = getattr(self, "config", None)
+        if isinstance(cfg, dict) and not cfg.get("enabled", True):
+            result["isolated_control_process"] = True
+            return result
         core = self._client.snapshot()
         for key in (
             "command_mux",
@@ -385,15 +422,19 @@ class IsolatedRosBridge:
         if t == stop_topic or t == "/control/emergency_stop" or t.endswith("/emergency_stop"):
             if data.get("data") is True:
                 reason = "explicit emergency stop publication"
+                if self._ros_disabled():
+                    return self._telemetry.emergency_stop(t, reason)
                 hook = getattr(self, "_external_estop_hook", None)
                 if callable(hook):
                     hook(reason)
                     if t != stop_topic:
                         return self.emergency_stop(t, reason)
-                    return True
+                    return not bool(self._client._failure)
                 return self.emergency_stop(t, reason)
             return False
         if t.startswith(_CONTROL_PREFIXES) or t == "/io_teleop/joint_cmd":
+            if self._ros_disabled():
+                return self._telemetry.publish(t, msg_type, data)
             try:
                 return self._client.call(
                     "publish", t, msg_type, data, expected_fence=expected_fence
@@ -404,6 +445,8 @@ class IsolatedRosBridge:
 
     def publish_raw(self, topic: str, msg_type: str, raw_data: Any, *, expected_fence: Any = None) -> Any:
         if str(topic).startswith(_CONTROL_PREFIXES) or str(topic) == "/io_teleop/joint_cmd":
+            if self._ros_disabled():
+                return self._telemetry.publish_raw(topic, msg_type, raw_data)
             if expected_fence is not None:
                 return self._client.call(
                     "publish_raw", topic, msg_type, raw_data, expected_fence=expected_fence
@@ -416,14 +459,36 @@ class IsolatedRosBridge:
         return ControlWorkerHost._is_non_motion_jog_payload(payload)
 
     def submit_jog_command(self, payload: dict[str, Any], *, expected_fence: Any = None) -> bool:
+        if self._ros_disabled():
+            return False
         non_motion = self._is_non_motion_jog_payload(payload)
         fence = None if non_motion else (expected_fence or self.authorization_fence())
         try:
-            return bool(
-                self._client.call("submit_jog_command", payload, expected_fence=fence)
+            ok = bool(
+                self._client.call(
+                    "submit_jog_command",
+                    payload,
+                    expected_fence=fence,
+                    urgent=non_motion,
+                )
             )
         except (ValueError, RuntimeError):
-            return False
+            ok = False
+        if not ok and isinstance(payload, dict):
+            op = str(payload.get("op") or "").strip()
+            is_base_stop = op == "base_stop" or (op == "base" and non_motion)
+            if is_base_stop:
+                try:
+                    return bool(
+                        self._telemetry.publish(
+                            "/action/base/command",
+                            "std_msgs/msg/Float64MultiArray",
+                            {"data": [0.0, 0.0, 0.0]},
+                        )
+                    )
+                except Exception:
+                    return False
+        return ok
 
     _SIMPLE_FORWARD_OPS = frozenset(
         {
@@ -448,6 +513,10 @@ class IsolatedRosBridge:
         }
     )
 
+    def _ros_disabled(self) -> bool:
+        cfg = getattr(self, "config", None)
+        return isinstance(cfg, dict) and not cfg.get("enabled", True)
+
     def _rpc(
         self,
         op: str,
@@ -457,6 +526,11 @@ class IsolatedRosBridge:
         revoke: bool = False,
         **kwargs: Any,
     ) -> Any:
+        if self._ros_disabled():
+            target = getattr(self._telemetry, op, None)
+            if callable(target):
+                return target(*args, **kwargs)
+            return False
         generation = self._client.revoke_intent() if revoke else None
         return self._client.call(
             op,
@@ -469,6 +543,10 @@ class IsolatedRosBridge:
 
     def __getattr__(self, name: str) -> Any:
         if name in self._SIMPLE_FORWARD_OPS:
+            if self._ros_disabled():
+                target = getattr(self._telemetry, name, None)
+                if callable(target):
+                    return target
             return lambda: self._client.call(name)
         if name in self._TELEMETRY_READONLY_ATTRS:
             try:
@@ -486,6 +564,8 @@ class IsolatedRosBridge:
         return self._rpc("start_replay_alignment", arm_raw, hand_raws, expected_fence=expected_fence)
 
     def emergency_stop(self, topic: str, reason: str) -> bool:
+        if self._ros_disabled():
+            return self._telemetry.emergency_stop(topic, reason)
         generation = self._client.revoke_intent()
         return self._client.notify(
             "emergency_stop", topic, reason, negative_generation=generation
@@ -538,6 +618,8 @@ class IsolatedRosBridge:
         return self._rpc("end_replay", require_reset, urgent=True, revoke=True)
 
     def control_ready(self) -> bool:
+        if self._ros_disabled():
+            return False
         return bool(self._client.snapshot().get("control_ready"))
 
     def apply_intervention(
@@ -560,6 +642,8 @@ class IsolatedRosBridge:
         )
 
     def flush_recording_events(self, timeout: float = 2.0) -> None:
+        if self._ros_disabled():
+            return
         return self._client.flush_recording_events(timeout)
 
 

@@ -31,10 +31,21 @@ class CorrectionSupport:
                 raise
             return session.status()
 
-    def stop_corrections(self):
+    def stop_corrections(self, *, force: bool = False):
         with self.correction_lock:
             if self.corrections is not None:
-                self.corrections.stop()
+                session = self.corrections
+                try:
+                    if force:
+                        try:
+                            session.stop(force=True)
+                        except TypeError:
+                            session.stop()
+                    else:
+                        session.stop()
+                finally:
+                    if force:
+                        self.corrections = None
                 self.corrections = None
 
     def correction_open(self, token, stamp_ns):

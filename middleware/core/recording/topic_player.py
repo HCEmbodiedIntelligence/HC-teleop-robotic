@@ -686,9 +686,13 @@ class TopicPlayer:
         if not self._replay_interlock_armed:
             return
         ros = self._get_ros()
-        if ros is not None and hasattr(ros, "end_replay"):
-            ros.end_replay(require_reset=require_reset)
-        self._replay_interlock_armed = False
+        try:
+            if ros is not None and hasattr(ros, "end_replay"):
+                ros.end_replay(require_reset=require_reset)
+        except RuntimeError as exc:
+            logger.warning("failed to release replay interlock cleanly: %s", exc)
+        finally:
+            self._replay_interlock_armed = False
 
     def _replay_current(self, generation, stop_event):
         with self._lock:

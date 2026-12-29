@@ -390,7 +390,7 @@ class LegacyTopicControl:
             set(self.arm_fields) | self.model_only_joints | set(extra_allowed)
         )
 
-    def program(self, message, channel):
+    def program(self, message, channel) -> bool:
         try:
             if channel in self.hands and self.gripper_mode:
                 values = self.values(message)
@@ -401,9 +401,9 @@ class LegacyTopicControl:
                     token = self.bridge.ownership.token if self.bridge.ownership.active else None
                     if not self.bridge.ownership.active or self.bridge.ownership.state != 'AUTO':
                         self.diagnostics['program_blocked_authority_'+channel] += 1
-                        return
-                self.bridge.forward_live_command('motion', selected, self.hand_publishers[channel], token)
-                return
+                        return False
+                res = self.bridge.forward_live_command('motion', selected, self.hand_publishers[channel], token)
+                return True if res is None else bool(res)
             values = self.values(message, allow_missing=self._is_full_arm_layout(message.name))
             names = set(values)
             fields = self.arm_fields if channel == 'arms' else self.hand_fields(channel)
@@ -416,10 +416,12 @@ class LegacyTopicControl:
                 token = self.bridge.ownership.token if self.bridge.ownership.active else None
                 if not self.bridge.ownership.active or self.bridge.ownership.state != 'AUTO':
                     self.diagnostics['program_blocked_authority_'+channel] += 1
-                    return
-            self.bridge.forward_live_command('motion', selected, self.publish_selected, token)
+                    return False
+            res = self.bridge.forward_live_command('motion', selected, self.publish_selected, token)
+            return True if res is None else bool(res)
         except (ValueError, TypeError) as exc:
             self.reject(str(exc))
+            return False
 
     def reject(self, reason):
         """Retain the latest rejection even if the next target succeeds."""

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import json
+import math
 import multiprocessing as mp
 import os
 from pathlib import Path
@@ -48,6 +49,25 @@ from .mcap_writer_worker import (
 )
 from .recorder_catalog_mixin import TopicRecorderCatalogMixin
 from .takeover_log import takeover_path
+
+_DEFAULT_WRITER_READY_TIMEOUT_SEC = 15.0
+
+
+def _resolve_writer_ready_timeout_sec(config: dict[str, Any]) -> float:
+    raw = config.get("writer_ready_timeout_sec")
+    if raw is None or raw == "":
+        raw = os.environ.get("HC_MCAP_WRITER_READY_TIMEOUT_SEC", "").strip()
+        if not raw:
+            return _DEFAULT_WRITER_READY_TIMEOUT_SEC
+    if isinstance(raw, bool):
+        return _DEFAULT_WRITER_READY_TIMEOUT_SEC
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return _DEFAULT_WRITER_READY_TIMEOUT_SEC
+    if not math.isfinite(value) or value <= 0.0:
+        return _DEFAULT_WRITER_READY_TIMEOUT_SEC
+    return value
 
 
 class TopicRecorder(TopicRecorderCatalogMixin, CorrectionSupport):
@@ -158,6 +178,7 @@ class TopicRecorder(TopicRecorderCatalogMixin, CorrectionSupport):
             self._startup_align_timeout_sec = max(0.0, float(raw_align))
         except (TypeError, ValueError):
             self._startup_align_timeout_sec = 0.35
+        self._writer_ready_timeout_sec = _resolve_writer_ready_timeout_sec(config)
         self._inspection_cache: dict[str, tuple[tuple[int, int], dict[str, Any]]] = {}
         self._inspection_process: Any = None
 
@@ -332,12 +353,18 @@ class TopicRecorder(TopicRecorderCatalogMixin, CorrectionSupport):
                     daemon=True,
                 )
                 process.start()
-            if not self._ready_event.wait(timeout=5.0):
+            ready_timeout = self._writer_ready_timeout_sec
+            if not self._ready_event.wait(timeout=ready_timeout):
                 process.terminate()
                 process.join(timeout=2.0)
+                if process.is_alive():
+                    process.kill()
+                    process.join(timeout=1.0)
                 with self._lock:
                     self._process = None
-                raise TimeoutError("MCAP writer did not become ready within 5 seconds")
+                raise TimeoutError(
+                    f"MCAP writer did not become ready within {ready_timeout:g} seconds"
+                )
             if not process.is_alive():
                 try:
                     last_error = self._error_queue.get_nowait()
@@ -383,7 +410,7 @@ class TopicRecorder(TopicRecorderCatalogMixin, CorrectionSupport):
                     self._capture_window.request_stop()
         return self._capture_window.snapshot()
 
-    def stop(self) -> dict[str, Any]:
+    def stop(self, *, start_export: bool = True) -> dict[str, Any]:
         with self._lifecycle_lock:
             self.request_capture_stop()
             capture = self.publication_capture
@@ -443,7 +470,16 @@ class TopicRecorder(TopicRecorderCatalogMixin, CorrectionSupport):
             # for a sentinel, nor can Queue.empty() finish before a feeder flushes.
             with self._ingress_lock:
                 self._accepting_event.clear()
-                takeover_write = self.takeovers.finish(self.path) if self.takeovers else None
+                takeover_write = None
+                if self.takeovers:
+                    try:
+                        takeover_write = self.takeovers.finish(self.path)
+                    except (RuntimeError, OSError, ValueError) as exc:
+                        with self._lock:
+                            self._last_error = (
+                                self._last_error
+                                or f"Failed to finish takeover times: {exc}"
+                            )
                 self._finish_event.set()
             if self._reusable:
                 while not self._finished_event.wait(timeout=0.1):
@@ -490,7 +526,7 @@ class TopicRecorder(TopicRecorderCatalogMixin, CorrectionSupport):
                     )
                 except OSError:
                     pass
-            if self.save_format in ("lerobot", "both") and not last_error:
+            if start_export and self.save_format in ("lerobot", "both") and not last_error:
                 self._start_lerobot_export()
             return self.status()
 
@@ -610,16 +646,46 @@ class TopicRecorder(TopicRecorderCatalogMixin, CorrectionSupport):
 
     def shutdown(self):
         if self.corrections:
-            self.stop_corrections()
+            try:
+                self.stop_corrections(force=True)
+            except Exception:
+                pass
         try:
-            result = self.stop()
+            try:
+                result = self.stop(start_export=False)
+            except (RuntimeError, ValueError, OSError):
+                result = self.status()
             if self.publication_capture is not None:
-                self.publication_capture.close()
+                try:
+                    self.publication_capture.close()
+                except Exception:
+                    pass
             return result
         finally:
+            if self._export_process is not None:
+                try:
+                    if self._export_process.poll() is None:
+                        self._export_process.terminate()
+                        try:
+                            self._export_process.wait(timeout=2)
+                        except subprocess.TimeoutExpired:
+                            self._export_process.kill()
+                            self._export_process.wait(timeout=2)
+                except Exception:
+                    pass
+                self._export_process = None
+            if self._export_log is not None:
+                try:
+                    self._export_log.close()
+                except Exception:
+                    pass
+                self._export_log = None
             if self._inspection_process is not None:
-                self._inspection_process.terminate()
-                self._inspection_process.join(timeout=2)
+                try:
+                    self._inspection_process.terminate()
+                    self._inspection_process.join(timeout=2)
+                except Exception:
+                    pass
                 self._inspection_process = None
             self._artifacts.shutdown()
             if self.takeovers and not self._reusable:

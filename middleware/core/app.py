@@ -329,7 +329,12 @@ class MiddlewareRuntime:
             camera_topics=list(self._cameras_by_topic),
         )
         self.ros._diagnostics_status_provider = self.diagnostics_status
-        self.ros._external_estop_hook = lambda reason: self._on_safety_event(reason, force=True)
+        _wired_bridge = self.ros
+        _wired_bridge._external_estop_hook = (
+            lambda reason, _b=_wired_bridge: self._on_safety_event(reason, force=True)
+            if self.ros is _b and not self._stopping
+            else None
+        )
         self.recorder.configure_corrections(self.config["ros"])
         base_recorder.takeovers = TakeoverLog(self.ros.ownership.ros_clock)
         self.ros.ownership.manual_changed = base_recorder.takeovers.manual_changed
@@ -471,7 +476,10 @@ class MiddlewareRuntime:
                 pass
             self._safety_sync_task = None
         if self.player is not None:
-            await asyncio.to_thread(self.player.stop, False)
+            try:
+                await asyncio.to_thread(self.player.stop, False)
+            except Exception as exc:
+                self._log("warning", f"replay stop during shutdown: {exc}")
         if self.vr is not None:
             await asyncio.to_thread(self.vr.stop)
         if self._control_commands is not None:
@@ -493,16 +501,25 @@ class MiddlewareRuntime:
             and self.ros is not None
             and getattr(self.ros, "isolated_control_process", False) is True
         ):
+            def _stop_recorder_for_shutdown() -> None:
+                try:
+                    self.recorder.stop(start_export=False)
+                except TypeError:
+                    self.recorder.stop()
+
             try:
-                await asyncio.to_thread(self.recorder.stop)
-            except (RuntimeError, OSError) as exc:
+                await asyncio.to_thread(_stop_recorder_for_shutdown)
+            except (RuntimeError, ValueError, OSError) as exc:
                 self._log("warning", f"recording stop during shutdown: {exc}")
         if self.recording_ros is not None:
             await asyncio.to_thread(self.recording_ros.stop)
         if self.ros is not None:
             await asyncio.to_thread(self.ros.stop)
         if self.recorder is not None:
-            await asyncio.to_thread(self.recorder.shutdown)
+            try:
+                await asyncio.to_thread(self.recorder.shutdown)
+            except Exception as exc:
+                self._log("warning", f"recorder shutdown error: {exc}")
         if self.storage_uploads is not None:
             await asyncio.to_thread(self.storage_uploads.stop)
             self.storage_uploads = None
@@ -880,13 +897,19 @@ class MiddlewareRuntime:
             if (isinstance(raw_drag_mono, (int, float)) and (time.monotonic() - float(raw_drag_mono)) > 10.0)
             else raw_drag
         )
-        payload["active_blockers"] = evaluate_active_blockers(
+        blockers = evaluate_active_blockers(
             payload,
             diagnostics_summary=diag_summary,
             hardware_manifest=manifest,
             drag_status=live_drag_for_blockers,
             session_id=str(getattr(diagnostics, "current_session_id", "") or ""),
         )
+        session_started_at = getattr(diagnostics, "current_session_started_at", None)
+        if session_started_at is None:
+            session_started_at = getattr(diagnostics, "_started_at", None)
+        if isinstance(session_started_at, (int, float)) and session_started_at > 0:
+            blockers["session_started_at"] = float(session_started_at)
+        payload["active_blockers"] = blockers
         self._last_status_snapshot = (time.monotonic(), payload)
         return payload
 
@@ -1522,29 +1545,47 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
         runtime.broadcaster.begin_handshake(ws)
         jog_base_moving = False
         jog_last_base_mono = 0.0
+        jog_base_seq = 0
         jog_ws_closed = False
         jog_base_lock = asyncio.Lock()
         jog_watchdog_task: asyncio.Task[None] | None = None
+
+        def _ros_control_unavailable() -> bool:
+            ros_obj = getattr(runtime, "ros", None)
+            if ros_obj is None:
+                return True
+            status_fn = getattr(ros_obj, "status", None)
+            if not callable(status_fn):
+                return False
+            try:
+                st = status_fn()
+            except Exception:
+                return True
+            if not isinstance(st, dict):
+                return False
+            return str(st.get("state") or "").strip().lower() in {"stopped", "disabled", "error"}
 
         async def _jog_watchdog() -> None:
             nonlocal jog_base_moving
             try:
                 while not jog_ws_closed:
                     await asyncio.sleep(0.08)
-                    if jog_base_moving and (time.monotonic() - jog_last_base_mono) > 0.28:
-                        async with jog_base_lock:
-                            if not jog_base_moving or (time.monotonic() - jog_last_base_mono) <= 0.28:
-                                continue
-                            submit_fn = getattr(runtime.ros, "submit_jog_command", None) if runtime.ros else None
-                            if not callable(submit_fn):
-                                jog_base_moving = False
-                                continue
-                            try:
-                                stopped = bool(await asyncio.to_thread(submit_fn, {"op": "base_stop"}))
-                                if stopped:
-                                    jog_base_moving = False
-                            except Exception as exc:
-                                runtime._log("warning", f"jog base deadman stop failed, will retry: {exc}")
+                    async with jog_base_lock:
+                        if not jog_base_moving or (time.monotonic() - jog_last_base_mono) <= 0.28:
+                            continue
+                        seen_seq = jog_base_seq
+                        submit_fn = getattr(runtime.ros, "submit_jog_command", None) if runtime.ros else None
+                        if not callable(submit_fn):
+                            jog_base_moving = False
+                            continue
+                    stopped = False
+                    try:
+                        stopped = bool(await asyncio.to_thread(submit_fn, {"op": "base_stop"}))
+                    except Exception as exc:
+                        runtime._log("warning", f"jog base deadman stop failed, will retry: {exc}")
+                    async with jog_base_lock:
+                        if jog_base_seq == seen_seq and (stopped or _ros_control_unavailable()):
+                            jog_base_moving = False
             except asyncio.CancelledError:
                 return
 
@@ -1594,13 +1635,25 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
                                 continue
                             op = str(payload.get("op") or "").strip()
                             if op == "estop":
-                                jog_base_moving = False
+                                async with jog_base_lock:
+                                    jog_base_seq += 1
+                                    jog_base_moving = False
                                 try:
                                     runtime._on_safety_event(
                                         "waist_jog_panel_ws_estop", force=True
                                     )
                                 except TypeError:
                                     runtime._on_safety_event("waist_jog_panel_ws_estop")
+                                submit_fn = (
+                                    getattr(runtime.ros, "submit_jog_command", None)
+                                    if runtime.ros
+                                    else None
+                                )
+                                if callable(submit_fn):
+                                    try:
+                                        await asyncio.to_thread(submit_fn, {"op": "base_stop"})
+                                    except Exception:
+                                        pass
                                 if want_ack:
                                     await _ws_reply({"kind": "jog_ack", "accepted": True})
                             else:
@@ -1610,40 +1663,48 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
                                     else None
                                 )
                                 if op in ("base", "base_stop"):
+                                    is_nz = False
+                                    if op == "base":
+                                        raw_d = payload.get("data")
+                                        try:
+                                            is_nz = (
+                                                isinstance(raw_d, (list, tuple))
+                                                and len(raw_d) == 3
+                                                and all(math.isfinite(float(x)) for x in raw_d)
+                                                and any(abs(float(x)) > 1e-6 for x in raw_d)
+                                            )
+                                        except (TypeError, ValueError):
+                                            is_nz = False
                                     async with jog_base_lock:
                                         if jog_ws_closed:
                                             accepted = False
+                                            my_seq = None
                                         else:
+                                            jog_base_seq += 1
+                                            my_seq = jog_base_seq
                                             prev_jog_base_moving = jog_base_moving
-                                            is_nz = False
-                                            if op == "base":
-                                                raw_d = payload.get("data")
-                                                try:
-                                                    is_nz = (
-                                                        isinstance(raw_d, (list, tuple))
-                                                        and len(raw_d) == 3
-                                                        and all(math.isfinite(float(x)) for x in raw_d)
-                                                        and any(abs(float(x)) > 1e-6 for x in raw_d)
-                                                    )
-                                                except (TypeError, ValueError):
-                                                    is_nz = False
-                                                if is_nz:
-                                                    jog_base_moving = True
-                                                    jog_last_base_mono = time.monotonic()
-                                            accepted = (
-                                                bool(await asyncio.to_thread(submit_fn, payload))
-                                                if callable(submit_fn)
-                                                else False
-                                            )
-                                            if op == "base":
-                                                if accepted:
-                                                    jog_base_moving = bool(is_nz)
-                                                    if jog_base_moving:
-                                                        jog_last_base_mono = time.monotonic()
-                                                else:
-                                                    jog_base_moving = prev_jog_base_moving
-                                            elif op == "base_stop" and accepted:
-                                                jog_base_moving = False
+                                            prev_jog_last_base_mono = jog_last_base_mono
+                                            if op == "base" and is_nz:
+                                                jog_base_moving = True
+                                                jog_last_base_mono = time.monotonic()
+                                    if my_seq is not None:
+                                        accepted = (
+                                            bool(await asyncio.to_thread(submit_fn, payload))
+                                            if callable(submit_fn)
+                                            else False
+                                        )
+                                        async with jog_base_lock:
+                                            if jog_base_seq == my_seq:
+                                                if op == "base":
+                                                    if accepted:
+                                                        jog_base_moving = bool(is_nz)
+                                                        if jog_base_moving:
+                                                            jog_last_base_mono = time.monotonic()
+                                                    else:
+                                                        jog_base_moving = prev_jog_base_moving
+                                                        jog_last_base_mono = prev_jog_last_base_mono
+                                                elif op == "base_stop" and accepted:
+                                                    jog_base_moving = False
                                 else:
                                     accepted = (
                                         bool(await asyncio.to_thread(submit_fn, payload))
@@ -1717,22 +1778,24 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
                 elif message.type == WSMsgType.ERROR:
                     break
         finally:
-            jog_ws_closed = True
+            async with jog_base_lock:
+                jog_ws_closed = True
+                jog_base_seq += 1
+                should_stop_base = jog_base_moving
+                jog_base_moving = False
             if jog_watchdog_task is not None:
                 jog_watchdog_task.cancel()
                 try:
                     await jog_watchdog_task
                 except asyncio.CancelledError:
                     pass
-            async with jog_base_lock:
-                if jog_base_moving:
-                    jog_base_moving = False
-                    submit_fn = getattr(runtime.ros, "submit_jog_command", None) if runtime.ros else None
-                    if callable(submit_fn):
-                        try:
-                            await asyncio.to_thread(submit_fn, {"op": "base_stop"})
-                        except Exception:
-                            pass
+            if should_stop_base:
+                submit_fn = getattr(runtime.ros, "submit_jog_command", None) if runtime.ros else None
+                if callable(submit_fn):
+                    try:
+                        await asyncio.to_thread(submit_fn, {"op": "base_stop"})
+                    except Exception:
+                        pass
             runtime.broadcaster.discard(ws)
             simulation.set_viewer(ws, False)
         return ws
@@ -1840,10 +1903,13 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
             status_pusher = None
             viewer_sender = None
             await stop_gateway()
-            if runtime_started:
+            try:
                 await runtime.stop()
+            except Exception:
+                logging.getLogger(__name__).exception('middleware runtime cleanup after startup failure')
             if platform_local is not None:
                 await platform_local.close()
+                platform_local = None
             logging.getLogger(__name__).exception('middleware startup failed')
             logging.getLogger().removeHandler(diagnostic_handler)
             await asyncio.to_thread(diagnostics.close)
