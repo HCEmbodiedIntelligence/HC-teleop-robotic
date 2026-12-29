@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import json
+import math
 import multiprocessing as mp
 import os
 from pathlib import Path
@@ -48,6 +49,25 @@ from .mcap_writer_worker import (
 )
 from .recorder_catalog_mixin import TopicRecorderCatalogMixin
 from .takeover_log import takeover_path
+
+_DEFAULT_WRITER_READY_TIMEOUT_SEC = 15.0
+
+
+def _resolve_writer_ready_timeout_sec(config: dict[str, Any]) -> float:
+    raw = config.get("writer_ready_timeout_sec")
+    if raw is None or raw == "":
+        raw = os.environ.get("HC_MCAP_WRITER_READY_TIMEOUT_SEC", "").strip()
+        if not raw:
+            return _DEFAULT_WRITER_READY_TIMEOUT_SEC
+    if isinstance(raw, bool):
+        return _DEFAULT_WRITER_READY_TIMEOUT_SEC
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return _DEFAULT_WRITER_READY_TIMEOUT_SEC
+    if not math.isfinite(value) or value <= 0.0:
+        return _DEFAULT_WRITER_READY_TIMEOUT_SEC
+    return value
 
 
 class TopicRecorder(TopicRecorderCatalogMixin, CorrectionSupport):
@@ -158,6 +178,7 @@ class TopicRecorder(TopicRecorderCatalogMixin, CorrectionSupport):
             self._startup_align_timeout_sec = max(0.0, float(raw_align))
         except (TypeError, ValueError):
             self._startup_align_timeout_sec = 0.35
+        self._writer_ready_timeout_sec = _resolve_writer_ready_timeout_sec(config)
         self._inspection_cache: dict[str, tuple[tuple[int, int], dict[str, Any]]] = {}
         self._inspection_process: Any = None
 
@@ -332,12 +353,18 @@ class TopicRecorder(TopicRecorderCatalogMixin, CorrectionSupport):
                     daemon=True,
                 )
                 process.start()
-            if not self._ready_event.wait(timeout=5.0):
+            ready_timeout = self._writer_ready_timeout_sec
+            if not self._ready_event.wait(timeout=ready_timeout):
                 process.terminate()
                 process.join(timeout=2.0)
+                if process.is_alive():
+                    process.kill()
+                    process.join(timeout=1.0)
                 with self._lock:
                     self._process = None
-                raise TimeoutError("MCAP writer did not become ready within 5 seconds")
+                raise TimeoutError(
+                    f"MCAP writer did not become ready within {ready_timeout:g} seconds"
+                )
             if not process.is_alive():
                 try:
                     last_error = self._error_queue.get_nowait()

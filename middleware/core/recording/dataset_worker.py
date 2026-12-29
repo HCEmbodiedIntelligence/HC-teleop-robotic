@@ -2,11 +2,31 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
 import sys
 import threading
+
+_DEFAULT_DATASET_READY_TIMEOUT_SEC = 15.0
+
+
+def _resolve_ready_timeout_sec(config: dict) -> float:
+    raw = config.get("ready_timeout_sec")
+    if raw is None or raw == "":
+        raw = os.environ.get("HC_DATASET_WORKER_READY_TIMEOUT_SEC", "").strip()
+        if not raw:
+            return _DEFAULT_DATASET_READY_TIMEOUT_SEC
+    if isinstance(raw, bool):
+        return _DEFAULT_DATASET_READY_TIMEOUT_SEC
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return _DEFAULT_DATASET_READY_TIMEOUT_SEC
+    if not math.isfinite(value) or value <= 0.0:
+        return _DEFAULT_DATASET_READY_TIMEOUT_SEC
+    return value
 
 
 class DatasetTopicProcess:
@@ -14,6 +34,7 @@ class DatasetTopicProcess:
         self.config = dict(config)
         self.domain_id = int(domain_id)
         self.node_name = node_name
+        self.ready_timeout_sec = _resolve_ready_timeout_sec(self.config)
         self.process = None
         self.reader = None
         self.ready = threading.Event()
@@ -37,8 +58,10 @@ class DatasetTopicProcess:
             self.process.stdin.write(json.dumps(dict(config=self.config, domain_id=self.domain_id,
                                                     node_name=self.node_name), allow_nan=False)+'\n')
             self.process.stdin.flush()
-            if not self.ready.wait(5.):
-                raise RuntimeError('dataset projection process did not become ready')
+            if not self.ready.wait(self.ready_timeout_sec):
+                raise RuntimeError(
+                    f'dataset projection process did not become ready within {self.ready_timeout_sec:g} seconds'
+                )
             self.check()
         except Exception:
             self.close()

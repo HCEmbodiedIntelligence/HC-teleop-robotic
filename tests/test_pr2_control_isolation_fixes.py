@@ -815,3 +815,125 @@ def test_ws_jog_estop_dispatches_base_stop_and_rejected_base_preserves_deadman(t
     asyncio.run(exercise())
 
 
+def test_mcap_writer_ready_timeout_defaults_to_15s_and_supports_overrides(monkeypatch, tmp_path):
+    import pytest
+    from middleware.core.recording.topic_recorder import (
+        TopicRecorder,
+        _resolve_writer_ready_timeout_sec,
+    )
+
+    monkeypatch.delenv("HC_MCAP_WRITER_READY_TIMEOUT_SEC", raising=False)
+    assert _resolve_writer_ready_timeout_sec({}) == 15.0
+    assert _resolve_writer_ready_timeout_sec({"writer_ready_timeout_sec": 22.5}) == 22.5
+    assert _resolve_writer_ready_timeout_sec({"writer_ready_timeout_sec": True}) == 15.0
+    assert _resolve_writer_ready_timeout_sec({"writer_ready_timeout_sec": 0}) == 15.0
+    assert _resolve_writer_ready_timeout_sec({"writer_ready_timeout_sec": -3}) == 15.0
+    assert _resolve_writer_ready_timeout_sec({"writer_ready_timeout_sec": float("nan")}) == 15.0
+    assert _resolve_writer_ready_timeout_sec({"writer_ready_timeout_sec": "bad"}) == 15.0
+
+    monkeypatch.setenv("HC_MCAP_WRITER_READY_TIMEOUT_SEC", "18")
+    assert _resolve_writer_ready_timeout_sec({}) == 18.0
+    assert _resolve_writer_ready_timeout_sec({"writer_ready_timeout_sec": 9}) == 9.0
+
+    recorder = TopicRecorder({"directory": str(tmp_path), "writer_ready_timeout_sec": 0.05}, tmp_path)
+    assert recorder._writer_ready_timeout_sec == 0.05
+
+    class _NeverReadyProc:
+        def __init__(self, **_kwargs):
+            self.alive = True
+            self.terminated = False
+            self.killed = False
+
+        def start(self):
+            pass
+
+        def terminate(self):
+            self.terminated = True
+
+        def join(self, timeout=None):
+            pass
+
+        def is_alive(self):
+            return self.alive
+
+        def kill(self):
+            self.killed = True
+            self.alive = False
+
+    spawned = []
+
+    def _fake_process(**kwargs):
+        proc = _NeverReadyProc(**kwargs)
+        spawned.append(proc)
+        return proc
+
+    monkeypatch.setattr(recorder._mp, "Process", _fake_process)
+    t0 = time.monotonic()
+    with pytest.raises(TimeoutError, match=r"within 0\.05 seconds"):
+        recorder.start()
+    elapsed = time.monotonic() - t0
+    assert elapsed < 1.5
+    assert len(spawned) == 1 and spawned[0].terminated and spawned[0].killed
+
+
+def test_dataset_worker_ready_timeout_defaults_to_15s_and_supports_overrides(monkeypatch):
+    import io
+    import pytest
+    import subprocess
+    from middleware.core.recording.dataset_worker import (
+        DatasetTopicProcess,
+        _resolve_ready_timeout_sec,
+    )
+
+    monkeypatch.delenv("HC_DATASET_WORKER_READY_TIMEOUT_SEC", raising=False)
+    assert _resolve_ready_timeout_sec({}) == 15.0
+    assert _resolve_ready_timeout_sec({"ready_timeout_sec": 25}) == 25.0
+    assert _resolve_ready_timeout_sec({"ready_timeout_sec": False}) == 15.0
+    assert _resolve_ready_timeout_sec({"ready_timeout_sec": -1}) == 15.0
+    assert _resolve_ready_timeout_sec({"ready_timeout_sec": float("inf")}) == 15.0
+
+    monkeypatch.setenv("HC_DATASET_WORKER_READY_TIMEOUT_SEC", "20")
+    assert _resolve_ready_timeout_sec({}) == 20.0
+    assert _resolve_ready_timeout_sec({"ready_timeout_sec": 12}) == 12.0
+
+    closed = threading.Event()
+
+    class _HangingStdout:
+        def __iter__(self):
+            closed.wait(timeout=2.0)
+            return iter(())
+
+        def close(self):
+            closed.set()
+
+    class _FakePopen:
+        def __init__(self, *_a, **_kw):
+            self.stdin = io.StringIO()
+            self.stdout = _HangingStdout()
+            self.terminated = False
+
+        def poll(self):
+            return 0 if closed.is_set() else None
+
+        def wait(self, timeout=None):
+            closed.set()
+            return 0
+
+        def terminate(self):
+            self.terminated = True
+            closed.set()
+
+        def kill(self):
+            closed.set()
+
+    monkeypatch.setattr(subprocess, "Popen", _FakePopen)
+    worker = DatasetTopicProcess({"ready_timeout_sec": 0.05}, 214, "test_dataset_timeout")
+    assert worker.ready_timeout_sec == 0.05
+    t0 = time.monotonic()
+    with pytest.raises(RuntimeError, match=r"did not become ready within 0\.05 seconds"):
+        worker.start()
+    assert time.monotonic() - t0 < 1.5
+    assert worker.process is None
+
+
+
