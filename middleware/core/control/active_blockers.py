@@ -345,6 +345,47 @@ def evaluate_active_blockers(
             }
         )
 
+    # 7.5 Disk capacity watermarks and recording protection
+    storage_info = status_payload.get("storage")
+    if not isinstance(storage_info, dict):
+        rec_info = status_payload.get("recording")
+        if isinstance(rec_info, dict) and isinstance(rec_info.get("storage"), dict):
+            storage_info = rec_info["storage"]
+    if isinstance(storage_info, dict) and storage_info.get("enabled", True):
+        disk_level = str(storage_info.get("level") or "ok").lower()
+        disk_detail = str(storage_info.get("reason") or "").strip()
+        if disk_level in {"critical", "emergency"}:
+            items.append(
+                {
+                    "code": "disk_space_critical",
+                    "severity": "blocked",
+                    "title": (
+                        "磁盘空间耗尽，已自动停录并拦截录制"
+                        if disk_level == "emergency"
+                        else "磁盘可用空间不足，已拦截录制"
+                    ),
+                    "detail": disk_detail or "录制分区可用空间低于最小阈值，请立即回收源包或清理历史数据",
+                    "subsystem": "recording",
+                    "actions": [
+                        {"id": "reclaim_storage", "label": "立即回收源包与旧日志", "primary": True},
+                        {"id": "open_logs", "label": "查看日志"},
+                    ],
+                }
+            )
+        elif disk_level == "warning":
+            items.append(
+                {
+                    "code": "disk_space_low",
+                    "severity": "warning",
+                    "title": "磁盘剩余空间偏低",
+                    "detail": disk_detail or "录制分区剩余空间低于告警水位，建议及时清理或转移数据",
+                    "subsystem": "recording",
+                    "actions": [
+                        {"id": "reclaim_storage", "label": "回收已验证源包与旧日志", "primary": True},
+                    ],
+                }
+            )
+
     # 8. Hardware read-only groups (informational only; does not degrade ready state)
     controllable = manifest.get("controllable_groups")
     if isinstance(controllable, dict):

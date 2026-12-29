@@ -106,11 +106,24 @@ class TopicRecorder(TopicRecorderCatalogMixin, CorrectionSupport):
             else tuple(pair for pair, ordinary_only in selected.items() if not ordinary_only)
         )
         self._recording_topics = self._ordinary_topics
-        from ..host_state import resolve_runtime_path
+        from ..host_state import REPO_ROOT, resolve_runtime_path, resolve_runtime_root
+        from ..storage_guard import DiskSpaceLowError, StorageMonitor, StoragePolicy
 
         self.directory = resolve_runtime_path(
             config.get("directory", "runtime/topic_recordings"),
             config_dir,
+        )
+        self._disk_space_low_error_cls = DiskSpaceLowError
+        cfg_dir_resolved = Path(config_dir).resolve()
+        if os.environ.get("HC_TELEOP_RUNTIME_DIR", "").strip() or cfg_dir_resolved.is_relative_to(REPO_ROOT):
+            storage_runtime_root = resolve_runtime_root()
+        else:
+            storage_runtime_root = self.directory.parent
+        self.storage_monitor = StorageMonitor(
+            self.directory,
+            storage_runtime_root,
+            StoragePolicy.from_sources(config.get("storage")),
+            active_paths_provider=self._active_recording_paths,
         )
         from .recording_grips import hand_selection, hand_selection_label
 
@@ -205,6 +218,23 @@ class TopicRecorder(TopicRecorderCatalogMixin, CorrectionSupport):
             except queue.Empty:
                 return
 
+    def _active_recording_paths(self) -> set[Path]:
+        with self._lock:
+            path = self.path
+            active = self.is_recording()
+        if path is not None and active:
+            try:
+                return {path.resolve()}
+            except OSError:
+                return {path}
+        return set()
+
+    def storage_status(self, *, force: bool = False) -> dict[str, Any]:
+        return self.storage_monitor.status(force=force)
+
+    def ensure_disk_space_for_start(self) -> dict[str, Any]:
+        return self.storage_monitor.ensure_can_start_recording()
+
     def start(
         self,
         filename: str = "",
@@ -213,6 +243,7 @@ class TopicRecorder(TopicRecorderCatalogMixin, CorrectionSupport):
         with self._lifecycle_lock:
             if self.corrections:
                 raise ValueError("correction capture owns recording; exit the intervention session first")
+            self.ensure_disk_space_for_start()
             self.stop()
             if self.status()["export_state"] == "exporting":
                 self._detach_export()
@@ -643,6 +674,7 @@ class TopicRecorder(TopicRecorderCatalogMixin, CorrectionSupport):
                 "publication_capture": capture_status,
                 "capture_window": self._capture_window.snapshot(),
                 "capture_audit": capture_evidence.get("capture_audit"),
+                "storage": self.storage_status(),
                 "error": last_error or (capture_status or {}).get("error") or None,
             }
 

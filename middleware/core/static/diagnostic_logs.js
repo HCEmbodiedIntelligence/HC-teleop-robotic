@@ -1557,7 +1557,7 @@
           const btn = el('button', act.primary ? 'primary' : '', String(act.label));
           btn.type = 'button';
           btn.dataset.actionId = actId;
-          if (!['open_logs', 'open_config', 'open_topics'].includes(actId) && typeof global.TeleopIsControlBusy === 'function') {
+          if (!['open_logs', 'open_config', 'open_topics', 'reclaim_storage'].includes(actId) && typeof global.TeleopIsControlBusy === 'function') {
             btn.disabled = Boolean(global.TeleopIsControlBusy());
           }
           btn.addEventListener('click', () => {

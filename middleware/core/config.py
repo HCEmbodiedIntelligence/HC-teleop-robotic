@@ -831,6 +831,41 @@ def validate_config(config: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(lerobot_task, str) or not lerobot_task.strip() or len(lerobot_task) > 500:
         raise ConfigError("ros.recording.lerobot_task must be a non-empty string of at most 500 characters")
     recording.update(format=recording_format, lerobot_fps=lerobot_fps, lerobot_task=lerobot_task.strip())
+    if "storage" in recording:
+        storage_cfg = recording.get("storage")
+        if not isinstance(storage_cfg, dict):
+            raise ConfigError("ros.recording.storage must be an object")
+        from .storage_guard import VALID_BUNDLE_SOURCE_POLICIES
+
+        if "bundle_source_policy" in storage_cfg:
+            pol_val = str(storage_cfg["bundle_source_policy"]).strip().lower()
+            if pol_val not in VALID_BUNDLE_SOURCE_POLICIES:
+                raise ConfigError(
+                    "ros.recording.storage.bundle_source_policy must be one of: "
+                    + ", ".join(sorted(VALID_BUNDLE_SOURCE_POLICIES))
+                )
+            storage_cfg["bundle_source_policy"] = pol_val
+        for key in (
+            "warn_free_gb",
+            "warn_free_pct",
+            "block_start_free_gb",
+            "block_start_free_pct",
+            "auto_stop_free_gb",
+            "auto_stop_free_pct",
+            "bundle_source_max_age_hours",
+            "bundle_source_max_gb",
+            "log_max_age_days",
+            "log_max_total_mb",
+        ):
+            if key in storage_cfg and storage_cfg[key] is not None:
+                num = storage_cfg[key]
+                if isinstance(num, bool) or not isinstance(num, (int, float)) or not math.isfinite(num) or num < 0:
+                    raise ConfigError(f"ros.recording.storage.{key} must be a non-negative number")
+        for key in ("bundle_source_keep_count", "log_max_sessions"):
+            if key in storage_cfg and storage_cfg[key] is not None:
+                num = storage_cfg[key]
+                if isinstance(num, bool) or not isinstance(num, int) or num < 0:
+                    raise ConfigError(f"ros.recording.storage.{key} must be a non-negative integer")
     cam_config = value.get("camera", {})
     if isinstance(cam_config, dict):
         cam_config["enabled"] = bool(cam_config.get("enabled", False))

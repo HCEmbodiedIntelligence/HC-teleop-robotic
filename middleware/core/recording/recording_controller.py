@@ -6,6 +6,7 @@ import time
 from typing import Any
 
 from ..protocol import envelope
+from ..storage_guard import DiskSpaceLowError
 from ..uploads.upload_integration import upload_failure
 
 
@@ -341,6 +342,24 @@ class RecordingController:
             path = recorder.start(filename, self._runtime.session_profile_metadata)
             self._runtime._log("info", f"Recording started by VR X button: {filename}")
             self.notify_started(filename, path)
+        except DiskSpaceLowError as exc:
+            error_text = f"{exc.code}: {exc}"
+            self._runtime._log("error", f"Blocked VR recording start due to low disk: {error_text}")
+            self._runtime.emit(
+                envelope(
+                    "recording_error",
+                    "middleware",
+                    {
+                        "recording": False,
+                        "error": str(exc),
+                        "action": "start_failed",
+                        "code": exc.code,
+                        "reason": str(exc),
+                        "storage": exc.storage,
+                    },
+                ),
+                ["websocket", "udp"],
+            )
         except Exception as exc:
             failure = upload_failure(exc)
             error_text = (
@@ -364,6 +383,38 @@ class RecordingController:
                 ),
                 ["websocket", "udp"],
             )
+
+    def emergency_stop_for_disk(self, storage_snapshot: dict[str, Any]) -> None:
+        """Gracefully stop an active capture when free disk drops below emergency threshold."""
+        recorder = self._runtime.recorder
+        if recorder is None or not recorder.is_recording():
+            return
+        reason = str(
+            storage_snapshot.get("reason")
+            or "磁盘空间严重不足，已自动停止当前录制以保护数据完整性"
+        )
+        code = str(storage_snapshot.get("code") or "DISK_SPACE_CRITICAL")
+        self._runtime._log("error", f"[storage] {reason}")
+        try:
+            stopped_status = recorder.stop()
+            self.notify_stopped(stopped_status)
+        except Exception as exc:
+            self._runtime._log("error", f"Failed to auto-stop recording on critical disk: {exc}")
+        self._runtime.emit(
+            envelope(
+                "recording_error",
+                "middleware",
+                {
+                    "recording": False,
+                    "action": "disk_auto_stopped",
+                    "code": code,
+                    "reason": reason,
+                    "error": reason,
+                    "storage": storage_snapshot,
+                },
+            ),
+            ["websocket", "udp"],
+        )
 
     def vr_stop(self) -> None:
         recorder = self._runtime.recorder

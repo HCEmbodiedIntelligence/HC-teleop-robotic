@@ -54,6 +54,12 @@ class TaskRecorder(CorrectionSupport):
         self.active = None
         self.pending = set()
         self.closing = threading.Event()
+        storage_monitor = getattr(self.recorder, 'storage_monitor', None)
+        if storage_monitor is not None:
+            storage_monitor.set_providers(
+                active_paths_provider=self._active_source_paths,
+                protected_stems_provider=self.protected_bundle_source_stems,
+            )
         for path in sorted(self.state_dir.glob('*.json')):
             job = read_json(path)
             self.jobs[job['recording_id']] = job
@@ -113,11 +119,88 @@ class TaskRecorder(CorrectionSupport):
                     raise
                 time.sleep(.05)
 
+    def _active_source_paths(self) -> set[Path]:
+        paths: set[Path] = set()
+        base_fn = getattr(self.recorder, '_active_recording_paths', None)
+        if callable(base_fn):
+            paths.update(base_fn())
+        with self.lock:
+            for job in self.jobs.values():
+                if job.get('state') in ('starting', 'armed', 'recording', 'stopping', 'finalizing', 'upload_pending'):
+                    raw = job.get('path')
+                    if raw:
+                        try:
+                            paths.add(Path(raw).resolve())
+                        except OSError:
+                            pass
+        return paths
+
+    def protected_bundle_source_stems(self) -> set[str]:
+        stems: set[str] = set()
+        with self.lock:
+            for identity, job in self.jobs.items():
+                raw = job.get('path')
+                if not raw:
+                    continue
+                stem = Path(raw).stem
+                state = job.get('state')
+                fmts = set(job_artifact_formats(job))
+                if (
+                    identity in self.pending
+                    or state not in ('ready', 'queued', 'deleted')
+                    or 'mcap' in fmts
+                    or 'lerobot' in fmts
+                    or job.get('upload_format') in ('mcap', 'lerobot', 'both')
+                ):
+                    stems.add(stem)
+        try:
+            sources_dir = (self.directory / '.bundle_sources').resolve()
+            for queued_job in self.platform.upload.queue.jobs():
+                root = Path(queued_job['root']).resolve()
+                if root == sources_dir or root.is_relative_to(sources_dir):
+                    for asset in queued_job.get('manifest', {}).get('assets', []):
+                        stems.add(Path(asset.get('path', '')).stem)
+        except Exception:
+            pass
+        return stems
+
+    def _maybe_reclaim_verified_bundle_source(self, job: dict) -> None:
+        storage_monitor = getattr(self.recorder, 'storage_monitor', None)
+        if storage_monitor is None:
+            return
+        if job.get('format') != 'mcap_mp4':
+            return
+        fmts = set(job_artifact_formats(job))
+        if fmts != {'mcap_mp4'} or job.get('upload_format') in ('mcap', 'lerobot', 'both'):
+            return
+        source = Path(job['path'])
+        bundle_name = (
+            Path(job['bundle_path']).name
+            if job.get('bundle_path')
+            else (source.stem + '-' + job['recording_id'] if job.get('source_recording_id') else source.stem)
+        )
+        bundle_dir = self.directory / 'bundles' / bundle_name
+        res = storage_monitor.handle_bundle_committed(
+            source,
+            bundle_dir=bundle_dir,
+            expected_recording_id=job.get('recording_id'),
+        )
+        if res.get('reclaimed') and int(res.get('freed_bytes') or 0) > 0:
+            with self.lock:
+                current = self.jobs.get(job['recording_id'])
+                if current is not None:
+                    current['bundle_source_reclaimed_at'] = now()
+                    current['bundle_source_freed_bytes'] = int(res.get('freed_bytes') or 0)
+                    self.save(current)
+
     def start(self, filename='', metadata=None, selection=None, *, _prepared_writer=None):
         with self.lock:
             if self.corrections and _prepared_writer is None:
                 raise ValueError('correction capture owns recording; exit the intervention session first')
             writer = _prepared_writer or self.recorder
+            ensure_disk = getattr(self.recorder, 'ensure_disk_space_for_start', None)
+            if callable(ensure_disk):
+                ensure_disk()
             selection = copy.deepcopy(selection if selection is not None else self.platform.recording_selection())
             if not isinstance(selection, dict) or selection.get('mode') not in ('local', 'platform'):
                 raise UploadError('RECORDING_SELECTION_REQUIRED', '请选择平台任务或“暂不关联平台任务”')
@@ -360,6 +443,11 @@ class TaskRecorder(CorrectionSupport):
                                code=errors[0]['code'] if errors else None)
                 self.save(current)
                 ready_snapshot = copy.deepcopy(current) if not errors else None
+            if ready_snapshot is not None:
+                try:
+                    self._maybe_reclaim_verified_bundle_source(ready_snapshot)
+                except Exception:
+                    pass
             if ready_snapshot is not None and callable(self.on_recording_ready):
                 ready_ids = []
                 src_path = Path(ready_snapshot['path'])
@@ -478,6 +566,11 @@ class TaskRecorder(CorrectionSupport):
                         if not (dataset / 'meta/info.json').is_file() or progress.get('state') in ('exporting', 'error'):
                             raise UploadError('EXPORT_INCOMPLETE', 'LeRobot 数据集未完成，不能上传')
                     elif not source.is_file():
+                        if source.parent.name == '.bundle_sources':
+                            raise UploadError(
+                                'MCAP_INCOMPLETE',
+                                '原始 .bundle_sources 源包已按验证清理策略回收，如需重复投递至新任务请在 /etc/default/hc-teleop 中设置 HC_BUNDLE_SOURCE_POLICY=keep_recent 或 keep',
+                            )
                         raise UploadError('MCAP_INCOMPLETE', '本地 MCAP 文件不存在')
                     job = copy.deepcopy(job)
                     job.update(recording_id=uuid4().hex, request_id=uuid4().hex,

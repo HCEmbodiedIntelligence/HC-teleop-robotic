@@ -90,7 +90,7 @@ export function messageState(info) {
   return ['正常',`${Number(info.hz||0).toFixed(1)} Hz`,'running'];
 }
 
-const NON_MUTATING_ACTION_IDS = new Set(['open_logs', 'open_config', 'open_topics']);
+const NON_MUTATING_ACTION_IDS = new Set(['open_logs', 'open_config', 'open_topics', 'reclaim_storage']);
 
 export const isControlBusySig = computed(() => (
   controlMutationDepthSig.value > 0
@@ -440,6 +440,27 @@ export async function executeBlockerAction(actionId) {
   }
   if (actionId === 'open_topics') {
     window.location.hash = '#topics';
+    return;
+  }
+  if (actionId === 'reclaim_storage') {
+    try {
+      const res = await api('/api/recording/storage/reclaim', {
+        method: 'POST',
+        body: JSON.stringify({ aggressive: true }),
+      });
+      const freed = res?.freed_human || '0 B';
+      const bsCount = Number(res?.bundle_sources?.reclaimed_count || 0);
+      const logCount = Number(res?.teleop_logs?.removed_count || 0);
+      toast(
+        freed !== '0 B'
+          ? `已回收 ${freed}（源包 ${bsCount} 个，旧日志 ${logCount} 组）`
+          : '当前无更多可回收的已验证源包或过期日志'
+      );
+      const fresh = await fetchStatusSnapshot({ background: true, timeoutMs: 4000, allowDuringMutation: true });
+      if (fresh) renderStatus(fresh);
+    } catch (error) {
+      toast(error.message || '回收空间失败', true);
+    }
     return;
   }
   if (isControlBusy()) return;
@@ -1322,20 +1343,36 @@ export function renderStatus(data, { authoritativeSession = false } = {}) {
   }
   setText('#wsClients',data.websocket_clients||0);
   const recording=data.recording||{};
+  const storage=data.storage||recording.storage||null;
   const isRecording=Boolean(recording.recording);
+  const diskBlocked=Boolean(storage && storage.can_record === false);
   setLatestRecordingActive(isRecording);
   if($('#recordingBadge')) {
     $('#recordingBadge').className = isRecording ? 'recording-badge active' : 'recording-badge';
     $('#recordingBadgeText').textContent = isRecording ? `正在录制 (${recording.messages||0} 条)` : '未录制';
   }
-  if($('#startRecordingBtn')) $('#startRecordingBtn').disabled = isRecording;
+  if($('#startRecordingBtn')) {
+    $('#startRecordingBtn').disabled = isRecording || diskBlocked;
+    $('#startRecordingBtn').title = diskBlocked ? (storage.reason || '磁盘可用空间不足，已拦截录制') : '';
+  }
   if($('#stopRecordingBtn')) $('#stopRecordingBtn').disabled = !isRecording;
   if ($('#topicRecordingFormat')) $('#topicRecordingFormat').disabled = isRecording;
   syncConfigActionButtons();
   if($('#recordingMeta')) {
-    $('#recordingMeta').textContent = isRecording
+    let diskSuffix = '';
+    if (storage && storage.available && storage.disk) {
+      const freeLabel = `${Number(storage.disk.free_gb || 0).toFixed(1)} GB (${Number(storage.disk.free_pct || 0).toFixed(0)}%)`;
+      if (diskBlocked) {
+        diskSuffix = ` · ⛔ 磁盘空间不足：剩余 ${freeLabel}（已拦截录制）`;
+      } else if (storage.level === 'warning') {
+        diskSuffix = ` · ⚠️ 磁盘剩余偏低：${freeLabel}`;
+      } else {
+        diskSuffix = ` · 磁盘剩余 ${freeLabel}`;
+      }
+    }
+    $('#recordingMeta').textContent = (isRecording
       ? `正在录制：已写入 ${recording.messages||0} 条消息到 ${recording.path||''}`
-      : `未录制 · 保存目录：${config?.ros?.recording?.directory || 'runtime/topic_recordings'}`;
+      : `未录制 · 保存目录：${config?.ros?.recording?.directory || 'runtime/topic_recordings'}`) + diskSuffix;
   }
   renderRecordingExport(recording.status || recording);
   if (typeof window !== "undefined") window.platformRecordingStatus?.(recording.status || recording);

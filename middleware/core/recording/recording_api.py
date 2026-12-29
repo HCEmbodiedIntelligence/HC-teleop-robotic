@@ -15,6 +15,7 @@ from uuid import uuid4
 from aiohttp import web
 
 from ..config import ConfigStore
+from ..storage_guard import DiskSpaceLowError
 from ..uploads.upload_integration import upload_failure, upload_failure_status
 from .recording_controller import (
     RecordingController,
@@ -48,6 +49,9 @@ def _resolve_max_mcap_import_bytes(store: ConfigStore) -> int:
 
 
 def _issues_summary_reason(issues: list[dict[str, Any]], *, fallback: str) -> str:
+    disk_issue = next((item for item in issues if item.get("kind") == "disk_low"), None)
+    if disk_issue is not None:
+        return str(disk_issue.get("reason") or "磁盘可用空间不足，已阻断录制")
     has_clock = any(item.get("state") == "clock_skew" for item in issues)
     has_depth_missing = any(item.get("kind") == "depth_missing" for item in issues)
     if has_clock and has_depth_missing:
@@ -156,6 +160,23 @@ def register_recording_routes(
         recording_topics, checked, issues = check_recording_topics(
             subs, runtime.topic_health(), detailed=True
         )
+        storage_fn = getattr(runtime, "storage_status", None)
+        storage_snap = (
+            await asyncio.to_thread(storage_fn, force=True)
+            if callable(storage_fn)
+            else None
+        )
+        if isinstance(storage_snap, dict) and not storage_snap.get("can_record", True):
+            issues = [
+                {
+                    "topic": "disk",
+                    "state": "disk_low",
+                    "kind": "disk_low",
+                    "code": storage_snap.get("code") or "DISK_SPACE_LOW",
+                    "reason": storage_snap.get("reason") or "磁盘可用空间不足，已阻断录制",
+                },
+                *issues,
+            ]
         ready = len(issues) == 0 and len(recording_topics) > 0
         return web.json_response(
             {
@@ -164,12 +185,13 @@ def register_recording_routes(
                 "topic_count": len(recording_topics),
                 "topics": checked,
                 "issues": issues,
+                "storage": storage_snap,
                 "reason": (
                     ""
                     if ready
                     else (
                         "未勾选任何录制话题"
-                        if not recording_topics
+                        if not recording_topics and not issues
                         else _issues_summary_reason(
                             issues, fallback=f"{len(issues)} 个待录制话题未达标"
                         )
@@ -205,6 +227,22 @@ def register_recording_routes(
                 )
         force = bool(data.get("force", False))
         filename = str(data.get("filename", "")).strip()
+
+        ensure_disk = getattr(recorder, "ensure_disk_space_for_start", None)
+        if callable(ensure_disk):
+            try:
+                await asyncio.to_thread(ensure_disk)
+            except DiskSpaceLowError as exc:
+                return web.json_response(
+                    {
+                        "ok": False,
+                        "can_force": False,
+                        "code": exc.code,
+                        "reason": str(exc),
+                        "storage": exc.storage,
+                    },
+                    status=507,
+                )
 
         if not force:
             subs = store.value.get("ros", {}).get("subscriptions", [])
@@ -249,6 +287,17 @@ def register_recording_routes(
                 filename,
                 runtime.session_profile_metadata,
                 *([data.get("selection")] if runtime.platform is not None else []),
+            )
+        except DiskSpaceLowError as exc:
+            return web.json_response(
+                {
+                    "ok": False,
+                    "can_force": False,
+                    "code": exc.code,
+                    "reason": str(exc),
+                    "storage": exc.storage,
+                },
+                status=507,
             )
         except (ValueError, RuntimeError, FileExistsError, ImportError) as exc:
             return web.json_response({"ok": False, "reason": str(exc)}, status=400)
@@ -316,6 +365,12 @@ def register_recording_routes(
                 for item in files
             ]
         total_bytes = sum(f["size_bytes"] for f in files)
+        storage_fn = getattr(runtime, "storage_status", None)
+        storage_snap = (
+            await asyncio.to_thread(storage_fn)
+            if callable(storage_fn)
+            else None
+        )
         return web.json_response(
             {
                 "files": files,
@@ -325,8 +380,49 @@ def register_recording_routes(
                 "total_size_human": _format_size(total_bytes),
                 "format": format_filter,
                 "format_counts": format_counts,
+                "storage": storage_snap,
             }
         )
+
+    async def get_recording_storage(_request: web.Request) -> web.Response:
+        storage_fn = getattr(runtime, "storage_status", None)
+        if callable(storage_fn):
+            snap = await asyncio.to_thread(storage_fn, force=True)
+            return web.json_response({"ok": True, "storage": snap})
+        if runtime.recorder is not None and hasattr(runtime.recorder, "storage_status"):
+            snap = await asyncio.to_thread(runtime.recorder.storage_status, force=True)
+            return web.json_response({"ok": True, "storage": snap})
+        return web.json_response({"ok": False, "reason": "storage monitor unavailable"}, status=503)
+
+    async def reclaim_recording_storage(request: web.Request) -> web.Response:
+        data: dict[str, Any] = {}
+        if request.can_read_body:
+            try:
+                parsed = await request.json()
+                if isinstance(parsed, dict):
+                    data = parsed
+            except Exception:
+                pass
+        aggressive = bool(data.get("aggressive", True))
+        reclaim_fn = getattr(runtime, "reclaim_storage", None)
+        if callable(reclaim_fn):
+            result = await asyncio.to_thread(
+                reclaim_fn,
+                aggressive=aggressive,
+                manual=True,
+                reason="manual_api",
+            )
+            return web.json_response(result)
+        monitor = getattr(runtime.recorder, "storage_monitor", None) if runtime.recorder else None
+        if monitor is not None:
+            result = await asyncio.to_thread(
+                monitor.reclaim,
+                aggressive=aggressive,
+                manual=True,
+                reason="manual_api",
+            )
+            return web.json_response(result)
+        return web.json_response({"ok": False, "reason": "storage monitor unavailable"}, status=503)
 
     async def import_mcap_file(request: web.Request) -> web.Response:
         if not request.can_read_body:
@@ -662,6 +758,8 @@ def register_recording_routes(
     app.router.add_post("/api/recording/start", start_recording)
     app.router.add_post("/api/recording/stop", stop_recording)
     app.router.add_get("/api/recording/status", get_recording_status)
+    app.router.add_get("/api/recording/storage", get_recording_storage)
+    app.router.add_post("/api/recording/storage/reclaim", reclaim_recording_storage)
     app.router.add_get("/api/recordings", get_recordings)
     app.router.add_post("/api/recordings/upload", import_mcap_file)
     register_download_routes(app, lambda: runtime.recorder)

@@ -423,6 +423,11 @@ mkdir -p "${LOG_DIR}/control" "${LOG_DIR}/middleware"
 chmod 700 "${LOG_DIR}" "${LOG_DIR}/control" "${LOG_DIR}/middleware"
 mkdir -p "${HC_TELEOP_RUNTIME_DIR}/teleop_logs"
 ln -sfn "${LOG_DIR}" "${HC_TELEOP_RUNTIME_DIR}/teleop_logs/latest"
+# 启动时按过期天数 / 最大会话数 / 总容量上限自动轮转清理历史 teleop_logs 会话（绝不删除 latest/当前会话）
+PYTHONPATH="${PROJECT_ROOT}${PYTHONPATH:+:${PYTHONPATH}}" "/usr/bin/python3" \
+  -m middleware.core.storage_guard --prune-logs \
+  --runtime-dir "${HC_TELEOP_RUNTIME_DIR}" \
+  --current-log-dir "${LOG_DIR}" >/dev/null 2>&1 || true
 
 # 组装传给 middleware/start.sh 的命令行参数
 MIDDLEWARE_ARGS=(

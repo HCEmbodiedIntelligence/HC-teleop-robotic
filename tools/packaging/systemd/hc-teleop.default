@@ -15,3 +15,32 @@ HC_TELEOP_RUNTIME_DIR=/var/lib/hc-teleop-robotic
 
 # Safety default: start with robot control output disarmed until operator enables it.
 HC_CONTROL_START_DISABLED=1
+
+# ------------------------------------------------------------------------------
+# Disk capacity guard & automatic reclamation
+# ------------------------------------------------------------------------------
+# Enable/disable disk low-watermark alerting and recording protection (default: 1).
+# HC_DISK_GUARD_ENABLED=1
+# Warning watermark (GB free or % free) -> triggers UI alert & proactive cleanup.
+# HC_DISK_WARN_FREE_GB=30
+# HC_DISK_WARN_FREE_PCT=10
+# Minimum free space (GB) required to start a new recording; blocks start below this.
+# HC_DISK_MIN_FREE_GB=10
+# Emergency free space (GB) during active recording -> auto-stops capture cleanly.
+# HC_DISK_STOP_FREE_GB=5
+
+# Verified .bundle_sources/*.mcap cleanup policy after mcap_mp4 bundle commit:
+#   delete_verified : delete raw .mcap immediately after bundle integrity verification (default)
+#   keep_recent     : keep newest HC_BUNDLE_SOURCE_KEEP_COUNT within age/size cap; purge on low disk
+#   low_disk_only   : retain while disk is healthy; reclaim oldest verified sources on low disk
+#   keep            : never auto-delete .bundle_sources (manual reclaim API still available)
+# HC_BUNDLE_SOURCE_POLICY=delete_verified
+# HC_BUNDLE_SOURCE_KEEP_COUNT=3
+# HC_BUNDLE_SOURCE_MAX_AGE_HOURS=24
+# HC_BUNDLE_SOURCE_MAX_GB=20
+
+# Automatic expiry rotation for teleop_logs/ (active & latest sessions are always protected):
+# HC_TELEOP_LOG_ROTATION_ENABLED=1
+# HC_TELEOP_LOG_MAX_AGE_DAYS=7
+# HC_TELEOP_LOG_MAX_SESSIONS=30
+# HC_TELEOP_LOG_MAX_MB=1024

@@ -179,6 +179,9 @@ class MiddlewareRuntime:
         self.session_profile_metadata: dict[str, str] = {}
         self.control_runtime = None
         self._control_watch_task = None
+        self._storage_watch_task = None
+        self._last_storage_alert_level = "ok"
+        self._last_storage_alert_mono = 0.0
         self._manifest_yaml_cache: tuple[Any, list[str], list[str], list[str], list[str]] | None = None
         self._diag_summary_cache: tuple[tuple[int, int], list[dict[str, Any]]] | None = None
         self._last_status_snapshot: tuple[float, dict[str, Any]] | None = None
@@ -412,12 +415,146 @@ class MiddlewareRuntime:
         elif self.config["safety"].get("stop_on_startup", True):
             self._on_safety_event("middleware startup", force=True)
         self._safety_sync_task = asyncio.create_task(self._sync_safety_state())
+        self._storage_watch_task = asyncio.create_task(self._watch_storage())
         if control_enabled:
             await self.control_runtime.start(self.config)
             if self.control_runtime.status()["state"] != "running":
                 self._on_safety_event(self.control_runtime.error, force=True)
             else:
                 self._control_watch_task = asyncio.create_task(self._watch_control())
+
+    def _storage_monitor(self):
+        recorder = self.recorder
+        if recorder is not None:
+            monitor = getattr(recorder, "storage_monitor", None)
+            if monitor is not None:
+                return monitor
+        from .host_state import REPO_ROOT, resolve_runtime_path, resolve_runtime_root
+        from .storage_guard import StorageMonitor, StoragePolicy
+
+        rec_cfg = self.config.get("ros", {}).get("recording", {})
+        rec_dir = resolve_runtime_path(
+            rec_cfg.get("directory", "runtime/topic_recordings"),
+            self.config_dir,
+        )
+        cfg_dir_resolved = Path(self.config_dir).resolve()
+        if os.environ.get("HC_TELEOP_RUNTIME_DIR", "").strip() or cfg_dir_resolved.is_relative_to(REPO_ROOT):
+            rt_root = resolve_runtime_root()
+        else:
+            rt_root = rec_dir.parent
+        return StorageMonitor(
+            rec_dir,
+            rt_root,
+            StoragePolicy.from_sources(rec_cfg.get("storage")),
+        )
+
+    def storage_status(self, *, force: bool = False) -> dict[str, Any]:
+        return self._storage_monitor().status(force=force)
+
+    def reclaim_storage(
+        self,
+        *,
+        aggressive: bool = False,
+        manual: bool = False,
+        reason: str = "manual",
+    ) -> dict[str, Any]:
+        result = self._storage_monitor().reclaim(
+            aggressive=aggressive,
+            manual=manual,
+            reason=reason,
+        )
+        freed = int(result.get("freed_bytes") or 0)
+        if freed > 0:
+            msg = (
+                f"[storage] reclaimed {result.get('freed_human', '0 B')} "
+                f"(reason={reason}, bundle_sources={result.get('bundle_sources', {}).get('reclaimed_count', 0)}, "
+                f"teleop_logs={result.get('teleop_logs', {}).get('removed_count', 0)})"
+            )
+            if manual or aggressive:
+                self._log("info", msg)
+            else:
+                logging.getLogger(__name__).info("%s", msg)
+        return result
+
+    async def _watch_storage(self) -> None:
+        """Periodically monitor disk watermarks, enforce mid-recording stop, and reclaim space."""
+        monitor = self._storage_monitor()
+        policy = monitor.policy
+        last_sweep_mono = 0.0
+        # Perform one gentle startup sweep (verified bundle sources & expired teleop_logs).
+        try:
+            await asyncio.to_thread(
+                self.reclaim_storage,
+                aggressive=False,
+                manual=False,
+                reason="startup",
+            )
+            last_sweep_mono = time.monotonic()
+        except Exception as exc:
+            self._log("warning", f"[storage] startup cleanup failed: {exc}")
+
+        while not self._stopping:
+            await asyncio.sleep(policy.check_interval_sec)
+            if self._stopping:
+                break
+            try:
+                snap = await asyncio.to_thread(self.storage_status, force=True)
+            except Exception:
+                continue
+            now_mono = time.monotonic()
+            level = str(snap.get("level") or "ok")
+            if level in {"warning", "critical", "emergency"}:
+                should_alert = (
+                    level != self._last_storage_alert_level
+                    or (now_mono - self._last_storage_alert_mono) >= 60.0
+                )
+                if should_alert:
+                    self._last_storage_alert_level = level
+                    self._last_storage_alert_mono = now_mono
+                    log_level = "error" if level in {"critical", "emergency"} else "warning"
+                    self._log(log_level, f"[storage] {snap.get('reason') or level}")
+                    self.emit(
+                        envelope("storage_alert", "middleware", snap),
+                        ["websocket", "udp"],
+                    )
+                if (now_mono - last_sweep_mono) >= 30.0:
+                    last_sweep_mono = now_mono
+                    try:
+                        reclaim_res = await asyncio.to_thread(
+                            self.reclaim_storage,
+                            aggressive=True,
+                            manual=False,
+                            reason=f"low_disk_{level}",
+                        )
+                        snap = reclaim_res.get("storage") or snap
+                    except Exception as exc:
+                        self._log("warning", f"[storage] low-disk reclaim failed: {exc}")
+                if (
+                    snap.get("should_stop_recording")
+                    and self.recorder is not None
+                    and self.recorder.is_recording()
+                ):
+                    self._dispatch_recording(
+                        lambda s=dict(snap): self.recording_controller.emergency_stop_for_disk(s)
+                    )
+            else:
+                if self._last_storage_alert_level != "ok":
+                    self._last_storage_alert_level = "ok"
+                    self._log(
+                        "info",
+                        f"[storage] 磁盘可用空间已恢复正常 ({snap.get('disk', {}).get('free_gb', 0):.2f} GB)",
+                    )
+                if (now_mono - last_sweep_mono) >= policy.sweep_interval_sec:
+                    last_sweep_mono = now_mono
+                    try:
+                        await asyncio.to_thread(
+                            self.reclaim_storage,
+                            aggressive=False,
+                            manual=False,
+                            reason="scheduled",
+                        )
+                    except Exception as exc:
+                        self._log("warning", f"[storage] periodic cleanup failed: {exc}")
 
     async def _watch_control(self) -> None:
         process = self.control_runtime.process
@@ -472,6 +609,14 @@ class MiddlewareRuntime:
             except asyncio.CancelledError:
                 pass
             self._safety_sync_task = None
+        storage_watch_task = getattr(self, "_storage_watch_task", None)
+        if storage_watch_task is not None:
+            storage_watch_task.cancel()
+            try:
+                await storage_watch_task
+            except asyncio.CancelledError:
+                pass
+            self._storage_watch_task = None
         if self.player is not None:
             try:
                 await asyncio.to_thread(self.player.stop, False)
@@ -851,6 +996,11 @@ class MiddlewareRuntime:
             if self.recorder
             else {"recording": False, "enabled": False}
         )
+        storage_snapshot = (
+            recording_status.get("storage")
+            if isinstance(recording_status.get("storage"), dict)
+            else self.storage_status()
+        )
         perf_summary = summarize_runtime_performance(
             self._perf_sampler.sample(recording_status=recording_status),
             ros_status=ros_status,
@@ -880,6 +1030,7 @@ class MiddlewareRuntime:
             "camera": camera_status,
             "hardware_manifest": manifest,
             "recording": recording_status,
+            "storage": storage_snapshot,
             "performance": perf_summary,
             "replay": (
                 self.player.status()

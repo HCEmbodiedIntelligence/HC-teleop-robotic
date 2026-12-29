@@ -658,7 +658,18 @@ class CorrectionSession:
                     if job['capture_state'] == 'source_complete':
                         if job['format'] == 'mcap_mp4':
                             from .video_bundle import prepare
-                            prepare(job['path'], self.service.directory/'bundles'/Path(job['path']).stem, job)
+                            bundle_dir = self.service.directory/'bundles'/Path(job['path']).stem
+                            prepare(job['path'], bundle_dir, job)
+                            storage_monitor = getattr(self.service, 'storage_monitor', None)
+                            if storage_monitor is not None:
+                                try:
+                                    storage_monitor.handle_bundle_committed(
+                                        job['path'],
+                                        bundle_dir=bundle_dir,
+                                        expected_recording_id=job.get('recording_id'),
+                                    )
+                                except Exception:
+                                    pass
                         job['state'] = 'ready'
                     self._save(copy.deepcopy(job))
                 slot['state'] = 'complete'
