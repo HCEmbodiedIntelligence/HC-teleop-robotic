@@ -1,6 +1,7 @@
 """录制控制业务逻辑：统一话题预检、状态广播、VR 按键录制与发布点采集挂载。"""
 from __future__ import annotations
 
+from contextlib import nullcontext
 import inspect
 import json
 import time
@@ -237,6 +238,13 @@ def configure_publication_capture(runtime: Any, recorder: Any) -> None:
             runtime.ros._publication_capture = recorder.publication_capture
 
 
+def start_capture(recorder, filename, metadata, *selection):
+    """Task recorders can replay a completed request; keep its original ID."""
+    if callable(getattr(type(recorder), "start_for_notification", None)):
+        return recorder.start_for_notification(filename, metadata, *selection)
+    return recorder.start(filename, metadata, *selection), None
+
+
 class RecordingController:
     """统一收口 VR 手柄与 HTTP API 共享的录制控制、状态发布与命令派发逻辑。"""
 
@@ -281,6 +289,32 @@ class RecordingController:
             ),
             ["websocket", "udp"],
         )
+
+    def confirm_started(self, recorder, filename, path, recording_id):
+        """Only announce the generation that actually owns the live writer."""
+        def notify():
+            self.notify_started(filename, path)
+
+        if callable(getattr(type(recorder), "confirm_start", None)):
+            # Read status outside the lifecycle lock. confirm_start checks the
+            # generation again under that lock before emitting either event.
+            status = recorder.status()
+            job = status.get("task_recording") or {}
+            if job.get("state") == "stopping":
+                return "stop_retry_pending" if job.get("stop_retry_pending") else "stopping"
+            if (not status.get("recording") or status.get("path") != path
+                    or job.get("path") != path or job.get("recording_id") != recording_id):
+                return "replayed"
+            return recorder.confirm_start(recording_id, path, notify)
+
+        # Local-only TopicRecorder has no task service. It serializes starts
+        # and stops with its own lifecycle lock.
+        with getattr(recorder, "_lifecycle_lock", nullcontext()):
+            status = recorder.status()
+            if not status.get("recording") or status.get("path") != path:
+                return "replayed"
+            notify()
+            return "started"
 
     def notify_stop_failed(self, reason: str, *, storage: dict[str, Any] | None = None) -> dict[str, Any]:
         payload = {
@@ -357,9 +391,11 @@ class RecordingController:
                 self._runtime.recording_ros.prepare_recording()
                 wait_for_recording_topics_ready(self._runtime)
             filename = f"teleop_{time.strftime('%Y%m%d_%H%M%S')}.mcap"
-            path = recorder.start(filename, self._runtime.session_profile_metadata)
-            self._runtime._log("info", f"Recording started by VR X button: {filename}")
-            self.notify_started(filename, path)
+            path, identity = start_capture(recorder, filename, self._runtime.session_profile_metadata)
+            self._runtime._log("info", f"Checking VR X recording request: {filename}")
+            outcome = self.confirm_started(recorder, filename, path, identity)
+            if outcome == "stop_retry_pending":
+                self.notify_stop_failed("上次停录未完成，请先检查停录状态")
         except DiskSpaceLowError as exc:
             error_text = f"{exc.code}: {exc}"
             self._runtime._log("error", f"Blocked VR recording start due to low disk: {error_text}")

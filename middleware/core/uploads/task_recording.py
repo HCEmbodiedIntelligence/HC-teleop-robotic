@@ -49,6 +49,7 @@ class TaskRecorder(CorrectionSupport):
         self.lock = threading.RLock()
         self._status_lock = threading.Lock()
         self._active_job_snapshot = None
+        self._snapshot_revision = 0
         self.finalizer = ThreadPoolExecutor(max_workers=1, thread_name_prefix='recording-seal')
         self.jobs = {}
         self.active = None
@@ -87,6 +88,7 @@ class TaskRecorder(CorrectionSupport):
         if status_lock is not None:
             with status_lock:
                 self._active_job_snapshot = snap
+                self._snapshot_revision = self.__dict__.get('_snapshot_revision', 0) + 1
         else:
             self._active_job_snapshot = snap
 
@@ -198,7 +200,13 @@ class TaskRecorder(CorrectionSupport):
                     current['bundle_source_freed_bytes'] = int(res.get('freed_bytes') or 0)
                     self.save(current)
 
-    def start(self, filename='', metadata=None, selection=None, *, _prepared_writer=None):
+    def start_for_notification(self, filename, metadata, selection=None):
+        """Return the resolved task ID even on replay or a resumed preparation."""
+        receipt = {}
+        path = self.start(filename, metadata, selection, receipt)
+        return path, receipt.get('recording_id')
+
+    def start(self, filename='', metadata=None, selection=None, _receipt=None, *, _prepared_writer=None):
         with self.lock:
             # A retransmission of the last start must not replay its path as a
             # live recording after admission has closed. Only stop can retry.
@@ -223,6 +231,8 @@ class TaskRecorder(CorrectionSupport):
                 if job['state'] in ('failed', 'interrupted', 'deleted'):
                     raise UploadError('RECORDING_INTERRUPTED', job.get('error') or '原录制需要处理')
                 if job['state'] not in pending_states:
+                    if _receipt is not None:
+                        _receipt['recording_id'] = job['recording_id']
                     return job['path']
             else:
                 # Browser refresh/controller restart may lose its request UUID.
@@ -376,6 +386,8 @@ class TaskRecorder(CorrectionSupport):
                     self.active = identity
                     self._sync_active_snapshot()
                 self.save(job)
+                if _receipt is not None:
+                    _receipt['recording_id'] = identity
                 return job['path']
             except Exception:
                 job.update(state='failed', error='录制启动失败；请检查采集配置和保存目录')
@@ -829,25 +841,44 @@ class TaskRecorder(CorrectionSupport):
         self.save(job)
         return job
 
-    def status(self):
-        # A stop may time out while the writer is being queried. Read the
-        # task snapshot last, and use that same snapshot for the retry flag.
-        # Do not hold the lifecycle or snapshot lock across writer calls.
-        writer_status = self.recorder.status()
-        selection = self.platform.recording_selection()
-        corrections = self.corrections
-        correction_status = corrections.status() if corrections else None
-        capturing = self._capture_active()
+    def confirm_start(self, recording_id, path, notify):
+        """Serialize the final admission check and event with start and stop."""
+        with self.lock:
+            job = self.jobs.get(self.active)
+            if job and job['state'] == 'stopping':
+                return 'stop_retry_pending' if job.get('stop_retry_pending') else 'stopping'
+            if (not job or self.active != recording_id or job['state'] != 'recording'
+                    or job['path'] != path or not self.recorder.is_recording()):
+                return 'replayed'
+            notify()
+            return 'started'
+
+    def _read_active_snapshot(self):
         status_lock = self.__dict__.get('_status_lock')
         if status_lock is not None:
             with status_lock:
-                active_snap = self.__dict__.get('_active_job_snapshot')
-        elif '_active_job_snapshot' in self.__dict__:
-            active_snap = self.__dict__.get('_active_job_snapshot')
+                return self.__dict__.get('_snapshot_revision', 0), self._active_job_snapshot
+        if '_active_job_snapshot' in self.__dict__:
+            return 0, self._active_job_snapshot
+        return 0, self.jobs.get(self.active) if self.active else None
+
+    def status(self):
+        # No lifecycle lock across slow writer/platform reads. Track revisions
+        # even for an idle -> active -> idle transition during a single read.
+        selection = self.platform.recording_selection()
+        corrections = self.corrections
+        correction_status = corrections.status() if corrections else None
+        for _ in range(3):
+            revision, before = self._read_active_snapshot()
+            writer_status = self.recorder.status()
+            capturing = self._capture_active()
+            current, active_snap = self._read_active_snapshot()
+            if current == revision and before is active_snap:
+                break
         else:
-            jobs = self.__dict__.get('jobs') or {}
-            active_id = self.__dict__.get('active')
-            active_snap = jobs.get(active_id) if active_id else None
+            # Under sustained churn don't attach stale writer data to a new task.
+            writer_status = {'path': '', 'active_file': ''}
+            capturing = False
         task_job = copy.deepcopy(active_snap) if active_snap is not None else None
         return {
             **writer_status,

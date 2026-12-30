@@ -414,3 +414,195 @@ def test_http_stop_does_not_announce_incomplete_recording(disk_full):
         assert [call.args[0]["kind"] for call in runtime.emit.call_args_list] == ["recording_error"]
 
     asyncio.run(run())
+
+
+@pytest.fixture
+def mcap_runtime(tmp_path):
+    platform = SimpleNamespace(
+        directory=tmp_path, state={}, identity_provider=lambda: {},
+        recording_selection=lambda: {"mode": "local"},
+        upload=SimpleNamespace(artifact_process=Mock(closed=False)),
+    )
+    writer = TopicRecorder({"directory": str(tmp_path), "format": "mcap"}, tmp_path)
+    task = TaskRecorder(writer, platform)
+    task.submit = Mock()  # Keep the real writer and task journal, not the background export.
+    try:
+        yield SimpleNamespace(recorder=task, platform=platform, ros=Mock(), recording_ros=None,
+                              session_profile_metadata={}, emit=Mock(), _log=Mock())
+    finally:
+        task.close()
+
+
+def test_http_replay_of_closed_task_during_next_start(mcap_runtime, tmp_path):
+    import asyncio
+    from concurrent.futures import ThreadPoolExecutor
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+    from middleware.core.recording.recording_api import register_recording_routes
+
+    runtime = mcap_runtime
+    task = runtime.recorder
+    a = str(tmp_path / "A.mcap")
+    b = str(tmp_path / "B.mcap")
+    body = {"force": True, "filename": "A", "selection": {"mode": "local", "request_id": "req-A"}}
+
+    async def run():
+        app = web.Application()
+        register_recording_routes(app, None, runtime)
+        async with TestClient(TestServer(app)) as client:
+            async def start_a():
+                response = await client.post("/api/recording/start", json=body)
+                assert response.status == 200
+                return await response.json()
+
+            first = await start_a()
+            assert first["ok"] and first["recording"] and first["path"] == a
+            runtime.emit.assert_called_once()
+            assert runtime.emit.call_args.args[0]["kind"] == "recording_started"
+            repeated = await start_a()
+            assert repeated["recording"] and repeated["path"] == a
+            task.stop()
+            runtime.emit.reset_mock()
+            runtime.ros.publish.reset_mock()
+            idle = await start_a()
+            assert idle["replayed"] and idle["recording"] is False and idle["path"] == a
+
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                selection = runtime.platform.recording_selection
+
+                def start_b_during_selection():
+                    runtime.platform.recording_selection = selection
+                    request_b = {"mode": "local", "request_id": "req-B"}
+                    pool.submit(task.start, "B", selection=request_b).result(timeout=20)
+                    return selection()
+
+                runtime.platform.recording_selection = start_b_during_selection
+                replay = await start_a()
+
+            live = task.status()
+            assert live["recording"] and live["task_recording"]["request_id"] == "req-B"
+            assert live["path"] == live["task_recording"]["path"] == b
+            assert replay["ok"] and replay["recording"] is False
+            assert replay["replayed"] and replay["path"] == a
+            runtime.emit.assert_not_called()
+            runtime.ros.publish.assert_not_called()
+
+    asyncio.run(run())
+
+
+def test_status_does_not_attach_previous_writer_path_to_new_task(mcap_runtime, tmp_path, monkeypatch):
+    task = mcap_runtime.recorder
+    task.start("A")
+    task.stop()
+    writer = task.recorder
+    read = writer.status
+
+    def switch_after_read():
+        # Moving the selection read earlier cannot protect against this interleaving.
+        previous = read()
+        monkeypatch.setattr(writer, "status", read)
+        task.start("B", selection={"mode": "local", "request_id": "req-B"})
+        return previous
+
+    monkeypatch.setattr(writer, "status", switch_after_read)
+    snapshot = task.status()
+    assert snapshot["recording"] and snapshot["task_recording"]["request_id"] == "req-B"
+    assert snapshot["path"] == snapshot["task_recording"]["path"] == str(tmp_path / "B.mcap")
+    assert snapshot["active_file"] == "B.mcap"
+
+
+def test_same_path_different_task_cannot_publish_stale_start(tmp_path):
+    from middleware.core.recording.recording_controller import RecordingController
+
+    path = str(tmp_path / "reused.mcap")
+    writer = Mock(directory=tmp_path, save_format="mcap", corrections=None)
+    writer.status.return_value = {"recording": True, "path": path}
+    writer.is_recording.return_value = True
+    task = _active_task(writer, path)
+    runtime = SimpleNamespace(recorder=task, ros=Mock(), emit=Mock())
+    controller = RecordingController(runtime)
+    original_status = task.status
+
+    def rotate_before_confirmation():
+        status = original_status()
+        with task.lock:
+            task.active = "next"
+            task.jobs["next"] = dict(task.jobs["id"], recording_id="next")
+            task._sync_active_snapshot()
+        return status
+
+    task.status = rotate_before_confirmation
+    assert controller.confirm_started(task, "reused", path, "id") == "replayed"
+    runtime.emit.assert_not_called()
+    runtime.ros.publish.assert_not_called()
+
+
+def test_status_retries_when_a_complete_capture_fits_inside_one_read(tmp_path):
+    writer = Mock(directory=tmp_path, save_format="mcap", corrections=None)
+    writer.is_recording.return_value = False
+    task = _active_task(writer, tmp_path / "new.mcap")
+    task.active = None
+    task._sync_active_snapshot()
+
+    def read_writer():
+        writer.status.side_effect = None
+        task.active = "id"
+        task._sync_active_snapshot()
+        task.active = None
+        task._sync_active_snapshot()
+        return {"path": "old.mcap", "recording": False}
+
+    writer.status.side_effect = read_writer
+    writer.status.return_value = {"path": "new.mcap", "recording": False}
+    assert task.status()["path"] == "new.mcap"
+    assert writer.status.call_count == 2
+
+
+@pytest.mark.parametrize("interrupt_at", ["none", "start_return", "log"])
+def test_vr_start_only_announces_a_running_capture(mcap_runtime, monkeypatch, interrupt_at):
+    import json
+    from middleware.core.recording.publication_capture import PublicationCapture
+    from middleware.core.recording.recording_controller import RecordingController
+
+    runtime = mcap_runtime
+    task = runtime.recorder
+    writer = task.recorder
+    capture = writer.publication_capture = PublicationCapture(writer, pre_roll_s=0)
+    end = capture.end_generation
+    monkeypatch.setattr(capture, "end_generation", lambda: end(timeout=0))
+
+    def stop_during_start(*args):
+        runtime._log = Mock()
+        ticket = capture.reserve()
+        try:
+            with pytest.raises(TimeoutError):
+                task.stop()
+        finally:
+            capture.complete(ticket)
+
+    if interrupt_at == "log":
+        runtime._log = stop_during_start
+    elif interrupt_at == "start_return":
+        start = task.start
+
+        def start_then_timeout(*args, **kwargs):
+            path = start(*args, **kwargs)
+            stop_during_start()
+            return path
+
+        monkeypatch.setattr(task, "start", start_then_timeout)
+
+    RecordingController(runtime).vr_start()
+    runtime.emit.assert_called_once()
+    runtime.ros.publish.assert_called_once()
+    event = runtime.emit.call_args.args[0]
+    state = json.loads(runtime.ros.publish.call_args.args[2]["data"])
+    status = task.status()
+    assert state["recording"] is event["payload"]["recording"] is status["recording"] is True
+    if interrupt_at == "none":
+        assert writer.is_recording() and event["kind"] == "recording_started"
+        assert event["payload"]["path"] == status["task_recording"]["path"] == status["path"]
+    else:
+        assert not writer.is_recording() and status["task_recording"]["stop_retry_pending"]
+        assert event["kind"] == "recording_error"
+        assert state["action"] == event["payload"]["action"] == "stop_failed"

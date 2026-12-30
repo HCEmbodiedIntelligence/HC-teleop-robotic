@@ -21,6 +21,7 @@ from ..uploads.upload_integration import upload_failure, upload_failure_status
 from .recording_controller import (
     RecordingController,
     check_recording_topics,
+    start_capture,
     wait_for_recording_topics_ready,
 )
 from .recording_downloads import register_download_routes
@@ -288,8 +289,9 @@ def register_recording_routes(
                 )
 
         try:
-            path = await asyncio.to_thread(
-                recorder.start,
+            path, identity = await asyncio.to_thread(
+                start_capture,
+                recorder,
                 filename,
                 runtime.session_profile_metadata,
                 *([data.get("selection")] if runtime.platform is not None else []),
@@ -314,19 +316,18 @@ def register_recording_routes(
             return web.json_response(
                 failure, status=upload_failure_status(failure["code"])
             )
-        status = await asyncio.to_thread(recorder.status)
-        # A concurrent stop may have closed admission since start returned.
-        # The recording flag alone also covers writers waiting for a stop retry.
-        if (status.get("task_recording") or {}).get("state") == "stopping":
+        outcome = await asyncio.to_thread(
+            _recording_controller(runtime).confirm_started, recorder, filename, path, identity
+        )
+        if outcome in ("stopping", "stop_retry_pending"):
             return web.json_response(
                 {"ok": False, "code": "RECORDING_INTERRUPTED", "reason": "上次停录未完成，请检查停录状态"},
                 status=409,
             )
-        if not status.get("recording") or status.get("path") != path:
+        if outcome != "started":
             return web.json_response(
                 {"ok": True, "recording": False, "path": path, "replayed": True}
             )
-        _recording_controller(runtime).notify_started(filename, path)
         payload: dict[str, Any] = {"ok": True, "recording": True, "path": path}
         if readiness is not None and not readiness.get("ready", True):
             payload["startup_readiness"] = readiness
