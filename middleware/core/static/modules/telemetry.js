@@ -1537,6 +1537,7 @@ export async function refreshStatus({ background = false } = {}) {
   try {
     const status = await fetchStatusSnapshot({ background, timeoutMs: 4000 });
     if (status) renderStatus(status);
+    return status;
   } catch (_) {
     renderSafetyButton({});
   }

@@ -624,3 +624,36 @@ for (const order of ['ended last', 'ended first', 'refresh recovers']) {
     }
   });
 }
+
+for (const local of [true, false]) {
+  test(`a confirmed start followed by idle allows a fresh ID while a retry waits (local=${local})`, async t => {
+    const { byId, responses } = await recordingPage(t, local);
+    const start = byId('startRecordingBtn'), ids = [], reply = [];
+    responses['/api/recording/start'] = options => {
+      ids.push(JSON.parse(options.body).selection.request_id);
+      return new Promise(resolve => reply.push(path => resolve({ ok: true, recording: true, path })));
+    };
+    const tick = () => new Promise(resolve => setImmediate(resolve));
+    const first = start.onclick();
+    await tick();
+    const retry = start.onclick();
+    await tick();
+    assert.equal(ids[0], ids[1]);
+    // The capture was closed by another operator before the first status read.
+    responses['/api/status'] = { recording: { recording: false } };
+    reply[0]('A.mcap');
+    await first;
+    assert.equal(start.disabled, false);
+    const next = start.onclick();
+    await tick();
+    assert.equal(ids.length, 3);
+    assert.notEqual(ids[0], ids[2]);
+    responses['/api/status'] = { recording: { recording: true, path: 'B.mcap' } };
+    reply[2]('B.mcap');
+    await next;
+    reply[1]('A.mcap');
+    await retry;
+    assert.match(byId('toast').textContent, /已开始.*B\.mcap/);
+    assert.equal(byId('stopRecordingBtn').disabled, false);
+  });
+}

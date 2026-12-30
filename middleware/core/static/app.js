@@ -2335,6 +2335,7 @@ async function refreshStatus({ background = false } = {}) {
   try {
     const status = await fetchStatusSnapshot({ background, timeoutMs: 4000 });
     if (status) renderStatus(status);
+    return status;
   } catch (_) {
     renderSafetyButton({});
   }
@@ -5684,6 +5685,9 @@ async function init() {
   async function triggerStartRecording(force = false) {
     // Same-ID retries share one outcome. One lost response cannot invalidate
     // another in-flight attempt for the same capture.
+    // A completed capture may have gone directly from idle to idle between
+    // observations. Its outstanding responses still belong to the old ID.
+    if (pendingStart?.observedIdle) pendingStart = null;
     let start = pendingStart ||= { inFlight: 0 };
     start.inFlight++;
     try {
@@ -5722,8 +5726,12 @@ async function init() {
         start.confirmed = true;
         toast(`已开始话题录制：${result.path}`);
       }
-      // The first status read may have failed while the network recovered.
-      await refreshStatus({ background: true });
+      // A missing status is not evidence that the capture stopped.
+      const snapshot = await refreshStatus({ background: true });
+      if (pendingStart === start && snapshot?.recording?.recording === false && !latestRecordingActive) {
+        start.observedIdle = true;
+        if (start.id) window.platformRecordingStopped?.(start.id);
+      }
     } catch (error) {
       if (pendingStart === start && !start.confirmed && start.inFlight === 1) {
         toast(`启动录制失败：${error.message}`, true);
