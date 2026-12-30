@@ -265,11 +265,12 @@ test('syncUploadFormatOptions updates backend even when select already defaults 
   } finally { dom.window.close(); }
 });
 
-async function recordingPage(t) {
+async function recordingPage(t, local = false) {
   const root = path.resolve(__dirname, '../middleware/core/static');
   const read = file => fs.readFileSync(path.join(root, file), 'utf8');
-  const dom = new JSDOM(withPlatformMarkup(read('index.html')), {
-    url: 'http://robot.example/', runScripts: 'outside-only', pretendToBeVisual: true,
+  const html = read('index.html');
+  const dom = new JSDOM(local ? html : withPlatformMarkup(html), {
+    url: 'http://robot.example/#topics', runScripts: 'outside-only', pretendToBeVisual: true,
   });
   t.after(() => dom.window.close());
   const w = dom.window;
@@ -282,15 +283,20 @@ async function recordingPage(t) {
     '/api/status': { recording: { recording: false } },
   };
   w.setInterval = () => 1;
-  w.WebSocket = class { readyState = 1; };
+  let socket;
+  w.WebSocket = class { constructor() { socket = this; this.readyState = 1; } };
   w.HTMLDialogElement.prototype.close = function() { this.open = false; };
   w.fetch = async (url, options) => ({
     ok: true, json: async () => typeof responses[url] === 'function' ? responses[url](options) : responses[url] || {},
   });
-  w.eval(read('platform_panel.js'));
+  w.eval(read(local ? 'storage_panel.js' : 'platform_panel.js'));
   await w.platformRecordingSelection();
   await w.eval(read('app.js'));
-  return { w, responses, byId, requestId: async () => (await w.platformRecordingSelection()).request_id };
+  const pushStatus = recording => {
+    responses['/api/status'] = { recording };
+    socket.onmessage({ data: JSON.stringify({ kind: 'status', payload: { recording } }) });
+  };
+  return { w, responses, byId, pushStatus, requestId: async () => (await w.platformRecordingSelection()).request_id };
 }
 
 test('a replayed start reports the previous capture and releases only its own request ID', async t => {
@@ -348,4 +354,69 @@ test('ordinary start and stop still announce success and reset the request ID on
   assert.match(byId('toast').textContent, /话题录制已停止.*42/);
   assert.notEqual(await requestId(), initial);
   assert.equal(byId('stopRecordingBtn').disabled, true);
+});
+
+for (const scenario of ['default page', 'platform', 'platform double stop']) {
+  test(`a late ordinary stop cannot override the next recording on the ${scenario}`, async t => {
+    const local = scenario === 'default page';
+    const { responses, byId, pushStatus, requestId } = await recordingPage(t, local);
+    const start = byId('startRecordingBtn'), stop = byId('stopRecordingBtn');
+    const settle = () => new Promise(resolve => setImmediate(resolve));
+    let oldId;
+    const accepted = responses['/api/recording/start'];
+    responses['/api/recording/start'] = options => {
+      oldId = JSON.parse(options.body).selection.request_id;
+      return accepted;
+    };
+    responses['/api/status'] = { recording: { recording: true, path: 'A.mcap' } };
+    start.click();
+    await settle();
+    assert.equal(stop.disabled, false);
+    const ordinary = responses['/api/recording/stop'];
+    let release;
+    responses['/api/recording/stop'] = () => new Promise(resolve => { release = () => resolve(ordinary); });
+    stop.click();
+    await settle();
+    if (scenario === 'platform double stop') {
+      responses['/api/recording/stop'] = ordinary;
+      responses['/api/status'] = { recording: { recording: false } };
+      stop.click();
+      await settle();
+    } else {
+      pushStatus({ recording: false });
+    }
+    assert.equal(start.disabled, false);
+    let sent;
+    responses['/api/recording/start'] = options => {
+      sent = JSON.parse(options.body).selection.request_id;
+      return { ok: true, recording: true, path: 'B.mcap' };
+    };
+    responses['/api/status'] = { recording: { recording: true, path: 'B.mcap' } };
+    start.click();
+    await settle();
+    assert.match(byId('toast').textContent, /已开始.*B\.mcap/);
+    release();
+    await settle();
+    assert.match(oldId, /^[a-f0-9]{32}$/);
+    assert.match(sent, /^[a-f0-9]{32}$/);
+    assert.notEqual(sent, oldId);
+    if (!local) assert.equal(await requestId(), sent);
+    assert.doesNotMatch(byId('toast').textContent, /^话题录制已停止/);
+    assert.match(byId('recordingMeta').textContent, /B\.mcap/);
+    assert.equal(stop.disabled, false);
+  });
+}
+
+test('a new live status takes precedence over a delayed ordinary stop from this page', async t => {
+  const { responses, byId, pushStatus } = await recordingPage(t, true);
+  pushStatus({ recording: true, path: 'A.mcap' });
+  const ordinary = responses['/api/recording/stop'];
+  responses['/api/recording/stop'] = () => {
+    pushStatus({ recording: true, path: 'B.mcap' });
+    return ordinary;
+  };
+  await byId('stopRecordingBtn').onclick();
+  assert.match(byId('toast').textContent, /上一段.*42/);
+  assert.match(byId('recordingMeta').textContent, /B\.mcap/);
+  assert.equal(byId('stopRecordingBtn').disabled, false);
 });

@@ -13,6 +13,7 @@ import {
   discoveredTopics,
   endControlMutation,
   getPath,
+  latestRecordingActive,
   openSafeConfirmDialog,
   openSafeDialog,
   pendingTopicRenames,
@@ -546,11 +547,26 @@ export async function init() {
     }
   });
   if($('#topicRecordingFormat')) $('#topicRecordingFormat').onchange=updateRecordingFormatFields;
+  let pendingStop = null;
+  let pendingLocalStartId = null;
   async function triggerStartRecording(force = false) {
+    let localId;
     try {
-      const selection = typeof window !== 'undefined' && window.platformRecordingSelection
+      // An idle status can enable Start before the previous HTTP stop arrives.
+      if (pendingStop?.requestId && !latestRecordingActive) {
+        window.platformRecordingStopped?.(pendingStop.requestId);
+      }
+      pendingStop = null;
+      let selection = typeof window !== 'undefined' && window.platformRecordingSelection
         ? await window.platformRecordingSelection()
         : { mode: 'local' };
+      if (selection?.mode === 'local' && !selection.request_id) {
+        // LAN HTTP origins support getRandomValues even without randomUUID.
+        pendingLocalStartId ||= Array.from(crypto.getRandomValues(new Uint8Array(16)),
+          byte => byte.toString(16).padStart(2, '0')).join('');
+        localId = pendingLocalStartId;
+        selection = { ...selection, request_id: localId };
+      }
       const result = await api('/api/recording/start', {
         method: 'POST',
         body: JSON.stringify({ force, selection }),
@@ -564,6 +580,8 @@ export async function init() {
       await refreshStatus({ background: true });
     } catch (error) {
       toast(`启动录制失败：${error.message}`, true);
+    } finally {
+      if (pendingLocalStartId === localId) pendingLocalStartId = null;
     }
   }
 
@@ -588,16 +606,20 @@ export async function init() {
   }
   if($('#stopRecordingBtn')) {
     $('#stopRecordingBtn').onclick=async()=>{
+      pendingLocalStartId = null;
+      const stop = { requestId: window.platformRecordingRequestId?.() };
+      pendingStop = stop;
       try {
         const result=await api('/api/recording/stop',{method:'POST'});
-        if (result.superseded) {
+        await refreshStatus({ background: true });
+        if (result.superseded || pendingStop !== stop || latestRecordingActive) {
           toast(`上一段录制已停止，共录制 ${result.status?.messages||0} 条消息`);
         } else {
-          window.platformRecordingStopped?.();
+          window.platformRecordingStopped?.(stop.requestId);
           toast(`话题录制已停止，本次共录制 ${result.status?.messages||0} 条消息`);
         }
-        await refreshStatus({ background: true });
       } catch(error){toast(`停止录制失败：${error.message}`,true);}
+      finally { if (pendingStop === stop) pendingStop = null; }
     };
   }
   if($('#refreshDatasets')) $('#refreshDatasets').onclick = loadDatasets;
