@@ -119,6 +119,7 @@ def main():
     from .dataset_topics import DatasetTopics
     from ..control.qos_event_observer import QosEventObserver
     from ..control.ros_executor import create_single_threaded_executor
+    from .participant_lock import participant_lock
     request = json.loads(sys.stdin.readline())
     from tools.runtime.process_policy import apply_process_role
     apply_process_role('dataset_projection')
@@ -141,10 +142,8 @@ def main():
     node = None
     executor = None
     qos_observer = None
-    import fcntl
     try:
-        with open('/tmp/hc_fastrtps_participant.lock', 'a+') as _participant_lock:
-            fcntl.flock(_participant_lock.fileno(), fcntl.LOCK_EX)
+        with participant_lock():
             rclpy.init(args=[], domain_id=domain)
             node = rclpy.create_node(request['node_name'], enable_rosout=False, start_parameter_services=False)
         executor = create_single_threaded_executor(SingleThreadedExecutor)

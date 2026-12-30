@@ -591,12 +591,11 @@ def _raw_recording_process(
             from ..control.ros_qos import warm_recording_subscription_qos
         from rosidl_runtime_py.utilities import get_message
 
-        import fcntl
+        from .participant_lock import participant_lock
         domain_id = int(config.get("domain_id", 14))
         context = Context()
         node_name = f"{config.get('node_name', 'hc_teleop_middleware')}_recorder"
-        with open("/tmp/hc_fastrtps_participant.lock", "a+") as _participant_lock:
-            fcntl.flock(_participant_lock.fileno(), fcntl.LOCK_EX)
+        with participant_lock():
             rclpy.init(args=[], context=context, domain_id=domain_id)
             node = rclpy.create_node(
                 node_name,

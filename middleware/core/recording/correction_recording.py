@@ -301,7 +301,6 @@ def _parent_exited(parent, initial_ppid: int) -> bool:
 
 
 def _capture_process(config, resources, shared_bounds, boundaries, actions, completed, health, stopped):
-    import fcntl
     import rclpy
     from rclpy.context import Context
     from rclpy.executors import SingleThreadedExecutor
@@ -310,12 +309,12 @@ def _capture_process(config, resources, shared_bounds, boundaries, actions, comp
     from ..robot.robot_api import RobotApiProfile, SERVO_J_COMMANDED_STATE
     from ..control.ros_executor import create_single_threaded_executor, reset_executor_iterator
     from ..control.ros_qos import recording_subscription_qos
+    from .participant_lock import participant_lock
     context = Context()
     node = executor = None
     try:
         domain_id = int(config.get('domain_id', 14))
-        with open('/tmp/hc_fastrtps_participant.lock', 'a+') as _participant_lock:
-            fcntl.flock(_participant_lock.fileno(), fcntl.LOCK_EX)
+        with participant_lock():
             rclpy.init(args=[], context=context, domain_id=domain_id)
             node = rclpy.create_node(
                 'hc_correction_capture',
