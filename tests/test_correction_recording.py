@@ -162,3 +162,22 @@ def test_prepared_slot_is_hidden_and_cannot_be_uploaded_before_intervention(tmp_
     finally:
         slot.shutdown()
         recorder.shutdown()
+
+
+def test_cdr_header_stamp_ns_extracts_exact_nanoseconds_without_deserialization():
+    import struct
+    from middleware.core.recording.correction_recording import _cdr_header_stamp_ns
+
+    # Little-endian CDR1 encapsulation (0x00, 0x01, 0x00, 0x00) + sec=1798609016, nanosec=43929000
+    raw_le = b'\x00\x01\x00\x00' + struct.pack('<iI', 1798609016, 43_929_000) + b'\x00' * 64
+    assert _cdr_header_stamp_ns(raw_le, 'sensor_msgs/msg/CompressedImage') == 1798609016_043_929_000
+    assert _cdr_header_stamp_ns(raw_le, 'sensor_msgs/msg/CameraInfo') == 1798609016_043_929_000
+    assert _cdr_header_stamp_ns(raw_le, 'geometry_msgs/msg/TransformStamped') == 1798609016_043_929_000
+    assert _cdr_header_stamp_ns(raw_le, 'sensor_msgs/msg/JointState') == 1798609016_043_929_000
+
+    # Zero stamp is preserved as 0 (not None) so zero-header messages do not needlessly deserialize
+    raw_zero = b'\x00\x01\x00\x00' + struct.pack('<iI', 0, 0) + b'\x00' * 16
+    assert _cdr_header_stamp_ns(raw_zero, 'sensor_msgs/msg/JointState') == 0
+
+    # Non-header type returns None
+    assert _cdr_header_stamp_ns(raw_le, 'std_msgs/msg/String') is None

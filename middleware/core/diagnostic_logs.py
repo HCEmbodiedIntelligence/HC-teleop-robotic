@@ -337,18 +337,36 @@ def _filter_journal_message(raw_msg: Any, *, strip_echo: bool = True) -> str:
     return '\n'.join(kept_lines).strip()
 
 
+DEFAULT_INFERENCE_CLIP_WARN_RAD = 0.05
+
+
 class RosoutLogFilter:
     """Filter remote ROS 2 /rosout messages (e.g. inference clients) into diagnostic events.
 
     Ignores local middleware/control/hardware nodes already captured via systemd
-    journald or in-process diagnostics, extracts latched faults and clipping from
-    `[motion-diag]` INFO heartbeats on state transitions, and rate-limits burst
-    duplicates so a failing remote node cannot saturate the bounded queue.
+    journald or in-process diagnostics, extracts latched faults and significant
+    rate/acceleration smoothing from `[motion-diag]` INFO heartbeats on state
+    transitions, and rate-limits burst duplicates so a failing remote node cannot
+    saturate the bounded queue.
     """
 
-    def __init__(self, *, dedup_window_s=2.0, clip_window_s=5.0, clock=time.monotonic):
+    def __init__(
+        self,
+        *,
+        dedup_window_s=2.0,
+        clip_window_s=5.0,
+        clip_warn_rad=None,
+        clock=time.monotonic,
+    ):
         self._dedup_window_s = float(dedup_window_s)
         self._clip_window_s = float(clip_window_s)
+        if clip_warn_rad is None:
+            env_val = os.environ.get('HC_INFERENCE_CLIP_WARN_RAD', '').strip()
+            try:
+                clip_warn_rad = float(env_val) if env_val else DEFAULT_INFERENCE_CLIP_WARN_RAD
+            except ValueError:
+                clip_warn_rad = DEFAULT_INFERENCE_CLIP_WARN_RAD
+        self._clip_warn_rad = max(0.0, float(clip_warn_rad))
         self._clock = clock
         self._motion_state = {}
         self._recent = {}
@@ -486,7 +504,7 @@ class RosoutLogFilter:
             max_clip = float(data.get('max_clip_rad') or 0.0)
         except (TypeError, ValueError):
             max_clip = 0.0
-        if max_clip > 1e-4 and now - state['last_clip_emit'] >= self._clip_window_s:
+        if max_clip >= self._clip_warn_rad and max_clip > 0.0 and now - state['last_clip_emit'] >= self._clip_window_s:
             state['last_clip_emit'] = now
             events.append({
                 'kind': 'inference_clip',
@@ -495,7 +513,7 @@ class RosoutLogFilter:
                 'timestamp': timestamp,
                 'payload': {
                     'level': 'warning',
-                    'message': f'inference action clipped: max_clip_rad={max_clip:.4f} rad',
+                    'message': f'inference action rate-limited: max_clip_rad={max_clip:.4f} rad',
                     'node': node,
                     'max_clip_rad': max_clip,
                     'tracking_error_max_rad': data.get('tracking_error_max_rad'),

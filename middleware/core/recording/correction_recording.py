@@ -21,7 +21,21 @@ import uuid
 
 from .topic_recorder import TopicRecorder, enqueue_record
 from .x1_recording import X1_JOINT_CONTRACT_KEY
-from .ros_recording_executor import recording_inputs, recording_subscriptions, _put_latest
+from .ros_recording_executor import _CDR_HEADER_TYPES, recording_inputs, recording_subscriptions, _put_latest
+import struct
+
+
+def _cdr_header_stamp_ns(raw_data, msg_type: str):
+    """Fast-path CDR1 std_msgs/Header timestamp extraction without Python deserialization."""
+    if msg_type not in _CDR_HEADER_TYPES or raw_data is None or len(raw_data) < 12:
+        return None
+    view = memoryview(raw_data)
+    if view[0] != 0 or view[1] not in (0, 1):
+        return None
+    sec, nano = struct.unpack_from('<iI' if view[1] == 1 else '>iI', view, 4)
+    if sec < 0 or nano >= 1_000_000_000:
+        return None
+    return sec * 1_000_000_000 + nano
 
 
 class SessionRouter:
@@ -287,19 +301,29 @@ def _parent_exited(parent, initial_ppid: int) -> bool:
 
 
 def _capture_process(config, resources, shared_bounds, boundaries, actions, completed, health, stopped):
+    import fcntl
     import rclpy
     from rclpy.context import Context
     from rclpy.executors import SingleThreadedExecutor
     from rclpy.serialization import deserialize_message
     from rosidl_runtime_py.utilities import get_message
     from ..robot.robot_api import RobotApiProfile, SERVO_J_COMMANDED_STATE
+    from ..control.ros_executor import create_single_threaded_executor, reset_executor_iterator
     from ..control.ros_qos import recording_subscription_qos
     context = Context()
     node = executor = None
     try:
-        rclpy.init(args=[], context=context, domain_id=int(config.get('domain_id', 14)))
-        node = rclpy.create_node('hc_correction_capture', context=context)
-        executor = SingleThreadedExecutor(context=context)
+        domain_id = int(config.get('domain_id', 14))
+        with open('/tmp/hc_fastrtps_participant.lock', 'a+') as _participant_lock:
+            fcntl.flock(_participant_lock.fileno(), fcntl.LOCK_EX)
+            rclpy.init(args=[], context=context, domain_id=domain_id)
+            node = rclpy.create_node(
+                'hc_correction_capture',
+                context=context,
+                enable_rosout=False,
+                start_parameter_services=False,
+            )
+        executor = create_single_threaded_executor(SingleThreadedExecutor, context=context)
         executor.add_node(node)
         options = config.get('recording', {}).get('corrections', {})
         full_session = config.get('capture_mode') == 'full_session'
@@ -353,19 +377,30 @@ def _capture_process(config, resources, shared_bounds, boundaries, actions, comp
                 else:
                     (router.open if event['op'] == 'open' else router.close)(event)
 
+        received_total = 0
         for item in subscriptions:
-            cls = get_message(item['type'])
-            def receive(raw, item=item, cls=cls, *, record_only=False):
+            msg_type = item['type']
+            cls = get_message(msg_type)
+            headerless_std = msg_type.startswith('std_msgs/') and msg_type != 'std_msgs/msg/Header'
+            def receive(raw, item=item, msg_type=msg_type, cls=cls, headerless_std=headerless_std, *, record_only=False):
+                nonlocal received_total
+                received_total += 1
                 commands()
                 received = node.get_clock().now().nanoseconds
-                message = deserialize_message(raw, cls)
-                header = getattr(message, 'header', None)
-                stamp = header.stamp.sec*1_000_000_000+header.stamp.nanosec if header else 0
+                raw_bytes = raw if isinstance(raw, bytes) else bytes(raw)
+                if headerless_std:
+                    stamp = 0
+                else:
+                    stamp = _cdr_header_stamp_ns(raw_bytes, msg_type)
+                    if stamp is None:
+                        message = deserialize_message(raw_bytes, cls)
+                        header = getattr(message, 'header', None)
+                        stamp = header.stamp.sec*1_000_000_000+header.stamp.nanosec if header else 0
                 seen[item['topic']] = dict(stamp_ns=stamp, received_ns=received)
                 if full_session:
-                    router.observe(item['topic'], item['type'], bytes(raw), stamp, received, record_only=record_only)
+                    router.observe(item['topic'], msg_type, raw_bytes, stamp, received, record_only=record_only)
                 else:
-                    router.observe(item['topic'], item['type'], bytes(raw), stamp, received)
+                    router.observe(item['topic'], msg_type, raw_bytes, stamp, received)
             for source in recording_inputs(item['topic'], config):
                 callback = partial(receive, record_only=source != item['topic'])
                 handles.append(node.create_subscription(cls, source, callback, recording_subscription_qos(item), raw=True))
@@ -389,7 +424,21 @@ def _capture_process(config, resources, shared_bounds, boundaries, actions, comp
                     router.action(actions.get_nowait(), make_action)
                 except queue.Empty:
                     break
-            executor.spin_once(timeout_sec=.002)
+            before = received_total
+            executor.spin_once(timeout_sec=.005)
+            if received_total != before or getattr(executor, '_cb_iter', None) is not None:
+                for _ in range(128):
+                    if stopped.is_set() and not router.windows:
+                        break
+                    step_before = received_total
+                    executor.spin_once(timeout_sec=0.0)
+                    if received_total == step_before and getattr(executor, '_cb_iter', None) is None:
+                        break
+            while True:
+                try:
+                    router.action(actions.get_nowait(), make_action)
+                except queue.Empty:
+                    break
             now = node.get_clock().now().nanoseconds
             for result in router.finish_due(now):
                 completed.put(result)
@@ -405,6 +454,7 @@ def _capture_process(config, resources, shared_bounds, boundaries, actions, comp
         _put_latest(health, dict(ready=False, state='error', error=str(exc)))
     finally:
         if executor:
+            reset_executor_iterator(executor)
             executor.shutdown()
         if node:
             node.destroy_node()

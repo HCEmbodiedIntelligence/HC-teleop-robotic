@@ -227,3 +227,79 @@ test('api opens non-top-layer <dialog> (never showModal so #stopButton stays cli
   assert.equal(result.server.port, 7876);
   assert.equal(removed, true);
 });
+
+
+test('renderTeleopStatus displays 运动学正常 and 保持 instead of internal IK 重新武装 or version jargon', () => {
+  const { ctx, elements } = setup();
+
+  ctx.renderTeleopStatus({
+    payload: {
+      data: JSON.stringify({
+        enabled: true,
+        backend: 'v23',
+        control_source: 'vr',
+        mode: 'ik_rearming',
+        feedback_fresh: true,
+        left_clutch: false,
+        right_clutch: false,
+        generic_controller: {
+          solver_fresh: true,
+          cpp_full_body: true,
+          rearm_state: 'homing',
+          clutch_hold: true,
+        },
+      }),
+    },
+  });
+  assert.equal(elements.get('#teleopBackend').textContent, '运动学正常');
+  assert.equal(elements.get('#teleopMode').textContent, '保持');
+
+  ctx.renderTeleopStatus({
+    payload: {
+      data: JSON.stringify({
+        enabled: true,
+        backend: 'v23',
+        control_source: 'vr',
+        mode: 'ik_rearming',
+        feedback_fresh: true,
+        generic_controller: {
+          solver_fresh: true,
+          cpp_full_body: true,
+          rearm_state: 'wait_release',
+        },
+      }),
+    },
+  });
+  assert.equal(elements.get('#teleopBackend').textContent, '运动学正常');
+  assert.equal(elements.get('#teleopMode').textContent, '请松开右 Grip');
+
+  ctx.renderTeleopStatus({
+    payload: {
+      data: JSON.stringify({
+        enabled: false,
+        backend: 'v23',
+        control_source: 'motion',
+        mode: 'hold',
+        feedback_fresh: true,
+        generic_controller: { solver_fresh: false, cpp_full_body: false },
+      }),
+    },
+  });
+  assert.equal(elements.get('#teleopBackend').textContent, '运动学待机');
+  assert.equal(elements.get('#teleopMode').textContent, '已停用');
+
+  ctx.renderTeleopStatus({
+    payload: {
+      data: JSON.stringify({
+        enabled: true,
+        backend: 'v23',
+        control_source: 'vr',
+        mode: 'ik_rearming',
+        feedback_fresh: false,
+        generic_controller: { solver_fresh: false, cpp_full_body: false, rearm_state: 'wait_solver' },
+      }),
+    },
+  });
+  assert.equal(elements.get('#teleopBackend').textContent, '运动学未响应');
+  assert.equal(elements.get('#teleopMode').textContent, '等待运动学就绪');
+});

@@ -50,7 +50,7 @@
   };
   const KIND_LABELS = {
     inference_fault: '推理故障停机',
-    inference_clip: '推理动作截断',
+    inference_clip: '推理平滑限幅',
     inference_pause: '推理等待暂停',
     inference_timing_rejection: '推理时钟拒收',
     inference_gate_blocked: '推理输出受阻',
@@ -317,12 +317,18 @@
         secondary: false,
       };
     }
-    if (kind === 'inference_clip' || lower.includes('inference action clipped')) {
+    if (
+      kind === 'inference_clip'
+      || lower.includes('inference action rate-limited')
+      || lower.includes('inference action clipped')
+    ) {
       const clipVal = cleaned.match(/max_clip_rad=([\d.]+)/i);
       return {
         groupKey: 'inference_action_clipped',
-        title: clipVal ? ('推理端动作幅值已被截断（最大截断 ' + clipVal[1] + ' rad）') : '推理端动作幅值已被截断',
-        hint: '推理客户端内部限幅触发了动作截断，实际下发目标小于模型原始预测。',
+        title: clipVal
+          ? ('推理动作速度/加速度平滑限幅（单步最大平滑量 ' + clipVal[1] + ' rad）')
+          : '推理动作速度/加速度平滑限幅',
+        hint: '推理客户端按关节速度/加速度上限对较大步进做平滑过渡（非硬截断丢步）；若机械臂明显滞后于模型节奏，可适当上调客户端平滑限幅参数。',
         secondary: false,
       };
     }

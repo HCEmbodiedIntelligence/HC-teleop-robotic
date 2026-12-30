@@ -126,16 +126,24 @@ def register_intervention_routes(app, runtime):
                 # never stop a newer capture. A failed disk operation may only
                 # retry while its original authority generation is current.
                 pending = pending_capture == (name, data.get('request_id'), session_id, epoch, capture_mode)
-                if pending and recording and name in {'enable', 'enable_dagger'} and runtime.recorder.corrections is None:
-                    metadata = {**runtime.session_profile_metadata,
-                                'controller_instance_id': instance, 'session_id': session_id}
-                    await _capture_work(runtime.recorder.prepare_corrections, metadata, capture_mode=capture_mode)
+                if pending and recording and name in {'enable', 'enable_dagger'}:
+                    existing_capture = runtime.recorder.corrections
+                    if (
+                        existing_capture is not None
+                        and getattr(existing_capture, 'metadata', {}).get('session_id') not in {None, '', session_id}
+                        and getattr(existing_capture, 'active', None) is None
+                    ):
+                        await _capture_work(runtime.recorder.stop_corrections)
+                    if runtime.recorder.corrections is None:
+                        metadata = {**runtime.session_profile_metadata,
+                                    'controller_instance_id': instance, 'session_id': session_id}
+                        await _capture_work(runtime.recorder.prepare_corrections, metadata, capture_mode=capture_mode)
                     capture = runtime.recorder.corrections
                     if capture and capture.status()['ready']:
                         if isolated:
-                            await asyncio.to_thread(control.finish_capture_preparation, metadata['session_id'])
+                            await asyncio.to_thread(control.finish_capture_preparation, session_id)
                         else:
-                            control.finish_capture_preparation(metadata['session_id'])
+                            control.finish_capture_preparation(session_id)
                 elif pending and recording and name in {'disable', 'disable_dagger'} and runtime.recorder is not None:
                     await _capture_work(runtime.recorder.stop_corrections)
                 if pending:

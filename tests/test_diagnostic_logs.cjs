@@ -230,6 +230,18 @@ test('inference faults, boundary rejections, grip return timeout, and velocity c
   });
   assert.match(clip.title, /中间件双臂速度限幅已截断动作.*Joint7_R.*1 rad\/s/);
 
+  const infSmooth = explainEntry({
+    kind: 'inference_clip',
+    message: 'inference action rate-limited: max_clip_rad=0.0680 rad'
+  });
+  assert.match(infSmooth.title, /推理动作速度\/加速度平滑限幅.*0\.0680 rad/);
+
+  const infSmoothLegacy = explainEntry({
+    kind: 'saved_log',
+    message: 'inference action clipped: max_clip_rad=0.0520 rad'
+  });
+  assert.match(infSmoothLegacy.title, /推理动作速度\/加速度平滑限幅.*0\.0520 rad/);
+
   const grip = explainEntry({
     kind: 'revoked',
     message: 'Grip return timed out waiting for the first model arm command'

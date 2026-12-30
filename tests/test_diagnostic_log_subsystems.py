@@ -240,16 +240,31 @@ def test_rosout_filter_captures_inference_fault_clipping_and_skips_local_nodes(t
     now_box[0] += 1.0
     assert filt.process('holobrain_hc_tj_async_client_32b8618a', 20, diag_msg, stamp_sec=1795417382) == []
 
-    # Action clipping reported inside [motion-diag] surfaces as warning (rate-limited).
+    # Normal 100 Hz micro-smoothing (< 0.05 rad, e.g. 0.0068 or 0.049 rad) must NOT trigger a warning.
+    now_box[0] += 1.0
+    micro_smooth_msg = '[motion-diag] ' + json.dumps({
+        'fault': None, 'feedback_pause': None, 'max_clip_rad': 0.0068,
+        'ownership_timing_rejections': 0, 'allowed': True, 'gate_reason': '',
+    })
+    only_recovered = filt.process('holobrain_hc_tj_async_client_32b8618a', 20, micro_smooth_msg, stamp_sec=1795417383)
+    assert [e['kind'] for e in only_recovered] == ['inference_recovered']
+
+    near_threshold_msg = '[motion-diag] ' + json.dumps({
+        'fault': None, 'feedback_pause': None, 'max_clip_rad': 0.0499,
+        'ownership_timing_rejections': 0, 'allowed': True, 'gate_reason': '',
+    })
+    assert filt.process('holobrain_hc_tj_async_client_32b8618a', 20, near_threshold_msg, stamp_sec=1795417384) == []
+
+    # Significant action rate-limiting (>= 0.05 rad) reported inside [motion-diag] surfaces as warning.
     clip_msg = '[motion-diag] ' + json.dumps({
         'fault': None, 'feedback_pause': None, 'max_clip_rad': 0.125,
         'ownership_timing_rejections': 0, 'allowed': True, 'gate_reason': '',
     })
-    recovered_and_clip = filt.process('holobrain_hc_tj_async_client_32b8618a', 20, clip_msg, stamp_sec=1795417385)
-    kinds = {e['kind']: e for e in recovered_and_clip}
-    assert 'inference_recovered' in kinds
+    clip_events = filt.process('holobrain_hc_tj_async_client_32b8618a', 20, clip_msg, stamp_sec=1795417385)
+    kinds = {e['kind']: e for e in clip_events}
     assert 'inference_clip' in kinds
     assert kinds['inference_clip']['payload']['level'] == 'warning'
+    assert 'inference action rate-limited: max_clip_rad=0.1250 rad' == kinds['inference_clip']['payload']['message']
 
     # Direct remote ROS2 ERROR/WARN logs are also captured and deduplicated.
     now_box[0] += 10.0
@@ -260,7 +275,7 @@ def test_rosout_filter_captures_inference_fault_clipping_and_skips_local_nodes(t
     # End-to-end ingestion into DiagnosticLogs creates an explicit inference incident and card.
     service = DiagnosticLogs(tmp_path, poll_interval=.02).start()
     try:
-        for ev in first + recovered_and_clip:
+        for ev in first + only_recovered + clip_events:
             service.emit(ev)
         result = wait_for(service, lambda r: any(e['kind'] == 'inference_clip' for e in r['entries']))
         assert any(i['subsystem'] == 'inference' and i['relation'] == 'explicit' and 'Joint7_R' in i['root_message']
