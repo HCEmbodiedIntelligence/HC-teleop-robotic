@@ -1052,7 +1052,10 @@ class RosRecordingExecutor:
         # The mode is known only after TaskRecorder freezes its capture plan.
         # Reconcile readers before opening ingress, never at the first frame.
         base = getattr(recorder, 'recorder', recorder)
-        base.prepare_capture_window = self.prepare_recording
+        self._prepare_lock = threading.Lock()
+        self._ordinary_preflight_until = 0.0
+        base.preflight_recording = self.prepare_recording
+        base.prepare_capture_window = self.prepare_capture_window
         self._capture_window = None if getattr(base, '_reusable', False) else getattr(base, '_capture_window', None)
         if self._capture_window is not None:
             # First ordinary preflight must not briefly replace the warm
@@ -1151,6 +1154,7 @@ class RosRecordingExecutor:
         if not processes:
             return
         self._stop_event.set()
+        self._ordinary_preflight_until = 0.0
         while any(process.is_alive() for process in processes):
             for process in processes:
                 process.join(timeout=.05)
@@ -1266,7 +1270,34 @@ class RosRecordingExecutor:
     def get_topic_health(self) -> dict[str, Any]:
         return dict(self.status().get("topic_health", {}))
 
+    def _ordinary_window(self) -> bool:
+        window = self._capture_window
+        return window is not None and window.enabled() and not window.motion_snapshot.value
+
     def prepare_recording(self) -> None:
+        """External preflight always refreshes; the next ordinary open may consume it once."""
+        with self._prepare_lock:
+            self._ordinary_preflight_until = 0.0
+            ordinary = self._ordinary_window()
+            started = time.monotonic()
+            self._reset_readers()
+            if ordinary and not self.recorder.is_recording():
+                # Shorter than the reader's 30 s subscription lease. A long
+                # validation or mode change must perform a fresh prepare.
+                self._ordinary_preflight_until = started + 5.0
+
+    def prepare_capture_window(self) -> None:
+        with self._prepare_lock:
+            until, self._ordinary_preflight_until = self._ordinary_preflight_until, 0.0
+            if (time.monotonic() < until and self._ordinary_window()
+                    and not self._stop_event.is_set()
+                    and all(w['process'] is not None and w['process'].is_alive()
+                            and w['ready'].is_set() and not w['reset'].is_set()
+                            and not w['status'].get('error') for w in self._workers)):
+                return
+            self._reset_readers()
+
+    def _reset_readers(self) -> None:
         if not self.config.get("enabled", True):
             return
         self.start()

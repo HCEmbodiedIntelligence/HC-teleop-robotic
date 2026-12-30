@@ -102,6 +102,7 @@ tests/test_recording_drain.py
 tests/test_recording_epoch_grid.py
 tests/test_recording_frame_log.py
 tests/test_recording_reader_groups.py
+tests/test_recording_review_regressions.py
 tests/test_recording_upload_handoff.py
 tests/test_robot_profile_api.py
 tests/test_robot_profiles.py
@@ -116,6 +117,7 @@ tests/test_status_lock.py
 tests/test_status_lock_clock_reuse.py
 tests/test_storage_guard.py
 tests/test_topic_player_lease.py
+tests/test_topic_recorder_nonblocking_status.py
 tests/test_unified_robot_api_profile.py
 tests/test_verify_checkout.py
 tests/test_video_bundle_depth_mkv.py

@@ -163,6 +163,7 @@ class TopicRecorder(TopicRecorderCatalogMixin, CorrectionSupport):
         self._queued_bytes = self._mp.Value("Q", 0)
         self._byte_budget = int(config.get("queue_bytes", default_byte_budget))
         self._finish_event = self._mp.Event()
+        self._sealing = self._mp.Value("b", False, lock=False)
         self._capture_window = CaptureWindow(self._mp)
         self._capture_window.buffered_topics = tuple(
             topic
@@ -430,6 +431,7 @@ class TopicRecorder(TopicRecorderCatalogMixin, CorrectionSupport):
                 self._drain_queue(self._error_queue)
                 self._ready_event.clear()
                 self._finish_event.clear()
+                self._sealing.value = False
                 self._finished_event.clear()
                 _counter_set(self._accepted, 0)
                 _counter_set(self._queued_bytes, 0)
@@ -454,6 +456,7 @@ class TopicRecorder(TopicRecorderCatalogMixin, CorrectionSupport):
                             self._finished_event,
                             self._capture_window,
                         ),
+                        kwargs={"sealing": self._sealing},
                         name="correction-writer",
                         daemon=True,
                     )
@@ -482,6 +485,7 @@ class TopicRecorder(TopicRecorderCatalogMixin, CorrectionSupport):
                         self._startup_align_timeout_sec,
                         self._optional_align_topics,
                     ),
+                    kwargs={"sealing": self._sealing},
                     name="mcap-writer",
                     daemon=True,
                 )
@@ -621,6 +625,7 @@ class TopicRecorder(TopicRecorderCatalogMixin, CorrectionSupport):
             # A truncated multiprocessing pipe can block the writer inside recv,
             # before its own drain watchdog can run. Bound *idle* time, not file size.
             progress = (_counter_get(self._messages), time.monotonic())
+            sealing_since = None
             while process.is_alive():
                 if self._reusable:
                     if self._finished_event.wait(timeout=0.1):
@@ -628,10 +633,20 @@ class TopicRecorder(TopicRecorderCatalogMixin, CorrectionSupport):
                 else:
                     process.join(timeout=0.1)
                 written = _counter_get(self._messages)
-                if written != progress[0]:
-                    progress = (written, time.monotonic())
-                elif time.monotonic() - progress[1] >= 30 and process.is_alive():
-                    self._last_error = "MCAP writer unresponsive; restart recorder before reuse"
+                now = time.monotonic()
+                if self._sealing.value:
+                    # Slow storage can spend minutes writing indexes and flushing.
+                    # Use a separate bounded deadline starting at this transition.
+                    if sealing_since is None:
+                        sealing_since = now
+                    expired = now - sealing_since >= 300
+                else:
+                    if written != progress[0]:
+                        progress = (written, now)
+                    expired = now - progress[1] >= 30
+                if expired and process.is_alive():
+                    phase = "seal" if sealing_since is not None else "drain"
+                    self._last_error = f"MCAP {phase} timed out; restart recorder before reuse"
                     self._writer_faulted = True
                     process.terminate()
                     process.join(timeout=2)
@@ -640,14 +655,14 @@ class TopicRecorder(TopicRecorderCatalogMixin, CorrectionSupport):
                         process.join(timeout=2)
                     break
             if self._reusable and not process.is_alive():
-                self._last_error = "MCAP slot exited before completing accepted data"
+                self._last_error = self._last_error or "MCAP slot exited before completing accepted data"
                 self._writer_faulted = True
             if not self._reusable or not process.is_alive():
                 with self._lock:
                     self._process = None
             if process.exitcode not in (None, 0):
                 with self._lock:
-                    self._last_error = f"MCAP writer exited with code {process.exitcode}"
+                    self._last_error = self._last_error or f"MCAP writer exited with code {process.exitcode}"
             self.status()  # Drain writer errors before exporting a closed source.
             if _counter_get(self._messages) < _counter_get(self._accepted):
                 self._last_error = self._last_error or "Incomplete MCAP: accepted records missing"
@@ -660,10 +675,6 @@ class TopicRecorder(TopicRecorderCatalogMixin, CorrectionSupport):
                 except OSError as exc:
                     with self._lock:
                         self._last_error = f"Failed to save takeover times: {exc}"
-            if process.exitcode not in (None, 0):
-                with self._lock:
-                    if not self._last_error:
-                        self._last_error = f"MCAP writer exited with code {process.exitcode}"
             with self._lock:
                 last_error = self._last_error
             self._artifacts.close(self._capture_identity, last_error, capture_ended_at)

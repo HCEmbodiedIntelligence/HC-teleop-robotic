@@ -555,6 +555,7 @@ def _mcap_writer_process(
     startup_align_timeout_sec: float = 0.0,
     optional_align_topics: Any = None,
     expected_ppid: int | None = None,
+    sealing=None,
 ) -> None:
     """Write MCAP in a process isolated from WebRTC and the dashboard."""
     os.environ.update(background_environment())
@@ -837,6 +838,9 @@ def _mcap_writer_process(
                         _counter_add(messages, len(batch))
                         _counter_add(queued_bytes, -batch_bytes)
             finally:
+                # Message counts cannot advance during index, footer and stream flush.
+                if sealing is not None:
+                    sealing.value = True
                 if aligner is not None:
                     if not aligner.released:
                         for aligned in aligner.flush_timeout():
@@ -920,6 +924,7 @@ def _reusable_writer_process(
     finished,
     capture_window=None,
     parent_poll_timeout: float = 0.5,
+    sealing=None,
 ):
     """Prepared correction slots reuse a warm writer process between files."""
     guard_ppid, guard_parent = _resolve_parent_guard()
@@ -951,6 +956,7 @@ def _reusable_writer_process(
             recording_topics,
             capture_window,
             expected_ppid=guard_ppid,
+            sealing=sealing,
         )
         finished.set()
         if _parent_exited(guard_ppid, guard_parent):

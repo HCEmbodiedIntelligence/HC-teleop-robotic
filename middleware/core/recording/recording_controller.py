@@ -281,7 +281,19 @@ class RecordingController:
             ["websocket", "udp"],
         )
 
+    def notify_stop_failed(self, reason: str) -> dict[str, Any]:
+        payload = {
+            "recording": bool(self._runtime.recorder.is_recording()),
+            "action": "stop_failed", "error": reason,
+        }
+        self.publish_state(payload)
+        self._runtime.emit(envelope("recording_error", "middleware", payload), ["websocket", "udp"])
+        return payload
+
     def notify_stopped(self, stopped_status: Any) -> None:
+        if isinstance(stopped_status, dict) and stopped_status.get("error"):
+            self.notify_stop_failed(str(stopped_status["error"]))
+            return
         self.publish_state({"recording": False, "status": stopped_status})
         if (
             getattr(self._runtime, "platform", None) is None
@@ -457,14 +469,7 @@ class RecordingController:
             self.notify_stopped(stopped_status)
         except Exception as exc:
             self._runtime._log("error", f"Failed to stop recording on VR Y button: {exc}")
-            self._runtime.emit(
-                envelope(
-                    "recording_error",
-                    "middleware",
-                    {"error": str(exc), "action": "stop_failed"},
-                ),
-                ["websocket", "udp"],
-            )
+            self.notify_stop_failed(str(exc))
 
     def vr_mark(self) -> None:
         recorder = self._runtime.recorder

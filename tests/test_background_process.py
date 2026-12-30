@@ -158,9 +158,9 @@ def test_periodic_scan_skips_queued_bytes_but_manual_enqueue_revalidates(tmp_pat
     service, source = _upload_fixture(tmp_path, monkeypatch)
     try:
         assert service.scan() == {'enqueued': 1, 'errors': {}}
-        assert service.artifact_process.status()['pid'] != os.getpid()
+        assert service.upload_process.status()['pid'] not in (None, os.getpid())
         with monkeypatch.context() as patch:
-            patch.setattr(service.artifact_process, 'call', lambda *a, **kw: pytest.fail('historical data rehashed'))
+            patch.setattr(service.upload_process, 'call', lambda *a, **kw: pytest.fail('historical data rehashed'))
             assert service.scan() == {'enqueued': 0, 'errors': {}}
         source.write_bytes(source.read_bytes()+b'changed')
         with pytest.raises(UploadError, match='ASSET_INTEGRITY'):

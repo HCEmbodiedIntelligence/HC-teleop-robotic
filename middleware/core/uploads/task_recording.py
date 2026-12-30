@@ -353,6 +353,7 @@ class TaskRecorder(CorrectionSupport):
                     not inputs_prepared
                     and self.prepare_recording is not None
                     and getattr(writer, 'prepare_capture_window', None) != self.prepare_recording
+                    and getattr(writer, 'preflight_recording', None) != self.prepare_recording
                 ):
                     self.prepare_recording()
                 writer.lerobot_task = binding['task']['name'] if binding else self.default_lerobot_task
@@ -404,15 +405,21 @@ class TaskRecorder(CorrectionSupport):
                 return self.status()
             job = self.jobs[self.active]
             job['state'] = 'stopping'
-            stop_capture = getattr(self.recorder, 'request_capture_stop', None)
-            window = stop_capture() if stop_capture is not None else {}
-            if window:
-                job['capture_window'] = window
-                job['stop_requested_at'] = datetime.fromtimestamp(
-                    window['stop_requested_ns']/1e9, timezone.utc).isoformat()
-            self._sync_active_snapshot()
-            self.save(job)
             try:
+                try:
+                    stop_capture = getattr(self.recorder, 'request_capture_stop', None)
+                    window = stop_capture() if stop_capture is not None else {}
+                    if window:
+                        job['capture_window'] = window
+                        job['stop_requested_at'] = datetime.fromtimestamp(
+                            window['stop_requested_ns']/1e9, timezone.utc).isoformat()
+                    self._sync_active_snapshot()
+                    self.save(job)
+                except Exception:
+                    # A failed checkpoint (notably ENOSPC) must never skip the
+                    # actual stop, nor launch a second large export on a full disk.
+                    self.recorder.stop(start_export=False)
+                    raise
                 result = self.recorder.stop(start_export=start_export)
                 job.update(ended_at=job.get('stop_requested_at') or now(), state='finalizing')
                 if result.get('capture_window'):
@@ -430,13 +437,18 @@ class TaskRecorder(CorrectionSupport):
                         error=defer_msg,
                     )
                     self._fail_pending_bundle_progress(job, defer_msg)
+                self.save(job)
             except Exception as exc:
                 job.update(state='interrupted', ended_at=now(), error=str(exc))
+                try:
+                    self.save(job)
+                except Exception:
+                    # Preserve the primary error if the state volume is still unavailable.
+                    pass
                 raise
             finally:
                 self.active = None
                 self._sync_active_snapshot()
-                self.save(job)
             if job['state'] == 'finalizing':
                 self.submit(job)
             return self.status()

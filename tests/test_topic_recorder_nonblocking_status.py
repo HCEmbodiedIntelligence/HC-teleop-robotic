@@ -12,7 +12,7 @@ from middleware.core.recording.topic_recorder import TopicRecorder
 
 
 class _SlowReadyProcess:
-    def __init__(self, target=None, args=(), name="", daemon=True):
+    def __init__(self, target=None, args=(), name="", daemon=True, kwargs=None):
         self.pid = 99999
         self.exitcode = None
         self._alive = True
@@ -189,10 +189,10 @@ def test_task_recorder_status_returns_immediately_during_slow_start_and_stop(
         allow_stop_finish = threading.Event()
         real_stop = base_rec.stop
 
-        def _slow_stop():
+        def _slow_stop(*, start_export=True):
             stop_entered.set()
             allow_stop_finish.wait(timeout=2.0)
-            return real_stop()
+            return real_stop(start_export=start_export)
 
         monkeypatch.setattr(base_rec, "stop", _slow_stop)
         stop_errors: list[BaseException] = []

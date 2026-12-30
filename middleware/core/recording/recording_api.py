@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime
+import errno
 import json
 import os
 from pathlib import Path
@@ -326,8 +327,19 @@ def register_recording_routes(
 
     async def stop_recording(_request: web.Request) -> web.Response:
         recorder = _require_recorder(runtime, "recorder is not initialized")
-        rec_status = await asyncio.to_thread(recorder.stop)
-        _recording_controller(runtime).notify_stopped(rec_status)
+        controller = _recording_controller(runtime)
+        try:
+            rec_status = await asyncio.to_thread(recorder.stop)
+            if rec_status.get("error"):
+                raise RuntimeError(rec_status["error"])
+        except (OSError, RuntimeError, ValueError) as exc:
+            full = isinstance(exc, OSError) and exc.errno in (errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC))
+            reason = "磁盘空间不足，停录未完整保存" if full else "停录未完整保存，请检查录制日志和原始文件"
+            payload = controller.notify_stop_failed(reason)
+            return web.json_response(
+                {"ok": False, "reason": reason, **payload}, status=507 if full else 500
+            )
+        controller.notify_stopped(rec_status)
         return web.json_response(
             {"ok": True, "recording": False, "status": rec_status}
         )

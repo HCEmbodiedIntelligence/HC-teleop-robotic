@@ -115,14 +115,12 @@ class UploadService:
     def _resolve_enqueue_process(self, _process=None):
         if _process is not None:
             return _process
-        # While recording is active, artifact_process is paused via SIGSTOP;
-        # route manual enqueue/scan to the independent upload_process so HTTP
-        # requests never block until recording ends.
-        if self.artifact_process.status().get('paused'):
-            if self.upload_process.closed:
-                self.upload_process = BackgroundProcess('hc-upload-worker')
-            return self.upload_process
-        return self.artifact_process
+        # The artifact worker can be paused *after* selection, even while
+        # this request is queued behind a seal. Never enqueue on that worker.
+        worker = self.upload_process
+        if worker.closed:
+            raise UploadError('UPLOAD_WORKER_STOPPED', '上传服务已停止，请启动后重试')
+        return worker
 
     def enqueue(self, identity, binding_id=None, *, _process=None):
         self.require_enabled()
@@ -139,7 +137,10 @@ class UploadService:
         if frozen and binding_id and frozen != binding_id:
             raise UploadError('TASK_BINDING_MISMATCH')
         cfg = self._config(frozen or binding_id)
-        return self._resolve_enqueue_process(_process).call(enqueue_ready, descriptor, cfg)
+        try:
+            return self._resolve_enqueue_process(_process).call(enqueue_ready, descriptor, cfg)
+        except BackgroundProcessStopped as exc:
+            raise UploadError('UPLOAD_WORKER_STOPPED', '上传服务已停止，请启动后重试') from exc
 
     def seal_raw(self, recording_id, binding_id=None):
         self.require_enabled()

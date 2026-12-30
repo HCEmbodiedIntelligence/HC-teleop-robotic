@@ -231,12 +231,8 @@ class TopicRecorderCatalogMixin:
             start_new_session=(os.name == "posix"),
         )
         self._register_export_subprocess(self._export_process)
-        try:
-            ExportProgress(progress_path(destination)).update(
-                "等待转换", 0, force=True, pid=self._export_process.pid
-            )
-        except OSError:
-            pass  # The child is live and owns subsequent progress updates.
+        # After Popen only lerobot_export may initialize progress with its
+        # real PID. A fast child may already have written a terminal state.
 
     def _mark_bundle_export_pending(self) -> None:
         from .export_progress import ExportProgress, progress_path
