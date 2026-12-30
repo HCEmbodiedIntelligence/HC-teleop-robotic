@@ -52,10 +52,10 @@ def _verify_package_manifest(root: Path, *, allow_missing_native: bool = False) 
     sha_map = data.get('artifact_sha256')
     if sha_map is not None and not isinstance(sha_map, dict):
         raise ValueError(f'{manifest_path.name} has invalid artifact_sha256 map')
-    for rel in required_artifacts:
-        rel_str = str(rel or '').strip()
-        if not rel_str:
-            continue
+    for index, rel in enumerate(required_artifacts):
+        if not isinstance(rel, str) or not rel.strip():
+            raise ValueError(f'{manifest_path.name} has invalid required_artifacts[{index}]: expected non-blank path')
+        rel_str = rel.strip()
         candidate = root / rel_str
         if candidate.is_symlink():
             raise ValueError(f'packaged artifact is a symlink: {rel_str}')

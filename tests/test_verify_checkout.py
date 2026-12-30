@@ -1,5 +1,6 @@
 """Exercise the version gate against real temporary Git repositories."""
 import importlib.util
+import json
 import os
 from pathlib import Path
 import shutil
@@ -94,3 +95,31 @@ def test_source_opt_out_does_not_skip_packaged_install_checks(tmp_path, manifest
     assert result.returncode == 1, result.stdout + result.stderr
     assert '[version-check] BLOCKED:' in result.stdout
     assert 'PACKAGE_MANIFEST.json' in result.stdout
+
+
+def write_manifest(root, artifacts):
+    (root / 'PACKAGE_MANIFEST.json').write_text(json.dumps({
+        'schema_version': 'hc-teleop-package-manifest/v1',
+        'main_commit': 'a' * 40,
+        'motion_server_commit': 'b' * 40,
+        'required_artifacts': artifacts,
+    }))
+
+
+@pytest.mark.parametrize('artifacts', [[''], [' \t'], [None], [False], [7], ['7', ' ']])
+def test_manifest_rejects_invalid_artifact_entries(tmp_path, artifacts):
+    # Even if the stringified name exists, the JSON entry must be a path string.
+    (tmp_path / '7').write_bytes(b'artifact')
+    write_manifest(tmp_path, artifacts)
+    with pytest.raises(ValueError, match='required_artifacts'):
+        module.verify_checkout(tmp_path)
+
+
+def test_ci_allows_empty_artifact_list_but_not_blank_entries(tmp_path):
+    write_manifest(tmp_path, [])
+    with pytest.raises(ValueError, match='required_artifacts'):
+        module.verify_checkout(tmp_path)
+    assert module.verify_checkout(tmp_path, allow_missing_native=True)['source'] == 'package_manifest'
+    write_manifest(tmp_path, [' '])
+    with pytest.raises(ValueError, match='required_artifacts'):
+        module.verify_checkout(tmp_path, allow_missing_native=True)
