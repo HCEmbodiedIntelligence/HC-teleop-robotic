@@ -588,3 +588,39 @@ for (const local of [true, false]) {
     });
   }
 }
+
+for (const order of ['ended last', 'ended first', 'refresh recovers']) {
+  test(`same-ID confirmations reconcile recording status: ${order}`, async t => {
+    const { responses, byId } = await recordingPage(t, true);
+    const ids = [], replies = [];
+    responses['/api/recording/start'] = options => {
+      ids.push(JSON.parse(options.body).selection.request_id);
+      return new Promise(resolve => replies.push(ended => resolve({
+        ok: true, recording: !ended, replayed: ended, path: 'clip.mcap',
+      })));
+    };
+    const start = byId('startRecordingBtn'), stop = byId('stopRecordingBtn');
+    const first = start.onclick();
+    await new Promise(resolve => setImmediate(resolve));
+    const second = start.onclick();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(ids.length, 2);
+    assert.equal(ids[0], ids[1]);
+    if (order === 'refresh recovers') responses['/api/status'] = () => { throw Error('offline'); };
+    replies[0](order === 'ended first');
+    await first;
+    if (order === 'refresh recovers') {
+      responses['/api/status'] = { recording: { recording: true, path: 'clip.mcap' } };
+    }
+    replies[1](order === 'ended last');
+    await second;
+    if (order === 'refresh recovers') {
+      assert.equal(stop.disabled, false);
+      assert.equal(start.disabled, true);
+      assert.match(byId('toast').textContent, /已开始.*clip\.mcap/);
+    } else {
+      assert.match(byId('toast').textContent, /已结束.*clip\.mcap/);
+      assert.equal(start.disabled, false);
+    }
+  });
+}

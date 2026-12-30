@@ -5700,7 +5700,6 @@ async function init() {
         start.inFlight--;
         start = pendingStart = { inFlight: 1 };
       }
-      if (start.confirmed) return;
       if (selection?.mode === 'local' && !selection.request_id) {
         // LAN HTTP origins support getRandomValues even without randomUUID.
         start.id ||= Array.from(crypto.getRandomValues(new Uint8Array(16)),
@@ -5712,14 +5711,18 @@ async function init() {
         method: 'POST',
         body: JSON.stringify({ force, selection }),
       });
-      if (pendingStart !== start || start.confirmed) return;
-      start.confirmed = true;
+      if (pendingStart !== start) return;
       if (result.replayed || result.recording === false) {
+        // A closed request cannot become live again, even if its original
+        // success arrives after this replay.
+        pendingStart = null;
         if (selection?.request_id) window.platformRecordingStopped?.(selection.request_id);
         toast(`该请求对应的录制已结束（${result.path}），本次未启动新录制`);
-      } else {
+      } else if (!start.confirmed) {
+        start.confirmed = true;
         toast(`已开始话题录制：${result.path}`);
       }
+      // The first status read may have failed while the network recovered.
       await refreshStatus({ background: true });
     } catch (error) {
       if (pendingStart === start && !start.confirmed && start.inFlight === 1) {
@@ -5727,7 +5730,7 @@ async function init() {
       }
     } finally {
       start.inFlight--;
-      if (pendingStart === start && (start.confirmed || start.inFlight === 0)) pendingStart = null;
+      if (pendingStart === start && start.inFlight === 0) pendingStart = null;
     }
   }
 
