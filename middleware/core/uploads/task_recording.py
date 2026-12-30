@@ -830,6 +830,14 @@ class TaskRecorder(CorrectionSupport):
         return job
 
     def status(self):
+        # A stop may time out while the writer is being queried. Read the
+        # task snapshot last, and use that same snapshot for the retry flag.
+        # Do not hold the lifecycle or snapshot lock across writer calls.
+        writer_status = self.recorder.status()
+        selection = self.platform.recording_selection()
+        corrections = self.corrections
+        correction_status = corrections.status() if corrections else None
+        capturing = self._capture_active()
         status_lock = self.__dict__.get('_status_lock')
         if status_lock is not None:
             with status_lock:
@@ -841,21 +849,23 @@ class TaskRecorder(CorrectionSupport):
             active_id = self.__dict__.get('active')
             active_snap = jobs.get(active_id) if active_id else None
         task_job = copy.deepcopy(active_snap) if active_snap is not None else None
-        corrections = self.corrections
         return {
-            **self.recorder.status(),
+            **writer_status,
             'task_recording': task_job,
-            'recording': self.is_recording(),
-            'recording_selection': self.platform.recording_selection(),
-            'corrections': corrections.status() if corrections else None,
+            'recording': capturing or bool(task_job and task_job.get('stop_retry_pending')),
+            'recording_selection': selection,
+            'corrections': correction_status,
         }
+
+    def _capture_active(self):
+        return self.recorder.is_recording() or bool(self.corrections and self.corrections.active)
 
     def is_recording(self):
         # Web and VR use this flag to offer stop. TopicRecorder stops accepting
         # samples before draining, so it can already report idle on a timeout.
+        capturing = self._capture_active()
         active = self.__dict__.get('_active_job_snapshot')
-        return (bool(active and active.get('stop_retry_pending')) or
-                self.recorder.is_recording() or bool(self.corrections and self.corrections.active))
+        return capturing or bool(active and active.get('stop_retry_pending'))
 
     def records(self):
         with self.lock:

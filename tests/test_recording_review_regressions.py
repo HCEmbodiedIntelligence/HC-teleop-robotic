@@ -123,7 +123,7 @@ def test_http_disk_error_still_allows_vr_stop_retry(tmp_path):
     task.submit.assert_not_called()
 
 
-@pytest.mark.parametrize("entry", ["http", "vr", "racing_stop"])
+@pytest.mark.parametrize("entry", ["http", "vr", "racing_stop", "during_status"])
 def test_pending_stop_is_not_a_running_capture(tmp_path, entry):
     import asyncio
     from aiohttp import web
@@ -163,6 +163,15 @@ def test_pending_stop_is_not_a_running_capture(tmp_path, entry):
             return path
 
         task.start = start_then_stop
+    elif entry == "during_status":
+        # Same request ID returns the path before stop fails inside the
+        # writer status read. Do not combine an old job with a new retry flag.
+        def read_during_stop():
+            writer.status.side_effect = None
+            timeout()
+            return writer.status.return_value
+
+        writer.status.side_effect = read_during_stop
     else:
         timeout()
     if entry == "vr":
