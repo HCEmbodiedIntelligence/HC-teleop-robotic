@@ -75,7 +75,7 @@ DAgger 会话只开放双臂和支持的夹爪，腰部、头部、底盘保持�
 并记录当时执行的接管回调。采样不获取或替换控制锁，不读取局部变量值。
 
 沿用 main 的 `ros.recording.format`：`mcap`、`lerobot`、`both`、`mcap_mp4`。
-`mcap_mp4` 使用 main 的 RGB MP4＋无损深度包；深度原始消息保留在 `raw.mcap` 中。
+`mcap_mp4` 将 RGB 图像保存为 MP4，将 16UC1 深度图像无损编码为 FFV1 MKV。包内 `raw.mcap` 的相应深度通道使用 `hc-topic-video/v1`，按消息中的视频路径和帧序号读取像素，并用原始头时间戳对齐。
 不需要 `workflow`、`capture_config_file`，也不依赖旧的 RecordingService 或相机标定模块。
 
 每段包含控制会话、接管身份、epoch、源时间、最终 HC 发出的人工动作，以及采样缺口信息。

@@ -11,7 +11,7 @@ from rclpy.executors import SingleThreadedExecutor
 from sensor_msgs.msg import Image, JointState
 from mcap.reader import make_reader
 from middleware.core.recording.recording_cdr import read_event
-from rclpy.serialization import deserialize_message
+from middleware.core.recording.video_bundle import iter_depth_mkv_frames
 
 from middleware.core.control.control_ownership import ControlToken
 from middleware.core.recording.takeover_log import TakeoverLog
@@ -37,6 +37,7 @@ def test_raw_short_corrections_preserve_images_actions_and_unbound_download(tmp_
     log = recorder.recorder.takeovers = TakeoverLog(time.time_ns)
     log.dagger_changed(True)
     sequence = 0
+    depth_by_stamp = {}
 
     def feed():
         nonlocal sequence
@@ -44,9 +45,12 @@ def test_raw_short_corrections_preserve_images_actions_and_unbound_download(tmp_
         state = JointState(name=['arm'], position=[.125])
         state.header.stamp = stamp
         publishers['/test/raw/state'].publish(state)
+        # Vary one 16-bit pixel so a frame swap also fails the byte comparison.
+        depth = (1000 + len(depth_by_stamp)).to_bytes(2, 'little') + bytes([232, 3]*255)
+        depth_by_stamp[stamp.sec, stamp.nanosec] = depth
         for topic, encoding, step, data in (
             ('/test/raw/rgb', 'rgb8', 48, bytes([64, 128, 192]*256)),
-            ('/test/raw/depth', '16UC1', 32, bytes([232, 3]*256))):
+            ('/test/raw/depth', '16UC1', 32, depth)):
             image = Image(height=16, width=16, encoding=encoding, step=step, data=data)
             image.header.stamp = stamp
             publishers[topic].publish(image)
@@ -99,9 +103,28 @@ def test_raw_short_corrections_preserve_images_actions_and_unbound_download(tmp_
             assert any(item['path'] == 'correction.json' for item in manifest['committed'])
             with (bundle/'raw.mcap').open('rb') as stream:
                 messages = list(make_reader(stream).iter_messages())
-            depths = [deserialize_message(msg.data, Image) for _, channel, msg in messages
-                      if channel.topic == '/test/raw/depth']
-            assert depths and all(bytes(image.data) == bytes([232, 3]*256) for image in depths)
+            # The bundle keeps frame references in raw.mcap and 16UC1 pixels in MKV.
+            refs = []
+            for _, channel, msg in messages:
+                if channel.topic == '/test/raw/depth':
+                    assert channel.message_encoding == 'hc-topic-video/v1'
+                    refs.append(json.loads(msg.data))
+            assert refs
+            video_path = refs[0]['video_path']
+            assert video_path.endswith('.mkv')
+            frames = list(iter_depth_mkv_frames(bundle / video_path))
+            assert len(frames) == len(refs)
+            stamps = []
+            for index, (ref, frame) in enumerate(zip(refs, frames)):
+                assert ref['kind'] == 'depth' and ref['source_encoding'] == '16uc1'
+                assert ref['codec'] == 'ffv1' and ref['pix_fmt'] == 'gray16le'
+                assert ref['video_path'] == video_path and ref['frame_index'] == index
+                stamp = ref['header']['stamp']
+                key = (stamp['sec'], stamp['nanosec'])
+                stamps.append(key)
+                assert frame.shape == (16, 16)
+                assert frame.tobytes() == depth_by_stamp[key]
+            assert stamps == sorted(set(stamps))
             evidence = [read_event(msg.data, channel.message_encoding, schema.name if schema else '')
                         for schema, channel, msg in messages
                         if channel.topic == '/events/control/action_evidence']
