@@ -64,6 +64,7 @@ class TaskRecorder(CorrectionSupport):
             job = read_json(path)
             self.jobs[job['recording_id']] = job
             if job['state'] in ('starting', 'armed', 'recording', 'stopping'):
+                job.pop('stop_retry_pending', None)  # No live writer survives a restart.
                 job.update(state='interrupted', error='录制中断，原始数据已保留；请检查完整性后处理')
                 self.save(job)
             elif job['state'] in ('finalizing', 'upload_pending'):
@@ -404,7 +405,21 @@ class TaskRecorder(CorrectionSupport):
             if not self.active:
                 return self.status()
             job = self.jobs[self.active]
+            if job.get('stop_retry_pending'):
+                # Admission is closed, but the writer still owns the generation.
+                # If draining fails again, leave the same task available for retry.
+                self.recorder.stop(start_export=False)
+                job.pop('stop_retry_pending')
+                job.update(state='interrupted', ended_at=now())
+                self.active = None
+                self._sync_active_snapshot()
+                self.save(job)
+                return {**self.status(), 'error': job['error']}
+
             job['state'] = 'stopping'
+            # For MCAP+video, start_export only announces a pending bundle.
+            # Do that after the durable checkpoint, before submitting the worker.
+            queue_bundle = start_export and job.get('format') == 'mcap_mp4'
             try:
                 try:
                     stop_capture = getattr(self.recorder, 'request_capture_stop', None)
@@ -415,12 +430,20 @@ class TaskRecorder(CorrectionSupport):
                             window['stop_requested_ns']/1e9, timezone.utc).isoformat()
                     self._sync_active_snapshot()
                     self.save(job)
-                except Exception:
+                except Exception as checkpoint_error:
                     # A failed checkpoint (notably ENOSPC) must never skip the
                     # actual stop, nor launch a second large export on a full disk.
-                    self.recorder.stop(start_export=False)
+                    try:
+                        self.recorder.stop(start_export=False)
+                    except Exception as cleanup_error:
+                        job['stop_retry_pending'] = True
+                        raise checkpoint_error from cleanup_error
                     raise
-                result = self.recorder.stop(start_export=start_export)
+                try:
+                    result = self.recorder.stop(start_export=start_export and not queue_bundle)
+                except TimeoutError:
+                    job['stop_retry_pending'] = True
+                    raise
                 job.update(ended_at=job.get('stop_requested_at') or now(), state='finalizing')
                 if result.get('capture_window'):
                     job.update(capture_window=result['capture_window'],
@@ -439,7 +462,9 @@ class TaskRecorder(CorrectionSupport):
                     self._fail_pending_bundle_progress(job, defer_msg)
                 self.save(job)
             except Exception as exc:
-                job.update(state='interrupted', ended_at=now(), error=str(exc))
+                job['error'] = str(exc) or '录制未完整关闭，请检查原始文件'
+                if not job.get('stop_retry_pending'):
+                    job.update(state='interrupted', ended_at=now())
                 try:
                     self.save(job)
                 except Exception:
@@ -447,9 +472,12 @@ class TaskRecorder(CorrectionSupport):
                     pass
                 raise
             finally:
-                self.active = None
+                if not job.get('stop_retry_pending'):
+                    self.active = None
                 self._sync_active_snapshot()
             if job['state'] == 'finalizing':
+                if queue_bundle:
+                    self.recorder._mark_bundle_export_pending()
                 self.submit(job)
             return self.status()
 
@@ -816,7 +844,11 @@ class TaskRecorder(CorrectionSupport):
         }
 
     def is_recording(self):
-        return self.recorder.is_recording() or bool(self.corrections and self.corrections.active)
+        # Web and VR use this flag to offer stop. TopicRecorder stops accepting
+        # samples before draining, so it can already report idle on a timeout.
+        active = self.__dict__.get('_active_job_snapshot')
+        return (bool(active and active.get('stop_retry_pending')) or
+                self.recorder.is_recording() or bool(self.corrections and self.corrections.active))
 
     def records(self):
         with self.lock:

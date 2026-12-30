@@ -34,6 +34,131 @@ def test_stop_even_when_task_state_is_unwritable(failure):
     task.submit.assert_not_called()
 
 
+def _active_task(base, path):
+    task = TaskRecorder.__new__(TaskRecorder)
+    task.recorder, task.directory = base, base.directory
+    task.lock, task._status_lock = threading.RLock(), threading.Lock()
+    task.platform = SimpleNamespace(recording_selection=lambda: {"mode": "local"})
+    task.active = "id"
+    task.jobs = {"id": dict(recording_id="id", path=str(path), state="recording",
+                            format=base.save_format)}
+    task._sync_active_snapshot()
+    task.submit = Mock()
+    return task
+
+
+@pytest.mark.parametrize("disk_full", [False, True])
+def test_stop_retries_unfinished_drain_without_export(tmp_path, monkeypatch, disk_full):
+    from middleware.core.recording.publication_capture import PublicationCapture
+
+    base = TopicRecorder({"directory": str(tmp_path), "format": "mcap"}, tmp_path)
+    base.task_managed = True
+    capture = base.publication_capture = PublicationCapture(base, pre_roll_s=0)
+    task = _active_task(base, base.start("inflight"))
+    ticket = capture.reserve()
+    end = capture.end_generation
+    monkeypatch.setattr(capture, "end_generation", lambda: end(timeout=0))
+    full = OSError(errno.ENOSPC, "no space")
+    task.save = Mock(side_effect=[full, full, None] if disk_full else None)
+    stop = Mock(wraps=base.stop)
+    monkeypatch.setattr(base, "stop", stop)
+    try:
+        with pytest.raises(OSError) as exc:
+            task.stop()
+        if disk_full:
+            assert exc.value.errno == errno.ENOSPC
+            assert isinstance(exc.value.__cause__, TimeoutError)
+        else:
+            assert isinstance(exc.value, TimeoutError)
+        assert not base.is_recording() and not base._finish_event.is_set()
+        assert task.active == "id" and task.is_recording()
+        assert task.status()["task_recording"]["stop_retry_pending"]
+        with pytest.raises(TimeoutError):
+            task.stop()
+        assert task.status()["recording"] is True
+        capture.complete(ticket)
+        status = task.stop()
+        assert status["error"] and not status["recording"]
+        assert base._finish_event.is_set() and task.active is None
+        assert task.jobs["id"]["state"] == "interrupted"
+        assert not task.jobs["id"].get("stop_retry_pending")
+        assert [c.kwargs["start_export"] for c in stop.call_args_list] == [not disk_full, False, False]
+        task.submit.assert_not_called()
+    finally:
+        if not ticket.completed:
+            capture.complete(ticket)
+        base.shutdown()
+
+
+def test_http_disk_error_still_allows_vr_stop_retry(tmp_path):
+    import asyncio
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+    from middleware.core.recording.recording_api import register_recording_routes
+    from middleware.core.recording.recording_controller import RecordingController
+
+    writer = Mock(directory=tmp_path, save_format="mcap_mp4", corrections=None)
+    writer.request_capture_stop.return_value = {}
+    writer.status.return_value = {"recording": False}
+    writer.is_recording.return_value = False
+    writer.stop.side_effect = [TimeoutError("drain"), {}]
+    task = _active_task(writer, tmp_path / "retry.mcap")
+    task.save = Mock(side_effect=[OSError(errno.ENOSPC, "full"), None, None])
+    runtime = SimpleNamespace(recorder=task, ros=None, storage_uploads=Mock(), emit=Mock(), _log=Mock())
+
+    async def request_stop():
+        app = web.Application()
+        register_recording_routes(app, None, runtime)
+        async with TestClient(TestServer(app)) as client:
+            response = await client.post("/api/recording/stop")
+            assert response.status == 507
+            assert (await response.json())["recording"] is True
+
+    asyncio.run(request_stop())
+    RecordingController(runtime).vr_stop()
+    assert [c.kwargs["start_export"] for c in writer.stop.call_args_list] == [False, False]
+    assert task.active is None and task.jobs["id"]["state"] == "interrupted"
+    assert [c.args[0]["kind"] for c in runtime.emit.call_args_list] == ["recording_error"] * 2
+    runtime.storage_uploads.enqueue_if_auto.assert_not_called()
+    task.submit.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", [False, True])
+def test_bundle_queued_only_after_final_save(tmp_path, monkeypatch, failure):
+    # Use a real MCAP writer and progress file, but never launch a video encoder.
+    monkeypatch.setattr("middleware.core.recording.video_bundle.ensure_available", lambda: None)
+    base = TopicRecorder({"directory": str(tmp_path), "format": "mcap_mp4"}, tmp_path)
+    base.task_managed = True
+    task = _active_task(base, base.start("sealed"))
+    progress = progress_path(tmp_path / "bundles" / "sealed")
+    at_save = []
+
+    def save(job):
+        at_save.append((job["state"], progress.exists()))
+        if failure and job["state"] == "finalizing":
+            raise OSError(errno.ENOSPC, "no space")
+
+    task.save = save
+    task.submit.side_effect = lambda job: read_progress(progress)["state"]
+    try:
+        if failure:
+            with pytest.raises(OSError) as exc:
+                task.stop()
+            assert exc.value.errno == errno.ENOSPC
+            assert task.jobs["id"]["state"] == "interrupted"
+            assert base.status()["export_state"] != "exporting"
+            assert not progress.exists()
+            task.submit.assert_not_called()
+        else:
+            task.stop()
+            task.submit.assert_called_once()
+            assert read_progress(progress)["state"] == "exporting"
+        assert at_save[:2] == [("stopping", False), ("finalizing", False)]
+        assert base.path.is_file() and task.active is None
+    finally:
+        base.shutdown()
+
+
 @pytest.mark.parametrize("terminal", ["completed", "error"])
 def test_fast_export_child_keeps_its_terminal_state(tmp_path, monkeypatch, terminal):
     rec = TopicRecorder({"directory": str(tmp_path)}, tmp_path)
