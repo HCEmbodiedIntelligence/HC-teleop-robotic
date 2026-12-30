@@ -1,6 +1,7 @@
 """录制控制业务逻辑：统一话题预检、状态广播、VR 按键录制与发布点采集挂载。"""
 from __future__ import annotations
 
+import inspect
 import json
 import time
 from typing import Any
@@ -379,6 +380,11 @@ class RecordingController:
             )
         except Exception as exc:
             failure = upload_failure(exc)
+            # A concurrent stop can time out after the initial VR status read,
+            # while start waits for the task lock. Keep the stop retry available.
+            if failure and failure["code"] == "RECORDING_INTERRUPTED":
+                self.notify_stop_failed(failure["reason"])
+                return
             error_text = (
                 f"{failure['code']}: {failure['reason']}" if failure else str(exc)
             )
@@ -413,17 +419,20 @@ class RecordingController:
         code = str(storage_snapshot.get("code") or "DISK_SPACE_CRITICAL")
         self._runtime._log("error", f"[storage] {reason}")
         try:
+            # Select the legacy call shape before invoking stop. A TypeError
+            # inside a writer is a real failure, not permission to stop twice.
+            stop = recorder.stop
+            signature = inspect.signature(stop)
+            options = dict(start_export=False, defer_reason=reason, defer_code=code)
             try:
-                stopped_status = recorder.stop(
-                    start_export=False,
-                    defer_reason=reason,
-                    defer_code=code,
-                )
+                signature.bind(**options)
             except TypeError:
+                options = {"start_export": False}
                 try:
-                    stopped_status = recorder.stop(start_export=False)
+                    signature.bind(**options)
                 except TypeError:
-                    stopped_status = recorder.stop()
+                    options = {}
+            stopped_status = stop(**options)
         except Exception as exc:
             self._runtime._log("error", f"Failed to auto-stop recording on critical disk: {exc}")
             self.notify_stop_failed("磁盘空间不足，自动停录失败，请检查停录状态和原始文件", storage=storage_snapshot)

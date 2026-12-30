@@ -185,7 +185,36 @@ def test_pending_stop_is_not_a_running_capture(tmp_path, entry):
     writer.start.assert_not_called()
 
 
-@pytest.mark.parametrize("outcome", ["timeout", "incomplete"])
+def test_vr_start_rechecks_stop_failure_after_waiting_for_task_lock(tmp_path):
+    from middleware.core.recording.recording_controller import RecordingController
+
+    writer = Mock(directory=tmp_path, save_format="mcap", corrections=None)
+    writer.request_capture_stop.return_value = {}
+    writer.status.return_value = {"recording": False}
+    writer.is_recording.return_value = False
+    writer.stop.side_effect = TimeoutError("drain")
+    task = _active_task(writer, tmp_path / "overlap.mcap")
+    task.save = Mock()
+    runtime = SimpleNamespace(recorder=task, platform=task.platform, emit=Mock(), _log=Mock(),
+                              session_profile_metadata={}, ros=None)
+    start = task.start
+
+    def delayed_start(*args):
+        # VR has already read the idle writer; the stop wins the lifecycle lock.
+        with pytest.raises(TimeoutError):
+            task.stop()
+        return start(*args)
+
+    task.start = delayed_start
+    RecordingController(runtime).vr_start()
+    writer.start.assert_not_called()
+    runtime.emit.assert_called_once()
+    payload = runtime.emit.call_args.args[0]["payload"]
+    assert payload["recording"] is task.is_recording() is True
+    assert payload["action"] == "stop_failed"
+
+
+@pytest.mark.parametrize("outcome", ["timeout", "incomplete", "internal_type_error"])
 def test_emergency_stop_never_announces_success_on_failure(tmp_path, outcome):
     import json
     from middleware.core.recording.recording_controller import RecordingController
@@ -202,12 +231,16 @@ def test_emergency_stop_never_announces_success_on_failure(tmp_path, outcome):
         writer.is_recording.return_value = False
         if outcome == "timeout":
             raise TimeoutError("drain")
+        if outcome == "internal_type_error":
+            raise TypeError("internal stop failure")
         return {"error": "incomplete"}
 
     writer.stop.side_effect = stop
     runtime = SimpleNamespace(recorder=task, ros=Mock(), emit=Mock(), _log=Mock(), storage_uploads=Mock())
     snapshot = {"code": "DISK_SPACE_CRITICAL", "reason": "disk low"}
+    task.stop = Mock(wraps=task.stop)
     RecordingController(runtime).emergency_stop_for_disk(snapshot)
+    task.stop.assert_called_once()
     runtime.emit.assert_called_once()
     event = runtime.emit.call_args.args[0]
     payload = event["payload"]
