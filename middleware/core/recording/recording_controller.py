@@ -355,12 +355,14 @@ class RecordingController:
 
             raw_path = stopped_status.get("path") or stopped_status.get("last_file")
             owns_file = getattr(stopped_status, "owns_file", None)
-            if raw_path and (owns_file() if owns_file else current):
+            # Idle stop returns a status snapshot. It cannot authorize a new
+            # handoff of whatever happens to occupy the last file name.
+            if raw_path and owns_file and owns_file():
                 try:
                     name = Path(str(raw_path)).name
-                    identity = getattr(stopped_status, "sealed_identity", None)
-                    options = {"expected_files": {name: identity}} if identity else {}
-                    self._runtime.storage_uploads.enqueue_if_auto([name], **options)
+                    self._runtime.storage_uploads.enqueue_if_auto(
+                        [name], expected_files=stopped_status.sealed_files
+                    )
                 except Exception:
                     pass
         return current

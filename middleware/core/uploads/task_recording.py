@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -461,6 +462,10 @@ class TaskRecorder(CorrectionSupport):
                     job['stop_retry_pending'] = True
                     raise
                 job.update(ended_at=job.get('stop_requested_at') or now(), state='finalizing')
+                # Preserve the writer receipt across background processing and
+                # restarts. A ready artifact name alone cannot identify a file.
+                if job.get('format') in ('mcap', 'both') and hasattr(result, 'sealed_files'):
+                    job['_sealed_files'] = result.sealed_files
                 if result.get('capture_window'):
                     job.update(capture_window=result['capture_window'],
                         capture_audit=result.get('capture_audit'), drained_at=now())
@@ -555,7 +560,15 @@ class TaskRecorder(CorrectionSupport):
                 src_path = Path(ready_snapshot['path'])
                 for fmt in ready_snapshot.get('artifacts', {}):
                     if fmt == 'mcap':
-                        ready_ids.append(src_path.name)
+                        if '_sealed_files' in ready_snapshot:
+                            try:
+                                self.on_recording_ready(
+                                    [src_path.name], expected_files=ready_snapshot['_sealed_files']
+                                )
+                            except Exception:
+                                logging.getLogger(__name__).exception("Cannot enqueue finalized MCAP")
+                        else:
+                            ready_ids.append(src_path.name)
                     elif fmt == 'lerobot':
                         ds_name = Path(ready_snapshot['dataset_path']).name if ready_snapshot.get('dataset_path') else src_path.stem
                         ready_ids.append('lerobot:' + ds_name)
@@ -913,7 +926,10 @@ class TaskRecorder(CorrectionSupport):
 
     def records(self):
         with self.lock:
-            return [copy.deepcopy(job) for job in self.jobs.values() if job['state'] not in ('armed', 'discarded')]
+            rows = [copy.deepcopy(job) for job in self.jobs.values() if job['state'] not in ('armed', 'discarded')]
+            for row in rows:
+                row.pop('_sealed_files', None)
+            return rows
 
     def upload_records(self):
         rows = []

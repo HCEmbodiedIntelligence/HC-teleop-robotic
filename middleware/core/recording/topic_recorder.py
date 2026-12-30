@@ -50,7 +50,7 @@ from .mcap_writer_worker import (
 )
 from .recorder_catalog_mixin import TopicRecorderCatalogMixin
 from .recording_datasets import file_identity
-from .takeover_log import takeover_path
+from .takeover_log import takeover_file, takeover_path
 
 _DEFAULT_WRITER_READY_TIMEOUT_SEC = 15.0
 
@@ -78,9 +78,19 @@ class _ClosedRecording(dict):
     def __init__(self, status, sealed_stat):
         super().__init__(status)
         self.sealed_identity = file_identity(sealed_stat) if sealed_stat is not None else None
+        self.sealed_files = {}
+        if self.sealed_identity is not None:
+            source = Path(self["path"])
+            self.sealed_files[source.name] = self.sealed_identity
+            try:
+                sidecar = takeover_file(source)
+                if sidecar:
+                    self.sealed_files[sidecar.name] = file_identity(sidecar.lstat())
+            except OSError:
+                self.sealed_files.clear()
 
     def owns_file(self) -> bool:
-        if self.sealed_identity is None:
+        if not self.sealed_files:
             return False
         try:
             current = Path(self["path"]).lstat()

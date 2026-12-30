@@ -822,3 +822,152 @@ def test_auto_upload_checks_sealed_file_after_waiting(tmp_path, monkeypatch, rep
     finally:
         queue.stop()
         writer.shutdown()
+
+
+@pytest.mark.parametrize("change", ["repeat", "before_queue", "after_queue", "lazy_read", "none"])
+def test_local_auto_upload_binds_every_read_to_the_closed_capture(tmp_path, monkeypatch, change):
+    from contextlib import nullcontext
+    from pathlib import Path
+    from middleware.core.recording.recording_controller import RecordingController
+    from middleware.core.uploads.storage import GenericUploadManager
+
+    writer = TopicRecorder({"directory": str(tmp_path), "format": "mcap"}, tmp_path)
+    queue = GenericUploadManager(tmp_path / "storage", tmp_path)
+    controller = RecordingController(SimpleNamespace(
+        recorder=writer, ros=None, emit=Mock(), storage_uploads=queue,
+    ))
+    try:
+        queue.create_target({"name": "test", "provider": "webdav", "set_default": True,
+                             "config": {"endpoint": "http://127.0.0.1:1"}})
+        queue.update_settings({"enabled": True, "auto_upload": True})
+        path = Path(writer.start("take"))
+        sidecar = path.with_suffix(".takeovers.json")
+        sidecar.write_bytes(b'{"take":1}')
+        closed = writer.stop()
+        originals = {file.name: file.read_bytes() for file in (path, sidecar)}
+
+        def replace(file):
+            other = file.with_suffix(".new")
+            other.write_bytes(b"X" * file.stat().st_size)
+            other.replace(file)
+
+        if change == "repeat":
+            replace(path)
+            controller.notify_stopped(writer.stop())
+            assert not queue.list_jobs()
+            return
+        if change == "before_queue":
+            replace(sidecar)
+        controller.notify_stopped(closed)
+        if change == "before_queue":
+            assert not queue.list_jobs()
+            return
+        job, = queue.list_jobs()
+        queue.stop()
+        queue = GenericUploadManager(tmp_path / "storage", tmp_path)
+        if change == "after_queue":
+            replace(sidecar)
+        received = {}
+        provider = queue._build_provider(job["target_id"])
+
+        def put(url, *, data, **kwargs):
+            name = url.rsplit("/", 1)[-1]
+            if change == "lazy_read":
+                replace(tmp_path / name)
+            received[name] = b"".join(data)
+            # The provider may reopen the source for another pass.
+            assert b"".join(data) == received[name]
+            return SimpleNamespace(status_code=201, headers={})
+
+        monkeypatch.setattr(provider, "ensure_dir", lambda *_: None)
+        monkeypatch.setattr(provider, "_session", lambda: nullcontext(SimpleNamespace(put=put)))
+        monkeypatch.setattr(queue, "_build_provider", lambda _: provider)
+        queue._run_job(job["id"], threading.Event(), threading.Event())
+        result, = queue.list_jobs()
+        if change == "after_queue":
+            assert not received
+            assert result["state"] == "failed" and result["error_code"] == "LOCAL_FILE_CHANGED"
+        else:
+            assert received == originals
+            assert result["state"] == "completed"
+    finally:
+        queue.stop()
+        writer.shutdown()
+
+
+def test_same_name_separate_captures_keep_both_remote_destinations(tmp_path, monkeypatch):
+    from middleware.core.recording.recording_controller import RecordingController
+    from middleware.core.uploads.storage import GenericUploadManager
+
+    writer = TopicRecorder({"directory": str(tmp_path), "format": "mcap"}, tmp_path)
+    queue = GenericUploadManager(tmp_path / "storage", tmp_path)
+    controller = RecordingController(SimpleNamespace(
+        recorder=writer, ros=None, emit=Mock(), storage_uploads=queue,
+    ))
+    try:
+        queue.create_target({"name": "test", "provider": "webdav", "set_default": True,
+                             "config": {"endpoint": "http://127.0.0.1:1"}})
+        queue.update_settings({"enabled": True, "auto_upload": True})
+        provider = Mock()
+        monkeypatch.setattr(queue, "_build_provider", lambda _: provider)
+        for i in range(2):
+            if i:
+                writer.delete_recording("same.mcap")
+            writer.start("same")
+            closed = writer.stop()
+            controller.notify_stopped(closed)
+            controller.notify_stopped(closed)
+            job, = [job for job in queue.list_jobs() if job["state"] == "queued"]
+            queue._run_job(job["id"], threading.Event(), threading.Event())
+        assert provider.upload_file.call_count == 2
+        remote = [call.args[1] for call in provider.upload_file.call_args_list]
+        assert remote[0] != remote[1] and all(name.endswith("/same.mcap") for name in remote)
+    finally:
+        queue.stop()
+        writer.shutdown()
+
+
+@pytest.mark.parametrize("replace_at", ["before_ready", "after_ready", "never"])
+def test_managed_mcap_handoff_keeps_the_writer_receipt(mcap_runtime, tmp_path, monkeypatch, replace_at):
+    from pathlib import Path
+    from middleware.core.uploads.storage import GenericUploadManager
+
+    task = mcap_runtime.recorder
+    queue = GenericUploadManager(tmp_path / "storage", tmp_path)
+    try:
+        queue.create_target({"name": "test", "provider": "webdav", "set_default": True,
+                             "config": {"endpoint": "http://127.0.0.1:1"}})
+        queue.update_settings({"enabled": True, "auto_upload": True})
+        task.on_recording_ready = queue.enqueue_if_auto
+        task.finish_artifact = Mock(return_value="ready")
+        path = Path(task.start("managed"))
+        identity = task.active
+        task.stop()
+
+        def replace():
+            other = path.with_suffix(".new")
+            other.write_bytes(b"X" * path.stat().st_size)
+            other.replace(path)
+
+        if replace_at == "before_ready":
+            replace()
+        task.finish(identity)
+        assert task.jobs[identity]["state"] == "ready"
+        if replace_at == "before_ready":
+            assert not queue.list_jobs()
+            return
+        job, = queue.list_jobs()
+        if replace_at == "after_ready":
+            replace()
+        provider = Mock()
+        monkeypatch.setattr(queue, "_build_provider", lambda _: provider)
+        queue._run_job(job["id"], threading.Event(), threading.Event())
+        result, = queue.list_jobs()
+        if replace_at == "after_ready":
+            provider.upload_file.assert_not_called()
+            assert result["error_code"] == "LOCAL_FILE_CHANGED"
+        else:
+            provider.upload_file.assert_called_once()
+            assert result["state"] == "completed"
+    finally:
+        queue.stop()

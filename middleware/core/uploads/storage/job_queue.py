@@ -1,9 +1,13 @@
 """Resumable upload job queue, dataset file staging, and background worker dispatcher."""
 from __future__ import annotations
 
+from contextlib import ExitStack
 import copy
+import errno
 import logging
+import os
 from pathlib import Path
+import tempfile
 import threading
 import time
 from typing import Any
@@ -15,7 +19,7 @@ from ...recording.recording_datasets import (
     file_identity,
     resolve_dataset,
 )
-from ...recording.takeover_log import takeover_file
+from ...recording.takeover_log import takeover_file, takeover_path
 from .base import (
     StorageError,
     StorageProvider,
@@ -34,6 +38,33 @@ def _detect_dataset_meta(identifier: str, target_path: Path) -> tuple[str, str]:
     if identifier.startswith("bundle:"):
         return target_path.name, "CAPTURE_BUNDLE"
     return target_path.name, "MCAP"
+
+
+def _pin_sources(files, stack: ExitStack) -> dict[str, Path]:
+    """Keep one verified inode per auto-upload source across provider reopens."""
+    pinned = {}
+    if not any(entry.get("sealed_identity") for entry in files):
+        return pinned
+    # Providers use the original extension and may reopen after remote I/O.
+    # A private alias keeps those paths stable without copying large MCAPs.
+    directory = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="hc-upload-")))
+    for entry in files:
+        path = Path(entry["local_path"])
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError as exc:
+            if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+                raise StorageError("LOCAL_FILE_MISSING", "录制文件已移除", retryable=False) from exc
+            if exc.errno == errno.ELOOP:
+                raise StorageError("LOCAL_FILE_CHANGED", "录制文件已更换", retryable=False) from exc
+            raise
+        stack.callback(os.close, fd)
+        if file_identity(os.fstat(fd)) != entry.get("sealed_identity"):
+            raise StorageError("LOCAL_FILE_CHANGED", "录制文件已更换，请重新确认上传内容", retryable=False)
+        alias = directory / path.name
+        alias.symlink_to(f"/proc/self/fd/{fd}")
+        pinned[str(path)] = alias
+    return pinned
 
 
 class StorageJobQueueMixin:
@@ -224,15 +255,38 @@ class StorageJobQueueMixin:
                 # A stop receipt may have waited behind another job. Resolve
                 # its name again only if the original file still owns it.
                 if _expected_files is not None:
-                    expected = _expected_files.get(raw_id)
+                    names = {raw_id}
+                    sidecar = takeover_path(local_target).name
+                    if sidecar in _expected_files:
+                        names.add(sidecar)
                     try:
-                        matches = expected == file_identity(local_target.lstat())
+                        actual = {
+                            f["relative_path"]: file_identity(Path(f["local_path"]).lstat())
+                            for f in file_entries
+                        }
                     except OSError:
-                        matches = False
-                    if not matches:
+                        actual = {}
+                    if actual != {name: _expected_files.get(name) for name in names}:
                         failed.append({"dataset_id": identifier, "error": "录制文件已更换或移除"})
                         continue
-                    file_entries[0]["sealed_identity"] = expected
+                    for entry in file_entries:
+                        entry["sealed_identity"] = actual[entry["relative_path"]]
+                    # Deduplicate a repeated receipt atomically. A genuinely new
+                    # same-name capture gets its own remote directory.
+                    previous = [
+                        other for other in self._jobs.values()
+                        if other["target_id"] == tid and other["dataset_id"] == identifier
+                    ]
+                    if any(other["state"] in ("queued", "uploading", "paused", "completed")
+                           and other.get("files") and other["files"][0].get("sealed_identity") == actual[raw_id]
+                           for other in previous):
+                        continue
+                    if previous:
+                        folder = join_remote_path(resolved_dir, "capture-" + job_id)
+                        job["remote_dir"] = folder
+                        for entry in file_entries:
+                            entry["remote_path"] = join_remote_path(folder, entry["relative_path"])
+                        job["remote_path"] = file_entries[0]["remote_path"]
                 self._jobs[job_id] = job
                 self._prune_terminal_jobs_locked()
                 self._save_job_locked(job)
@@ -261,7 +315,7 @@ class StorageJobQueueMixin:
                 if job["target_id"] == target_id
                 and job["state"] in ("queued", "uploading", "paused", "completed")
             }
-        fresh = [ident for ident in identifiers if ident and ident not in existing]
+        fresh = [ident for ident in identifiers if ident and (expected_files is not None or ident not in existing)]
         if not fresh:
             return []
         try:
@@ -397,6 +451,7 @@ class StorageJobQueueMixin:
     ) -> None:
         temp_archive: Path | None = None
         provider: StorageProvider | None = None
+        sources = ExitStack()
         try:
             with self._lock:
                 job = self._jobs.get(job_id)
@@ -406,9 +461,10 @@ class StorageJobQueueMixin:
                 upload_mode = job["upload_mode"]
                 dataset_id = job["dataset_id"]
                 remote_dir = job["remote_dir"]
+            pinned = _pin_sources(job["files"], sources)
             provider = self._build_provider(target_id)
 
-            if upload_mode == "zip_archive":
+            if not pinned and upload_mode == "zip_archive":
                 local_target = resolve_dataset(self.data_directory, dataset_id)
                 if local_target.is_dir():
                     temp_archive = archive_dataset(local_target)
@@ -444,7 +500,7 @@ class StorageJobQueueMixin:
                     entry = job["files"][index]
                     if entry.get("done"):
                         continue
-                    local_path = Path(entry["local_path"])
+                    local_path = pinned.get(entry["local_path"]) or Path(entry["local_path"])
                     remote_file_path = entry["remote_path"]
                     checkpoint = copy.deepcopy(entry.get("checkpoint") or {})
                     job["current_file"] = entry["relative_path"]
@@ -490,14 +546,6 @@ class StorageJobQueueMixin:
                             last_speed_bytes = total_sent
                         current_job["updated_at"] = _iso_now()
 
-                # The queue may have been paused or restored from SQLite.
-                # Never resume the old upload against a replacement capture.
-                if entry.get("sealed_identity") is not None:
-                    if file_identity(local_path.lstat()) != entry["sealed_identity"]:
-                        raise StorageError(
-                            "LOCAL_FILE_CHANGED", "录制文件已更换，请重新确认上传内容",
-                            retryable=False,
-                        )
                 provider.upload_file(
                     local_path,
                     remote_file_path,
@@ -569,6 +617,7 @@ class StorageJobQueueMixin:
                     self._save_job_locked(job)
                     self._prune_terminal_jobs_locked()
         finally:
+            sources.close()
             if provider is not None and hasattr(provider, "close"):
                 try:
                     provider.close()
