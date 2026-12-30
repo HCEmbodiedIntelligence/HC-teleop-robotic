@@ -396,7 +396,17 @@ class RecordingController:
         code = str(storage_snapshot.get("code") or "DISK_SPACE_CRITICAL")
         self._runtime._log("error", f"[storage] {reason}")
         try:
-            stopped_status = recorder.stop()
+            try:
+                stopped_status = recorder.stop(
+                    start_export=False,
+                    defer_reason=reason,
+                    defer_code=code,
+                )
+            except TypeError:
+                try:
+                    stopped_status = recorder.stop(start_export=False)
+                except TypeError:
+                    stopped_status = recorder.stop()
             self.notify_stopped(stopped_status)
         except Exception as exc:
             self._runtime._log("error", f"Failed to auto-stop recording on critical disk: {exc}")

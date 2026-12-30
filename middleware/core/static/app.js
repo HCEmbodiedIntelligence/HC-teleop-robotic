@@ -728,7 +728,8 @@ async function api(url, options={}) {
   delete request._authRetried;
   delete request._background;
   delete request._timeoutMs;
-  if (request.body && !(request.body instanceof FormData)) {
+  const isFormData = typeof FormData !== 'undefined' && request.body instanceof FormData;
+  if (request.body && !isFormData) {
     request.headers = {'Content-Type':'application/json', ...(request.headers||{})};
   }
   let timeoutTimer = null;
@@ -796,7 +797,11 @@ async function api(url, options={}) {
     if (payload && typeof payload === 'object') error.payload = payload;
     throw error;
   }
-  return response.json();
+  if (typeof response.json === 'function') {
+    return response.json();
+  }
+  const rawText = typeof response.text === 'function' ? await response.text() : '';
+  return rawText ? JSON.parse(rawText) : {};
 }
 
 function notifyConfigApplied(result,message) {
@@ -2415,6 +2420,18 @@ function connectWebSocket() {
       }
       else if(value.kind==='recording_started' || value.kind==='recording_stopped' || value.kind==='recording_status') {
         if(datasetPageVisible()) loadDatasets({ queueIfBusy: true }).catch(()=>{});
+      }
+      else if(value.kind==='recording_error') {
+        const errMsg = value.payload?.reason || value.payload?.error || value.payload?.message || '录制异常停止';
+        toast(errMsg, true);
+        void refreshStatus({ background: true });
+        if(datasetPageVisible()) loadDatasets({ queueIfBusy: true }).catch(()=>{});
+      }
+      else if(value.kind==='storage_alert') {
+        const level = String(value.payload?.level || '').toLowerCase();
+        const alertMsg = value.payload?.reason || value.payload?.message;
+        if (alertMsg) toast(alertMsg, level === 'critical' || level === 'emergency' || level === 'block' || level === 'error');
+        void refreshStatus({ background: true });
       }
     } catch (_) {}
   };
@@ -4880,12 +4897,14 @@ function renderDatasetTable(preservedSelected = null) {
     }
     downloadLink.textContent = '下载';
 
+    const isFailedExport = ['error', 'failed'].includes(file.export_state) && !file.is_current;
+    const deleteBlocked = datasetUnavailable(file) && !isFailedExport;
     const deleteBtn = document.createElement('button');
     deleteBtn.className = 'danger btn-sm';
     deleteBtn.textContent = '删除';
-    deleteBtn.disabled = datasetUnavailable(file);
+    deleteBtn.disabled = deleteBlocked;
     deleteBtn.onclick = async () => {
-      if (datasetUnavailable(file)) return;
+      if (datasetUnavailable(file) && !(['error', 'failed'].includes(file.export_state) && !file.is_current)) return;
       const confirmed = await openSafeConfirmDialog(
         `确认删除数据集 “${file.filename}”${isLeRobotDataset(file) ? ' 及其全部视频和数据' : ''}？`,
         { title: '确认删除数据集', confirmLabel: '确认删除', danger: true },
@@ -5212,6 +5231,83 @@ function route() {
   if (page === 'logs') window.TeleopDiagnosticLogs?.panel?.refresh();
 }
 
+
+function renderPrecheckWarningDialog(precheck, onForceStart) {
+  const dialog = $('#precheckWarningDialog');
+  if (!dialog) return false;
+  const issues = Array.isArray(precheck?.issues) ? precheck.issues : [];
+  const hasDiskLow = issues.some(
+    iss => iss?.kind === 'disk_low' || iss?.state === 'disk_low',
+  );
+  const canForce = precheck?.can_force !== false && !hasDiskLow;
+  if ($('#precheckWarningSummary')) {
+    $('#precheckWarningSummary').textContent = precheck?.reason
+      || `检测到 ${issues.length} 个待录制话题未检测到消息或频率未达标：`;
+  }
+  const tbody = $('#precheckIssueRows');
+  if (tbody) {
+    tbody.textContent = '';
+    for (const iss of issues) {
+      const isDiskLow = iss?.kind === 'disk_low' || iss?.state === 'disk_low';
+      const isClockSkew = iss?.kind === 'clock_skew' || iss?.state === 'clock_skew';
+      const isDepthMissing = iss?.kind === 'depth_missing';
+      const tr = document.createElement('tr');
+      const tdTopic = document.createElement('td');
+      const code = document.createElement('code');
+      code.textContent = isDiskLow ? '磁盘空间 (Storage)' : (iss?.topic || '--');
+      tdTopic.append(code);
+      const tdHz = document.createElement('td');
+      tdHz.className = 'topic-rate ' + (!isDiskLow && !isClockSkew && iss?.hz > 0 ? 'low' : 'none');
+      if (isDiskLow) {
+        const freeGb = precheck?.storage?.free_gb;
+        tdHz.textContent = freeGb != null ? `剩余 ${Number(freeGb).toFixed(2)} GB` : '--';
+      } else if (isClockSkew) {
+        tdHz.textContent = iss?.skew_ms != null
+          ? `偏移 ${Math.round(Number(iss.skew_ms))} ms`
+          : `${Number(iss?.hz || 0).toFixed(1)} Hz`;
+      } else {
+        tdHz.textContent = `${Number(iss?.hz || 0).toFixed(1)} Hz`;
+      }
+      const tdStd = document.createElement('td');
+      tdStd.className = 'topic-target-rate';
+      if (isDiskLow) {
+        const minGb = precheck?.storage?.thresholds?.block_start_free_gb;
+        tdStd.textContent = minGb != null ? `≥ ${Number(minGb).toFixed(1)} GB` : '需清理空间';
+      } else if (isClockSkew) {
+        tdStd.textContent = '墙钟同步';
+      } else {
+        tdStd.textContent = `≥ ${Number(iss?.min_hz || 0).toFixed(0)} Hz`;
+      }
+      const tdDiag = document.createElement('td');
+      const badge = document.createElement('span');
+      badge.className = 'topic-status-badge ' + (!isDiskLow && !isClockSkew && !isDepthMissing && iss?.hz > 0 ? 'status-low' : 'status-none');
+      if (isDiskLow) {
+        badge.textContent = iss?.reason || '磁盘可用空间不足';
+      } else if (isClockSkew) {
+        badge.textContent = iss?.reason || '时钟域异常';
+      } else if (isDepthMissing) {
+        badge.textContent = iss?.reason || '必选深度流缺失';
+      } else {
+        badge.textContent = iss?.state === 'no_data' ? '未检测到消息' : '频率偏低';
+      }
+      tdDiag.append(badge);
+      tr.append(tdTopic, tdHz, tdStd, tdDiag);
+      tbody.append(tr);
+    }
+  }
+  const forceBtn = $('#confirmForceStartBtn');
+  if (forceBtn) {
+    forceBtn.hidden = !canForce;
+    forceBtn.disabled = !canForce;
+    forceBtn.onclick = async () => {
+      if (!canForce) return;
+      closeSafeDialog(dialog);
+      if (typeof onForceStart === 'function') await onForceStart();
+    };
+  }
+  openSafeDialog(dialog);
+  return true;
+}
 
 async function init() {
   if ($('#stopButton')) {
@@ -5601,36 +5697,7 @@ async function init() {
             toast('尚未勾选任何需要录制的话题，请先在下方勾选待录制话题', true);
             return;
           }
-          const dialog = $('#precheckWarningDialog');
-          if (dialog) {
-            $('#precheckWarningSummary').textContent = `检测到 ${precheck.issues.length} 个待录制话题未检测到消息或频率未达标：`;
-            const tbody = $('#precheckIssueRows');
-            tbody.textContent = '';
-            for (const iss of precheck.issues) {
-              const tr = document.createElement('tr');
-              const tdTopic = document.createElement('td');
-              const code = document.createElement('code');
-              code.textContent = iss.topic;
-              tdTopic.append(code);
-              const tdHz = document.createElement('td');
-              tdHz.className = 'topic-rate ' + (iss.hz > 0 ? 'low' : 'none');
-              tdHz.textContent = `${Number(iss.hz || 0).toFixed(1)} Hz`;
-              const tdStd = document.createElement('td');
-              tdStd.className = 'topic-target-rate';
-              tdStd.textContent = `≥ ${Number(iss.min_hz || 0).toFixed(0)} Hz`;
-              const tdDiag = document.createElement('td');
-              const badge = document.createElement('span');
-              badge.className = 'topic-status-badge ' + (iss.hz > 0 ? 'status-low' : 'status-none');
-              badge.textContent = iss.state === 'no_data' ? '未检测到消息' : '频率偏低';
-              tdDiag.append(badge);
-              tr.append(tdTopic, tdHz, tdStd, tdDiag);
-              tbody.append(tr);
-            }
-            $('#confirmForceStartBtn').onclick = async () => {
-              closeSafeDialog(dialog);
-              await triggerStartRecording(true);
-            };
-            openSafeDialog(dialog);
+          if (renderPrecheckWarningDialog(precheck, () => triggerStartRecording(true))) {
             return;
           }
         }

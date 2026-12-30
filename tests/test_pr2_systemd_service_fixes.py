@@ -53,7 +53,7 @@ def test_install_slices_service_unit_dropin_and_validation(tmp_path):
     dropin = sysroot / "etc/systemd/system/hc-teleop.service.d/10-hc-rt-limits.conf"
     assert dropin.is_file(), res.stdout + res.stderr
     text = dropin.read_text(encoding="utf-8")
-    assert "LimitRTPRIO=80" in text
+    assert "LimitRTPRIO=60:80" in text
     assert "LimitNICE=-20" in text
     assert "NoNewPrivileges=no" in text
 
@@ -125,7 +125,7 @@ def test_install_slices_service_unit_dropin_and_validation(tmp_path):
         check=True,
     )
     assert "=== hc-teleop.service.d/10-hc-rt-limits.conf ===" in dry_ok.stdout
-    assert "LimitRTPRIO=80" in dry_ok.stdout
+    assert "LimitRTPRIO=60:80" in dry_ok.stdout
     assert "LimitNICE=-20" in dry_ok.stdout
     assert "NoNewPrivileges=no" in dry_ok.stdout
 
@@ -601,7 +601,7 @@ def test_install_slices_render_dir_emits_service_dropin_and_rescues_humanoid_dri
     dropin = render_dir / "hc-teleop.service.d" / "10-hc-rt-limits.conf"
     assert dropin.is_file()
     body = dropin.read_text(encoding="utf-8")
-    assert "LimitRTPRIO=80" in body
+    assert "LimitRTPRIO=60:80" in body
     assert "LimitNICE=-20" in body
     assert "NoNewPrivileges=no" in body
 

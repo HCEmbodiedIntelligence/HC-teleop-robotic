@@ -309,7 +309,7 @@ def test_only_actor_dedicated_target_topics_use_depth_one(actor_mode):
         '/control/vr/left_hand/joint_states'}
     for topic in target_topics:
         qos = subscriptions[topic]
-        assert qos.depth == (1 if actor_mode else qos_profile_sensor_data.depth)
+        assert qos.depth == (8 if actor_mode else qos_profile_sensor_data.depth)
         assert qos.reliability == ReliabilityPolicy.BEST_EFFORT
         assert qos.history == HistoryPolicy.KEEP_LAST
     for topic in ('/observation/joint_states', '/observation/hands/joint_states'):

@@ -13,13 +13,20 @@ import threading
 import time
 import weakref
 
-from rclpy.callback_groups import ReentrantCallbackGroup
-from rclpy.executors import (
-    ExternalShutdownException, ShutdownException, SingleThreadedExecutor, TimeoutException,
-)
-from rclpy.node import Node
-from rclpy.qos_event import QoSEventHandler, QoSPublisherEventType, QoSSubscriptionEventType
-from .ros_executor import create_single_threaded_executor
+try:
+    from rclpy.callback_groups import ReentrantCallbackGroup
+    from rclpy.executors import (
+        ExternalShutdownException, ShutdownException, SingleThreadedExecutor, TimeoutException,
+    )
+    from rclpy.node import Node
+    from rclpy.qos_event import QoSEventHandler, QoSPublisherEventType, QoSSubscriptionEventType
+    from .ros_executor import create_single_threaded_executor
+except ImportError:  # Allow zero-ROS unit tests to exercise graph inspection/pruning with enabled=False.
+    ReentrantCallbackGroup = None  # type: ignore[assignment,misc]
+    ExternalShutdownException = ShutdownException = TimeoutException = RuntimeError  # type: ignore[assignment,misc]
+    SingleThreadedExecutor = Node = QoSEventHandler = None  # type: ignore[assignment,misc]
+    QoSPublisherEventType = QoSSubscriptionEventType = None  # type: ignore[assignment,misc]
+    create_single_threaded_executor = None  # type: ignore[assignment]
 
 
 def _discard_group_entity(group, entity):

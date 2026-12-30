@@ -1019,6 +1019,16 @@ class ControlWorkerHost:
             if expected is None or tuple(expected) != self.fence() or self.authority_blocked():
                 self.counters["stale_queued_commands"] += 1
                 continue
+            key = (replay_item["topic"], replay_item["msg_type"])
+            if key in getattr(self.bridge, "_actor_replay", ()):
+                flush = getattr(self.bridge, "_actor_flush_commands", None)
+                if (
+                    callable(flush)
+                    and getattr(self.bridge, "_actor_thread_ident", None) == threading.get_ident()
+                ):
+                    if not self.urgent_check():
+                        return
+                    flush()
             try:
                 self.bridge.publish_raw(
                     replay_item["topic"], replay_item["msg_type"], replay_item["raw_data"]

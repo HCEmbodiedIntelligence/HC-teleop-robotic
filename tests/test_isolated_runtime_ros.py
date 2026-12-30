@@ -68,7 +68,7 @@ def test_runtime_uses_spawned_authority_and_keeps_observer_health(tmp_path, monk
                 await asyncio.sleep(.01)
             assert runtime.ros.status()['command_mux']['output_enabled'] is False
         core = runtime.ros._client.process
-        assert not core.is_alive()
+        assert core is None or not core.is_alive()
         assert runtime._control_commands is None
         assert runtime._record_commands is None
 

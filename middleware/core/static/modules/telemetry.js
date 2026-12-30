@@ -1623,6 +1623,18 @@ export function connectWebSocket() {
       else if(value.kind==='recording_started' || value.kind==='recording_stopped' || value.kind==='recording_status') {
         if(datasetPageVisible()) loadDatasets({ queueIfBusy: true }).catch(()=>{});
       }
+      else if(value.kind==='recording_error') {
+        const errMsg = value.payload?.reason || value.payload?.error || value.payload?.message || '录制异常停止';
+        toast(errMsg, true);
+        void refreshStatus({ background: true });
+        if(datasetPageVisible()) loadDatasets({ queueIfBusy: true }).catch(()=>{});
+      }
+      else if(value.kind==='storage_alert') {
+        const level = String(value.payload?.level || '').toLowerCase();
+        const alertMsg = value.payload?.reason || value.payload?.message;
+        if (alertMsg) toast(alertMsg, level === 'critical' || level === 'emergency' || level === 'block' || level === 'error');
+        void refreshStatus({ background: true });
+      }
     } catch (_) {}
   };
   socket.onerror=()=>{

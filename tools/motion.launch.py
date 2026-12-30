@@ -18,11 +18,13 @@ def generate_launch_description():
         'robot_api_file': '',
         'joint_state_endpoint': '/observation/joint_states',
         'joint_command_endpoint': '/control/motion/joint_targets',
+        'node_prefix': '',
     }
     arguments = [DeclareLaunchArgument(key, default_value=str(value)) for key, value in defaults.items()]
-    parameters = {key: LaunchConfiguration(key) for key in defaults if key != 'params_file'}
+    parameters = {key: LaunchConfiguration(key) for key in defaults if key not in ('params_file', 'node_prefix')}
     return LaunchDescription(arguments + [Node(
         package='humanoid_motion_server', executable='humanoid_motion_control_node',
         name='humanoid_motion_control', output='screen',
+        prefix=LaunchConfiguration('node_prefix'),
         parameters=[LaunchConfiguration('params_file'), parameters],
     )])

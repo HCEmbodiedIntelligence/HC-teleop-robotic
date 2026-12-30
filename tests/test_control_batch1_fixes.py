@@ -550,16 +550,22 @@ def test_d1_command_dispatcher_gap_diagnostics_and_epoch_reset(monkeypatch, capl
     clock = [10.0]
     monkeypatch.setattr("middleware.core.control.command_dispatcher.time.monotonic", lambda: clock[0])
 
-    caplog.set_level(logging.WARNING)
-    msg1 = _make_joint_msg(["Joint1_R"], [0.1], sec=100, nanosec=1_000_000)
-    assert CommandDispatcher.forward_live_command_body(bridge, "vr", msg1, sent.append)
+    disp_logger = logging.getLogger("middleware.core.control.command_dispatcher")
+    prev_propagate = disp_logger.propagate
+    disp_logger.propagate = True
+    caplog.set_level(logging.WARNING, logger="middleware.core.control.command_dispatcher")
+    try:
+        msg1 = _make_joint_msg(["Joint1_R"], [0.1], sec=100, nanosec=1_000_000)
+        assert CommandDispatcher.forward_live_command_body(bridge, "vr", msg1, sent.append)
 
-    clock[0] = 10.085  # 85 ms gap > 50 ms
-    msg2 = _make_joint_msg(["Joint1_R"], [0.2], sec=100, nanosec=2_000_000)
-    assert CommandDispatcher.forward_live_command_body(bridge, "vr", msg2, sent.append)
-    assert bridge._action_gap_over_50ms_total == 1
-    assert bridge._action_gap_max_ms == pytest.approx(85.0)
-    assert any("[action-gap]" in rec.message for rec in caplog.records)
+        clock[0] = 10.085  # 85 ms gap > 50 ms
+        msg2 = _make_joint_msg(["Joint1_R"], [0.2], sec=100, nanosec=2_000_000)
+        assert CommandDispatcher.forward_live_command_body(bridge, "vr", msg2, sent.append)
+        assert bridge._action_gap_over_50ms_total == 1
+        assert bridge._action_gap_max_ms == pytest.approx(85.0)
+        assert any("[action-gap]" in rec.getMessage() for rec in caplog.records)
+    finally:
+        disp_logger.propagate = prev_propagate
 
     # Intentional pause across epoch change must NOT false-alarm.
     bridge._output_epoch = 2

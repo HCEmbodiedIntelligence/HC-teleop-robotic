@@ -82,7 +82,11 @@ class TaskRecorder(CorrectionSupport):
     def _sync_active_snapshot(self):
         job = self.jobs.get(self.active) if self.active else None
         snap = copy.deepcopy(job) if job is not None else None
-        with self._status_lock:
+        status_lock = self.__dict__.get('_status_lock')
+        if status_lock is not None:
+            with status_lock:
+                self._active_job_snapshot = snap
+        else:
             self._active_job_snapshot = snap
 
     def set_selection(self, selection):
@@ -372,7 +376,29 @@ class TaskRecorder(CorrectionSupport):
                 self.save(job)
                 raise
 
-    def stop(self):
+    def _fail_pending_bundle_progress(self, job: dict | None, error_msg: str) -> None:
+        if not job or 'mcap_mp4' not in job_artifact_formats(job):
+            return
+        raw_path = job.get('path')
+        if not raw_path:
+            return
+        from ..recording.export_progress import ExportProgress, progress_path, read_progress
+
+        target = Path(job.get('bundle_path') or self.directory / 'bundles' / Path(raw_path).stem)
+        if (target / 'session.json').is_file():
+            return
+        p_file = progress_path(target)
+        if not p_file.is_file():
+            return
+        if read_progress(p_file).get('state') == 'exporting':
+            try:
+                ExportProgress(p_file).update(
+                    '打包失败', 0, state='error', error=error_msg, force=True, pid=None
+                )
+            except OSError:
+                pass
+
+    def stop(self, *, start_export: bool = True, defer_reason: str | None = None, defer_code: str | None = None):
         with self.lock:
             if not self.active:
                 return self.status()
@@ -386,13 +412,23 @@ class TaskRecorder(CorrectionSupport):
                     window['stop_requested_ns']/1e9, timezone.utc).isoformat()
             self._sync_active_snapshot()
             self.save(job)
-            result = self.recorder.stop()
+            result = self.recorder.stop(start_export=start_export)
             job.update(ended_at=job.get('stop_requested_at') or now(), state='finalizing')
             if result.get('capture_window'):
                 job.update(capture_window=result['capture_window'],
                     capture_audit=result.get('capture_audit'), drained_at=now())
             if result.get('error'):
-                job.update(state='interrupted', error='录制未完整关闭，请检查原始文件')
+                err_text = '录制未完整关闭，请检查原始文件'
+                job.update(state='interrupted', error=err_text)
+                self._fail_pending_bundle_progress(job, err_text)
+            elif not start_export:
+                defer_msg = defer_reason or '磁盘空间不足，已暂停后台打包并保留原始 MCAP；清理空间后可重试整理'
+                job.update(
+                    state='needs_attention',
+                    code=defer_code or 'DISK_SPACE_LOW',
+                    error=defer_msg,
+                )
+                self._fail_pending_bundle_progress(job, defer_msg)
             self.active = None
             self._sync_active_snapshot()
             self.save(job)
@@ -432,6 +468,8 @@ class TaskRecorder(CorrectionSupport):
                     result = {'artifact_id': artifact_identity(job, fmt), 'state': 'needs_attention',
                               'error': error.action, 'code': error.code}
                     errors.append(result)
+                    if fmt == 'mcap_mp4':
+                        self._fail_pending_bundle_progress(job, error.action)
                 with self.lock:
                     self.jobs[identity].setdefault('artifacts', {})[fmt] = result
                     self.save(self.jobs[identity])
@@ -470,18 +508,25 @@ class TaskRecorder(CorrectionSupport):
             # same recording and upload identity after bounded shutdown.
             pass
         except BackgroundProcessError:
+            err_msg = '后台整理进程异常，原始数据已保留，可重试整理'
             with self.lock:
-                self.jobs[identity].update(state='needs_attention', code='ARTIFACT_WORKER_FAILED',
-                    error='后台整理进程异常，原始数据已保留，可重试整理')
+                self.jobs[identity].update(state='needs_attention', code='ARTIFACT_WORKER_FAILED', error=err_msg)
                 self.save(self.jobs[identity])
+                failed_job = copy.deepcopy(self.jobs[identity])
+            self._fail_pending_bundle_progress(failed_job, err_msg)
         except UploadError as error:
             with self.lock:
                 self.jobs[identity].update(state='needs_attention', error=error.action, code=error.code)
                 self.save(self.jobs[identity])
+                failed_job = copy.deepcopy(self.jobs[identity])
+            self._fail_pending_bundle_progress(failed_job, error.action)
         except Exception:
+            err_msg = '整理失败，数据已保留，请检查文件后重试'
             with self.lock:
-                self.jobs[identity].update(state='needs_attention', error='整理失败，数据已保留，请检查文件后重试')
+                self.jobs[identity].update(state='needs_attention', error=err_msg)
                 self.save(self.jobs[identity])
+                failed_job = copy.deepcopy(self.jobs[identity])
+            self._fail_pending_bundle_progress(failed_job, err_msg)
         finally:
             with self.lock:
                 self.pending.discard(identity)
@@ -733,8 +778,16 @@ class TaskRecorder(CorrectionSupport):
         return job
 
     def status(self):
-        with self._status_lock:
-            active_snap = self._active_job_snapshot
+        status_lock = self.__dict__.get('_status_lock')
+        if status_lock is not None:
+            with status_lock:
+                active_snap = self.__dict__.get('_active_job_snapshot')
+        elif '_active_job_snapshot' in self.__dict__:
+            active_snap = self.__dict__.get('_active_job_snapshot')
+        else:
+            jobs = self.__dict__.get('jobs') or {}
+            active_id = self.__dict__.get('active')
+            active_snap = jobs.get(active_id) if active_id else None
         task_job = copy.deepcopy(active_snap) if active_snap is not None else None
         corrections = self.corrections
         return {
@@ -918,6 +971,7 @@ class TaskRecorder(CorrectionSupport):
             job = next((job for job in self.jobs.values() if Path(job['path']).name == filename
                         or 'lerobot:' + (Path(job['dataset_path']).name if job.get('dataset_path') else Path(job['path']).stem) == filename
                         or 'bundle:' + (Path(job['bundle_path']).name if job.get('bundle_path') else Path(job['path']).stem) == filename), None)
+            target = None
             try:
                 target = resolve_dataset(self.directory, filename)
             except FileNotFoundError:
@@ -926,11 +980,13 @@ class TaskRecorder(CorrectionSupport):
                     (self.state_dir / f"{job['recording_id']}.json").unlink(missing_ok=True)
                     self.jobs.pop(job['recording_id'], None)
                     return {'deleted': filename, 'freed_bytes': 0}
-                raise
-            for queued_job in self.platform.upload.queue.jobs():
-                root = Path(queued_job['root'])
-                if root == target or any(root/a['path'] == target for a in queued_job['manifest']['assets']):
-                    raise ValueError('录制仍被上传队列引用，不能删除')
+                if not str(filename).startswith(('lerobot:', 'bundle:')):
+                    raise
+            if target is not None:
+                for queued_job in self.platform.upload.queue.jobs():
+                    root = Path(queued_job['root'])
+                    if root == target or any(root/a['path'] == target for a in queued_job['manifest']['assets']):
+                        raise ValueError('录制仍被上传队列引用，不能删除')
             if job:
                 if job['state'] in ('starting', 'armed', 'recording', 'stopping'):
                     raise ValueError('录制尚未结束，不能删除')

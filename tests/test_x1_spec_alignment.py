@@ -102,7 +102,18 @@ def test_middleware_recording_subscriptions_match_22_spec_topics(profile_name):
         }
     else:
         assert hands_sub["enabled"] is False
-        expected_topics = EXPECTED_22_TOPICS
+        # Standard X1 only ships with the head RGBD camera; wrist camera topics stay disabled by default.
+        expected_topics = {
+            topic: mtype
+            for topic, mtype in EXPECTED_22_TOPICS.items()
+            if not topic.startswith(
+                (
+                    "/observation/cameras/left_wrist/",
+                    "/observation/cameras/right_wrist/",
+                )
+            )
+        }
+        assert len(expected_topics) == 14
 
     selected = recording_subscriptions(middleware_cfg["ros"])
     actual = {item["topic"]: item["type"] for item in selected}

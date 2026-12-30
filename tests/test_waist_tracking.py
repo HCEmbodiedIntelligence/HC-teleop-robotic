@@ -24,10 +24,16 @@ class WaistTrackingTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         # Node currently uses the default context; isolate its DDS domain.
+        cls._prev_qos_obs = os.environ.get("HC_QOS_EVENT_OBSERVER")
+        os.environ["HC_QOS_EVENT_OBSERVER"] = "0"
         rclpy.init(domain_id=167)
 
     @classmethod
     def tearDownClass(cls):
+        if cls._prev_qos_obs is None:
+            os.environ.pop("HC_QOS_EVENT_OBSERVER", None)
+        else:
+            os.environ["HC_QOS_EVENT_OBSERVER"] = cls._prev_qos_obs
         rclpy.shutdown()
 
     def make_enabled_waist_node(self, path):
@@ -36,12 +42,19 @@ class WaistTrackingTests(unittest.TestCase):
         config = yaml.safe_load(path.read_text())
         config["robot"]["initial_joints"].update(leg_1=0.5, leg_2=1.2, zhi=-0.6)
         config["control"].pop("home_joint_names", None)
+        config["control"]["home_on_start"] = True
         config["body"].update(enabled=True, waist_joint_names=["leg_1", "leg_2", "zhi"], ik_iterations=20)
         config["robot"]["urdf_path"] = str(path.parent / config["robot"]["urdf_path"])
         with tempfile.TemporaryDirectory() as directory:
             test_path = Path(directory) / "arm_teleop.yaml"
             test_path.write_text(yaml.safe_dump(config))
-            return RobotArmTeleopNode(str(test_path), backend="v23")
+            return RobotArmTeleopNode(
+                str(test_path),
+                backend="v23",
+                enable_rosout=False,
+                start_parameter_services=False,
+                start_control_services=False,
+            )
 
     def test_sim_unconstrained_3dof_head_tracking(self):
         """Test unconstrained 1:1 head target mapping and 3-DOF sagittal tracking in simulation mode."""
@@ -693,10 +706,12 @@ class WaistTrackingTests(unittest.TestCase):
 
             # --- Test 2: Active v23 mode (_control_tick) ---
             node.external_ik = True
-            tick_now = node._monotonic() + 0.1
+            stall_s = node._measured_arm_hold_solver_stall_sec() + 0.05
+            stale_hold_ns = node._measured_arm_hold_max_age_ns() + 20_000_000
+            tick_now = node._monotonic() + stall_s
             node._monotonic = Mock(return_value=tick_now)
-            node._manual_solver_seen = tick_now - 0.1
-            node.joint_state_source_ns = int(node.get_clock().now().nanoseconds) - 50_000_000
+            node._manual_solver_seen = tick_now - stall_s
+            node.joint_state_source_ns = int(node.get_clock().now().nanoseconds) - stale_hold_ns
             # When left Grip is released and right Grip held:
             published_msgs.clear()
             for _ in range(3):

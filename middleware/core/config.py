@@ -837,8 +837,43 @@ def validate_config(config: dict[str, Any]) -> dict[str, Any]:
             raise ConfigError("ros.recording.storage must be an object")
         from .storage_guard import VALID_BUNDLE_SOURCE_POLICIES
 
-        if "bundle_source_policy" in storage_cfg:
-            pol_val = str(storage_cfg["bundle_source_policy"]).strip().lower()
+        _valid_storage_keys = {
+            "enabled",
+            "warn_free_gb",
+            "warn_free_pct",
+            "block_start_free_gb",
+            "block_start_free_pct",
+            "auto_stop_free_gb",
+            "auto_stop_free_pct",
+            "bundle_source_policy",
+            "bundle_source_keep_count",
+            "bundle_source_max_age_hours",
+            "bundle_source_max_gb",
+            "bundle_source_verify_sha256",
+            "bundle_sidecar_max_age_hours",
+            "log_rotation_enabled",
+            "log_max_age_days",
+            "log_max_sessions",
+            "log_max_total_mb",
+            "log_active_grace_sec",
+            "check_interval_sec",
+            "sweep_interval_sec",
+        }
+        unknown_storage_keys = sorted(set(storage_cfg) - _valid_storage_keys)
+        if unknown_storage_keys:
+            raise ConfigError(
+                "Unknown ros.recording.storage setting(s): " + ", ".join(unknown_storage_keys)
+            )
+
+        for bkey in ("enabled", "bundle_source_verify_sha256", "log_rotation_enabled"):
+            if bkey in storage_cfg and storage_cfg[bkey] is not None:
+                if not isinstance(storage_cfg[bkey], bool):
+                    raise ConfigError(f"ros.recording.storage.{bkey} must be a boolean")
+
+        if "bundle_source_policy" in storage_cfg and storage_cfg["bundle_source_policy"] is not None:
+            if not isinstance(storage_cfg["bundle_source_policy"], str):
+                raise ConfigError("ros.recording.storage.bundle_source_policy must be a string")
+            pol_val = storage_cfg["bundle_source_policy"].strip().lower()
             if pol_val not in VALID_BUNDLE_SOURCE_POLICIES:
                 raise ConfigError(
                     "ros.recording.storage.bundle_source_policy must be one of: "
@@ -854,13 +889,28 @@ def validate_config(config: dict[str, Any]) -> dict[str, Any]:
             "auto_stop_free_pct",
             "bundle_source_max_age_hours",
             "bundle_source_max_gb",
+            "bundle_sidecar_max_age_hours",
             "log_max_age_days",
             "log_max_total_mb",
+            "log_active_grace_sec",
         ):
             if key in storage_cfg and storage_cfg[key] is not None:
                 num = storage_cfg[key]
                 if isinstance(num, bool) or not isinstance(num, (int, float)) or not math.isfinite(num) or num < 0:
                     raise ConfigError(f"ros.recording.storage.{key} must be a non-negative number")
+        for key, lo, hi in (
+            ("check_interval_sec", 1.0, 300.0),
+            ("sweep_interval_sec", 10.0, 86400.0),
+        ):
+            if key in storage_cfg and storage_cfg[key] is not None:
+                num = storage_cfg[key]
+                if (
+                    isinstance(num, bool)
+                    or not isinstance(num, (int, float))
+                    or not math.isfinite(num)
+                    or not (lo <= float(num) <= hi)
+                ):
+                    raise ConfigError(f"ros.recording.storage.{key} must be a number between {lo} and {hi}")
         for key in ("bundle_source_keep_count", "log_max_sessions"):
             if key in storage_cfg and storage_cfg[key] is not None:
                 num = storage_cfg[key]

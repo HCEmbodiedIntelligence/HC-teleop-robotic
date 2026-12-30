@@ -13,6 +13,8 @@
 # Override interpreter in clean CI venvs with HC_CI_PYTHON (defaults to /usr/bin/python3
 # locally so Conda never hijacks the ROS 2 Humble Python 3.10 ABI).
 set -euo pipefail
+ulimit -n 65535 2>/dev/null || ulimit -n 16384 2>/dev/null || true
+ulimit -r 0 2>/dev/null || true
 
 PROJECT_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "${PROJECT_ROOT}"
@@ -32,6 +34,7 @@ fi
 export PYTHONPATH="${PY_PATHS}"
 export PYTHONDONTWRITEBYTECODE=1
 export PYTEST_DISABLE_PLUGIN_AUTOLOAD=1
+export HC_LOCAL_STATE_FILE="${HC_LOCAL_STATE_FILE:-off}"
 
 TMP_DIR="$(mktemp -d -t hc-fast-ci-XXXXXX)"
 trap 'rm -rf "${TMP_DIR}"' EXIT
@@ -55,6 +58,7 @@ bash -n \
   middleware/start.sh \
   adapters/start.sh \
   tools/build_native.sh \
+  tools/packaging/build_deb.sh \
   tools/run_cameras.sh \
   tools/run_motion.sh \
   tools/run_robot_driver.sh \

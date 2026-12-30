@@ -307,5 +307,9 @@ def test_start_sh_resolve_teleop_cpu_syntax_and_overrides():
     out = subprocess.run(
         ["bash", "-c", snippet], capture_output=True, text=True, check=True
     ).stdout
-    assert out == "|\n|\n|\n|\n6|\n"
+    # CPU isolation is delegated exclusively to systemd slices (`--slice hc-support.slice`),
+    # so `_resolve_teleop_cpu` intentionally emits no user-space taskset CPU argument.
+    assert out == "|\n|\n|\n|\n|\n"
+    script_text = script.read_text(encoding="utf-8")
+    assert "--slice hc-support.slice --slice-tag hc-teleop-ctrl" in script_text
 

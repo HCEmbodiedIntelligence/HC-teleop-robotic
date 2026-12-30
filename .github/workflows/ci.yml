@@ -163,7 +163,7 @@ jobs:
           fi
           base="${{ github.event.pull_request.base.sha }}"
           head="${{ github.event.pull_request.head.sha }}"
-          if git diff --name-only "$base" "$head" | grep -Eq '^(adapters/.*/cpp/|middleware/.*/cpp/|tools/build_native\.sh|\.github/workflows/ci\.yml)'; then
+          if git diff --name-only "$base" "$head" | grep -Eq '^(adapters/.*/cpp/|middleware/.*/cpp/|upload_client/humanoid_upload/bundle\.py|tools/build_native\.sh|\.github/workflows/ci\.yml)'; then
             echo "run_native=true" >> "$GITHUB_OUTPUT"
           else
             echo "run_native=false" >> "$GITHUB_OUTPUT"
@@ -199,7 +199,7 @@ jobs:
             ros-humble-urdfdom-headers
           rm -rf /var/lib/apt/lists/*
 
-      - name: Build and verify all 4 C++17 native extensions
+      - name: Build and verify all 5 C/C++17 native extensions
         run: |
           set -euo pipefail
           ./tools/build_native.sh
@@ -207,7 +207,7 @@ jobs:
           source /opt/ros/humble/setup.bash
           set -u
           /usr/bin/python3 - <<'PY'
-          import importlib.util, sysconfig
+          import ctypes, importlib.util, platform, sysconfig
           from pathlib import Path
           ext = sysconfig.get_config_var("EXT_SUFFIX")
           modules = [
@@ -223,4 +223,10 @@ jobs:
               mod = importlib.util.module_from_spec(spec)
               spec.loader.exec_module(mod)
               print("Imported cleanly:", so_path)
+          arch = platform.machine().lower() or "native"
+          crc_so = Path(f"upload_client/humanoid_upload/_crc64_{arch}.so")
+          assert crc_so.is_file(), f"missing built CRC64 C extension: {crc_so}"
+          lib = ctypes.CDLL(str(crc_so))
+          assert hasattr(lib, "update_crc64"), "missing update_crc64 symbol"
+          print("Loaded cleanly:", crc_so)
           PY

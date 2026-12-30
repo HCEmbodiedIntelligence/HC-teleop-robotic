@@ -259,6 +259,7 @@ class BackgroundProcess:
         self._busy = False
         self._broken = False
         self._paused = False
+        self._ever_paused = False
         self._unpaused = threading.Event()
         self._unpaused.set()
 
@@ -274,6 +275,8 @@ class BackgroundProcess:
         if self._process is not None:
             # A broken pipe is not reusable even if the OS has not yet
             # reported child exit. Include any encoder descendants in cleanup.
+            if os.name == 'posix' and self._process.is_alive():
+                _signal_process(self._process, signal.SIGCONT)
             _signal_process(self._process, signal.SIGTERM)
             self._process.join(1)
             if self._process.is_alive():
@@ -303,20 +306,20 @@ class BackgroundProcess:
             if self._closed or self._paused:
                 return
             self._paused = True
+            self._ever_paused = True
             self._unpaused.clear()
             process = self._process
-        if os.name == 'posix' and process is not None and process.is_alive():
-            _signal_process(process, signal.SIGSTOP)
+            if os.name == 'posix' and process is not None and process.is_alive():
+                _signal_process(process, signal.SIGSTOP)
 
     def resume(self):
         """Resume suspended background work after live recording stops."""
         with self._state:
-            was_paused = self._paused
             self._paused = False
             self._unpaused.set()
             process = self._process
-        if os.name == 'posix' and was_paused and process is not None and process.is_alive():
-            _signal_process(process, signal.SIGCONT)
+            if os.name == 'posix' and process is not None and process.is_alive():
+                _signal_process(process, signal.SIGCONT)
 
     def call(self, function, *args, **kwargs):
         with self._calls:
@@ -329,9 +332,11 @@ class BackgroundProcess:
                 self._start_locked()
                 process, connection = self._process, self._connection
                 self._busy = True
-                paused_now = self._paused
-            if paused_now and os.name == 'posix' and process.is_alive():
-                _signal_process(process, signal.SIGSTOP)
+                if os.name == 'posix' and process is not None and process.is_alive():
+                    if self._paused:
+                        _signal_process(process, signal.SIGSTOP)
+                    elif self._ever_paused:
+                        _signal_process(process, signal.SIGCONT)
             try:
                 connection.send((function, args, kwargs))
                 while not connection.poll(.1):
@@ -367,15 +372,14 @@ class BackgroundProcess:
     def _close(self, timeout):
         with self._state:
             self._closed = True
-            was_paused = self._paused
             self._paused = False
             self._unpaused.set()
             process = self._process
             if process is None:
                 return
             self._stop.set()
-        if os.name == 'posix' and was_paused and process.is_alive():
-            _signal_process(process, signal.SIGCONT)
+            if os.name == 'posix' and process.is_alive():
+                _signal_process(process, signal.SIGCONT)
         # Do not wait for the RPC lock: its owner may be in a long upload.
         process.join(timeout)
         if process.is_alive():

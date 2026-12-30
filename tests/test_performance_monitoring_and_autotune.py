@@ -581,6 +581,8 @@ def test_step1_systemd_slices_and_slice_managed_affinity(monkeypatch):
     from tools.runtime import process_policy
 
     repo_root = Path(__file__).resolve().parents[1]
+    monkeypatch.setenv("HC_HAS_ETHERCAT_MASTER", "0")
+    monkeypatch.delenv("HC_CPU_TOPOLOGY_FILE", raising=False)
     units = process_policy.render_systemd_slice_units(repo_root=repo_root, online_cpus=set(range(12)))
     assert set(units) == {
         "hc-rt.slice",

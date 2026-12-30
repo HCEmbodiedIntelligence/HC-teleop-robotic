@@ -156,7 +156,8 @@ export async function api(url, options={}) {
   delete request._authRetried;
   delete request._background;
   delete request._timeoutMs;
-  if (request.body && !(request.body instanceof FormData)) {
+  const isFormData = typeof FormData !== 'undefined' && request.body instanceof FormData;
+  if (request.body && !isFormData) {
     request.headers = {'Content-Type':'application/json', ...(request.headers||{})};
   }
   let timeoutTimer = null;
@@ -224,7 +225,11 @@ export async function api(url, options={}) {
     if (payload && typeof payload === 'object') error.payload = payload;
     throw error;
   }
-  return response.json();
+  if (typeof response.json === 'function') {
+    return response.json();
+  }
+  const rawText = typeof response.text === 'function' ? await response.text() : '';
+  return rawText ? JSON.parse(rawText) : {};
 }
 
 export function notifyConfigApplied(result,message) {

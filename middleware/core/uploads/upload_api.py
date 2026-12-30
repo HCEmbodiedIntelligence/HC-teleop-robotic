@@ -32,7 +32,10 @@ def register_upload_routes(app, service, update_settings=None):
                 if operation == 'binding':
                     result = await asyncio.to_thread(service.set_binding, body)
                 elif operation == 'enqueue':
-                    result = await asyncio.to_thread(service.enqueue, body['artifact_id'], body.get('binding_id'))
+                    proc = service.upload_process if not service.upload_process.closed else None
+                    result = await asyncio.to_thread(
+                        lambda: service.enqueue(body['artifact_id'], body.get('binding_id'), _process=proc)
+                    )
                 elif operation == 'seal-raw':
                     result = await asyncio.to_thread(service.seal_raw, body['recording_id'], body.get('binding_id'))
                 elif operation == 'retry':
@@ -45,7 +48,8 @@ def register_upload_routes(app, service, update_settings=None):
                 elif operation == 'cancel':
                     result = await asyncio.to_thread(service.cancel_artifact, body['artifact_id'])
                 elif operation == 'scan':
-                    result = await asyncio.to_thread(service.scan)
+                    proc = service.upload_process if not service.upload_process.closed else None
+                    result = await asyncio.to_thread(lambda: service.scan(_process=proc))
                 else:
                     raise web.HTTPNotFound()
             return web.json_response(result, headers={'Cache-Control': 'no-store'})

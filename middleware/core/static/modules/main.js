@@ -106,6 +106,83 @@ export function route() {
 }
 
 
+export function renderPrecheckWarningDialog(precheck, onForceStart) {
+  const dialog = $('#precheckWarningDialog');
+  if (!dialog) return false;
+  const issues = Array.isArray(precheck?.issues) ? precheck.issues : [];
+  const hasDiskLow = issues.some(
+    iss => iss?.kind === 'disk_low' || iss?.state === 'disk_low',
+  );
+  const canForce = precheck?.can_force !== false && !hasDiskLow;
+  if ($('#precheckWarningSummary')) {
+    $('#precheckWarningSummary').textContent = precheck?.reason
+      || `检测到 ${issues.length} 个待录制话题未检测到消息或频率未达标：`;
+  }
+  const tbody = $('#precheckIssueRows');
+  if (tbody) {
+    tbody.textContent = '';
+    for (const iss of issues) {
+      const isDiskLow = iss?.kind === 'disk_low' || iss?.state === 'disk_low';
+      const isClockSkew = iss?.kind === 'clock_skew' || iss?.state === 'clock_skew';
+      const isDepthMissing = iss?.kind === 'depth_missing';
+      const tr = document.createElement('tr');
+      const tdTopic = document.createElement('td');
+      const code = document.createElement('code');
+      code.textContent = isDiskLow ? '磁盘空间 (Storage)' : (iss?.topic || '--');
+      tdTopic.append(code);
+      const tdHz = document.createElement('td');
+      tdHz.className = 'topic-rate ' + (!isDiskLow && !isClockSkew && iss?.hz > 0 ? 'low' : 'none');
+      if (isDiskLow) {
+        const freeGb = precheck?.storage?.free_gb;
+        tdHz.textContent = freeGb != null ? `剩余 ${Number(freeGb).toFixed(2)} GB` : '--';
+      } else if (isClockSkew) {
+        tdHz.textContent = iss?.skew_ms != null
+          ? `偏移 ${Math.round(Number(iss.skew_ms))} ms`
+          : `${Number(iss?.hz || 0).toFixed(1)} Hz`;
+      } else {
+        tdHz.textContent = `${Number(iss?.hz || 0).toFixed(1)} Hz`;
+      }
+      const tdStd = document.createElement('td');
+      tdStd.className = 'topic-target-rate';
+      if (isDiskLow) {
+        const minGb = precheck?.storage?.thresholds?.block_start_free_gb;
+        tdStd.textContent = minGb != null ? `≥ ${Number(minGb).toFixed(1)} GB` : '需清理空间';
+      } else if (isClockSkew) {
+        tdStd.textContent = '墙钟同步';
+      } else {
+        tdStd.textContent = `≥ ${Number(iss?.min_hz || 0).toFixed(0)} Hz`;
+      }
+      const tdDiag = document.createElement('td');
+      const badge = document.createElement('span');
+      badge.className = 'topic-status-badge ' + (!isDiskLow && !isClockSkew && !isDepthMissing && iss?.hz > 0 ? 'status-low' : 'status-none');
+      if (isDiskLow) {
+        badge.textContent = iss?.reason || '磁盘可用空间不足';
+      } else if (isClockSkew) {
+        badge.textContent = iss?.reason || '时钟域异常';
+      } else if (isDepthMissing) {
+        badge.textContent = iss?.reason || '必选深度流缺失';
+      } else {
+        badge.textContent = iss?.state === 'no_data' ? '未检测到消息' : '频率偏低';
+      }
+      tdDiag.append(badge);
+      tr.append(tdTopic, tdHz, tdStd, tdDiag);
+      tbody.append(tr);
+    }
+  }
+  const forceBtn = $('#confirmForceStartBtn');
+  if (forceBtn) {
+    forceBtn.hidden = !canForce;
+    forceBtn.disabled = !canForce;
+    forceBtn.onclick = async () => {
+      if (!canForce) return;
+      closeSafeDialog(dialog);
+      if (typeof onForceStart === 'function') await onForceStart();
+    };
+  }
+  openSafeDialog(dialog);
+  return true;
+}
+
 export async function init() {
   if ($('#stopButton')) {
     $('#stopButton').onclick = toggleSafety;
@@ -494,36 +571,7 @@ export async function init() {
             toast('尚未勾选任何需要录制的话题，请先在下方勾选待录制话题', true);
             return;
           }
-          const dialog = $('#precheckWarningDialog');
-          if (dialog) {
-            $('#precheckWarningSummary').textContent = `检测到 ${precheck.issues.length} 个待录制话题未检测到消息或频率未达标：`;
-            const tbody = $('#precheckIssueRows');
-            tbody.textContent = '';
-            for (const iss of precheck.issues) {
-              const tr = document.createElement('tr');
-              const tdTopic = document.createElement('td');
-              const code = document.createElement('code');
-              code.textContent = iss.topic;
-              tdTopic.append(code);
-              const tdHz = document.createElement('td');
-              tdHz.className = 'topic-rate ' + (iss.hz > 0 ? 'low' : 'none');
-              tdHz.textContent = `${Number(iss.hz || 0).toFixed(1)} Hz`;
-              const tdStd = document.createElement('td');
-              tdStd.className = 'topic-target-rate';
-              tdStd.textContent = `≥ ${Number(iss.min_hz || 0).toFixed(0)} Hz`;
-              const tdDiag = document.createElement('td');
-              const badge = document.createElement('span');
-              badge.className = 'topic-status-badge ' + (iss.hz > 0 ? 'status-low' : 'status-none');
-              badge.textContent = iss.state === 'no_data' ? '未检测到消息' : '频率偏低';
-              tdDiag.append(badge);
-              tr.append(tdTopic, tdHz, tdStd, tdDiag);
-              tbody.append(tr);
-            }
-            $('#confirmForceStartBtn').onclick = async () => {
-              closeSafeDialog(dialog);
-              await triggerStartRecording(true);
-            };
-            openSafeDialog(dialog);
+          if (renderPrecheckWarningDialog(precheck, () => triggerStartRecording(true))) {
             return;
           }
         }

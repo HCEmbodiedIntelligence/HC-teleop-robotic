@@ -180,8 +180,16 @@ class RobotArmTeleopNode(
         *,
         command_node: Node | None = None,
         aux_node: Node | None = None,
+        enable_rosout: bool = True,
+        start_parameter_services: bool = True,
+        start_control_services: bool = True,
     ):
-        super().__init__("hc_robot_vr_teleop")
+        super().__init__(
+            "hc_robot_vr_teleop",
+            enable_rosout=enable_rosout,
+            start_parameter_services=start_parameter_services,
+        )
+        self._start_control_services = bool(start_control_services)
         self._command_node = command_node
         self._aux_node = aux_node
         self._command_state_lock = threading.RLock()
@@ -752,18 +760,19 @@ class RobotArmTeleopNode(
             10,
         )
         self._bridge_param_client = None
-        try:
-            from rcl_interfaces.srv import GetParameters
+        if self._start_control_services:
+            try:
+                from rcl_interfaces.srv import GetParameters
 
-            self._bridge_param_client = self.create_client(
-                GetParameters,
-                self.control.get(
-                    "hardware_bridge_param_service",
-                    "/hc_tj_marvin_bridge/get_parameters",
-                ),
-            )
-        except Exception:
-            self._bridge_param_client = None
+                self._bridge_param_client = self.create_client(
+                    GetParameters,
+                    self.control.get(
+                        "hardware_bridge_param_service",
+                        "/hc_tj_marvin_bridge/get_parameters",
+                    ),
+                )
+            except Exception:
+                self._bridge_param_client = None
         vr_latest_qos = QoSProfile(
             depth=1,
             history=HistoryPolicy.KEEP_LAST,
@@ -782,14 +791,15 @@ class RobotArmTeleopNode(
             vr_latest_qos,
         )
         # O(1) non-blocking service handlers stay serialized on this executor with _control_tick so ArmRuntime stays lock-free.
-        self.create_service(Trigger, "/teleop/arm/enable", self._enable_service)
-        self.create_service(Trigger, "/teleop/arm/disable", self._disable_service)
-        self.create_service(Trigger, "/teleop/arm/home", self._home_service)
+        if self._start_control_services:
+            self.create_service(Trigger, "/teleop/arm/enable", self._enable_service)
+            self.create_service(Trigger, "/teleop/arm/disable", self._disable_service)
+            self.create_service(Trigger, "/teleop/arm/home", self._home_service)
+            self.create_service(
+                Trigger, "/teleop/arm/reset_reference", self._reset_reference_service
+            )
         self.create_subscription(
             Bool, "/teleop/arm/home", self._home_topic_callback, 10
-        )
-        self.create_service(
-            Trigger, "/teleop/arm/reset_reference", self._reset_reference_service
         )
         tick_rate_hz = (
             float(self.control.get("low_rate_python_hz", 50.0))

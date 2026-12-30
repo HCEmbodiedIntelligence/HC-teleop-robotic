@@ -27,8 +27,9 @@ from adapters.core.v23_intervention import V23Intervention
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def test_shipped_profile_loads_legacy_mode_and_recording_off():
+def test_shipped_profile_loads_legacy_mode_and_recording_off(monkeypatch):
     from middleware.core.config import ConfigStore, validate_config, ConfigError
+    monkeypatch.setenv('HC_LOCAL_STATE_FILE', 'off')
     settings = ConfigStore(ROOT/'middleware/config.yaml').load()['ros']['intervention']
     assert settings['legacy_topics'] is True
     assert settings['automatic_recording'] is False

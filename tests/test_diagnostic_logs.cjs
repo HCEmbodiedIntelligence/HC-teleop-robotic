@@ -1,6 +1,11 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const {JSDOM} = require('jsdom');
+let JSDOM = null;
+try { ({JSDOM} = require('jsdom')); } catch (_) {}
+if (!JSDOM) {
+  test('diagnostic logs suite skipped when jsdom is not installed', {skip: 'jsdom not installed'}, () => {});
+  return;
+}
 const {mount, watchBadge, cleanDisplayMessage, explainEntry, collapseEntries, sourceLabel} = require('../middleware/core/static/diagnostic_logs.js');
 
 const response = body => ({ok: true, json: async () => body});

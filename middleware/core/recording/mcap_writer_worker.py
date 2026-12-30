@@ -195,7 +195,7 @@ def _resolve_mcap_compression() -> CompressionType:
 
 
 def _apply_recording_cpu_affinity() -> set[int] | None:
-    """Enter `hc-support.slice` via systemd cgroup v2; never call user-space sched_setaffinity."""
+    """Enter `hc-media.slice` (via `recording_writer` role) in systemd cgroup v2; never call user-space sched_setaffinity."""
     try:
         from tools.runtime.process_policy import apply_process_role
 

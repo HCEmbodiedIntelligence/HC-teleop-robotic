@@ -681,12 +681,14 @@ export function renderDatasetTable(preservedSelected = null) {
     }
     downloadLink.textContent = '下载';
 
+    const isFailedExport = ['error', 'failed'].includes(file.export_state) && !file.is_current;
+    const deleteBlocked = datasetUnavailable(file) && !isFailedExport;
     const deleteBtn = document.createElement('button');
     deleteBtn.className = 'danger btn-sm';
     deleteBtn.textContent = '删除';
-    deleteBtn.disabled = datasetUnavailable(file);
+    deleteBtn.disabled = deleteBlocked;
     deleteBtn.onclick = async () => {
-      if (datasetUnavailable(file)) return;
+      if (datasetUnavailable(file) && !(['error', 'failed'].includes(file.export_state) && !file.is_current)) return;
       const confirmed = await openSafeConfirmDialog(
         `确认删除数据集 “${file.filename}”${isLeRobotDataset(file) ? ' 及其全部视频和数据' : ''}？`,
         { title: '确认删除数据集', confirmLabel: '确认删除', danger: true },

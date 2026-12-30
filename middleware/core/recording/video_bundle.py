@@ -304,6 +304,22 @@ def cleanup_stale_exports(parent: Path, *, min_age_seconds: float = 60.0) -> int
     return removed
 
 
+def _is_enospc_error(exc: BaseException | None) -> bool:
+    import errno as _errno
+
+    seen: set[int] = set()
+    cur = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, OSError) and getattr(cur, 'errno', None) == _errno.ENOSPC:
+            return True
+        text = str(cur).lower()
+        if 'no space left on device' in text or 'enospc' in text:
+            return True
+        cur = getattr(cur, '__cause__', None) or getattr(cur, '__context__', None)
+    return False
+
+
 def prepare(source, target, job, *, read_bytes_per_second=256*1024**2):
     """Conversion is offline. Source MCAP is retained for recovery, never overwritten."""
     from mcap.records import Channel, Message, Metadata, Schema
@@ -370,264 +386,277 @@ def prepare(source, target, job, *, read_bytes_per_second=256*1024**2):
                     return worker.error
             return None
 
+        staging_committed = False
+        remove_staging_on_enospc = False
         try:
-            with ExitStack() as stack:
-                original = stack.enter_context(source.open('rb'))
-                output = stack.enter_context((staging / 'raw.mcap').open('wb'))
-                writer = Writer(output, enable_crcs=True, enable_data_crcs=True)
-                writer.start(profile=VERSION)
-                source_schemas, source_channels = {}, {}
-                # The indexed reader's insertion-order queue can buffer every chunk
-                # before yielding a message. Read physical records once instead, so
-                # memory follows chunk/encoder size, not the full capture size.
-                try:
-                    _record_idx = 0
-                    for record in StreamReader(original, validate_crcs=True).records:
-                        _record_idx += 1
-                        if source_size > 0 and (_record_idx & 63) == 0:
-                            try:
-                                pos = original.tell()
-                            except OSError:
-                                pos = 0
-                            pct = 5.0 + 80.0 * min(1.0, pos / source_size)
-                            progress.update('正在封装视频与传感器数据', pct, pos, source_size, 'B')
-                        if abort_event.is_set():
-                            err = first_worker_error()
-                            if err is not None:
-                                raise err
-                        if isinstance(record, Schema):
-                            source_schemas[record.id] = record
-                            continue
-                        if isinstance(record, Channel):
-                            source_channels[record.id] = record
-                            continue
-                        if isinstance(record, Metadata):
-                            writer.add_metadata(record.name, record.metadata)
-                            continue
-                        if not isinstance(record, Message):
-                            continue
-                        message = record
-                        channel = source_channels[message.channel_id]
-                        schema = source_schemas[channel.schema_id] if channel.schema_id else None
-                        payload, encoding = message.data, channel.message_encoding
-                        is_image = schema and schema.name.endswith(('/Image', '/CompressedImage'))
-                        value = None
-                        if is_image:
-                            if channel.message_encoding == 'json':
-                                from types import SimpleNamespace
-                                value = SimpleNamespace(**json.loads(payload))
-                            else:
-                                if schema.id not in decoders:
-                                    try:
-                                        from rclpy.serialization import deserialize_message
-                                        from rosidl_runtime_py.utilities import get_message
-                                        message_type = get_message(schema.name)
-                                        decoders[schema.id] = lambda data, cls=message_type: deserialize_message(data, cls)
-                                    except ImportError:
-                                        from mcap_ros2.decoder import DecoderFactory
-                                        decoders[schema.id] = DecoderFactory().decoder_for(channel.message_encoding, schema)
-                                value = decoders[schema.id](payload)
-                        image_encoding = str(getattr(value, 'encoding', '')).lower()
-                        compressed_format = str(getattr(value, 'format', '')).lower()
-                        compressed_base = compressed_format.split(';')[0].strip()
-                        depth = (image_encoding in ('16uc1', 'mono16', '32fc1')
-                                 or compressed_base in ('16uc1', 'mono16', '32fc1')
-                                 or 'depth' in compressed_format)
-                        is_compressed = bool(schema and schema.name.endswith('/CompressedImage'))
-                        depth_16bit = (
-                            depth
-                            and image_encoding != '32fc1'
-                            and compressed_base != '32fc1'
-                            and (
-                                image_encoding in ('16uc1', 'mono16')
-                                or compressed_base in ('16uc1', 'mono16')
-                                or (is_compressed and 'depth' in compressed_format)
-                            )
-                        )
-                        if is_image and not depth:
-                            predecoded = None
-                            if channel.id not in workers:
-                                predecoded = decode_rgb(value, is_compressed)
-                                relative = 'videos/' + hashlib.sha256((channel.topic + ':' + str(channel.id)).encode()).hexdigest()[:16] + '.mp4'
-                                (staging / 'videos').mkdir(exist_ok=True)
-                                height, width = int(predecoded.shape[0]), int(predecoded.shape[1])
-                                worker = _StreamEncodeWorker(
-                                    out_path=staging / relative,
-                                    kind='rgb',
-                                    fps=fps,
-                                    width=width,
-                                    height=height,
-                                    encode_cpus=encode_cpus,
-                                    thread_count=resolve_encode_thread_count(
-                                        'rgb',
-                                        job,
-                                        idle_pool=bool(encode_cpus),
-                                        cpu_count=(len(encode_cpus) if encode_cpus else None),
-                                    ),
-                                    abort_event=abort_event,
+            try:
+                with ExitStack() as stack:
+                    original = stack.enter_context(source.open('rb'))
+                    output = stack.enter_context((staging / 'raw.mcap').open('wb'))
+                    writer = Writer(output, enable_crcs=True, enable_data_crcs=True)
+                    writer.start(profile=VERSION)
+                    source_schemas, source_channels = {}, {}
+                    # The indexed reader's insertion-order queue can buffer every chunk
+                    # before yielding a message. Read physical records once instead, so
+                    # memory follows chunk/encoder size, not the full capture size.
+                    try:
+                        _record_idx = 0
+                        for record in StreamReader(original, validate_crcs=True).records:
+                            _record_idx += 1
+                            if source_size > 0 and (_record_idx & 63) == 0:
+                                try:
+                                    pos = original.tell()
+                                except OSError:
+                                    pos = 0
+                                pct = 5.0 + 80.0 * min(1.0, pos / source_size)
+                                progress.update('正在封装视频与传感器数据', pct, pos, source_size, 'B')
+                            if abort_event.is_set():
+                                err = first_worker_error()
+                                if err is not None:
+                                    raise err
+                            if isinstance(record, Schema):
+                                source_schemas[record.id] = record
+                                continue
+                            if isinstance(record, Channel):
+                                source_channels[record.id] = record
+                                continue
+                            if isinstance(record, Metadata):
+                                writer.add_metadata(record.name, record.metadata)
+                                continue
+                            if not isinstance(record, Message):
+                                continue
+                            message = record
+                            channel = source_channels[message.channel_id]
+                            schema = source_schemas[channel.schema_id] if channel.schema_id else None
+                            payload, encoding = message.data, channel.message_encoding
+                            is_image = schema and schema.name.endswith(('/Image', '/CompressedImage'))
+                            value = None
+                            if is_image:
+                                if channel.message_encoding == 'json':
+                                    from types import SimpleNamespace
+                                    value = SimpleNamespace(**json.loads(payload))
+                                else:
+                                    if schema.id not in decoders:
+                                        try:
+                                            from rclpy.serialization import deserialize_message
+                                            from rosidl_runtime_py.utilities import get_message
+                                            message_type = get_message(schema.name)
+                                            decoders[schema.id] = lambda data, cls=message_type: deserialize_message(data, cls)
+                                        except ImportError:
+                                            from mcap_ros2.decoder import DecoderFactory
+                                            decoders[schema.id] = DecoderFactory().decoder_for(channel.message_encoding, schema)
+                                    value = decoders[schema.id](payload)
+                            image_encoding = str(getattr(value, 'encoding', '')).lower()
+                            compressed_format = str(getattr(value, 'format', '')).lower()
+                            compressed_base = compressed_format.split(';')[0].strip()
+                            depth = (image_encoding in ('16uc1', 'mono16', '32fc1')
+                                     or compressed_base in ('16uc1', 'mono16', '32fc1')
+                                     or 'depth' in compressed_format)
+                            is_compressed = bool(schema and schema.name.endswith('/CompressedImage'))
+                            depth_16bit = (
+                                depth
+                                and image_encoding != '32fc1'
+                                and compressed_base != '32fc1'
+                                and (
+                                    image_encoding in ('16uc1', 'mono16')
+                                    or compressed_base in ('16uc1', 'mono16')
+                                    or (is_compressed and 'depth' in compressed_format)
                                 )
-                                worker.start()
-                                workers[channel.id] = worker
-                                videos[channel.id] = (relative, channel.topic, 'rgb', 'h264', 'yuv420p', width, height)
-                                counts[channel.id] = 0
-                                origins[channel.id] = message.log_time
-                            relative, _topic, _kind, _codec, _pix_fmt, width, height = videos[channel.id]
-                            pts = (message.log_time - origins[channel.id]) // 1000
-                            if pts <= last_pts.get(channel.id, -1):
-                                raise UploadError('CAMERA_TIME_INVALID', '同一相机的录制时间戳重复或倒退，源 MCAP 已保留')
-                            last_pts[channel.id] = pts
-                            header = getattr(value, 'header', None)
-                            stamp = getattr(header, 'stamp', None)
-                            source_header = ({'stamp': {'sec': stamp.sec, 'nanosec': stamp.nanosec},
-                                              'frame_id': getattr(header, 'frame_id', '')} if stamp else None)
-                            workers[channel.id].enqueue(
-                                (pts, predecoded, None if predecoded is not None else (value, is_compressed))
                             )
-                            err = first_worker_error()
-                            if err is not None:
-                                raise err
-                            payload = canonical({'video_path': relative, 'frame_index': counts[channel.id],
-                                                 'height': height, 'width': width, 'header': source_header})
-                            counts[channel.id] += 1
-                            encoding = VERSION
-                        elif is_image and depth_16bit:
-                            predecoded = None
-                            if channel.id not in workers:
-                                predecoded = decode_depth_16uc1(value, is_compressed)
-                                relative = 'videos/' + hashlib.sha256((channel.topic + ':' + str(channel.id)).encode()).hexdigest()[:16] + '.mkv'
-                                (staging / 'videos').mkdir(exist_ok=True)
-                                height, width = int(predecoded.shape[0]), int(predecoded.shape[1])
-                                worker = _StreamEncodeWorker(
-                                    out_path=staging / relative,
-                                    kind='depth',
-                                    fps=fps,
-                                    width=width,
-                                    height=height,
-                                    encode_cpus=encode_cpus,
-                                    thread_count=resolve_encode_thread_count(
-                                        'depth',
-                                        job,
-                                        idle_pool=bool(encode_cpus),
-                                        cpu_count=(len(encode_cpus) if encode_cpus else None),
-                                    ),
-                                    abort_event=abort_event,
+                            if is_image and not depth:
+                                predecoded = None
+                                if channel.id not in workers:
+                                    predecoded = decode_rgb(value, is_compressed)
+                                    relative = 'videos/' + hashlib.sha256((channel.topic + ':' + str(channel.id)).encode()).hexdigest()[:16] + '.mp4'
+                                    (staging / 'videos').mkdir(exist_ok=True)
+                                    height, width = int(predecoded.shape[0]), int(predecoded.shape[1])
+                                    worker = _StreamEncodeWorker(
+                                        out_path=staging / relative,
+                                        kind='rgb',
+                                        fps=fps,
+                                        width=width,
+                                        height=height,
+                                        encode_cpus=encode_cpus,
+                                        thread_count=resolve_encode_thread_count(
+                                            'rgb',
+                                            job,
+                                            idle_pool=bool(encode_cpus),
+                                            cpu_count=(len(encode_cpus) if encode_cpus else None),
+                                        ),
+                                        abort_event=abort_event,
+                                    )
+                                    worker.start()
+                                    workers[channel.id] = worker
+                                    videos[channel.id] = (relative, channel.topic, 'rgb', 'h264', 'yuv420p', width, height)
+                                    counts[channel.id] = 0
+                                    origins[channel.id] = message.log_time
+                                relative, _topic, _kind, _codec, _pix_fmt, width, height = videos[channel.id]
+                                pts = (message.log_time - origins[channel.id]) // 1000
+                                if pts <= last_pts.get(channel.id, -1):
+                                    raise UploadError('CAMERA_TIME_INVALID', '同一相机的录制时间戳重复或倒退，源 MCAP 已保留')
+                                last_pts[channel.id] = pts
+                                header = getattr(value, 'header', None)
+                                stamp = getattr(header, 'stamp', None)
+                                source_header = ({'stamp': {'sec': stamp.sec, 'nanosec': stamp.nanosec},
+                                                  'frame_id': getattr(header, 'frame_id', '')} if stamp else None)
+                                workers[channel.id].enqueue(
+                                    (pts, predecoded, None if predecoded is not None else (value, is_compressed))
                                 )
-                                worker.start()
-                                workers[channel.id] = worker
-                                videos[channel.id] = (relative, channel.topic, 'depth', DEPTH_MKV_CODEC, DEPTH_MKV_PIX_FMT, width, height)
-                                counts[channel.id] = 0
-                                origins[channel.id] = message.log_time
-                            relative, _topic, _kind, _codec, _pix_fmt, width, height = videos[channel.id]
-                            pts = (message.log_time - origins[channel.id]) // 1000
-                            if pts <= last_pts.get(channel.id, -1):
-                                raise UploadError('CAMERA_TIME_INVALID', '同一深度相机的录制时间戳重复或倒退，源 MCAP 已保留')
-                            last_pts[channel.id] = pts
-                            header = getattr(value, 'header', None)
-                            stamp = getattr(header, 'stamp', None)
-                            source_header = ({'stamp': {'sec': stamp.sec, 'nanosec': stamp.nanosec},
-                                              'frame_id': getattr(header, 'frame_id', '')} if stamp else None)
-                            workers[channel.id].enqueue(
-                                (pts, predecoded, None if predecoded is not None else (value, is_compressed))
-                            )
-                            err = first_worker_error()
-                            if err is not None:
-                                raise err
-                            payload = canonical({
-                                'video_path': relative,
-                                'frame_index': counts[channel.id],
-                                'height': height,
-                                'width': width,
-                                'header': source_header,
-                                'kind': 'depth',
-                                'codec': DEPTH_MKV_CODEC,
-                                'pix_fmt': DEPTH_MKV_PIX_FMT,
-                                'source_encoding': image_encoding or compressed_format,
-                            })
-                            counts[channel.id] += 1
-                            encoding = VERSION
-                        key = (channel.id, encoding)
-                        if key not in channels:
-                            if schema and schema.id not in schemas:
-                                schemas[schema.id] = writer.register_schema(schema.name, schema.encoding, schema.data)
-                            channels[key] = writer.register_channel(channel.topic, encoding, schemas.get(channel.schema_id, 0), channel.metadata)
-                        writer.add_message(channels[key], message.log_time, payload, message.publish_time, message.sequence)
-                except BaseException as _exc:
+                                err = first_worker_error()
+                                if err is not None:
+                                    raise err
+                                payload = canonical({'video_path': relative, 'frame_index': counts[channel.id],
+                                                     'height': height, 'width': width, 'header': source_header})
+                                counts[channel.id] += 1
+                                encoding = VERSION
+                            elif is_image and depth_16bit:
+                                predecoded = None
+                                if channel.id not in workers:
+                                    predecoded = decode_depth_16uc1(value, is_compressed)
+                                    relative = 'videos/' + hashlib.sha256((channel.topic + ':' + str(channel.id)).encode()).hexdigest()[:16] + '.mkv'
+                                    (staging / 'videos').mkdir(exist_ok=True)
+                                    height, width = int(predecoded.shape[0]), int(predecoded.shape[1])
+                                    worker = _StreamEncodeWorker(
+                                        out_path=staging / relative,
+                                        kind='depth',
+                                        fps=fps,
+                                        width=width,
+                                        height=height,
+                                        encode_cpus=encode_cpus,
+                                        thread_count=resolve_encode_thread_count(
+                                            'depth',
+                                            job,
+                                            idle_pool=bool(encode_cpus),
+                                            cpu_count=(len(encode_cpus) if encode_cpus else None),
+                                        ),
+                                        abort_event=abort_event,
+                                    )
+                                    worker.start()
+                                    workers[channel.id] = worker
+                                    videos[channel.id] = (relative, channel.topic, 'depth', DEPTH_MKV_CODEC, DEPTH_MKV_PIX_FMT, width, height)
+                                    counts[channel.id] = 0
+                                    origins[channel.id] = message.log_time
+                                relative, _topic, _kind, _codec, _pix_fmt, width, height = videos[channel.id]
+                                pts = (message.log_time - origins[channel.id]) // 1000
+                                if pts <= last_pts.get(channel.id, -1):
+                                    raise UploadError('CAMERA_TIME_INVALID', '同一深度相机的录制时间戳重复或倒退，源 MCAP 已保留')
+                                last_pts[channel.id] = pts
+                                header = getattr(value, 'header', None)
+                                stamp = getattr(header, 'stamp', None)
+                                source_header = ({'stamp': {'sec': stamp.sec, 'nanosec': stamp.nanosec},
+                                                  'frame_id': getattr(header, 'frame_id', '')} if stamp else None)
+                                workers[channel.id].enqueue(
+                                    (pts, predecoded, None if predecoded is not None else (value, is_compressed))
+                                )
+                                err = first_worker_error()
+                                if err is not None:
+                                    raise err
+                                payload = canonical({
+                                    'video_path': relative,
+                                    'frame_index': counts[channel.id],
+                                    'height': height,
+                                    'width': width,
+                                    'header': source_header,
+                                    'kind': 'depth',
+                                    'codec': DEPTH_MKV_CODEC,
+                                    'pix_fmt': DEPTH_MKV_PIX_FMT,
+                                    'source_encoding': image_encoding or compressed_format,
+                                })
+                                counts[channel.id] += 1
+                                encoding = VERSION
+                            key = (channel.id, encoding)
+                            if key not in channels:
+                                if schema and schema.id not in schemas:
+                                    schemas[schema.id] = writer.register_schema(schema.name, schema.encoding, schema.data)
+                                channels[key] = writer.register_channel(channel.topic, encoding, schemas.get(channel.schema_id, 0), channel.metadata)
+                            writer.add_message(channels[key], message.log_time, payload, message.publish_time, message.sequence)
+                    except BaseException as _exc:
+                        for worker in workers.values():
+                            worker.close(abort=True)
+                        progress.update('打包失败', 0, state='error', error=str(_exc), force=True)
+                        raise
+                    progress.update('正在完成视频编码与校验', 88, source_size, source_size, 'B', force=True)
                     for worker in workers.values():
-                        worker.close(abort=True)
-                    progress.update('打包失败', 0, state='error', error=str(_exc), force=True)
-                    raise
-                progress.update('正在完成视频编码与校验', 88, source_size, source_size, 'B', force=True)
-                for worker in workers.values():
-                    worker.close(abort=False)
-                err = first_worker_error()
-                if err is not None:
-                    progress.update('打包失败', 0, state='error', error=str(err), force=True)
-                    raise err
-                writer.finish()
-        finally:
-            if lock_fd is not None:
+                        worker.close(abort=False)
+                    err = first_worker_error()
+                    if err is not None:
+                        progress.update('打包失败', 0, state='error', error=str(err), force=True)
+                        raise err
+                    writer.finish()
+            finally:
+                if lock_fd is not None:
+                    try:
+                        os.close(lock_fd)
+                    except OSError:
+                        pass
+                    lock_fd = None
+            if lock_path.exists():
                 try:
-                    os.close(lock_fd)
+                    lock_path.unlink()
                 except OSError:
                     pass
-                lock_fd = None
-        if lock_path.exists():
-            try:
-                lock_path.unlink()
-            except OSError:
-                pass
 
-        session = {
-            'schema_version': VERSION,
-            'session_id': job['recording_id'],
-            'capture_started_at': job['started_at'],
-            'capture_ended_at': job['ended_at'],
-            'capture_snapshot': job.get('capture_snapshot'),
-            'videos': [
-                {
-                    'path': entry[0],
-                    'topic': entry[1],
-                    'kind': entry[2],
-                    'codec': entry[3],
-                    'pix_fmt': entry[4],
-                    'frame_count': counts[key],
-                }
-                for key, entry in videos.items()
-            ],
-        }
-        correction = source.with_suffix('.correction.json')
-        if correction.is_file():
-            shutil.copyfile(correction, staging / 'correction.json')
-        session_capture = source.with_suffix('.session.json')
-        if session_capture.is_file():
-            shutil.copyfile(session_capture, staging / 'intervention-session.json')
-        from .takeover_log import takeover_file
-        takeovers = takeover_file(source)
-        if takeovers:
-            shutil.copyfile(takeovers, staging / 'takeovers.json')
-        committed = [{'path': p.relative_to(staging).as_posix(), **file_checksum(p)}
-                     for p in sorted(staging.rglob('*')) if p.is_file()]
-        atomic_json(staging / 'manifest.json', {'state': 'completed', 'committed': committed,
-                    'session_sha256': hashlib.sha256(canonical(session)).hexdigest()})
-        atomic_json(staging / 'session.json', session)
-        for path in staging.rglob('*'):
-            if path.is_file():
-                with path.open('rb') as stream:
-                    os.fsync(stream.fileno())
-        for path in [*sorted((p for p in staging.rglob('*') if p.is_dir()), reverse=True), staging]:
-            fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+            session = {
+                'schema_version': VERSION,
+                'session_id': job['recording_id'],
+                'capture_started_at': job['started_at'],
+                'capture_ended_at': job['ended_at'],
+                'capture_snapshot': job.get('capture_snapshot'),
+                'videos': [
+                    {
+                        'path': entry[0],
+                        'topic': entry[1],
+                        'kind': entry[2],
+                        'codec': entry[3],
+                        'pix_fmt': entry[4],
+                        'frame_count': counts[key],
+                    }
+                    for key, entry in videos.items()
+                ],
+            }
+            correction = source.with_suffix('.correction.json')
+            if correction.is_file():
+                shutil.copyfile(correction, staging / 'correction.json')
+            session_capture = source.with_suffix('.session.json')
+            if session_capture.is_file():
+                shutil.copyfile(session_capture, staging / 'intervention-session.json')
+            from .takeover_log import takeover_file
+            takeovers = takeover_file(source)
+            if takeovers:
+                shutil.copyfile(takeovers, staging / 'takeovers.json')
+            committed = [{'path': p.relative_to(staging).as_posix(), **file_checksum(p)}
+                         for p in sorted(staging.rglob('*')) if p.is_file()]
+            atomic_json(staging / 'manifest.json', {'state': 'completed', 'committed': committed,
+                        'session_sha256': hashlib.sha256(canonical(session)).hexdigest()})
+            atomic_json(staging / 'session.json', session)
+            for path in staging.rglob('*'):
+                if path.is_file():
+                    with path.open('rb') as stream:
+                        os.fsync(stream.fileno())
+            for path in [*sorted((p for p in staging.rglob('*') if p.is_dir()), reverse=True), staging]:
+                fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+                try: os.fsync(fd)
+                finally: os.close(fd)
+            progress.update('正在校验并提交录制包', 96, source_size, source_size, 'B', force=True)
+            staging.rename(target)
+            staging_committed = True
+            fd = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY)
             try: os.fsync(fd)
             finally: os.close(fd)
-        progress.update('正在校验并提交录制包', 96, source_size, source_size, 'B', force=True)
-        staging.rename(target)
-        fd = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try: os.fsync(fd)
-        finally: os.close(fd)
-        try:
-            progress_file.unlink(missing_ok=True)
-        except OSError:
-            pass
-        cleanup_stale_exports(target.parent)
+            try:
+                progress_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+            cleanup_stale_exports(target.parent)
+        except BaseException as _outer_exc:
+            if not staging_committed:
+                progress.update('打包失败', 0, state='error', error=str(_outer_exc), force=True)
+                if _is_enospc_error(_outer_exc):
+                    remove_staging_on_enospc = True
+            raise
+        finally:
+            if remove_staging_on_enospc and not staging_committed and staging.exists():
+                shutil.rmtree(staging, ignore_errors=True)
     if not job.get('binding'):
         return target
     binding = job['binding']

@@ -47,6 +47,7 @@ tests/test_hardware_ready_gate.py
 tests/test_head_pitch_yaw_independence.py
 tests/test_intervention_api.py
 tests/test_intervention_input.py
+tests/test_issue26_audit_fixes.py
 tests/test_jetson_probe.py
 tests/test_lerobot_recording.py
 tests/test_main_upload_app.py
@@ -61,6 +62,7 @@ tests/test_network_discovery.py
 tests/test_network_preflight.py
 tests/test_openarmx_profile.py
 tests/test_original_gateway_observation.py
+tests/test_p0_recording_contention.py
 tests/test_performance_monitoring_and_autotune.py
 tests/test_platform_api_errors.py
 tests/test_platform_device.py
@@ -71,6 +73,16 @@ tests/test_platform_input_timing.py
 tests/test_platform_session_lifecycle.py
 tests/test_platform_task_recording.py
 tests/test_pose_prediction.py
+tests/test_pr2_control_isolation_fixes.py
+tests/test_pr2_deb_config_fixes.py
+tests/test_pr2_deb_packaging.py
+tests/test_pr2_jog_safety_fixes.py
+tests/test_pr2_journald_fixes.py
+tests/test_pr2_productization_fixes.py
+tests/test_pr2_recording_readiness_fix.py
+tests/test_pr2_rt_policy_fixes.py
+tests/test_pr2_shutdown_sigpipe.py
+tests/test_pr2_systemd_service_fixes.py
 tests/test_process_supervisor.py
 tests/test_profile_middleware_archive.py
 tests/test_profile_middleware_config.py
@@ -78,6 +90,7 @@ tests/test_project_layout.py
 tests/test_protocol.py
 tests/test_publication_capture.py
 tests/test_publication_capture_cdr.py
+tests/test_qc_hardware_profiles.py
 tests/test_receiver_api.py
 tests/test_receiver_metrics.py
 tests/test_recording_batch1_hardening.py
@@ -100,6 +113,7 @@ tests/test_simulation_viewer.py
 tests/test_solver_rearm.py
 tests/test_status_lock.py
 tests/test_status_lock_clock_reuse.py
+tests/test_storage_guard.py
 tests/test_topic_player_lease.py
 tests/test_unified_robot_api_profile.py
 tests/test_verify_checkout.py

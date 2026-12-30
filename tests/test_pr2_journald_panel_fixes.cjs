@@ -1,6 +1,11 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const {JSDOM} = require('jsdom');
+let JSDOM = null;
+try { ({JSDOM} = require('jsdom')); } catch (_) {}
+if (!JSDOM) {
+  test('pr2 journald panel suite skipped when jsdom is not installed', {skip: 'jsdom not installed'}, () => {});
+  return;
+}
 const {
   mount,
   explainEntry,

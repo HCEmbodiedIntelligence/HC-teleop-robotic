@@ -178,10 +178,15 @@ def register_recording_routes(
                 *issues,
             ]
         ready = len(issues) == 0 and len(recording_topics) > 0
+        can_force = bool(recording_topics) and not any(
+            item.get("kind") == "disk_low" or item.get("state") == "disk_low"
+            for item in issues
+        )
         return web.json_response(
             {
                 "ok": True,
                 "ready": ready,
+                "can_force": can_force,
                 "topic_count": len(recording_topics),
                 "topics": checked,
                 "issues": issues,

@@ -103,26 +103,20 @@ if [[ "${USE_V23_CPP}" != "0" && ( -x "${MOTION_CPP_BIN}" || -x "${V23_CPP_BIN}"
     echo "controller environment ready (C++17 Pinocchio): binary=${CONTROLLER_COMMAND[0]}, reconstructed_v23=cpp"
     exit 0
   fi
-  if [[ -x "${MOTION_CPP_BIN}" ]]; then
-    # Enter `hc-rt.slice` BEFORE reading Cpus_allowed_list or checking _in_hc_rt_slice
-    # so standalone launches also receive kernel CPU isolation and SCHED_FIFO.
-    hc_enter_systemd_slice "hc-rt.slice" "$$" "hc-v23-solver" || true
-    if [[ "${HC_TOPOLOGY_ACTIVE:-0}" != "1" ]] && _in_hc_rt_slice; then
-      hc_load_cpu_topology "${PROJECT_ROOT}"
-    fi
-    # Keep systemd `hc-rt.slice` as the outer CPU boundary, and within an isolated
-    # `hc-rt.slice` assign v23 main thread vs FastDDS aux threads onto distinct slice
-    # cores (avoiding isolcpus=1 / ecat_task pile-up and nohz_full RCU stalls).
-    _slice_isolated=0
-    if _hc_rt_slice_is_isolated; then
-      _slice_isolated=1
-    elif [[ -z "${_HC_CALLER_V23_RTPRIO_SET}" ]] || hc_is_auto_exported_topology_var "HC_V23_RTPRIO" "${HC_V23_RTPRIO:-}"; then
-      export HC_V23_RTPRIO="0"
-    fi
-    hc_configure_rt_slice_v23_cpus "${_slice_isolated}"
-    exec "${CONTROLLER_COMMAND[@]}"
-  fi
+  # Enter `hc-rt.slice` BEFORE reading Cpus_allowed_list or checking _in_hc_rt_slice
+  # so both MOTION_CPP_BIN and standalone V23_CPP_BIN receive kernel CPU isolation,
+  # intra-slice thread separation, and degraded-slice SCHED_FIFO protection.
   hc_enter_systemd_slice "hc-rt.slice" "$$" "hc-v23-solver" || true
+  if [[ "${HC_TOPOLOGY_ACTIVE:-0}" != "1" ]] && _in_hc_rt_slice; then
+    hc_load_cpu_topology "${PROJECT_ROOT}"
+  fi
+  _slice_isolated=0
+  if _hc_rt_slice_is_isolated; then
+    _slice_isolated=1
+  elif [[ -z "${_HC_CALLER_V23_RTPRIO_SET}" ]] || hc_is_auto_exported_topology_var "HC_V23_RTPRIO" "${HC_V23_RTPRIO:-}"; then
+    export HC_V23_RTPRIO="0"
+  fi
+  hc_configure_rt_slice_v23_cpus "${_slice_isolated}"
   exec "${CONTROLLER_COMMAND[@]}"
 fi
 
@@ -178,4 +172,12 @@ CONTROLLER_COMMAND=(
 
 # Enter `hc-rt.slice` via systemd cgroup v2; never taskset in user space.
 hc_enter_systemd_slice "hc-rt.slice" "$$" "hc-v23-solver" || true
+if [[ "${HC_TOPOLOGY_ACTIVE:-0}" != "1" ]] && _in_hc_rt_slice; then
+  hc_load_cpu_topology "${PROJECT_ROOT}"
+fi
+if ! _hc_rt_slice_is_isolated; then
+  if [[ -z "${_HC_CALLER_V23_RTPRIO_SET}" ]] || hc_is_auto_exported_topology_var "HC_V23_RTPRIO" "${HC_V23_RTPRIO:-}"; then
+    export HC_V23_RTPRIO="0"
+  fi
+fi
 exec "${CONTROLLER_COMMAND[@]}"

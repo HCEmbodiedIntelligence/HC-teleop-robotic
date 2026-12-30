@@ -9,6 +9,18 @@ from middleware.core.config import ConfigError, ConfigStore, validate_config, is
 
 
 class ConfigTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp_rt = tempfile.TemporaryDirectory()
+        self._env_patch = patch.dict(
+            "os.environ",
+            {"HC_LOCAL_STATE_FILE": "off", "HC_TELEOP_RUNTIME_DIR": self._tmp_rt.name},
+        )
+        self._env_patch.start()
+
+    def tearDown(self):
+        self._env_patch.stop()
+        self._tmp_rt.cleanup()
+
     def test_isolated_control_is_permanently_enforced(self):
         config = validate_config({})
         self.assertIs(config['ros']['isolated_control_process'], True)

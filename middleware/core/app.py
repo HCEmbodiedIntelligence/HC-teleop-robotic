@@ -329,6 +329,7 @@ class MiddlewareRuntime:
             camera_topics=list(self._cameras_by_topic),
         )
         self.ros._diagnostics_status_provider = self.diagnostics_status
+        self.ros._has_ws_clients = lambda: bool(getattr(self.broadcaster, "clients", False))
         _wired_bridge = self.ros
         _wired_bridge._external_estop_hook = (
             lambda reason, _b=_wired_bridge: self._on_safety_event(reason, force=True)

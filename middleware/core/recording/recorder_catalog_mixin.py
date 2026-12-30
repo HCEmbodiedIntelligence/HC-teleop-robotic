@@ -121,6 +121,17 @@ class TopicRecorderCatalogMixin:
                 stderr=_tr.subprocess.STDOUT,
                 start_new_session=(os.name == "posix"),
             )
+            self._register_export_subprocess(process)
+
+            def _reap_batch(proc=process):
+                try:
+                    wait_fn = getattr(proc, "wait", None) or getattr(proc, "join", None)
+                    if callable(wait_fn):
+                        wait_fn()
+                finally:
+                    self._unregister_export_subprocess(proc)
+
+            threading.Thread(target=_reap_batch, name="lerobot-batch-reap", daemon=True).start()
         return {"ok": True, "accepted": accepted, "skipped": skipped, "pid": process.pid}
 
     def _detach_export(self) -> None:
@@ -129,6 +140,7 @@ class TopicRecorderCatalogMixin:
         self._export_process, self._export_log = None, None
         if process is None:
             return  # An independently resumed converter owns its progress file.
+        self._register_export_subprocess(process)
 
         def finish():
             from .export_progress import ExportProgress, progress_path
@@ -144,6 +156,7 @@ class TopicRecorderCatalogMixin:
                     force=True,
                 )
             finally:
+                self._unregister_export_subprocess(process)
                 if log is not None:
                     log.close()
 
@@ -196,7 +209,9 @@ class TopicRecorderCatalogMixin:
                 stdout=self._export_log,
                 stderr=_tr.subprocess.STDOUT,
                 env=background_environment(),
+                start_new_session=(os.name == "posix"),
             )
+            self._register_export_subprocess(self._export_process)
         except Exception as exc:
             self._export_log.close()
             self._export_log = None
@@ -217,7 +232,13 @@ class TopicRecorderCatalogMixin:
             self._export_error = None
         try:
             ExportProgress(progress_path(destination)).update(
-                "等待打包", 0, state="exporting", force=True, reset=True
+                "等待打包",
+                0,
+                state="exporting",
+                force=True,
+                reset=True,
+                pid=None,
+                queued_by_pid=os.getpid(),
             )
         except OSError:
             pass
@@ -251,6 +272,7 @@ class TopicRecorderCatalogMixin:
             return
         if process.poll() is None:
             return
+        self._unregister_export_subprocess(process)
         self._export_process = None
         if self._export_log is not None:
             log_path = Path(self._export_log.name)
@@ -737,7 +759,12 @@ class TopicRecorderCatalogMixin:
     def delete_recording(self, filename: str) -> None:
         from .recording_datasets import resolve_dataset
 
-        target = resolve_dataset(self.directory, filename)
+        try:
+            target = resolve_dataset(self.directory, filename)
+        except FileNotFoundError:
+            if self._delete_failed_export_orphan(filename):
+                return
+            raise
         if self.is_recording() and self.path and target == self.path.resolve():
             raise ValueError("cannot delete actively recording file")
         if self._export_state == "exporting" and (
@@ -747,6 +774,50 @@ class TopicRecorderCatalogMixin:
             raise ValueError("cannot delete source or dataset while exporting")
         with self._artifacts.deleting(target):
             self._delete_recording(filename, target)
+
+    def _delete_failed_export_orphan(self, identifier: str) -> bool:
+        """Allow dismissing failed `.progress.json` / partial export dir without touching preserved raw MCAP."""
+        import shutil
+        from .dataset_metadata import remove_dataset_metadata
+        from .export_progress import progress_path, read_progress
+
+        prefix = next((p for p in ("lerobot:", "bundle:") if identifier.startswith(p)), "")
+        if not prefix:
+            return False
+        name = identifier[len(prefix):]
+        if not name or name in (".", "..") or "/" in name or "\\" in name or name.startswith("."):
+            raise ValueError("invalid recording identifier")
+        parent = self.directory / ("bundles" if prefix == "bundle:" else "lerobot")
+        target = parent / name
+        if parent.is_symlink() or target.is_symlink():
+            raise ValueError("recording path escapes storage directory")
+        p_file = progress_path(target)
+        if p_file.is_symlink() or not p_file.is_file():
+            return False
+        prog = read_progress(p_file)
+        if prog.get("state") == "exporting":
+            pid = prog.get("pid") or prog.get("queued_by_pid")
+            if pid:
+                try:
+                    os.kill(int(pid), 0)
+                    raise ValueError("cannot delete dataset while exporting")
+                except ProcessLookupError:
+                    pass
+                except (PermissionError, ValueError):
+                    raise ValueError("cannot delete dataset while exporting")
+        if target.exists() and target.is_dir() and not target.is_symlink():
+            from .recording_datasets import dataset_files
+
+            dataset_files(target)
+            shutil.rmtree(target)
+        remove_dataset_metadata(target)
+        p_file.unlink(missing_ok=True)
+        with self._lock:
+            if self._bundle_export_path and Path(self._bundle_export_path) == target and self._export_state == "error":
+                self._export_state, self._export_error, self._bundle_export_path = "idle", None, ""
+            if self._lerobot_path and Path(self._lerobot_path) == target and self._export_state == "error":
+                self._export_state, self._export_error, self._lerobot_path = "idle", None, ""
+        return True
 
     def _delete_recording(self, filename: str, target: Path) -> None:
         from .dataset_metadata import remove_dataset_metadata

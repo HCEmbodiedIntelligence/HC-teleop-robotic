@@ -167,10 +167,11 @@ def pending_datasets(
         if identifier in existing_ids or not name or name.startswith('.'):
             continue
         progress = read_progress(path)
-        if progress.get('state') == 'exporting' and progress.get('pid'):
+        liveness_pid = progress.get('pid') or progress.get('queued_by_pid')
+        if progress.get('state') == 'exporting' and liveness_pid:
             import os
             try:
-                os.kill(int(progress['pid']), 0)
+                os.kill(int(liveness_pid), 0)
             except ProcessLookupError:
                 err_msg = '打包进程已退出，原始 MCAP 已保留' if prefix == 'bundle:' else '转换进程已退出，原始 MCAP 已保留'
                 progress = {**progress, 'state': 'error', 'stage': '转换中断', 'error': err_msg}
@@ -178,9 +179,10 @@ def pending_datasets(
                 pass
         if progress.get('state') not in ('exporting', 'error'):
             continue
+        is_exporting = progress['state'] == 'exporting'
         entries.append({'id': identifier, 'filename': name, 'format': format_label,
                         'export_state': progress['state'], 'export_progress': progress,
-                        'export_error': progress.get('error', ''), 'is_current': True,
+                        'export_error': progress.get('error', ''), 'is_current': is_exporting,
                         'size_bytes': 0, 'size_human': '--', 'duration_human': '--',
                         'created_at': datetime.fromtimestamp(path.stat().st_ctime).strftime('%Y-%m-%d %H:%M:%S'),
                         'timestamp': path.stat().st_mtime, 'channels': [], 'videos': [],

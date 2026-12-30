@@ -125,12 +125,15 @@ test('pending export appears immediately with stage, percentage and counters; op
   assert.ok(actions.every(el=>el.disabled));
   assert.equal(actions[1].href,undefined);
 });
-test('failed export exposes reason and cannot download, delete or open details',async()=>{
+test('failed export exposes reason, disables edit/download/upload, and enables delete cleanup',async()=>{
   const {ctx,fields}=setup([{...dataset,is_current:false,export_state:'error',export_progress:{state:'error',error:'编码失败'}}]);
   await vm.runInContext('loadDatasets()',ctx);
   const cells=fields['#datasetRows'].children[0].children;
   assert.match(cells[8].children[0].children[0].textContent,/导出失败：编码失败/);
-  assert.ok(cells[9].children[0].children.every(el=>el.disabled));
+  const actions=cells[9].children[0].children;
+  assert.deepEqual(actions.map(el=>el.textContent),['编辑','下载','上传','删除']);
+  assert.ok(actions.slice(0,3).every(el=>el.disabled));
+  assert.equal(actions[3].disabled,false);
 });
 test('refresh does not overlap requests and preserves checked dataset IDs',async()=>{
   const {ctx,fields}=setup([dataset]);

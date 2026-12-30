@@ -6,6 +6,8 @@
 # real-robot LAN domain 14) so DDS discovery from one file cannot leak into another.
 # Enforces `tools/ci/metric_gate.py` against `tests/fixtures/ci-baseline.json`.
 set -euo pipefail
+ulimit -n 65535 2>/dev/null || ulimit -n 16384 2>/dev/null || true
+ulimit -r 0 2>/dev/null || true
 
 PROJECT_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "${PROJECT_ROOT}"
@@ -33,6 +35,7 @@ export PYTHONPATH="${PY_PATHS}${PYTHONPATH:+:${PYTHONPATH}}"
 export PYTHONDONTWRITEBYTECODE=1
 export PYTEST_DISABLE_PLUGIN_AUTOLOAD=1
 export ROS_LOCALHOST_ONLY=1
+export HC_LOCAL_STATE_FILE="${HC_LOCAL_STATE_FILE:-off}"
 
 echo "[ros-ci] Using Python: $("${PYTHON_BIN}" --version) (${PYTHON_BIN})"
 

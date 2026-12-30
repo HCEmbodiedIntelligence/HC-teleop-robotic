@@ -137,6 +137,8 @@ class TopicRecorder(TopicRecorderCatalogMixin, CorrectionSupport):
         self.lerobot_fps = int(config.get("lerobot_fps", 15))
         self.lerobot_task = str(config.get("lerobot_task", "遥操作"))
         self._export_process = None
+        self._active_export_processes: set[Any] = set()
+        self._export_proc_lock = threading.RLock()
         self._export_state = "idle"
         self._export_error = None
         self._export_log = None
@@ -238,19 +240,21 @@ class TopicRecorder(TopicRecorderCatalogMixin, CorrectionSupport):
     def ensure_disk_space_for_start(self) -> dict[str, Any]:
         return self.storage_monitor.ensure_can_start_recording()
 
-    def _signal_export_subprocess(self, sig: int) -> None:
-        if os.name != "posix":
-            return
-        proc = self._export_process
+    @staticmethod
+    def _signal_one_export_proc(proc: Any, sig: int) -> None:
         if proc is None or proc.poll() is not None:
             return
         pid = getattr(proc, "pid", None)
-        if not pid:
+        if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0 or os.name != "posix":
+            if sig == getattr(signal, "SIGTERM", 15) and callable(getattr(proc, "terminate", None)):
+                proc.terminate()
+            elif sig == getattr(signal, "SIGKILL", 9) and callable(getattr(proc, "kill", None)):
+                proc.kill()
             return
         try:
             pgid = os.getpgid(pid)
         except OSError:
-            return
+            pgid = None
         try:
             if pgid == pid and pgid != os.getpgrp():
                 os.killpg(pgid, sig)
@@ -259,33 +263,63 @@ class TopicRecorder(TopicRecorderCatalogMixin, CorrectionSupport):
         except OSError:
             pass
 
+    def _register_export_subprocess(self, proc: Any) -> None:
+        if proc is None:
+            return
+        with self._export_proc_lock:
+            self._active_export_processes.add(proc)
+            if self._bg_exports_paused:
+                self._signal_one_export_proc(proc, signal.SIGSTOP)
+
+    def _unregister_export_subprocess(self, proc: Any) -> None:
+        if proc is None:
+            return
+        with self._export_proc_lock:
+            self._active_export_processes.discard(proc)
+
+    def _signal_export_subprocess(self, sig: int) -> None:
+        if os.name != "posix":
+            return
+        with self._export_proc_lock:
+            targets = set(self._active_export_processes)
+            if self._export_process is not None:
+                targets.add(self._export_process)
+            dead = [p for p in targets if p.poll() is not None]
+            for p in dead:
+                self._active_export_processes.discard(p)
+            for p in targets:
+                if p not in dead:
+                    self._signal_one_export_proc(p, sig)
+
     def _pause_background_exports(self) -> None:
         """Pause background video/LeRobot export while live capture writes to disk."""
-        if self._bg_exports_paused:
-            return
-        self._bg_exports_paused = True
-        upload = getattr(self, "upload_service", None)
-        artifact_proc = getattr(upload, "artifact_process", None) if upload is not None else None
-        if artifact_proc is not None and callable(getattr(artifact_proc, "pause", None)):
-            try:
-                artifact_proc.pause()
-            except Exception:
-                pass
-        self._signal_export_subprocess(signal.SIGSTOP)
+        with self._export_proc_lock:
+            if self._bg_exports_paused:
+                return
+            self._bg_exports_paused = True
+            upload = getattr(self, "upload_service", None)
+            artifact_proc = getattr(upload, "artifact_process", None) if upload is not None else None
+            if artifact_proc is not None and callable(getattr(artifact_proc, "pause", None)):
+                try:
+                    artifact_proc.pause()
+                except Exception:
+                    pass
+            self._signal_export_subprocess(signal.SIGSTOP)
 
     def _resume_background_exports(self) -> None:
         """Resume background video/LeRobot export once live capture stops."""
-        if not self._bg_exports_paused:
-            return
-        self._bg_exports_paused = False
-        upload = getattr(self, "upload_service", None)
-        artifact_proc = getattr(upload, "artifact_process", None) if upload is not None else None
-        if artifact_proc is not None and callable(getattr(artifact_proc, "resume", None)):
-            try:
-                artifact_proc.resume()
-            except Exception:
-                pass
-        self._signal_export_subprocess(signal.SIGCONT)
+        with self._export_proc_lock:
+            if not self._bg_exports_paused:
+                return
+            self._bg_exports_paused = False
+            upload = getattr(self, "upload_service", None)
+            artifact_proc = getattr(upload, "artifact_process", None) if upload is not None else None
+            if artifact_proc is not None and callable(getattr(artifact_proc, "resume", None)):
+                try:
+                    artifact_proc.resume()
+                except Exception:
+                    pass
+            self._signal_export_subprocess(signal.SIGCONT)
 
     def start(
         self,
@@ -628,7 +662,13 @@ class TopicRecorder(TopicRecorderCatalogMixin, CorrectionSupport):
             self._resume_background_exports()
             if start_export and self.save_format in ("lerobot", "both") and not last_error:
                 self._start_lerobot_export()
-            elif self.save_format == "mcap_mp4" and self.path is not None and not last_error:
+            elif (
+                start_export
+                and self.task_managed
+                and self.save_format == "mcap_mp4"
+                and self.path is not None
+                and not last_error
+            ):
                 self._mark_bundle_export_pending()
             return self.status()
 
@@ -766,18 +806,24 @@ class TopicRecorder(TopicRecorderCatalogMixin, CorrectionSupport):
             return result
         finally:
             self._resume_background_exports()
-            if self._export_process is not None:
+            with self._export_proc_lock:
+                tracked = list(self._active_export_processes)
+                if self._export_process is not None and self._export_process not in tracked:
+                    tracked.append(self._export_process)
+            for proc in tracked:
                 try:
-                    if self._export_process.poll() is None:
-                        self._signal_export_subprocess(signal.SIGCONT)
-                        self._export_process.terminate()
+                    if proc.poll() is None:
+                        self._signal_one_export_proc(proc, signal.SIGCONT)
+                        self._signal_one_export_proc(proc, signal.SIGTERM)
                         try:
-                            self._export_process.wait(timeout=2)
+                            proc.wait(timeout=2)
                         except subprocess.TimeoutExpired:
-                            self._export_process.kill()
-                            self._export_process.wait(timeout=2)
+                            self._signal_one_export_proc(proc, signal.SIGKILL)
+                            proc.wait(timeout=2)
                 except Exception:
                     pass
+                finally:
+                    self._unregister_export_subprocess(proc)
                 self._export_process = None
             if self._export_log is not None:
                 try:

@@ -124,9 +124,10 @@ def test_native_force_and_retired_vibration_topics_are_not_relayed():
     assert '/observation/hands/vibration_feedback' not in b.publishers
 
 
-def test_config_offers_projected_topics_and_raw_vr_for_page_selection():
+def test_config_offers_projected_topics_and_raw_vr_for_page_selection(monkeypatch):
     from pathlib import Path
     from middleware.core.config import ConfigStore
+    monkeypatch.setenv('HC_LOCAL_STATE_FILE', 'off')
     config = ConfigStore(Path(__file__).parents[1] / 'middleware/config.yaml').load()
     from middleware.core.recording.dataset_topics import load_joint_groups
     config['ros']['dataset_topics']['joint_groups'] = load_joint_groups(config, Path(__file__).parents[1] / 'middleware')

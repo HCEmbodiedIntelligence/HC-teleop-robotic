@@ -173,10 +173,10 @@ def test_actual_mcap_separates_label_clock_and_exact_publication_evidence(tmp_pa
         (STATUS_TOPIC, 'std_msgs/msg/String'), (OWNERSHIP_TOPIC, 'std_msgs/msg/String')]]
     recorder = TopicRecorder(dict(directory=str(tmp_path)), tmp_path, topics=topics)
     recorder.action_label_policy = POLICY
-    now = time.time_ns()
-    publications = [joint(ACTION_TOPIC, now), joint(ACTION_TOPIC, now+30_000_000)]
     try:
         path = Path(recorder.start('labels', {'profile_id': 'x1'}))
+        now = time.time_ns()
+        publications = [joint(ACTION_TOPIC, now), joint(ACTION_TOPIC, now+30_000_000)]
         for event in [publications[0], owner(now+1), status(now+2),
                       joint(FEEDBACK_TOPIC, now+10_000_000), publications[1],
                       joint(FEEDBACK_TOPIC, now+40_000_000)]:

@@ -173,9 +173,23 @@ def test_build_deb_produces_valid_readonly_installable_package(tmp_path):
     runtime_dir = tmp_path / "writable_runtime"
     _chmod_ro(installed_app)
     try:
-        # 1. verify_checkout works without .git on read-only tree
-        vc = subprocess.run(
+        # 1. verify_checkout blocks allow_missing_native=true by default, and passes with --allow-missing-native
+        vc_strict = subprocess.run(
             [sys.executable, str(installed_app / "tools/runtime/verify_checkout.py"), "--root", str(installed_app)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert vc_strict.returncode == 1
+        assert "allow_missing_native=true" in vc_strict.stdout
+        vc = subprocess.run(
+            [
+                sys.executable,
+                str(installed_app / "tools/runtime/verify_checkout.py"),
+                "--root",
+                str(installed_app),
+                "--allow-missing-native",
+            ],
             capture_output=True,
             text=True,
             check=False,

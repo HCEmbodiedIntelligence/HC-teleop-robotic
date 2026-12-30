@@ -626,6 +626,21 @@ class RosBridgeRunner:
                 if max_hz and now - self.last_emit.get(topic, 0.0) < 1.0 / max_hz:
                     return
                 self.last_emit[topic] = now
+                has_ws_fn = getattr(bridge, "_has_ws_clients", None)
+                ws_only = all(out == "websocket" for out in event_outputs)
+                if ws_only and callable(has_ws_fn) and not has_ws_fn():
+                    if (
+                        topic == "/observation/joint_states"
+                        and is_raw_bytes
+                        and _deserialize_message is not None
+                    ):
+                        try:
+                            msg_obj = _deserialize_message(bytes(message), message_type)
+                            _ingest_observed_joints(bridge, msg_obj, now)
+                        except Exception:
+                            pass
+                    bridge._count_telemetry_message()
+                    return
                 payload: dict[str, Any] = {}
                 if "CompressedImage" not in msg_type_name and "Image" not in msg_type_name:
                     try:
@@ -998,17 +1013,24 @@ class RosBridgeRunner:
 
     def _teardown(self) -> None:
         bridge = self.bridge
-        with bridge._direct_publish_lock:
-            bridge._direct_string_publishers.clear()
+        direct_lock = getattr(bridge, "_direct_publish_lock", None)
+        direct_pubs = getattr(bridge, "_direct_string_publishers", None)
+        if direct_lock is not None and direct_pubs is not None:
+            with direct_lock:
+                direct_pubs.clear()
+        elif direct_pubs is not None:
+            direct_pubs.clear()
         self._diagnostics_stop.set()
-        if self.discovery_thread is not None:
+        if getattr(self, "discovery_thread", None) is not None:
             self.discovery_thread.join(timeout=3.0)
             self.discovery_thread = None
-        if self.diagnostics_thread is not None:
+        if getattr(self, "diagnostics_thread", None) is not None:
             self.diagnostics_thread.join(timeout=5.0)
             self.diagnostics_thread = None
         obs_still_alive = False
-        if bridge._control_actor_mode:
+        actor_mode = bool(getattr(bridge, "_control_actor_mode", False))
+        qos_observer = getattr(bridge, "_qos_event_observer", None)
+        if actor_mode:
             with bridge._lock:
                 bridge._command_output_enabled = False
                 bridge._revoke_locked()
@@ -1026,11 +1048,11 @@ class RosBridgeRunner:
                     self.executor.shutdown(timeout_sec=5.0)
                 except Exception:
                     pass
-            if bridge._qos_event_observer is not None:
+            if qos_observer is not None:
                 try:
-                    bridge._qos_event_observer.close()
+                    qos_observer.close()
                 except Exception:
-                    status_fn = getattr(bridge._qos_event_observer, "status", None)
+                    status_fn = getattr(qos_observer, "status", None)
                     if callable(status_fn):
                         try:
                             obs_still_alive = bool((status_fn() or {}).get("thread_alive"))
@@ -1069,15 +1091,17 @@ class RosBridgeRunner:
         bridge._permit_sender = None
         # Shut down and join all spinning executor threads BEFORE restoring QoS waitables
         # onto node callback_groups/waitables, and before removing or destroying nodes.
-        for ex, thread in (
-            (self.telemetry_executor, self.telemetry_executor_thread),
-            (self.vr_executor, self.vr_executor_thread),
-            (self.control_executor, self.control_executor_thread),
-            (self.command_executor, self.command_executor_thread),
-            (self.hand_executor, self.hand_executor_thread),
-            (self.camera_executor, self.camera_executor_thread),
-            (self.executor, self.executor_thread),
+        for ex_attr, th_attr in (
+            ("telemetry_executor", "telemetry_executor_thread"),
+            ("vr_executor", "vr_executor_thread"),
+            ("control_executor", "control_executor_thread"),
+            ("command_executor", "command_executor_thread"),
+            ("hand_executor", "hand_executor_thread"),
+            ("camera_executor", "camera_executor_thread"),
+            ("executor", "executor_thread"),
         ):
+            ex = getattr(self, ex_attr, None)
+            thread = getattr(self, th_attr, None)
             if ex is not None:
                 try:
                     ex.shutdown(timeout_sec=5.0)
@@ -1085,44 +1109,48 @@ class RosBridgeRunner:
                     pass
             if thread is not None:
                 thread.join(timeout=5.0)
-        if not bridge._control_actor_mode and bridge._qos_event_observer is not None:
+        if not actor_mode and qos_observer is not None:
             try:
-                bridge._qos_event_observer.close()
+                qos_observer.close()
             except Exception:
-                status_fn = getattr(bridge._qos_event_observer, "status", None)
+                status_fn = getattr(qos_observer, "status", None)
                 if callable(status_fn):
                     try:
                         obs_still_alive = bool((status_fn() or {}).get("thread_alive"))
                     except Exception:
                         obs_still_alive = False
-        if self.dataset_process is not None:
+        if getattr(self, "dataset_process", None) is not None:
             try:
                 self.dataset_process.close()
             except Exception:
                 pass
-            bridge._set_status(dataset_process=dict(state="stopped"))
-        if self.robot_api_boundary is not None:
+            if callable(getattr(bridge, "_set_status", None)):
+                bridge._set_status(dataset_process=dict(state="stopped"))
+        if getattr(self, "robot_api_boundary", None) is not None:
             try:
                 self.robot_api_boundary.close()
             except Exception:
                 pass
-        if bridge._control_clock is not None:
+        control_clock = getattr(bridge, "_control_clock", None)
+        if control_clock is not None:
             try:
-                bridge._control_clock.close()
+                control_clock.close()
             except Exception:
                 pass
         from ..recording.ros_recording_executor import _salvage_node_waitables
 
         destroyed_nodes: set[int] = set()
-        for ex, n in (
-            (self.telemetry_executor, self.telemetry_node),
-            (self.vr_executor, self.vr_node),
-            (self.camera_executor, self.camera_node),
-            (self.command_executor, self.command_node),
-            (self.hand_executor, self.hand_node),
-            (self.control_executor, self.control_node),
-            (self.executor, self.node),
+        for ex_attr, n_attr in (
+            ("telemetry_executor", "telemetry_node"),
+            ("vr_executor", "vr_node"),
+            ("camera_executor", "camera_node"),
+            ("command_executor", "command_node"),
+            ("hand_executor", "hand_node"),
+            ("control_executor", "control_node"),
+            ("executor", "node"),
         ):
+            ex = getattr(self, ex_attr, None)
+            n = getattr(self, n_attr, None)
             if ex is not None and n is not None:
                 try:
                     ex.remove_node(n)
@@ -1131,7 +1159,7 @@ class RosBridgeRunner:
             if n is not None and id(n) not in destroyed_nodes and not obs_still_alive:
                 destroyed_nodes.add(id(n))
                 try:
-                    _salvage_node_waitables(n, bridge._qos_event_observer)
+                    _salvage_node_waitables(n, qos_observer)
                 except Exception:
                     pass
                 try:
@@ -1149,13 +1177,16 @@ class RosBridgeRunner:
                             n.destroy_subscription(sub)
                         except Exception:
                             pass
-        if self.context is not None:
+        if getattr(self, "context", None) is not None:
             try:
                 self.context.try_shutdown()
             except Exception:
                 pass
-        if bridge.status()["state"] != "error":
-            bridge._set_status(state="stopped")
+        status_fn = getattr(bridge, "status", None)
+        set_status_fn = getattr(bridge, "_set_status", None)
+        if callable(status_fn) and callable(set_status_fn):
+            if (status_fn() or {}).get("state") != "error":
+                set_status_fn(state="stopped")
 
     def run(self) -> None:
         bridge = self.bridge

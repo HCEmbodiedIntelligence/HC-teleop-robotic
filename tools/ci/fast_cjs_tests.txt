@@ -4,9 +4,12 @@ tests/test_control_pipeline.cjs
 tests/test_dataset_frontend.cjs
 tests/test_diagnostic_logs.cjs
 tests/test_intervention_frontend.cjs
+tests/test_issue26_frontend_fixes.cjs
 tests/test_overview_alerts.cjs
 tests/test_platform_connection_errors.cjs
 tests/test_platform_frontend.cjs
+tests/test_pr2_frontend_safety_fixes.cjs
+tests/test_pr2_journald_panel_fixes.cjs
 tests/test_profile_middleware_frontend.cjs
 tests/test_receiver_metrics.cjs
 tests/test_recording_frontend.cjs

@@ -135,6 +135,16 @@ if [[ ! "${VERSION}" =~ ^[0-9][A-Za-z0-9.+:~-]*$ ]]; then
 fi
 
 EXT_SUFFIX="$(/usr/bin/python3-config --extension-suffix 2>/dev/null || /usr/bin/python3 -c 'import sysconfig; print(sysconfig.get_config_var("EXT_SUFFIX") or ".so")')"
+HOST_ARCH="$(uname -m | tr '[:upper:]' '[:lower:]')"
+# Compile pure-C _crc64 accelerator automatically if gcc is present so read-only /opt
+# installs never degrade 100-300x to pure-Python byte-by-byte CRC64.
+if [[ ! -s "${PROJECT_ROOT}/upload_client/humanoid_upload/_crc64_${HOST_ARCH}.so" \
+   && -f "${PROJECT_ROOT}/upload_client/humanoid_upload/_crc64.c" ]] \
+   && command -v gcc >/dev/null 2>&1; then
+  gcc -O3 -shared -fPIC \
+    "${PROJECT_ROOT}/upload_client/humanoid_upload/_crc64.c" \
+    -o "${PROJECT_ROOT}/upload_client/humanoid_upload/_crc64_${HOST_ARCH}.so" || true
+fi
 NATIVE_EXPECTED=(
   "adapters/v23/cpp/build/controller_v2_3_ros2_cpp"
   "adapters/v23/src/_v23_ik_cpp${EXT_SUFFIX}"
@@ -142,6 +152,7 @@ NATIVE_EXPECTED=(
   "adapters/core/_collision_guard_cpp${EXT_SUFFIX}"
   "middleware/core/media/_rtp_fec_cpp${EXT_SUFFIX}"
   "middleware/core/recording/_recording_cdr_cpp${EXT_SUFFIX}"
+  "upload_client/humanoid_upload/_crc64_${HOST_ARCH}.so"
 )
 
 MOTION_INSTALL_SRC=""
@@ -361,7 +372,7 @@ echo "[build_deb] Precompiling Python 3 bytecode for read-only install..."
 /usr/bin/python3 -m compileall -qq -j 0 -s "${APP_DST}" -p "${PREFIX}" "${APP_DST}" || true
 
 # Emit immutable PACKAGE_MANIFEST.json for tools/runtime/verify_checkout.py
-/usr/bin/python3 - "${APP_DST}" "${PKG_NAME}" "${VERSION}" "${ARCH}" "${PREFIX}" "${MAIN_COMMIT}" "${MOTION_SERVER_COMMIT}" "${MOTION_IFACE_COMMIT}" "${INCLUDE_DEPS}" "${ALLOW_MISSING_NATIVE}" "${EXT_SUFFIX}" <<'PY'
+/usr/bin/python3 - "${APP_DST}" "${PKG_NAME}" "${VERSION}" "${ARCH}" "${PREFIX}" "${MAIN_COMMIT}" "${MOTION_SERVER_COMMIT}" "${MOTION_IFACE_COMMIT}" "${INCLUDE_DEPS}" "${ALLOW_MISSING_NATIVE}" "${EXT_SUFFIX}" "${HOST_ARCH}" <<'PY'
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -374,6 +385,7 @@ main_commit, motion_commit, iface_commit = sys.argv[6:9]
 include_deps = sys.argv[9] == "1"
 allow_missing = sys.argv[10] == "1"
 ext_suffix = sys.argv[11]
+host_arch = sys.argv[12]
 
 candidates = [
     "adapters/v23/cpp/build/controller_v2_3_ros2_cpp",
@@ -382,6 +394,7 @@ candidates = [
     f"adapters/core/_collision_guard_cpp{ext_suffix}",
     f"middleware/core/media/_rtp_fec_cpp{ext_suffix}",
     f"middleware/core/recording/_recording_cdr_cpp{ext_suffix}",
+    f"upload_client/humanoid_upload/_crc64_{host_arch}.so",
     "install_motion/humanoid_motion_server/lib/humanoid_motion_server/humanoid_motion_control_node",
     "install_motion/humanoid_motion_server/lib/humanoid_motion_server/hc_pinocchio_sim_node",
 ]

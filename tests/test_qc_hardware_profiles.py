@@ -269,8 +269,17 @@ def test_load_session_profile_metadata_emits_recording_contract():
     x1l_cfg.setdefault("ros", {}).setdefault("recording", {})["record_hands"] = "left"
     x1l_meta = load_session_profile_metadata(x1l_cfg, ROOT / "middleware")
     assert json.loads(x1l_meta["enabled_cameras"]) == ["head", "left_wrist", "right_wrist"]
-    assert json.loads(x1l_meta["enabled_hands"]) == ["left"]
+    # `record_hands` only filters LeRobot export; raw MCAP contract stays ["left", "right"]
+    assert json.loads(x1l_meta["enabled_hands"]) == ["left", "right"]
+    assert x1l_meta["lerobot_record_hands"] == "left"
     assert x1l_meta["hand_feedback_recorded"] == "true"
+
+    # Disabling the right-hand subscription in ros.subscriptions DOES narrow enabled_hands to ["left"]
+    for sub in x1l_cfg.get("ros", {}).get("subscriptions", []):
+        if isinstance(sub, dict) and sub.get("topic") == "/action/right_hand/joint_states":
+            sub["enabled"] = False
+    x1l_left_only = load_session_profile_metadata(x1l_cfg, ROOT / "middleware")
+    assert json.loads(x1l_left_only["enabled_hands"]) == ["left"]
 
 
 def test_resolve_hardware_spec_enforces_core_body_floor():

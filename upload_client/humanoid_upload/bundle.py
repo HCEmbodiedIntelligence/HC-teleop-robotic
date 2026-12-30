@@ -35,38 +35,78 @@ def _try_load_crc64(so_path: Path):
     return fn
 
 
-def _load_fast_crc64(base_dir: Path | None = None):
+def _resolve_crc64_cache_dir() -> Path | None:
+    """Return a writable runtime cache directory when /opt package root is read-only."""
+    import tempfile
+
+    candidates: list[Path] = []
+    rt_dir = os.environ.get("HC_TELEOP_RUNTIME_DIR", "").strip()
+    if rt_dir:
+        candidates.append(Path(rt_dir) / ".cache" / "humanoid_upload")
+    xdg_cache = os.environ.get("XDG_CACHE_HOME", "").strip()
+    if xdg_cache:
+        candidates.append(Path(xdg_cache) / "hc-teleop-robotic" / "humanoid_upload")
+    candidates.append(Path("/var/lib/hc-teleop-robotic/.cache/humanoid_upload"))
+    candidates.append(Path(tempfile.gettempdir()) / f"hc-teleop-crc64-{os.getuid() if hasattr(os, 'getuid') else 'user'}")
+    for cand in candidates:
+        try:
+            cand.mkdir(parents=True, exist_ok=True)
+            if os.access(cand, os.W_OK):
+                return cand
+        except OSError:
+            continue
+    return None
+
+
+def _load_fast_crc64(base_dir: Path | None = None, *, cache_dir: Path | None = None):
     """Load or compile the host-architecture CRC64 C accelerator."""
     root = Path(base_dir) if base_dir is not None else Path(__file__).parent
     c_path = root / "_crc64.c"
     arch = platform.machine().lower() or "unknown"
-    so_path = root / f"_crc64_{arch}.so"
+    so_name = f"_crc64_{arch}.so"
+    so_path = root / so_name
+    root_writable = os.access(root, os.W_OK)
 
-    need_compile = not so_path.exists()
-    if not need_compile and c_path.exists():
-        try:
-            need_compile = c_path.stat().st_mtime_ns > so_path.stat().st_mtime_ns
-        except OSError:
-            need_compile = True
-
-    if not need_compile:
-        try:
-            return _try_load_crc64(so_path)
-        except OSError:
-            need_compile = True
+    if so_path.exists():
+        stale = False
+        if root_writable and c_path.exists():
+            try:
+                stale = c_path.stat().st_mtime_ns > so_path.stat().st_mtime_ns
+            except OSError:
+                stale = True
+        if not stale:
+            try:
+                return _try_load_crc64(so_path)
+            except OSError:
+                pass
 
     if not c_path.exists():
         return None
 
-    tmp_path = so_path.with_name(f"{so_path.name}.{os.getpid()}.tmp")
+    target_dir: Path | None = root if root_writable else (Path(cache_dir) if cache_dir is not None else _resolve_crc64_cache_dir())
+    if target_dir is None:
+        return None
+    try:
+        target_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return None
+    target_so = target_dir / so_name
+    if target_so != so_path and target_so.exists():
+        try:
+            if c_path.stat().st_mtime_ns <= target_so.stat().st_mtime_ns:
+                return _try_load_crc64(target_so)
+        except OSError:
+            pass
+
+    tmp_path = target_so.with_name(f"{target_so.name}.{os.getpid()}.tmp")
     try:
         subprocess.run(
             ["gcc", "-O3", "-shared", "-fPIC", str(c_path), "-o", str(tmp_path)],
             check=True,
             capture_output=True,
         )
-        os.replace(tmp_path, so_path)
-        return _try_load_crc64(so_path)
+        os.replace(tmp_path, target_so)
+        return _try_load_crc64(target_so)
     except Exception:
         return None
     finally:

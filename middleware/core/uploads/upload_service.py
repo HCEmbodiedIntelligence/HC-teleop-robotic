@@ -112,6 +112,18 @@ class UploadService:
             cfg = validate_config({**self.cfg, **self.bindings[identity]})
             return {**cfg, 'artifact_state_dir': str(self.state_dir), 'binding_id': identity}
 
+    def _resolve_enqueue_process(self, _process=None):
+        if _process is not None:
+            return _process
+        # While recording is active, artifact_process is paused via SIGSTOP;
+        # route manual enqueue/scan to the independent upload_process so HTTP
+        # requests never block until recording ends.
+        if self.artifact_process.status().get('paused'):
+            if self.upload_process.closed:
+                self.upload_process = BackgroundProcess('hc-upload-worker')
+            return self.upload_process
+        return self.artifact_process
+
     def enqueue(self, identity, binding_id=None, *, _process=None):
         self.require_enabled()
         path = self.state_dir / (artifact_id(identity) + '.json')
@@ -127,7 +139,7 @@ class UploadService:
         if frozen and binding_id and frozen != binding_id:
             raise UploadError('TASK_BINDING_MISMATCH')
         cfg = self._config(frozen or binding_id)
-        return (_process or self.artifact_process).call(enqueue_ready, descriptor, cfg)
+        return self._resolve_enqueue_process(_process).call(enqueue_ready, descriptor, cfg)
 
     def seal_raw(self, recording_id, binding_id=None):
         self.require_enabled()

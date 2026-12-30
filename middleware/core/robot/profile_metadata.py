@@ -9,7 +9,7 @@ from typing import Any
 import yaml
 
 from adapters.core.runtime_config import unified_profile
-from ..recording.recording_grips import hand_selection
+from ..recording.recording_grips import hand_selection, hand_selection_label
 from ..recording.x1_recording import X1_JOINT_CONTRACT_KEY, native_joint_contract
 from .robot_api import RobotApiProfile, selected_profile
 
@@ -40,22 +40,25 @@ def _extract_recording_contract_metadata(config: dict[str, Any]) -> dict[str, st
         for cam in _KNOWN_CAMERA_IDS
         if f"/observation/cameras/{cam}/color/compressed" in expected_topics
     ]
+    # `enabled_hands` describes the actual raw MCAP ROS topic contract (`expected_topics`),
+    # NOT `ros.recording.record_hands` (which only filters downstream LeRobot export and
+    # never prunes raw hand topics or X1L's 20-DOF `/observation/hands/joint_states`).
     enabled_hands: list[str] = []
     if "/action/left_hand/joint_states" in expected_topics:
         enabled_hands.append("left")
     if "/action/right_hand/joint_states" in expected_topics:
         enabled_hands.append("right")
 
+    lerobot_hands: str | None = None
     rec_cfg = ros_cfg.get("recording")
     if isinstance(rec_cfg, dict) and rec_cfg.get("record_hands") is not None:
         try:
-            selected = set(hand_selection(rec_cfg.get("record_hands")))
-            enabled_hands = [side for side in enabled_hands if side in selected]
+            lerobot_hands = hand_selection_label(hand_selection(rec_cfg.get("record_hands")))
         except ValueError:
-            pass
+            lerobot_hands = None
 
     hand_feedback = "/observation/hands/joint_states" in expected_topics and bool(enabled_hands)
-    return {
+    result = {
         "expected_record_topics": json.dumps(
             expected_topics, ensure_ascii=False, separators=(",", ":")
         ),
@@ -67,6 +70,9 @@ def _extract_recording_contract_metadata(config: dict[str, Any]) -> dict[str, st
         ),
         "hand_feedback_recorded": "true" if hand_feedback else "false",
     }
+    if lerobot_hands is not None:
+        result["lerobot_record_hands"] = lerobot_hands
+    return result
 
 
 def load_session_profile_metadata(

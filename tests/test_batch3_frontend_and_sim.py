@@ -138,7 +138,9 @@ class FrontendModuleArchitectureTests(unittest.TestCase):
             import fs from 'node:fs';
             import { createRequire } from 'node:module';
             const require = createRequire(import.meta.url);
-            const { JSDOM } = require('/tmp/ci-node/node_modules/jsdom');
+            let JSDOM;
+            try { ({ JSDOM } = require('jsdom')); }
+            catch (_) { ({ JSDOM } = require('/tmp/ci-node/node_modules/jsdom')); }
 
             const dom = new JSDOM(fs.readFileSync('middleware/core/static/index.html', 'utf8'), {
               url: 'http://127.0.0.1:7876/', runScripts: 'outside-only', pretendToBeVisual: true,

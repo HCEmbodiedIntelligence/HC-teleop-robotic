@@ -615,7 +615,7 @@ def test_real_ros2_qos_graph_inspector_and_diagnostics_array_publisher():
             "hardware_manifest": {"active_profile_id": "x1", "controllable_groups": {"right_arm": True}},
             "ros": {
                 "state": "running",
-                "domain_id": 229,
+                "domain_id": 225,
                 "qos_events": {"mismatch_total": 1, "mismatches": matched},
                 "topic_health": {"/action/joint_states": {"state": "ok", "hz": 100.0, "min_hz": 50.0}},
             },

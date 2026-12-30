@@ -93,9 +93,10 @@ def test_warm_only_worker_reports_fast_ready_and_publishes_before_ready_event(mo
             pass
 
         def spin_once(self, timeout_sec=0.01):
-            spin_count["n"] += 1
-            if ready.is_set() and "/cam/color" in callbacks and spin_count["n"] <= 3:
-                callbacks["/cam/color"](b"\x00" * 16)
+            if ready.is_set() and "/cam/color" in callbacks:
+                spin_count["n"] += 1
+                if spin_count["n"] <= 3:
+                    callbacks["/cam/color"](b"\x00" * 16)
             time.sleep(0.005)
 
         def shutdown(self):

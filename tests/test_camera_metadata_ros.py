@@ -24,7 +24,7 @@ def test_camera_metadata_dds_round_trip_and_stale_feedback(monkeypatch):
     config = load_camera_metadata({'robot_profiles': {
         'root': str(root / 'adapters/robots'), 'active': 'x1'}}, root / 'middleware')
     context = Context()
-    rclpy.init(args=[], context=context, domain_id=229)
+    rclpy.init(args=[], context=context, domain_id=225)
     executor = SingleThreadedExecutor(context=context)
     bridge = rclpy.create_node('metadata_test_bridge', context=context)
     driver = rclpy.create_node('metadata_test_driver', context=context)
@@ -74,6 +74,8 @@ def test_camera_metadata_dds_round_trip_and_stale_feedback(monkeypatch):
 
         # With the output timer stopped, a late reader still gets calibration.
         component.timer.cancel()
+        executor.spin_once(timeout_sec=.02)
+        calibration = received[CALIBRATION_TOPIC][-1]
         late = []
         subscribers.append(observer.create_subscription(
             String, CALIBRATION_TOPIC, lambda msg: late.append(json.loads(msg.data)),

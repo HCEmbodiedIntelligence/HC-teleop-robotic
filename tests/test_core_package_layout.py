@@ -24,6 +24,7 @@ def test_core_root_stays_compact_and_all_subpackages_exist():
         "network",
         "protocol",
         "runtime_mode",
+        "storage_guard",
     ]
     for subpkg in ("control", "media", "recording", "uploads", "robot"):
         assert (core_dir / subpkg / "__init__.py").is_file()
