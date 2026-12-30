@@ -257,7 +257,7 @@ class RecordingController:
         future.add_done_callback(lambda _: self._runtime._record_command_slots.release())
 
     def publish_state(self, payload: dict[str, Any], *, ensure_ascii: bool = True) -> None:
-        if self._runtime.ros is not None:
+        if getattr(self._runtime, "ros", None) is not None:
             self._runtime.ros.publish(
                 "/teleop/recording_state",
                 "std_msgs/msg/String",
@@ -281,12 +281,14 @@ class RecordingController:
             ["websocket", "udp"],
         )
 
-    def notify_stop_failed(self, reason: str) -> dict[str, Any]:
+    def notify_stop_failed(self, reason: str, *, storage: dict[str, Any] | None = None) -> dict[str, Any]:
         payload = {
             "recording": bool(self._runtime.recorder.is_recording()),
             "action": "stop_failed", "error": reason,
         }
         self.publish_state(payload)
+        if storage is not None:
+            payload.update(reason=reason, storage=storage, code=storage.get("code") or "DISK_SPACE_CRITICAL")
         self._runtime.emit(envelope("recording_error", "middleware", payload), ["websocket", "udp"])
         return payload
 
@@ -330,6 +332,9 @@ class RecordingController:
             self._runtime._log("info", "DAgger 会话按所选范围录制，X/Y 普通录制已停用")
             return
         status = recorder.status()
+        if (status.get("task_recording") or {}).get("stop_retry_pending"):
+            self.notify_stop_failed("上次停录未完成，请先重试停录")
+            return
         if status.get("recording", False):
             self._runtime._log("info", "VR requested record start, but already recording")
             self._runtime.emit(
@@ -403,7 +408,7 @@ class RecordingController:
             return
         reason = str(
             storage_snapshot.get("reason")
-            or "磁盘空间严重不足，已自动停止当前录制以保护数据完整性"
+            or "磁盘空间严重不足，触发自动停录保护"
         )
         code = str(storage_snapshot.get("code") or "DISK_SPACE_CRITICAL")
         self._runtime._log("error", f"[storage] {reason}")
@@ -419,9 +424,14 @@ class RecordingController:
                     stopped_status = recorder.stop(start_export=False)
                 except TypeError:
                     stopped_status = recorder.stop()
-            self.notify_stopped(stopped_status)
         except Exception as exc:
             self._runtime._log("error", f"Failed to auto-stop recording on critical disk: {exc}")
+            self.notify_stop_failed("磁盘空间不足，自动停录失败，请检查停录状态和原始文件", storage=storage_snapshot)
+            return
+        if isinstance(stopped_status, dict) and stopped_status.get("error"):
+            self.notify_stop_failed(str(stopped_status["error"]), storage=storage_snapshot)
+            return
+        self.notify_stopped(stopped_status)
         self._runtime.emit(
             envelope(
                 "recording_error",

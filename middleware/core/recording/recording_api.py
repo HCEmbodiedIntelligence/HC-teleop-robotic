@@ -315,6 +315,13 @@ def register_recording_routes(
                 failure, status=upload_failure_status(failure["code"])
             )
         status = await asyncio.to_thread(recorder.status)
+        # A concurrent stop may have closed admission since start returned.
+        # The recording flag alone also covers writers waiting for a stop retry.
+        if (status.get("task_recording") or {}).get("state") == "stopping":
+            return web.json_response(
+                {"ok": False, "code": "RECORDING_INTERRUPTED", "reason": "上次停录未完成，请检查停录状态"},
+                status=409,
+            )
         if not status.get("recording") or status.get("path") != path:
             return web.json_response(
                 {"ok": True, "recording": False, "path": path, "replayed": True}

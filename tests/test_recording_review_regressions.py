@@ -123,6 +123,94 @@ def test_http_disk_error_still_allows_vr_stop_retry(tmp_path):
     task.submit.assert_not_called()
 
 
+@pytest.mark.parametrize("entry", ["http", "vr", "racing_stop"])
+def test_pending_stop_is_not_a_running_capture(tmp_path, entry):
+    import asyncio
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+    from middleware.core.recording.recording_api import register_recording_routes
+    from middleware.core.recording.recording_controller import RecordingController
+
+    path = str(tmp_path / "retry.mcap")
+    writer = Mock(directory=tmp_path, save_format="mcap", corrections=None)
+    writer.request_capture_stop.return_value = {}
+    writer.status.return_value = {"recording": False, "path": path}
+    writer.is_recording.return_value = False
+    writer.stop.side_effect = TimeoutError("drain")
+    task = _active_task(writer, path)
+    task.jobs["id"].update(intent={"mode": "local"}, request_id="same", requested_filename="retry")
+    task.save = Mock()
+    runtime = SimpleNamespace(recorder=task, platform=task.platform, ros=None, recording_ros=None,
+                              session_profile_metadata={}, emit=Mock(), _log=Mock())
+
+    def timeout():
+        with pytest.raises(TimeoutError):
+            task.stop()
+
+    async def replay():
+        app = web.Application()
+        register_recording_routes(app, None, runtime)
+        body = {"force": True, "filename": "retry", "selection": {"mode": "local", "request_id": "same"}}
+        async with TestClient(TestServer(app)) as client:
+            response = await client.post("/api/recording/start", json=body)
+            assert response.status in (400, 409)
+            assert (await response.json())["ok"] is False
+
+    if entry == "racing_stop":
+        # A stop can also finish between the two HTTP to_thread calls.
+        def start_then_stop(*args):
+            timeout()
+            return path
+
+        task.start = start_then_stop
+    else:
+        timeout()
+    if entry == "vr":
+        RecordingController(runtime).vr_start()
+        event = runtime.emit.call_args.args[0]
+        assert event["kind"] == "recording_error" and event["payload"]["action"] == "stop_failed"
+    else:
+        asyncio.run(replay())
+    assert all(c.args[0]["kind"] != "recording_started" for c in runtime.emit.call_args_list)
+    assert task.is_recording() and not writer.is_recording()
+    writer.start.assert_not_called()
+
+
+@pytest.mark.parametrize("outcome", ["timeout", "incomplete"])
+def test_emergency_stop_never_announces_success_on_failure(tmp_path, outcome):
+    import json
+    from middleware.core.recording.recording_controller import RecordingController
+
+    writer = Mock(directory=tmp_path, save_format="mcap", corrections=None)
+    writer.request_capture_stop.return_value = {}
+    writer.status.return_value = {"recording": False}
+    writer.is_recording.return_value = True
+    task = _active_task(writer, tmp_path / "low.mcap")
+    task.save = Mock()
+
+    def stop(*, start_export):
+        assert start_export is False
+        writer.is_recording.return_value = False
+        if outcome == "timeout":
+            raise TimeoutError("drain")
+        return {"error": "incomplete"}
+
+    writer.stop.side_effect = stop
+    runtime = SimpleNamespace(recorder=task, ros=Mock(), emit=Mock(), _log=Mock(), storage_uploads=Mock())
+    snapshot = {"code": "DISK_SPACE_CRITICAL", "reason": "disk low"}
+    RecordingController(runtime).emergency_stop_for_disk(snapshot)
+    runtime.emit.assert_called_once()
+    event = runtime.emit.call_args.args[0]
+    payload = event["payload"]
+    assert event["kind"] == "recording_error" and payload["action"] == "stop_failed"
+    assert payload["recording"] is task.status()["recording"] is (outcome == "timeout")
+    assert payload["storage"] == snapshot and payload["code"] == snapshot["code"]
+    state = json.loads(runtime.ros.publish.call_args.args[2]["data"])
+    assert state["recording"] == payload["recording"] and state["action"] == "stop_failed"
+    runtime.storage_uploads.enqueue_if_auto.assert_not_called()
+    task.submit.assert_not_called()
+
+
 @pytest.mark.parametrize("failure", [False, True])
 def test_bundle_queued_only_after_final_save(tmp_path, monkeypatch, failure):
     # Use a real MCAP writer and progress file, but never launch a video encoder.

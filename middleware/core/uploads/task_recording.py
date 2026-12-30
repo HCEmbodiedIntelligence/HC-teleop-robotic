@@ -200,6 +200,10 @@ class TaskRecorder(CorrectionSupport):
 
     def start(self, filename='', metadata=None, selection=None, *, _prepared_writer=None):
         with self.lock:
+            # A retransmission of the last start must not replay its path as a
+            # live recording after admission has closed. Only stop can retry.
+            if self.active and self.jobs[self.active].get('stop_retry_pending'):
+                raise UploadError('RECORDING_INTERRUPTED', '上次停录未完成，请先重试停录')
             if self.corrections and _prepared_writer is None:
                 raise ValueError('correction capture owns recording; exit the intervention session first')
             writer = _prepared_writer or self.recorder
@@ -479,6 +483,9 @@ class TaskRecorder(CorrectionSupport):
                 if queue_bundle:
                     self.recorder._mark_bundle_export_pending()
                 self.submit(job)
+            elif job['state'] == 'interrupted':
+                # The idle writer's status may already have cleared the error.
+                return {**self.status(), 'error': job['error']}
             return self.status()
 
     def submit(self, job):
