@@ -971,3 +971,44 @@ def test_managed_mcap_handoff_keeps_the_writer_receipt(mcap_runtime, tmp_path, m
             assert result["state"] == "completed"
     finally:
         queue.stop()
+
+
+@pytest.mark.parametrize("changed", [False, "size", "timestamp"])
+def test_upgrade_queue_with_only_the_original_mcap_receipt(tmp_path, monkeypatch, changed):
+    from middleware.core.recording.recording_datasets import file_identity
+    from middleware.core.uploads.storage import GenericUploadManager
+
+    source = tmp_path / "old.mcap"
+    sidecar = source.with_suffix(".takeovers.json")
+    source.write_bytes(b"original")
+    sidecar.write_bytes(b"{}")
+    queue = GenericUploadManager(tmp_path / "state", tmp_path)
+    try:
+        queue.create_target({"name": "test", "provider": "webdav", "set_default": True,
+                             "config": {"endpoint": "http://127.0.0.1:1"}})
+        queue.update_settings({"enabled": True, "auto_upload": True})
+        job, = queue.enqueue([source.name])["jobs"]
+        # The first release only persisted an identity for the MCAP itself.
+        with queue._lock:
+            old = queue._jobs[job["id"]]
+            old["files"][0]["sealed_identity"] = file_identity(source.stat())
+            if changed == "timestamp":
+                # Use an earlier queue timestamp to avoid filesystem clock granularity.
+                old["created_at"] = "2001-01-01T00:00:00+00:00"
+            queue._save_job_locked(old)
+        queue.stop()
+        if changed:
+            sidecar.write_bytes(b"[]" if changed == "timestamp" else b"replaced")
+        queue = GenericUploadManager(tmp_path / "state", tmp_path)
+        provider = Mock()
+        monkeypatch.setattr(queue, "_build_provider", lambda _: provider)
+        queue._run_job(job["id"], threading.Event(), threading.Event())
+        result, = queue.list_jobs()
+        if changed:
+            provider.upload_file.assert_not_called()
+            assert result["error_code"] == "LOCAL_FILE_CHANGED"
+        else:
+            assert result["state"] == "completed"
+            assert provider.upload_file.call_count == 2
+    finally:
+        queue.stop()

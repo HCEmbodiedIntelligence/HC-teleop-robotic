@@ -7,6 +7,7 @@ import errno
 import logging
 import os
 from pathlib import Path
+import stat
 import tempfile
 import threading
 import time
@@ -27,7 +28,7 @@ from .base import (
     join_remote_path,
     normalize_remote_path,
 )
-from .jobs_store import _iso_now
+from .jobs_store import _iso_now, _parse_iso_ts
 
 logger = logging.getLogger(__name__)
 
@@ -40,8 +41,9 @@ def _detect_dataset_meta(identifier: str, target_path: Path) -> tuple[str, str]:
     return target_path.name, "MCAP"
 
 
-def _pin_sources(files, stack: ExitStack) -> dict[str, Path]:
+def _pin_sources(job, stack: ExitStack) -> dict[str, Path]:
     """Keep one verified inode per auto-upload source across provider reopens."""
+    files = job["files"]
     pinned = {}
     if not any(entry.get("sealed_identity") for entry in files):
         return pinned
@@ -59,7 +61,17 @@ def _pin_sources(files, stack: ExitStack) -> dict[str, Path]:
                 raise StorageError("LOCAL_FILE_CHANGED", "录制文件已更换", retryable=False) from exc
             raise
         stack.callback(os.close, fd)
-        if file_identity(os.fstat(fd)) != entry.get("sealed_identity"):
+        info = os.fstat(fd)
+        expected = entry.get("sealed_identity")
+        matches = file_identity(info) == expected
+        if expected is None and len(files) == 2 and entry is files[1]:
+            # The first receipt format covered only the MCAP. An old companion
+            # must match its recorded size and predate the persisted job.
+            primary = Path(files[0]["local_path"])
+            created_us = round(_parse_iso_ts(job["created_at"]) * 1_000_000)
+            matches = (primary.suffix == ".mcap" and path == takeover_path(primary)
+                       and stat.S_ISREG(info.st_mode) and info.st_size == entry["size"] and info.st_ctime_ns // 1000 <= created_us)
+        if not matches:
             raise StorageError("LOCAL_FILE_CHANGED", "录制文件已更换，请重新确认上传内容", retryable=False)
         alias = directory / path.name
         alias.symlink_to(f"/proc/self/fd/{fd}")
@@ -461,7 +473,7 @@ class StorageJobQueueMixin:
                 upload_mode = job["upload_mode"]
                 dataset_id = job["dataset_id"]
                 remote_dir = job["remote_dir"]
-            pinned = _pin_sources(job["files"], sources)
+            pinned = _pin_sources(job, sources)
             provider = self._build_provider(target_id)
 
             if not pinned and upload_mode == "zip_archive":
