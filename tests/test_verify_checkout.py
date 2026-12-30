@@ -1,6 +1,8 @@
 """Exercise the version gate against real temporary Git repositories."""
 import importlib.util
+import os
 from pathlib import Path
+import shutil
 import subprocess
 
 import pytest
@@ -54,3 +56,41 @@ def test_dirty_tracked_child_is_rejected(checkout):
     source.write_text('local change\n')
     with pytest.raises(ValueError, match='tracked local changes'):
         module.verify_checkout(root)
+
+
+def run_until_config_check(root, flag):
+    """Use the real gate. A missing config stops the launcher before any ROS setup."""
+    target = root / 'tools/runtime/verify_checkout.py'
+    target.parent.mkdir(parents=True)
+    shutil.copyfile(script, target)
+    shutil.copyfile(Path(__file__).resolve().parents[1] / 'run.sh', root / 'run.sh')
+    env = dict(PATH=os.defpath, HOME=str(root), ROS_LOCALHOST_ONLY='1', ROS_DOMAIN_ID='187')
+    if flag is not None:
+        env['HC_VERIFY_SOURCE_ON_START'] = flag
+    return subprocess.run(
+        ['bash', 'run.sh', 'teleop', '--config', 'missing.yaml'], cwd=root,
+        env=env, text=True, capture_output=True, timeout=10,
+    )
+
+
+@pytest.mark.parametrize('flag', [None, '1', 'false', '0'])
+def test_source_verification_is_opt_out_only(checkout, flag):
+    root, _, source, _ = checkout
+    source.write_text('changed since staging\n')
+    result = run_until_config_check(root, flag)
+    if flag == '0':
+        assert result.returncode == 2, result.stdout + result.stderr
+        assert 'Middleware config not found' in result.stderr
+    else:
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert 'tracked local changes' in result.stdout
+
+
+@pytest.mark.parametrize('manifest', [False, True])
+def test_source_opt_out_does_not_skip_packaged_install_checks(tmp_path, manifest):
+    if manifest:
+        (tmp_path / 'PACKAGE_MANIFEST.json').write_text('{}')
+    result = run_until_config_check(tmp_path, '0')
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert '[version-check] BLOCKED:' in result.stdout
+    assert 'PACKAGE_MANIFEST.json' in result.stdout

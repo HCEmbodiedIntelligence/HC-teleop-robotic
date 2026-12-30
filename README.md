@@ -116,6 +116,8 @@ cd ~/HC-teleop-robotic
 ROS_DOMAIN_ID=14 ./run.sh teleop
 ```
 
+真机启动默认检查 Motion 子模块版本。仅当部署时已完成校验且源码不再变化，才可为该次源码启动设置 `HC_VERIFY_SOURCE_ON_START=0`，详见 [源码启动校验](docs/MOTION.md#源码启动校验)。
+
 启动后访问 `http://<机器人IP>:7876/dashboard/`。停止整套服务可在前台按 `Ctrl+C`，或通过启动日志打印的主进程 PID 结束：
 
 ```bash

@@ -12,6 +12,12 @@ git submodule update --init -- src/humanoid_motion_interfaces src/humanoid_motio
 
 依赖安装和 SDK 版本以 `src/humanoid_motion_server` 的说明为准。当前子模块固定 RoboManip 二进制及依赖版本，构建会校验哈希和 `/usr/local` 依赖来源；ROS 自带的同名库不能替代。构建目录为 `build_motion/`、`install_motion/`、`log_motion/`，可分别用 `HC_MOTION_BUILD`、`HC_MOTION_INSTALL`、`HC_MOTION_LOG` 指定。
 
+## 源码启动校验
+
+`./run.sh teleop` 默认运行 `/usr/bin/python3 tools/runtime/verify_checkout.py`，核对父仓库固定的 Motion Server 提交和子模块工作区。若部署流程已在同一份不可变源码上执行并通过该命令，可仅为本次启动设置 `HC_VERIFY_SOURCE_ON_START=0`，跳过重复检查。该开关不保存或核实上次校验结果，源码变更后须重新校验；不要在全局环境中设置。
+
+只有值恰为 `0`、项目根目录有 `.git` 且没有 `PACKAGE_MANIFEST.json` 文件时才跳过。无 Git 的安装包仍执行原有校验。该开关不改变控制使能或回零行为。
+
 ## 控制模式
 
 X1、OpenArmX 默认沿用 main 的 v23 控制，原生关节名与硬件话题不变。统一 API 与 Motion 通过同一个显式后端选择启用：
