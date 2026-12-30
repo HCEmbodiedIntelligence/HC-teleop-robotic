@@ -553,3 +553,38 @@ test('repeated active status followed by idle cannot retire a replacement platfo
   pushStatus({ recording: false });
   assert.equal(await requestId(), replacement);
 });
+
+for (const local of [true, false]) {
+  for (const firstReply of ['lost', 'ok', 'both lost']) {
+    test(`overlapping start replies share the result (local=${local}, first reply=${firstReply})`, async t => {
+      const { responses, byId } = await recordingPage(t, local);
+      const ids = [], reply = [];
+      responses['/api/recording/start'] = options => {
+        ids.push(JSON.parse(options.body).selection.request_id);
+        return new Promise((resolve, reject) => {
+          reply.push(ok => ok ? resolve({ ok: true, recording: true, path: 'clip.mcap' }) : reject(Error('offline')));
+        });
+      };
+      const start = byId('startRecordingBtn'), stop = byId('stopRecordingBtn');
+      const original = start.onclick();
+      await new Promise(resolve => setImmediate(resolve));
+      const retry = start.onclick();
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(ids.length, 2);
+      assert.equal(ids[0], ids[1]);
+      responses['/api/status'] = { recording: { recording: true, path: 'clip.mcap' } };
+      reply[1](firstReply === 'ok');
+      await retry;
+      if (firstReply !== 'ok') assert.doesNotMatch(byId('toast').textContent, /启动录制失败/);
+      reply[0](firstReply === 'lost');
+      await original;
+      if (firstReply === 'both lost') {
+        assert.match(byId('toast').textContent, /启动录制失败/);
+      } else {
+        assert.equal(stop.disabled, false);
+        assert.equal(start.disabled, true);
+        assert.match(byId('toast').textContent, /已开始.*clip\.mcap/);
+      }
+    });
+  }
+}

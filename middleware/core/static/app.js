@@ -5682,8 +5682,10 @@ async function init() {
     if (!latestRecordingActive) pendingStart = null;
   });
   async function triggerStartRecording(force = false) {
-    const start = { localId: pendingStart?.localId };
-    pendingStart = start;
+    // Same-ID retries share one outcome. One lost response cannot invalidate
+    // another in-flight attempt for the same capture.
+    let start = pendingStart ||= { inFlight: 0 };
+    start.inFlight++;
     try {
       // An idle status can enable Start before the previous HTTP stop arrives.
       if (pendingStop?.requestId && !latestRecordingActive) {
@@ -5694,17 +5696,24 @@ async function init() {
         ? await window.platformRecordingSelection()
         : { mode: 'local' };
       if (pendingStart !== start) return;
+      if (selection?.request_id && start.id && selection.request_id !== start.id) {
+        start.inFlight--;
+        start = pendingStart = { inFlight: 1 };
+      }
+      if (start.confirmed) return;
       if (selection?.mode === 'local' && !selection.request_id) {
         // LAN HTTP origins support getRandomValues even without randomUUID.
-        start.localId ||= Array.from(crypto.getRandomValues(new Uint8Array(16)),
+        start.id ||= Array.from(crypto.getRandomValues(new Uint8Array(16)),
           byte => byte.toString(16).padStart(2, '0')).join('');
-        selection = { ...selection, request_id: start.localId };
+        selection = { ...selection, request_id: start.id };
       }
+      start.id = selection?.request_id;
       const result = await api('/api/recording/start', {
         method: 'POST',
         body: JSON.stringify({ force, selection }),
       });
-      if (pendingStart !== start) return;
+      if (pendingStart !== start || start.confirmed) return;
+      start.confirmed = true;
       if (result.replayed || result.recording === false) {
         if (selection?.request_id) window.platformRecordingStopped?.(selection.request_id);
         toast(`该请求对应的录制已结束（${result.path}），本次未启动新录制`);
@@ -5713,9 +5722,12 @@ async function init() {
       }
       await refreshStatus({ background: true });
     } catch (error) {
-      if (pendingStart === start) toast(`启动录制失败：${error.message}`, true);
+      if (pendingStart === start && !start.confirmed && start.inFlight === 1) {
+        toast(`启动录制失败：${error.message}`, true);
+      }
     } finally {
-      if (pendingStart === start) pendingStart = null;
+      start.inFlight--;
+      if (pendingStart === start && (start.confirmed || start.inFlight === 0)) pendingStart = null;
     }
   }
 
