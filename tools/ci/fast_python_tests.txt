@@ -120,6 +120,7 @@ tests/test_storage_guard.py
 tests/test_topic_player_lease.py
 tests/test_topic_recorder_nonblocking_status.py
 tests/test_unified_robot_api_profile.py
+tests/test_v23_joint_feedback.py
 tests/test_verify_checkout.py
 tests/test_video_bundle_depth_mkv.py
 tests/test_video_bundle_integrity.py

@@ -42,6 +42,7 @@ from .hand_retargeting import (
     supports_hand_retargeting,
 )
 from .head_base_pose import HeadBasePoseFollower, HeadBaseVelocityFollower
+from .joint_feedback import feedback_qos_mode
 from .pybullet_kinematics import reset_named_joints
 from .solver_rearm import SolverRearmGate
 from .teleop_hold_clutch import TeleopHoldClutchMixin
@@ -528,6 +529,7 @@ class RobotArmTeleopNode(
         return pose_base_config
 
     def _init_ros_interfaces(self, pose_base_config: dict[str, Any]) -> None:
+        feedback_mode = feedback_qos_mode(self.backend, self.cpp_full_body_active)
         latest_reliable_qos = QoSProfile(
             reliability=ReliabilityPolicy.RELIABLE,
             history=HistoryPolicy.KEEP_LAST,
@@ -680,14 +682,23 @@ class RobotArmTeleopNode(
         self.hand_trigger_pub = self.create_publisher(
             PoseArray, "/observation/hands/triggers", 10
         )
+        feedback_qos = qos_profile_sensor_data if self.backend == "motion" else latest_reliable_qos
+        if feedback_mode == "best_effort":
+            feedback_qos = QoSProfile(
+                reliability=ReliabilityPolicy.BEST_EFFORT,
+                history=HistoryPolicy.KEEP_LAST,
+                depth=1,
+            )
         cmd_node.create_subscription(
             JointState,
             self.control["joint_state_topic"],
             self._joint_state_callback,
-            qos_profile_sensor_data
-            if self.backend == "motion"
-            else latest_reliable_qos,
+            feedback_qos,
         )
+        if feedback_mode is not None:
+            self.get_logger().info(
+                f"V23 joint feedback QoS={feedback_mode} history=keep_last depth=1"
+            )
         if self.external_ik:
             solver_sub_node = self if self.backend == "motion" else aux_node
             solver_status_qos = (

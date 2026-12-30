@@ -140,3 +140,71 @@ def test_logical_grip_rate_limiter_passes_discrete_open_close_without_binary_joi
         is True
     )
     assert node.state.hand.last_binary_state["right"] == 0.0
+
+
+def test_joint_feedback_override_is_scoped_to_the_v23_full_body_reader(monkeypatch):
+    from rclpy.qos import HistoryPolicy, ReliabilityPolicy, qos_profile_sensor_data
+
+    def interfaces(backend, full_body, mode):
+        monkeypatch.setenv("HC_V23_JOINT_FEEDBACK_QOS", mode)
+        # Capture interface declarations only. Never construct a ROS node or executor.
+        node = Mock(
+            backend=backend, cpp_full_body_active=full_body,
+            _command_node=None, _aux_node=None, _start_control_services=False,
+            head_base_follower=None, grip_controllers=(), external_ik=True,
+            config={"grippers": {}}, body_config={"base_command_topic": "/base"},
+            control=dict(command_topic="/commands", joint_state_topic="/feedback",
+                         target_pose_topic="/target", status_topic="/status",
+                         safety_stop_topic="/stop", enable_topic="/enable", rate_hz=100),
+        )
+        RobotArmTeleopNode._init_ros_interfaces(node, {})
+        readers = {c.args[1]: c.args[3] for c in node.create_subscription.call_args_list}
+        writers = {c.args[1]: c.args[2] for c in node.create_publisher.call_args_list}
+        return readers, writers, node.get_logger()
+
+    default, writers, default_logger = interfaces("v23", True, "")
+    assert default.pop("/feedback").reliability == ReliabilityPolicy.RELIABLE
+    changed, changed_writers, logger = interfaces("v23", True, " BEST_EFFORT ")
+    feedback = changed.pop("/feedback")
+    assert feedback.reliability == ReliabilityPolicy.BEST_EFFORT
+    assert feedback.history == HistoryPolicy.KEEP_LAST and feedback.depth == 1
+    assert "QoS=reliable" in default_logger.info.call_args.args[0]
+    assert "QoS=best_effort" in logger.info.call_args.args[0]
+    assert changed == default
+    assert changed_writers == writers
+    assert writers["/commands"].reliability == ReliabilityPolicy.RELIABLE
+    assert writers["/commands"].depth == 4
+    for backend in ("generic", "v23"):
+        readers, _, _ = interfaces(backend, False, "best_effort")
+        assert readers["/feedback"].reliability == ReliabilityPolicy.RELIABLE
+    readers, _, _ = interfaces("motion", False, "best_effort")
+    assert readers["/feedback"] is qos_profile_sensor_data
+
+
+def test_v23_feedback_warning_follows_the_existing_reset():
+    node = _DummyNode()
+    node.cpp_full_body_active = True
+    node.get_logger = Mock()
+    node.get_clock = Mock()
+    node.get_clock().now().nanoseconds = 1_250_000_000
+    node.joint_state_source_ns = 1_000_000_000
+    node.joint_state_stamp = 1.0
+    node._monotonic = lambda: 1.5
+    node._homing_joint_names = lambda: ["L"]
+    node.joint_state = {"L": 0.0}
+    node._reset_control_references = Mock()
+    assert node._ensure_vr_feedback() is True
+    node._reset_control_references.assert_not_called()
+    node.get_logger().warning.assert_not_called()
+
+    def fence():
+        node.get_logger().warning.assert_not_called()
+        node.source_feedback_pending = True
+        node.source_cutoff_ns = node.get_clock().now().nanoseconds
+
+    node._reset_control_references.side_effect = fence
+    node.get_clock().now().nanoseconds += 1
+    assert node._ensure_vr_feedback() is False
+    assert node.source_feedback_pending
+    node._reset_control_references.assert_called_once()
+    assert "reason=stale_source" in node.get_logger().warning.call_args.args[0]

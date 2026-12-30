@@ -13,6 +13,7 @@ from std_msgs.msg import Bool, Header, String
 from std_srvs.srv import Trigger
 
 from .body_base_controller import clear_body_reference, yaw_from_quaternion
+from .joint_feedback import warn_feedback_pending
 from .teleop_state import ArmRuntime, get_state_field
 from .teleop_tick_pipeline import (
     build_full_schema_joint_state,
@@ -429,6 +430,8 @@ class TeleopRosCallbacksMixin:
         if self._complete_feedback_fresh():
             return True
         self._reset_control_references()
+        if self.backend == "v23" and getattr(self, "cpp_full_body_active", False):
+            warn_feedback_pending(self)
         return False
 
     def _solver_callback(self, message: JointState | bytes) -> None:
