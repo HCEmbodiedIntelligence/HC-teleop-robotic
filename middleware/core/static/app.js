@@ -5676,9 +5676,14 @@ async function init() {
   });
   if($('#topicRecordingFormat')) $('#topicRecordingFormat').onchange=updateRecordingFormatFields;
   let pendingStop = null;
-  let pendingLocalStartId = null;
+  let pendingStart = null;
+  latestRecordingActiveSig.subscribe(() => {
+    // A VR or another browser can stop a capture before its start reply arrives.
+    if (!latestRecordingActive) pendingStart = null;
+  });
   async function triggerStartRecording(force = false) {
-    let localId;
+    const start = { localId: pendingStart?.localId };
+    pendingStart = start;
     try {
       // An idle status can enable Start before the previous HTTP stop arrives.
       if (pendingStop?.requestId && !latestRecordingActive) {
@@ -5688,17 +5693,18 @@ async function init() {
       let selection = typeof window !== 'undefined' && window.platformRecordingSelection
         ? await window.platformRecordingSelection()
         : { mode: 'local' };
+      if (pendingStart !== start) return;
       if (selection?.mode === 'local' && !selection.request_id) {
         // LAN HTTP origins support getRandomValues even without randomUUID.
-        pendingLocalStartId ||= Array.from(crypto.getRandomValues(new Uint8Array(16)),
+        start.localId ||= Array.from(crypto.getRandomValues(new Uint8Array(16)),
           byte => byte.toString(16).padStart(2, '0')).join('');
-        localId = pendingLocalStartId;
-        selection = { ...selection, request_id: localId };
+        selection = { ...selection, request_id: start.localId };
       }
       const result = await api('/api/recording/start', {
         method: 'POST',
         body: JSON.stringify({ force, selection }),
       });
+      if (pendingStart !== start) return;
       if (result.replayed || result.recording === false) {
         if (selection?.request_id) window.platformRecordingStopped?.(selection.request_id);
         toast(`该请求对应的录制已结束（${result.path}），本次未启动新录制`);
@@ -5707,9 +5713,9 @@ async function init() {
       }
       await refreshStatus({ background: true });
     } catch (error) {
-      toast(`启动录制失败：${error.message}`, true);
+      if (pendingStart === start) toast(`启动录制失败：${error.message}`, true);
     } finally {
-      if (pendingLocalStartId === localId) pendingLocalStartId = null;
+      if (pendingStart === start) pendingStart = null;
     }
   }
 
@@ -5734,16 +5740,19 @@ async function init() {
   }
   if($('#stopRecordingBtn')) {
     $('#stopRecordingBtn').onclick=async()=>{
-      pendingLocalStartId = null;
+      pendingStart = null;
       const stop = { requestId: window.platformRecordingRequestId?.() };
       pendingStop = stop;
       try {
         const result=await api('/api/recording/stop',{method:'POST'});
+        // A failed status refresh can leave the previous recording marked active.
+        if (!result.superseded && pendingStop === stop) {
+          window.platformRecordingStopped?.(stop.requestId);
+        }
         await refreshStatus({ background: true });
         if (result.superseded || pendingStop !== stop || latestRecordingActive) {
           toast(`上一段录制已停止，共录制 ${result.status?.messages||0} 条消息`);
         } else {
-          window.platformRecordingStopped?.(stop.requestId);
           toast(`话题录制已停止，本次共录制 ${result.status?.messages||0} 条消息`);
         }
       } catch(error){toast(`停止录制失败：${error.message}`,true);}

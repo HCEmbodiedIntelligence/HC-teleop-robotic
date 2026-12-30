@@ -115,8 +115,17 @@
     requestId = null;
     void refreshRecords();
   };
+  let activeRequestId = null;
   window.platformRecordingStatus = recording => {
+    const wasActive = active;
     active = Boolean(recording?.recording);
+    if (active) {
+      // Without a task ID, only associate the request seen on the first active status.
+      activeRequestId = recording.task_recording?.request_id || (wasActive ? activeRequestId : requestId);
+    } else if (wasActive) {
+      if (activeRequestId) window.platformRecordingStopped(activeRequestId);
+      activeRequestId = null;
+    }
     const task = recording?.task_recording?.binding?.task;
     el('platformActive').textContent = active ? `正在录制：${task?.name || '未关联平台任务，保存到本机'}` : '';
     for (const id of ['platformEnabled', 'platformTasks', 'platformAuto', 'platformConnect', 'platformUploadFormat']) {

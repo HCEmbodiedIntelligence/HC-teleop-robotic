@@ -420,3 +420,136 @@ test('a new live status takes precedence over a delayed ordinary stop from this 
   assert.match(byId('recordingMeta').textContent, /B\.mcap/);
   assert.equal(byId('stopRecordingBtn').disabled, false);
 });
+
+test('a successful stop retires its request ID before an offline status refresh', async t => {
+  const { w, responses, byId, pushStatus, requestId } = await recordingPage(t);
+  const first = await requestId();
+  responses['/api/status'] = { recording: { recording: true, path: 'A.mcap' } };
+  await byId('startRecordingBtn').onclick();
+  assert.equal(byId('stopRecordingBtn').disabled, false);
+  const fetch = w.fetch;
+  let cachedDuringRefresh;
+  w.fetch = async (url, options) => {
+    if (url === '/api/status') {
+      cachedDuringRefresh = w.platformRecordingRequestId();
+      throw new TypeError('offline');
+    }
+    return fetch(url, options);
+  };
+  await byId('stopRecordingBtn').onclick();
+  w.fetch = fetch;
+  pushStatus({ recording: false });
+  assert.equal(byId('startRecordingBtn').disabled, false);
+  let next;
+  responses['/api/recording/start'] = options => {
+    next = JSON.parse(options.body).selection.request_id;
+    return { ok: true, recording: true, path: 'B.mcap' };
+  };
+  responses['/api/status'] = { recording: { recording: true, path: 'B.mcap' } };
+  await byId('startRecordingBtn').onclick();
+  assert.match(next, /^[a-f0-9]{32}$/);
+  assert.notEqual(next, first);
+  assert.equal(cachedDuringRefresh, null);
+  assert.equal(await requestId(), next);
+});
+
+test('an ordinary stop only retires the ID captured before the request', async t => {
+  const { w, responses, byId, pushStatus, requestId } = await recordingPage(t);
+  pushStatus({ recording: true, path: 'A.mcap' });
+  const ordinary = responses['/api/recording/stop'];
+  let replacement;
+  responses['/api/recording/stop'] = async () => {
+    w.platformRecordingStopped();
+    replacement = await requestId();
+    return ordinary;
+  };
+  responses['/api/status'] = { recording: { recording: false } };
+  await byId('stopRecordingBtn').onclick();
+  assert.equal(await requestId(), replacement);
+});
+
+for (const stop of ['external', 'this page', 'no stop']) {
+  test(`local in-flight start IDs follow the capture lifetime (stop: ${stop})`, async t => {
+    const { responses, byId, pushStatus } = await recordingPage(t, true);
+    const start = byId('startRecordingBtn');
+    const ids = [];
+    let release;
+    const next = stop === 'no stop' ? 'A.mcap' : 'B.mcap';
+    responses['/api/recording/start'] = options => {
+      ids.push(JSON.parse(options.body).selection.request_id);
+      if (ids.length === 1) {
+        return new Promise(resolve => { release = () => resolve({ ok: true, recording: true, path: 'A.mcap' }); });
+      }
+      return { ok: true, recording: true, path: next };
+    };
+    const pending = start.onclick();
+    await new Promise(resolve => setImmediate(resolve));
+    if (stop !== 'no stop') {
+      pushStatus({ recording: true, path: 'A.mcap' });
+      if (stop === 'this page') {
+        responses['/api/status'] = { recording: { recording: false } };
+        await byId('stopRecordingBtn').onclick();
+      }
+    }
+    pushStatus({ recording: false });
+    assert.equal(start.disabled, false);
+    responses['/api/status'] = { recording: { recording: true, path: next } };
+    await start.onclick();
+    const currentMessage = byId('toast').textContent;
+    release();
+    await pending;
+    assert.equal(ids.length, 2);
+    assert.match(ids[0], /^[a-f0-9]{32}$/);
+    assert.equal(ids[0] === ids[1], stop === 'no stop');
+    assert.ok(currentMessage.includes(next));
+    assert.equal(byId('toast').textContent, currentMessage);
+  });
+}
+
+for (const pending of [true, false]) {
+  test(`external stop retires the platform request ID (start reply pending: ${pending})`, async t => {
+    const { w, responses, byId, pushStatus, requestId } = await recordingPage(t);
+    const first = await requestId();
+    const accepted = responses['/api/recording/start'];
+    let release;
+    if (pending) {
+      responses['/api/recording/start'] = () => new Promise(resolve => { release = () => resolve(accepted); });
+    }
+    responses['/api/status'] = { recording: { recording: true, path: 'A.mcap', task_recording: { request_id: first } } };
+    const starting = byId('startRecordingBtn').onclick();
+    if (pending) {
+      await new Promise(resolve => setImmediate(resolve));
+      pushStatus({ recording: true, path: 'A.mcap' });
+    } else {
+      await starting;
+    }
+    pushStatus({ recording: false });
+    assert.equal(w.platformRecordingRequestId(), null);
+    let next;
+    responses['/api/recording/start'] = options => {
+      next = JSON.parse(options.body).selection.request_id;
+      return { ok: true, recording: true, path: 'B.mcap' };
+    };
+    responses['/api/status'] = { recording: { recording: true, path: 'B.mcap' } };
+    await byId('startRecordingBtn').onclick();
+    if (pending) { release(); await starting; }
+    assert.match(next, /^[a-f0-9]{32}$/);
+    assert.notEqual(next, first);
+    assert.equal(await requestId(), next);
+    assert.match(byId('toast').textContent, /已开始.*B\.mcap/);
+  });
+}
+
+test('repeated active status followed by idle cannot retire a replacement platform ID', async t => {
+  const { w, pushStatus, requestId } = await recordingPage(t);
+  const first = await requestId();
+  pushStatus({ recording: true, path: 'A.mcap' });
+  w.platformRecordingStopped(first);
+  const replacement = await requestId();
+  pushStatus({ recording: true, path: 'A.mcap' });
+  pushStatus({ recording: false });
+  assert.equal(await requestId(), replacement);
+  pushStatus({ recording: true, task_recording: { request_id: 'external' } });
+  pushStatus({ recording: false });
+  assert.equal(await requestId(), replacement);
+});
