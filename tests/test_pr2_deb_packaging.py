@@ -235,7 +235,8 @@ def test_build_deb_produces_valid_readonly_installable_package(tmp_path):
                     "print('READONLY_DEB_RUNTIME_OK')"
                 ),
             ],
-            env={**os.environ, "HC_TELEOP_RUNTIME_DIR": str(runtime_dir)},
+            env={**{k: v for k, v in os.environ.items() if k != "HC_LOCAL_STATE_FILE"},
+                     "HC_TELEOP_RUNTIME_DIR": str(runtime_dir)},
             capture_output=True,
             text=True,
             check=False,

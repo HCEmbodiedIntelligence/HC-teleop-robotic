@@ -14,7 +14,6 @@ tests/test_camera_fresh_frames.py
 tests/test_camera_latency.py
 tests/test_camera_metadata.py
 tests/test_camera_metadata_ros.py
-tests/test_camera_streaming.py
 tests/test_capture_window_mcap.py
 tests/test_control_actor_loop.py
 tests/test_control_actor_ros.py

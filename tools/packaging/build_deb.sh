@@ -136,15 +136,6 @@ fi
 
 EXT_SUFFIX="$(/usr/bin/python3-config --extension-suffix 2>/dev/null || /usr/bin/python3 -c 'import sysconfig; print(sysconfig.get_config_var("EXT_SUFFIX") or ".so")')"
 HOST_ARCH="$(uname -m | tr '[:upper:]' '[:lower:]')"
-# Compile pure-C _crc64 accelerator automatically if gcc is present so read-only /opt
-# installs never degrade 100-300x to pure-Python byte-by-byte CRC64.
-if [[ ! -s "${PROJECT_ROOT}/upload_client/humanoid_upload/_crc64_${HOST_ARCH}.so" \
-   && -f "${PROJECT_ROOT}/upload_client/humanoid_upload/_crc64.c" ]] \
-   && command -v gcc >/dev/null 2>&1; then
-  gcc -O3 -shared -fPIC \
-    "${PROJECT_ROOT}/upload_client/humanoid_upload/_crc64.c" \
-    -o "${PROJECT_ROOT}/upload_client/humanoid_upload/_crc64_${HOST_ARCH}.so" || true
-fi
 NATIVE_EXPECTED=(
   "adapters/v23/cpp/build/controller_v2_3_ros2_cpp"
   "adapters/v23/src/_v23_ik_cpp${EXT_SUFFIX}"
@@ -152,7 +143,6 @@ NATIVE_EXPECTED=(
   "adapters/core/_collision_guard_cpp${EXT_SUFFIX}"
   "middleware/core/media/_rtp_fec_cpp${EXT_SUFFIX}"
   "middleware/core/recording/_recording_cdr_cpp${EXT_SUFFIX}"
-  "upload_client/humanoid_upload/_crc64_${HOST_ARCH}.so"
 )
 
 MOTION_INSTALL_SRC=""
@@ -246,6 +236,19 @@ for tree in middleware interfaces simulation upload_client tools; do
   [[ -d "${PROJECT_ROOT}/${tree}" ]] && copy_tree "${tree}"
 done
 copy_tree "adapters"
+# Compile pure-C _crc64 accelerator automatically if gcc is present so read-only /opt
+# installs never degrade 100-300x to pure-Python byte-by-byte CRC64.
+if [[ ! -s "${APP_DST}/upload_client/humanoid_upload/_crc64_${HOST_ARCH}.so" \
+   && -f "${APP_DST}/upload_client/humanoid_upload/_crc64.c" ]] \
+   && command -v gcc >/dev/null 2>&1; then
+  gcc -O3 -shared -fPIC \
+    "${APP_DST}/upload_client/humanoid_upload/_crc64.c" \
+    -o "${APP_DST}/upload_client/humanoid_upload/_crc64_${HOST_ARCH}.so" || { rm -f "${APP_DST}/upload_client/humanoid_upload/_crc64_${HOST_ARCH}.so"; }
+fi
+if [[ "${ALLOW_MISSING_NATIVE}" -eq 0 && ! -s "${APP_DST}/upload_client/humanoid_upload/_crc64_${HOST_ARCH}.so" ]]; then
+  echo "Missing staged CRC64 native accelerator" >&2
+  exit 1
+fi
 
 # Copy ONLY tracked built-in robot profiles (never ephemeral user imports)
 mkdir -p "${APP_DST}/adapters/robots"

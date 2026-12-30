@@ -140,7 +140,12 @@ class FrontendModuleArchitectureTests(unittest.TestCase):
             const require = createRequire(import.meta.url);
             let JSDOM;
             try { ({ JSDOM } = require('jsdom')); }
-            catch (_) { ({ JSDOM } = require('/tmp/ci-node/node_modules/jsdom')); }
+            catch (err) {
+                if (err.code !== 'MODULE_NOT_FOUND') throw err;
+                try { require.resolve('/tmp/ci-node/node_modules/jsdom'); }
+                catch (_) { process.exit(77); }
+                ({ JSDOM } = require('/tmp/ci-node/node_modules/jsdom'));
+            }
 
             const dom = new JSDOM(fs.readFileSync('middleware/core/static/index.html', 'utf8'), {
               url: 'http://127.0.0.1:7876/', runScripts: 'outside-only', pretendToBeVisual: true,
@@ -215,6 +220,8 @@ class FrontendModuleArchitectureTests(unittest.TestCase):
             capture_output=True,
             text=True,
         )
+        if res.returncode == 77:
+            self.skipTest("jsdom is not installed")
         self.assertEqual(res.returncode, 0, res.stderr or res.stdout)
 
 

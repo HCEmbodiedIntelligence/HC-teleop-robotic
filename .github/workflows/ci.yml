@@ -85,11 +85,16 @@ jobs:
     runs-on: ubuntu-latest
     container:
       image: ros:humble-ros-base
-    timeout-minutes: 25
+    timeout-minutes: 45
     steps:
+      - name: Install Git for submodule checkout in the ROS container
+        run: apt-get update -qq && apt-get install -y -qq git
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          submodules: recursive
+          token: ${{ secrets.HC_SUBMODULE_TOKEN || github.token }}
+          persist-credentials: false
 
       - name: Cache pip wheelhouse for ROS 2 Humble container
         uses: actions/cache@v4
@@ -103,6 +108,8 @@ jobs:
           set -euo pipefail
           apt-get update -qq
           DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            python3-colcon-common-extensions pybind11-dev libeigen3-dev libyaml-cpp-dev \
+            liburdfdom-dev ros-humble-pinocchio pkg-config \
             build-essential \
             ffmpeg \
             git \
@@ -127,7 +134,14 @@ jobs:
             "pytest>=7,<9"
 
       - name: Run isolated ROS 2 and PyBullet test suite
-        run: ./tools/ci/run_ros_tests.sh
+        shell: bash
+        run: |
+          set -eo pipefail
+          export HC_MOTION_INSTALL="$PWD/runtime/motion/install"
+          MAKEFLAGS=-j2 ./bootstrap_colcon.sh build
+          source "$HC_MOTION_INSTALL/setup.bash"
+          /usr/bin/python3 -c 'import humanoid_motion_server._v23_ik_cpp'
+          ./tools/ci/run_ros_tests.sh
 
       - name: Run headless PyBullet hc-smoke v1 and metric gate
         run: |
@@ -185,6 +199,8 @@ jobs:
           set -euo pipefail
           apt-get update -qq
           DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            python3-colcon-common-extensions pybind11-dev libeigen3-dev libyaml-cpp-dev \
+            liburdfdom-dev ros-humble-pinocchio pkg-config \
             build-essential \
             cmake \
             libbullet-dev \
