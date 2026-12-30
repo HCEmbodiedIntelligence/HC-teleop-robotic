@@ -412,26 +412,31 @@ class TaskRecorder(CorrectionSupport):
                     window['stop_requested_ns']/1e9, timezone.utc).isoformat()
             self._sync_active_snapshot()
             self.save(job)
-            result = self.recorder.stop(start_export=start_export)
-            job.update(ended_at=job.get('stop_requested_at') or now(), state='finalizing')
-            if result.get('capture_window'):
-                job.update(capture_window=result['capture_window'],
-                    capture_audit=result.get('capture_audit'), drained_at=now())
-            if result.get('error'):
-                err_text = '录制未完整关闭，请检查原始文件'
-                job.update(state='interrupted', error=err_text)
-                self._fail_pending_bundle_progress(job, err_text)
-            elif not start_export:
-                defer_msg = defer_reason or '磁盘空间不足，已暂停后台打包并保留原始 MCAP；清理空间后可重试整理'
-                job.update(
-                    state='needs_attention',
-                    code=defer_code or 'DISK_SPACE_LOW',
-                    error=defer_msg,
-                )
-                self._fail_pending_bundle_progress(job, defer_msg)
-            self.active = None
-            self._sync_active_snapshot()
-            self.save(job)
+            try:
+                result = self.recorder.stop(start_export=start_export)
+                job.update(ended_at=job.get('stop_requested_at') or now(), state='finalizing')
+                if result.get('capture_window'):
+                    job.update(capture_window=result['capture_window'],
+                        capture_audit=result.get('capture_audit'), drained_at=now())
+                if result.get('error'):
+                    err_text = '录制未完整关闭，请检查原始文件'
+                    job.update(state='interrupted', error=err_text)
+                    self._fail_pending_bundle_progress(job, err_text)
+                elif not start_export:
+                    defer_msg = defer_reason or '磁盘空间不足，已暂停后台打包并保留原始 MCAP；清理空间后可重试整理'
+                    job.update(
+                        state='needs_attention',
+                        code=defer_code or 'DISK_SPACE_LOW',
+                        error=defer_msg,
+                    )
+                    self._fail_pending_bundle_progress(job, defer_msg)
+            except Exception as exc:
+                job.update(state='interrupted', ended_at=now(), error=str(exc))
+                raise
+            finally:
+                self.active = None
+                self._sync_active_snapshot()
+                self.save(job)
             if job['state'] == 'finalizing':
                 self.submit(job)
             return self.status()

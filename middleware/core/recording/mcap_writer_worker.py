@@ -754,11 +754,19 @@ def _mcap_writer_process(
 
             guard_ppid, guard_parent = _resolve_parent_guard(expected_ppid)
             last_parent_check: float | None = None
+            drain_progress = None
             try:
                 while True:
-                    if finish_event.is_set() and _counter_get(messages) >= _counter_get(accepted):
-                        break
                     now_mono = time.monotonic()
+                    if finish_event.is_set():
+                        written, admitted = _counter_get(messages), _counter_get(accepted)
+                        if written >= admitted:
+                            break
+                        # A producer can exit with admitted records still in its feeder.
+                        if drain_progress is None or written != drain_progress[0]:
+                            drain_progress = (written, now_mono)
+                        elif now_mono - drain_progress[1] >= 5.0:
+                            raise TimeoutError(f"MCAP drain stalled: {written}/{admitted} records")
                     if last_parent_check is None or (now_mono - last_parent_check) >= 0.25:
                         last_parent_check = now_mono
                         if _parent_exited(guard_ppid, guard_parent):

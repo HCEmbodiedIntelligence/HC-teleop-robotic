@@ -451,6 +451,8 @@ class RecordingController:
             return
         try:
             stopped_status = recorder.stop()
+            if stopped_status.get("error"):
+                raise RuntimeError(stopped_status["error"])
             self._runtime._log("info", f"Recording stopped by VR Y button: {stopped_status}")
             self.notify_stopped(stopped_status)
         except Exception as exc:

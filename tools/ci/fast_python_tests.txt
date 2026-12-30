@@ -48,6 +48,7 @@ tests/test_head_pitch_yaw_independence.py
 tests/test_intervention_api.py
 tests/test_intervention_input.py
 tests/test_issue26_audit_fixes.py
+tests/test_issue27_audit.py
 tests/test_jetson_probe.py
 tests/test_lerobot_recording.py
 tests/test_main_upload_app.py

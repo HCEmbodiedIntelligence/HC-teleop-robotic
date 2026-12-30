@@ -163,6 +163,26 @@ class TopicRecorderCatalogMixin:
         threading.Thread(target=finish, name="lerobot-finalize", daemon=True).start()
 
     def _start_lerobot_export(self) -> None:
+        from .export_progress import ExportProgress, progress_path
+
+        try:
+            self._launch_lerobot_export()
+        except Exception as exc:
+            self._export_state, self._export_error = "error", str(exc)
+            if self._export_log is not None:
+                try:
+                    self._export_log.close()
+                except OSError:
+                    pass
+                self._export_log = None
+            try:
+                ExportProgress(progress_path(Path(self._lerobot_path))).update(
+                    "转换失败", 0, state="error", error=str(exc), force=True, pid=None
+                )
+            except OSError:
+                pass
+
+    def _launch_lerobot_export(self) -> None:
         from . import topic_recorder as _tr
         from .capture_formats import lerobot_snapshot
         from .export_progress import ExportProgress, progress_path
@@ -173,7 +193,7 @@ class TopicRecorderCatalogMixin:
         self._export_state = "exporting"
         self._export_error = None
         log_path = self.path.with_suffix(".lerobot-export.log")
-        ExportProgress(progress_path(destination)).update("等待转换", 0, force=True, reset=True)
+        ExportProgress(progress_path(destination)).update("等待转换", 0, force=True, reset=True, pid=None, queued_by_pid=os.getpid())
         self._export_log = log_path.open("w", encoding="utf-8")
         fps, task = self.lerobot_fps, self.lerobot_task
         snapshot = lerobot_snapshot(self._active_metadata)
@@ -199,26 +219,24 @@ class TopicRecorderCatalogMixin:
         ]
         if self.record_hands is not None:
             command.extend(["--record-hands", self.record_hands])
+        # Export runs outside the ROS and video workers at lower priority.
+        if sys.platform.startswith("linux"):
+            command = ["nice", "-n", "10", *command]
+        self._export_process = _tr.subprocess.Popen(
+            command,
+            cwd=Path(__file__).resolve().parents[3],
+            stdout=self._export_log,
+            stderr=_tr.subprocess.STDOUT,
+            env=background_environment(),
+            start_new_session=(os.name == "posix"),
+        )
+        self._register_export_subprocess(self._export_process)
         try:
-            # Export runs outside the ROS and video workers at lower priority.
-            if sys.platform.startswith("linux"):
-                command = ["nice", "-n", "10", *command]
-            self._export_process = _tr.subprocess.Popen(
-                command,
-                cwd=Path(__file__).resolve().parents[3],
-                stdout=self._export_log,
-                stderr=_tr.subprocess.STDOUT,
-                env=background_environment(),
-                start_new_session=(os.name == "posix"),
-            )
-            self._register_export_subprocess(self._export_process)
-        except Exception as exc:
-            self._export_log.close()
-            self._export_log = None
-            self._export_state, self._export_error = "error", str(exc)
             ExportProgress(progress_path(destination)).update(
-                "转换失败", 0, state="error", error=str(exc), force=True
+                "等待转换", 0, force=True, pid=self._export_process.pid
             )
+        except OSError:
+            pass  # The child is live and owns subsequent progress updates.
 
     def _mark_bundle_export_pending(self) -> None:
         from .export_progress import ExportProgress, progress_path

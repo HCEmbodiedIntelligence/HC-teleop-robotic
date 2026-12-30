@@ -329,8 +329,12 @@ class TopicRecorder(TopicRecorderCatalogMixin, CorrectionSupport):
         with self._lifecycle_lock:
             if self.corrections:
                 raise ValueError("correction capture owns recording; exit the intervention session first")
+            if getattr(self, "_writer_faulted", False):
+                raise RuntimeError("MCAP writer faulted; restart recorder before reuse")
             self.ensure_disk_space_for_start()
             self.stop()
+            if getattr(self, "_writer_faulted", False):
+                raise RuntimeError("MCAP writer faulted; restart recorder before reuse")
             if self.status()["export_state"] == "exporting":
                 self._detach_export()
             if self.save_format in ("lerobot", "both"):
@@ -614,19 +618,40 @@ class TopicRecorder(TopicRecorderCatalogMixin, CorrectionSupport):
                                 or f"Failed to finish takeover times: {exc}"
                             )
                 self._finish_event.set()
-            if self._reusable:
-                while not self._finished_event.wait(timeout=0.1):
-                    if not process.is_alive():
-                        raise RuntimeError("MCAP slot exited before completing accepted data")
-            else:
-                process.join()
+            # A truncated multiprocessing pipe can block the writer inside recv,
+            # before its own drain watchdog can run. Bound *idle* time, not file size.
+            progress = (_counter_get(self._messages), time.monotonic())
+            while process.is_alive():
+                if self._reusable:
+                    if self._finished_event.wait(timeout=0.1):
+                        break
+                else:
+                    process.join(timeout=0.1)
+                written = _counter_get(self._messages)
+                if written != progress[0]:
+                    progress = (written, time.monotonic())
+                elif time.monotonic() - progress[1] >= 30 and process.is_alive():
+                    self._last_error = "MCAP writer unresponsive; restart recorder before reuse"
+                    self._writer_faulted = True
+                    process.terminate()
+                    process.join(timeout=2)
+                    if process.is_alive():
+                        process.kill()
+                        process.join(timeout=2)
+                    break
+            if self._reusable and not process.is_alive():
+                self._last_error = "MCAP slot exited before completing accepted data"
+                self._writer_faulted = True
+            if not self._reusable or not process.is_alive():
                 with self._lock:
                     self._process = None
             if process.exitcode not in (None, 0):
                 with self._lock:
                     self._last_error = f"MCAP writer exited with code {process.exitcode}"
             self.status()  # Drain writer errors before exporting a closed source.
-            evidence = read_capture_metadata(self.path)
+            if _counter_get(self._messages) < _counter_get(self._accepted):
+                self._last_error = self._last_error or "Incomplete MCAP: accepted records missing"
+            evidence = read_capture_metadata(self.path) if not self._last_error else {}
             with self._lock:
                 self._capture_evidence = evidence
             if takeover_write is not None:
