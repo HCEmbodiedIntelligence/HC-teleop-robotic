@@ -606,3 +606,219 @@ def test_vr_start_only_announces_a_running_capture(mcap_runtime, monkeypatch, in
         assert not writer.is_recording() and status["task_recording"]["stop_retry_pending"]
         assert event["kind"] == "recording_error"
         assert state["action"] == event["payload"]["action"] == "stop_failed"
+
+
+def test_status_between_writer_start_and_task_publication(mcap_runtime, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    task = mcap_runtime.recorder
+    writer = task.recorder
+    old = task.start("A")
+    task.stop()
+    read, start = writer.status, writer.start
+    idle_read, opened, resume_read, publish = (threading.Event() for _ in range(4))
+
+    def read_idle():
+        status = read()
+        monkeypatch.setattr(writer, "status", read)
+        idle_read.set()
+        assert resume_read.wait(10)
+        return status
+
+    def open_writer(*args, **kwargs):
+        path = start(*args, **kwargs)
+        opened.set()
+        assert publish.wait(10)
+        return path
+
+    monkeypatch.setattr(writer, "status", read_idle)
+    monkeypatch.setattr(writer, "start", open_writer)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        try:
+            reading = pool.submit(task.status)
+            assert idle_read.wait(10)
+            starting = pool.submit(task.start, "B")
+            assert opened.wait(10) and writer.is_recording()
+            resume_read.set()
+            snapshot = reading.result(timeout=2)
+            assert snapshot["path"] == old and not snapshot["recording"]
+            assert snapshot["task_recording"] is None
+        finally:
+            resume_read.set()
+            publish.set()
+        assert starting.result(timeout=10) == task.status()["path"]
+
+
+def test_continuous_task_changes_keep_stop_available(tmp_path):
+    writer = Mock(directory=tmp_path, save_format="mcap", corrections=None)
+    writer.is_recording.return_value = True
+    task = _active_task(writer, tmp_path / "A.mcap")
+    rotations = iter("BCD")
+
+    def rotate():
+        old = task.jobs[task.active]
+        name = next(rotations)
+        task.jobs[name] = dict(old, recording_id=name, path=str(tmp_path / (name + ".mcap")))
+        task.active = name
+        task._sync_active_snapshot()
+        return {"recording": True, "path": old["path"], "messages": 42}
+
+    writer.status.side_effect = rotate
+    state = task.status()
+    assert state["recording"] and state["task_recording"]["recording_id"] == "D"
+    assert state["path"] == str(tmp_path / "D.mcap") and state["active_file"] == "D.mcap"
+    assert "messages" not in state
+
+
+def test_local_same_path_cannot_replay_old_start_or_stop(tmp_path):
+    from middleware.core.recording.recording_controller import RecordingController, start_capture
+
+    writer = TopicRecorder({"directory": str(tmp_path), "format": "mcap"}, tmp_path)
+    runtime = SimpleNamespace(recorder=writer, ros=Mock(), emit=Mock(), storage_uploads=Mock())
+    controller = RecordingController(runtime)
+    try:
+        path, original = start_capture(writer, "take", {})
+        stopped = writer.stop()
+        writer.delete_recording("take.mcap")
+        new_path, current = start_capture(writer, "take.mcap", {})
+        assert new_path == path
+        assert controller.confirm_started(writer, "take.mcap", path, current) == "started"
+        runtime.emit.reset_mock()
+        runtime.ros.publish.reset_mock()
+        assert controller.confirm_started(writer, "take", path, original) == "replayed"
+        controller.notify_stopped(stopped)
+        runtime.emit.assert_not_called()
+        runtime.ros.publish.assert_not_called()
+        runtime.storage_uploads.enqueue_if_auto.assert_not_called()
+    finally:
+        writer.shutdown()
+
+
+@pytest.mark.parametrize("entry", ["http", "vr", "disk"])
+def test_late_stop_does_not_override_next_recording(mcap_runtime, monkeypatch, entry):
+    import asyncio
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+    from middleware.core.recording.recording_api import register_recording_routes
+    from middleware.core.recording.recording_controller import RecordingController, start_capture
+
+    runtime = mcap_runtime
+    task = runtime.recorder
+    controller = runtime.recording_controller = RecordingController(runtime)
+    old = task.start("A")
+    real_stop = task.stop
+
+    def stop_then_start(*args, **kwargs):
+        stopped = real_stop(*args, **kwargs)
+        monkeypatch.setattr(task, "stop", real_stop)
+        path, identity = start_capture(task, "B", {})
+        assert controller.confirm_started(task, "B", path, identity) == "started"
+        return stopped
+
+    async def http_stop():
+        app = web.Application()
+        register_recording_routes(app, None, runtime)
+        async with TestClient(TestServer(app)) as client:
+            response = await client.post("/api/recording/stop")
+            data = await response.json()
+            assert response.status == 200 and data["ok"] and data["status"]["path"] == old
+            assert data["superseded"] is True
+
+    monkeypatch.setattr(task, "stop", stop_then_start)
+    if entry == "http":
+        asyncio.run(http_stop())
+    elif entry == "vr":
+        controller.vr_stop()
+    else:
+        controller.emergency_stop_for_disk({"reason": "low disk"})
+    assert task.status()["active_file"] == "B.mcap"
+    assert [call.args[0]["kind"] for call in runtime.emit.call_args_list] == ["recording_started"]
+    runtime.ros.publish.assert_called_once()
+
+
+@pytest.mark.parametrize("replaced", [False, True])
+def test_delayed_local_stop_only_queues_the_original_file(tmp_path, replaced):
+    from middleware.core.recording.recording_controller import RecordingController
+
+    writer = TopicRecorder({"directory": str(tmp_path), "format": "mcap"}, tmp_path)
+    runtime = SimpleNamespace(recorder=writer, ros=Mock(), emit=Mock(), storage_uploads=Mock())
+    controller = RecordingController(runtime)
+    try:
+        writer.start("A")
+        first = writer.stop()
+        if replaced:
+            writer.delete_recording("A.mcap")
+            writer.start("A")
+            writer.stop()
+        writer.start("B")
+        second = writer.stop()
+        assert controller.notify_stopped(first) is False
+        runtime.emit.assert_not_called()
+        runtime.ros.publish.assert_not_called()
+        if replaced:
+            runtime.storage_uploads.enqueue_if_auto.assert_not_called()
+        else:
+            runtime.storage_uploads.enqueue_if_auto.assert_called_once_with(
+                ["A.mcap"], expected_files={"A.mcap": first.sealed_identity}
+            )
+        assert controller.notify_stopped(second) is True
+        runtime.emit.assert_called_once()
+        runtime.ros.publish.assert_called_once()
+        assert runtime.storage_uploads.enqueue_if_auto.call_args.args == (["B.mcap"],)
+    finally:
+        writer.shutdown()
+
+
+@pytest.mark.parametrize("replace_at", ["queue", "dispatch", "never"])
+def test_auto_upload_checks_sealed_file_after_waiting(tmp_path, monkeypatch, replace_at):
+    from pathlib import Path
+    from middleware.core.recording.recording_controller import RecordingController
+    from middleware.core.uploads.storage import GenericUploadManager
+
+    writer = TopicRecorder({"directory": str(tmp_path), "format": "mcap"}, tmp_path)
+    queue = GenericUploadManager(tmp_path / "storage", tmp_path)
+    runtime = SimpleNamespace(recorder=writer, ros=None, emit=Mock(), storage_uploads=queue)
+    controller = RecordingController(runtime)
+    try:
+        # Persist jobs without starting the dispatcher or contacting a target.
+        queue.create_target({"name": "test", "provider": "webdav", "set_default": True,
+                             "config": {"endpoint": "http://127.0.0.1:1"}})
+        queue.update_settings({"enabled": True, "auto_upload": True})
+        writer.start("A")
+        stopped = writer.stop()
+        path = Path(stopped["path"])
+
+        def replace():
+            replacement = path.with_suffix(".new")
+            replacement.write_bytes(bytes(path.stat().st_size))
+            replacement.replace(path)
+
+        enqueue = queue.enqueue
+        if replace_at == "queue":
+            def delayed(*args, **kwargs):
+                replace()
+                return enqueue(*args, **kwargs)
+            monkeypatch.setattr(queue, "enqueue", delayed)
+
+        controller.notify_stopped(stopped)
+        if replace_at == "queue":
+            assert not queue.list_jobs()
+            return
+        job, = queue.list_jobs()
+        queue.stop()
+        queue = GenericUploadManager(tmp_path / "storage", tmp_path)
+        if replace_at == "dispatch":
+            replace()
+        provider = Mock()
+        monkeypatch.setattr(queue, "_build_provider", lambda _: provider)
+        queue._run_job(job["id"], threading.Event(), threading.Event())
+        result, = queue.list_jobs()
+        if replace_at == "dispatch":
+            provider.upload_file.assert_not_called()
+            assert result["state"] == "failed" and result["error_code"] == "LOCAL_FILE_CHANGED"
+        else:
+            provider.upload_file.assert_called_once()
+            assert result["state"] == "completed"
+    finally:
+        queue.stop()
+        writer.shutdown()

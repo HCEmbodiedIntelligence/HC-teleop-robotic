@@ -49,6 +49,7 @@ from .mcap_writer_worker import (
     enqueue_records_batch,
 )
 from .recorder_catalog_mixin import TopicRecorderCatalogMixin
+from .recording_datasets import file_identity
 from .takeover_log import takeover_path
 
 _DEFAULT_WRITER_READY_TIMEOUT_SEC = 15.0
@@ -69,6 +70,23 @@ def _resolve_writer_ready_timeout_sec(config: dict[str, Any]) -> float:
     if not math.isfinite(value) or value <= 0.0:
         return _DEFAULT_WRITER_READY_TIMEOUT_SEC
     return value
+
+
+class _ClosedRecording(dict):
+    """Keep the sealed file identity local to the stop caller, out of JSON."""
+
+    def __init__(self, status, sealed_stat):
+        super().__init__(status)
+        self.sealed_identity = file_identity(sealed_stat) if sealed_stat is not None else None
+
+    def owns_file(self) -> bool:
+        if self.sealed_identity is None:
+            return False
+        try:
+            current = Path(self["path"]).lstat()
+        except OSError:
+            return False
+        return file_identity(current) == self.sealed_identity
 
 
 class TopicRecorder(TopicRecorderCatalogMixin, CorrectionSupport):
@@ -181,6 +199,7 @@ class TopicRecorder(TopicRecorderCatalogMixin, CorrectionSupport):
         self._ready_event = self._mp.Event()
         self._process: Any = None
         self._lifecycle_lock = threading.RLock()
+        self._capture_generation = 0
         self._lock = threading.Lock()
         self._last_error: str | None = None
         self._active_metadata: dict[str, str] = {}
@@ -322,10 +341,26 @@ class TopicRecorder(TopicRecorderCatalogMixin, CorrectionSupport):
                     pass
             self._signal_export_subprocess(signal.SIGCONT)
 
+    def start_for_notification(self, filename, metadata):
+        # File names and reusable writer PIDs can both outlive one capture.
+        receipt = {}
+        path = self.start(filename, metadata, _receipt=receipt)
+        return path, receipt["generation"]
+
+    def confirm_stop(self, stopped, notify):
+        """Serialize stop events against starts, including a reused file name."""
+        with self._lifecycle_lock:
+            if stopped.get("capture_generation") != self._capture_generation or self.is_recording():
+                return False
+            notify()
+            return True
+
     def start(
         self,
         filename: str = "",
         metadata: dict[str, Any] | None = None,
+        *,
+        _receipt: dict | None = None,
     ) -> str:
         with self._lifecycle_lock:
             if self.corrections:
@@ -532,7 +567,10 @@ class TopicRecorder(TopicRecorderCatalogMixin, CorrectionSupport):
                     self.stop()
                     raise
             with self._ingress_lock:
+                self._capture_generation += 1
                 self._accepting_event.set()
+            if _receipt is not None:
+                _receipt["generation"] = self._capture_generation
             return str(self.path)
 
     def request_capture_stop(self):
@@ -683,13 +721,14 @@ class TopicRecorder(TopicRecorderCatalogMixin, CorrectionSupport):
             # historical MCAP files do not get opened on every refresh. Cache the
             # one file that just closed, including its embedded robot metadata, so
             # the compact row is complete immediately and after a server restart.
+            sealed_stat = None
             if self.path is not None and not last_error and self.path.is_file():
                 try:
-                    stat = self.path.stat()
+                    sealed_stat = self.path.stat()
                     cache_key = "file:" + str(self.path.resolve())
                     self._cached_inspection(
                         cache_key,
-                        (stat.st_size, stat.st_mtime_ns),
+                        (sealed_stat.st_size, sealed_stat.st_mtime_ns),
                         lambda: _inspect_mcap_file(self.path),
                         self._inspection_cache_path(self.path),
                     )
@@ -706,7 +745,7 @@ class TopicRecorder(TopicRecorderCatalogMixin, CorrectionSupport):
                 and not last_error
             ):
                 self._mark_bundle_export_pending()
-            return self.status()
+            return _ClosedRecording(self.status(), sealed_stat)
 
     def close_writer(self):
         with self._lifecycle_lock:
@@ -788,6 +827,7 @@ class TopicRecorder(TopicRecorderCatalogMixin, CorrectionSupport):
             active = self._accepting_event.is_set() and process is not None and process.is_alive()
             return {
                 "recording": active,
+                "capture_generation": self._capture_generation,
                 "path": str(path) if path else "",
                 "active_file": path.name if path and active else "",
                 "corrections": self.corrections.status() if self.corrections else None,

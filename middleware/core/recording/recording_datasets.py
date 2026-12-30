@@ -14,6 +14,11 @@ from .takeover_log import read_dagger_info, takeover_file
 MAX_BATCH_DOWNLOAD_SELECTION = 10_000
 
 
+def file_identity(stat) -> list[int]:
+    """JSON-stable identity for a sealed local recording across queue restarts."""
+    return [stat.st_dev, stat.st_ino, stat.st_ctime_ns, stat.st_size]
+
+
 def resolve_dataset(directory: Path, identifier: str) -> Path:
     """Keep file IDs distinct from dataset IDs, rejecting traversal and symlinks."""
     prefix = next((p for p in ('lerobot:', 'bundle:') if identifier.startswith(p)), '')

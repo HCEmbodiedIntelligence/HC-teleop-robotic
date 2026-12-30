@@ -109,7 +109,11 @@
     // crypto.randomUUID is unavailable on many LAN HTTP origins.
     return Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('');
   }
-  window.platformRecordingStopped = () => { requestId = null; void refreshRecords(); };
+  window.platformRecordingStopped = expectedRequestId => {
+    if (expectedRequestId !== undefined && expectedRequestId !== requestId) return;
+    requestId = null;
+    void refreshRecords();
+  };
   window.platformRecordingStatus = recording => {
     active = Boolean(recording?.recording);
     const task = recording?.task_recording?.binding?.task;

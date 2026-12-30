@@ -239,7 +239,7 @@ def configure_publication_capture(runtime: Any, recorder: Any) -> None:
 
 
 def start_capture(recorder, filename, metadata, *selection):
-    """Task recorders can replay a completed request; keep its original ID."""
+    """Keep the resolved task ID or the local writer generation."""
     if callable(getattr(type(recorder), "start_for_notification", None)):
         return recorder.start_for_notification(filename, metadata, *selection)
     return recorder.start(filename, metadata, *selection), None
@@ -311,7 +311,8 @@ class RecordingController:
         # and stops with its own lifecycle lock.
         with getattr(recorder, "_lifecycle_lock", nullcontext()):
             status = recorder.status()
-            if not status.get("recording") or status.get("path") != path:
+            if (not status.get("recording") or status.get("path") != path
+                    or status.get("capture_generation") != recording_id):
                 return "replayed"
             notify()
             return "started"
@@ -327,11 +328,24 @@ class RecordingController:
         self._runtime.emit(envelope("recording_error", "middleware", payload), ["websocket", "udp"])
         return payload
 
-    def notify_stopped(self, stopped_status: Any) -> None:
+    def notify_stopped(self, stopped_status: Any, *, storage=None) -> bool:
+        """Return whether the completed stop still describes the live recorder."""
         if isinstance(stopped_status, dict) and stopped_status.get("error"):
-            self.notify_stop_failed(str(stopped_status["error"]))
-            return
-        self.publish_state({"recording": False, "status": stopped_status})
+            self.notify_stop_failed(str(stopped_status["error"]), storage=storage)
+            return False
+
+        def notify():
+            self._publish_stopped(stopped_status, storage)
+
+        recorder = self._runtime.recorder
+        current = True
+        if callable(getattr(type(recorder), "confirm_stop", None)):
+            current = recorder.confirm_stop(stopped_status, notify)
+        else:
+            notify()
+
+        # An old file still needs its local handoff even if a different file
+        # has started. Keep potentially slow storage work outside the lock.
         if (
             getattr(self._runtime, "platform", None) is None
             and getattr(self._runtime, "storage_uploads", None) is not None
@@ -340,11 +354,19 @@ class RecordingController:
             from pathlib import Path
 
             raw_path = stopped_status.get("path") or stopped_status.get("last_file")
-            if raw_path:
+            owns_file = getattr(stopped_status, "owns_file", None)
+            if raw_path and (owns_file() if owns_file else current):
                 try:
-                    self._runtime.storage_uploads.enqueue_if_auto([Path(str(raw_path)).name])
+                    name = Path(str(raw_path)).name
+                    identity = getattr(stopped_status, "sealed_identity", None)
+                    options = {"expected_files": {name: identity}} if identity else {}
+                    self._runtime.storage_uploads.enqueue_if_auto([name], **options)
                 except Exception:
                     pass
+        return current
+
+    def _publish_stopped(self, stopped_status, storage_snapshot):
+        self.publish_state({"recording": False, "status": stopped_status})
         self._runtime.emit(
             envelope(
                 "recording_stopped",
@@ -354,6 +376,25 @@ class RecordingController:
                     "status": stopped_status,
                     "action": "stop",
                     "message": "Recording stopped",
+                },
+            ),
+            ["websocket", "udp"],
+        )
+        if storage_snapshot is None:
+            return
+        reason = str(storage_snapshot.get("reason") or "磁盘空间严重不足，触发自动停录保护")
+        code = str(storage_snapshot.get("code") or "DISK_SPACE_CRITICAL")
+        self._runtime.emit(
+            envelope(
+                "recording_error",
+                "middleware",
+                {
+                    "recording": False,
+                    "action": "disk_auto_stopped",
+                    "code": code,
+                    "reason": reason,
+                    "error": reason,
+                    "storage": storage_snapshot,
                 },
             ),
             ["websocket", "udp"],
@@ -473,25 +514,7 @@ class RecordingController:
             self._runtime._log("error", f"Failed to auto-stop recording on critical disk: {exc}")
             self.notify_stop_failed("磁盘空间不足，自动停录失败，请检查停录状态和原始文件", storage=storage_snapshot)
             return
-        if isinstance(stopped_status, dict) and stopped_status.get("error"):
-            self.notify_stop_failed(str(stopped_status["error"]), storage=storage_snapshot)
-            return
-        self.notify_stopped(stopped_status)
-        self._runtime.emit(
-            envelope(
-                "recording_error",
-                "middleware",
-                {
-                    "recording": False,
-                    "action": "disk_auto_stopped",
-                    "code": code,
-                    "reason": reason,
-                    "error": reason,
-                    "storage": storage_snapshot,
-                },
-            ),
-            ["websocket", "udp"],
-        )
+        self.notify_stopped(stopped_status, storage=storage_snapshot)
 
     def vr_stop(self) -> None:
         recorder = self._runtime.recorder

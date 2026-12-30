@@ -264,3 +264,88 @@ test('syncUploadFormatOptions updates backend even when select already defaults 
     assert.equal(uploadFormat, 'mcap');
   } finally { dom.window.close(); }
 });
+
+async function recordingPage(t) {
+  const root = path.resolve(__dirname, '../middleware/core/static');
+  const read = file => fs.readFileSync(path.join(root, file), 'utf8');
+  const dom = new JSDOM(withPlatformMarkup(read('index.html')), {
+    url: 'http://robot.example/', runScripts: 'outside-only', pretendToBeVisual: true,
+  });
+  t.after(() => dom.window.close());
+  const w = dom.window;
+  const byId = id => w.document.getElementById(id);
+  const responses = {
+    '/api/platform/status': { uploads_enabled: false, recording_selection: { mode: 'local' } },
+    '/api/recording/precheck': { ready: true },
+    '/api/recording/start': { ok: true, recording: true, path: 'A.mcap' },
+    '/api/recording/stop': { ok: true, recording: false, status: { messages: 42 } },
+    '/api/status': { recording: { recording: false } },
+  };
+  w.setInterval = () => 1;
+  w.WebSocket = class { readyState = 1; };
+  w.HTMLDialogElement.prototype.close = function() { this.open = false; };
+  w.fetch = async (url, options) => ({
+    ok: true, json: async () => typeof responses[url] === 'function' ? responses[url](options) : responses[url] || {},
+  });
+  w.eval(read('platform_panel.js'));
+  await w.platformRecordingSelection();
+  await w.eval(read('app.js'));
+  return { w, responses, byId, requestId: async () => (await w.platformRecordingSelection()).request_id };
+}
+
+test('a replayed start reports the previous capture and releases only its own request ID', async t => {
+  const { responses, byId, requestId } = await recordingPage(t);
+  const previous = await requestId();
+  responses['/api/recording/start'] = { ok: true, replayed: true, recording: false, path: 'A.mcap' };
+  responses['/api/status'] = { recording: { recording: true, path: 'B.mcap' } };
+  await byId('startRecordingBtn').onclick();
+  assert.doesNotMatch(byId('toast').textContent, /已开始/);
+  assert.match(byId('toast').textContent, /已结束.*A\.mcap/);
+  assert.match(byId('recordingMeta').textContent, /B\.mcap/);
+  assert.equal(byId('stopRecordingBtn').disabled, false);
+  assert.notEqual(await requestId(), previous);
+});
+
+test('a late replay cannot retire an ID issued while the start request was pending', async t => {
+  const { w, responses, byId, requestId } = await recordingPage(t);
+  const previous = await requestId();
+  let sent, current;
+  responses['/api/recording/start'] = async options => {
+    sent = JSON.parse(options.body).selection.request_id;
+    w.platformRecordingStopped();
+    current = await requestId();
+    return { ok: true, replayed: true, recording: false, path: 'A.mcap' };
+  };
+  await byId('startRecordingBtn').onclick();
+  assert.equal(sent, previous);
+  assert.notEqual(current, previous);
+  assert.equal(await requestId(), current);
+  assert.doesNotMatch(byId('toast').textContent, /已开始/);
+});
+
+test('a superseded stop only describes the previous capture and preserves the new request ID', async t => {
+  const { responses, byId, requestId } = await recordingPage(t);
+  const current = await requestId();
+  responses['/api/recording/stop'].superseded = true;
+  responses['/api/status'] = { recording: { recording: true, path: 'B.mcap' } };
+  await byId('stopRecordingBtn').onclick();
+  assert.match(byId('toast').textContent, /上一段.*42/);
+  assert.equal(await requestId(), current);
+  assert.match(byId('recordingMeta').textContent, /B\.mcap/);
+  assert.equal(byId('stopRecordingBtn').disabled, false);
+});
+
+test('ordinary start and stop still announce success and reset the request ID on stop', async t => {
+  const { responses, byId, requestId } = await recordingPage(t);
+  const initial = await requestId();
+  responses['/api/status'] = { recording: { recording: true, path: 'A.mcap' } };
+  await byId('startRecordingBtn').onclick();
+  assert.match(byId('toast').textContent, /已开始话题录制.*A\.mcap/);
+  assert.equal(await requestId(), initial);
+  assert.equal(byId('stopRecordingBtn').disabled, false);
+  responses['/api/status'] = { recording: { recording: false } };
+  await byId('stopRecordingBtn').onclick();
+  assert.match(byId('toast').textContent, /话题录制已停止.*42/);
+  assert.notEqual(await requestId(), initial);
+  assert.equal(byId('stopRecordingBtn').disabled, true);
+});

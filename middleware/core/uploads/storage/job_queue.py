@@ -12,6 +12,7 @@ from uuid import uuid4
 from ...recording.recording_datasets import (
     archive_dataset,
     dataset_files,
+    file_identity,
     resolve_dataset,
 )
 from ...recording.takeover_log import takeover_file
@@ -94,6 +95,7 @@ class StorageJobQueueMixin:
         target_id: str | None = None,
         remote_dir: str | None = None,
         upload_mode: str | None = None,
+        _expected_files: dict[str, list[int]] | None = None,
     ) -> dict[str, Any]:
         items = [datasets] if isinstance(datasets, str) else list(datasets or [])
         if not items or not all(isinstance(i, str) and i.strip() for i in items):
@@ -219,6 +221,18 @@ class StorageJobQueueMixin:
                 "updated_at": now,
             }
             with self._lock:
+                # A stop receipt may have waited behind another job. Resolve
+                # its name again only if the original file still owns it.
+                if _expected_files is not None:
+                    expected = _expected_files.get(raw_id)
+                    try:
+                        matches = expected == file_identity(local_target.lstat())
+                    except OSError:
+                        matches = False
+                    if not matches:
+                        failed.append({"dataset_id": identifier, "error": "录制文件已更换或移除"})
+                        continue
+                    file_entries[0]["sealed_identity"] = expected
                 self._jobs[job_id] = job
                 self._prune_terminal_jobs_locked()
                 self._save_job_locked(job)
@@ -228,7 +242,9 @@ class StorageJobQueueMixin:
             self._wake.set()
         return {"ok": not failed, "jobs": created, "failed": failed}
 
-    def enqueue_if_auto(self, identifiers: list[str]) -> list[dict[str, Any]]:
+    def enqueue_if_auto(
+        self, identifiers: list[str], *, expected_files: dict[str, list[int]] | None = None
+    ) -> list[dict[str, Any]]:
         """Auto-enqueue newly finalized local recordings if auto_upload is active."""
         with self._lock:
             settings = self._state["settings"]
@@ -249,7 +265,7 @@ class StorageJobQueueMixin:
         if not fresh:
             return []
         try:
-            res = self.enqueue(fresh, target_id=target_id)
+            res = self.enqueue(fresh, target_id=target_id, _expected_files=expected_files)
             return res.get("jobs", [])
         except StorageError as exc:
             logger.warning("Auto-upload skipped: %s", exc.message)
@@ -474,6 +490,14 @@ class StorageJobQueueMixin:
                             last_speed_bytes = total_sent
                         current_job["updated_at"] = _iso_now()
 
+                # The queue may have been paused or restored from SQLite.
+                # Never resume the old upload against a replacement capture.
+                if entry.get("sealed_identity") is not None:
+                    if file_identity(local_path.lstat()) != entry["sealed_identity"]:
+                        raise StorageError(
+                            "LOCAL_FILE_CHANGED", "录制文件已更换，请重新确认上传内容",
+                            retryable=False,
+                        )
                 provider.upload_file(
                     local_path,
                     remote_file_path,

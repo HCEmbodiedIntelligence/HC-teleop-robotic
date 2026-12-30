@@ -555,7 +555,12 @@ export async function init() {
         method: 'POST',
         body: JSON.stringify({ force, selection }),
       });
-      toast(`已开始话题录制：${result.path}`);
+      if (result.replayed || result.recording === false) {
+        if (selection?.request_id) window.platformRecordingStopped?.(selection.request_id);
+        toast(`该请求对应的录制已结束（${result.path}），本次未启动新录制`);
+      } else {
+        toast(`已开始话题录制：${result.path}`);
+      }
       await refreshStatus({ background: true });
     } catch (error) {
       toast(`启动录制失败：${error.message}`, true);
@@ -585,8 +590,12 @@ export async function init() {
     $('#stopRecordingBtn').onclick=async()=>{
       try {
         const result=await api('/api/recording/stop',{method:'POST'});
-        window.platformRecordingStopped?.();
-        toast(`话题录制已停止，本次共录制 ${result.status?.messages||0} 条消息`);
+        if (result.superseded) {
+          toast(`上一段录制已停止，共录制 ${result.status?.messages||0} 条消息`);
+        } else {
+          window.platformRecordingStopped?.();
+          toast(`话题录制已停止，本次共录制 ${result.status?.messages||0} 条消息`);
+        }
         await refreshStatus({ background: true });
       } catch(error){toast(`停止录制失败：${error.message}`,true);}
     };

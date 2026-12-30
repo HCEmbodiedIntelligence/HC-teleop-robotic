@@ -853,6 +853,15 @@ class TaskRecorder(CorrectionSupport):
             notify()
             return 'started'
 
+    def confirm_stop(self, stopped, notify):
+        with self.lock:
+            if self.active:
+                return False
+            if callable(getattr(type(self.recorder), 'confirm_stop', None)):
+                return self.recorder.confirm_stop(stopped, notify)
+            notify()
+            return True
+
     def _read_active_snapshot(self):
         status_lock = self.__dict__.get('_status_lock')
         if status_lock is not None:
@@ -871,19 +880,23 @@ class TaskRecorder(CorrectionSupport):
         for _ in range(3):
             revision, before = self._read_active_snapshot()
             writer_status = self.recorder.status()
-            capturing = self._capture_active()
+            # Do not re-sample is_recording() after reading the path. Another
+            # writer can already be accepting while its task is still starting.
+            capturing = bool(writer_status.get('recording'))
             current, active_snap = self._read_active_snapshot()
             if current == revision and before is active_snap:
                 break
         else:
             # Under sustained churn don't attach stale writer data to a new task.
-            writer_status = {'path': '', 'active_file': ''}
-            capturing = False
+            capturing = bool(active_snap and active_snap['state'] == 'recording')
+            path = active_snap.get('path', '') if active_snap else ''
+            writer_status = {'path': path, 'active_file': Path(path).name if capturing else ''}
         task_job = copy.deepcopy(active_snap) if active_snap is not None else None
         return {
             **writer_status,
             'task_recording': task_job,
-            'recording': capturing or bool(task_job and task_job.get('stop_retry_pending')),
+            'recording': capturing or bool(task_job and task_job.get('stop_retry_pending'))
+                         or bool(correction_status and correction_status.get('active')),
             'recording_selection': selection,
             'corrections': correction_status,
         }

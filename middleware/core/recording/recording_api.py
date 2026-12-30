@@ -347,10 +347,11 @@ def register_recording_routes(
             return web.json_response(
                 {"ok": False, "reason": reason, **payload}, status=507 if full else 500
             )
-        controller.notify_stopped(rec_status)
-        return web.json_response(
-            {"ok": True, "recording": False, "status": rec_status}
-        )
+        current = await asyncio.to_thread(controller.notify_stopped, rec_status)
+        payload = {"ok": True, "recording": False, "status": rec_status}
+        if not current:
+            payload["superseded"] = True
+        return web.json_response(payload)
 
     async def get_recording_status(_request: web.Request) -> web.Response:
         if runtime.recorder is None:
