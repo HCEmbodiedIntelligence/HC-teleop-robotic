@@ -922,6 +922,9 @@ def test_systemd_slice_placement_mover_install_fence_and_rtprio_activation(tmp_p
     adapters_sh = (repo_root / "adapters/start.sh").read_text(encoding="utf-8")
     middleware_sh = (repo_root / "middleware/start.sh").read_text(encoding="utf-8")
     assert "--slice hc-rt.slice" in adapters_sh
+    assert 'SOLVER_SLICE=(--slice hc-support.slice)' in adapters_sh
+    assert 'elif nice -n' in adapters_sh
+    assert adapters_sh.count('"${SOLVER_SLICE[@]}"') == 3
     assert "--slice hc-support.slice" in adapters_sh
     assert "--slice hc-media.slice" in middleware_sh
     assert "--slice hc-background.slice" in middleware_sh

@@ -149,18 +149,22 @@ elif [[ "${HC_JOURNAL_PIPE:-1}" != "0" && -S /run/systemd/journal/socket ]] && c
 fi
 
 SOLVER_NICE_PREFIX=()
-if nice -n "${HC_V23_NICE:--15}" true >/dev/null 2>&1; then
+SOLVER_SLICE=(--slice hc-rt.slice)
+if [[ "${CONTROL_BACKEND}" == motion ]]; then
+  # Only the nested motion control node may enter the isolated slice.
+  SOLVER_SLICE=(--slice hc-support.slice)
+elif nice -n "${HC_V23_NICE:--15}" true >/dev/null 2>&1; then
   SOLVER_NICE_PREFIX=(nice -n "${HC_V23_NICE:--15}")
 fi
 SOLVER_LOG="${LOG_DIR}/${CONTROL_BACKEND}_solver.log"
 if [[ "${_HC_JOURNAL_MODE}" == "systemd" ]]; then
-  setsid "${SOLVER_NICE_PREFIX[@]}" /usr/bin/python3 "${PROJECT_ROOT}/tools/runtime/process_supervisor.py" --parent "$$" --slice hc-rt.slice --slice-tag "hc-${CONTROL_BACKEND}-solver" -- "${CONTROLLER_COMMAND[@]}" \
+  setsid "${SOLVER_NICE_PREFIX[@]}" /usr/bin/python3 "${PROJECT_ROOT}/tools/runtime/process_supervisor.py" --parent "$$" "${SOLVER_SLICE[@]}" --slice-tag "hc-${CONTROL_BACKEND}-solver" -- "${CONTROLLER_COMMAND[@]}" \
     > >(trap '' HUP INT TERM; exec tee --output-error=warn "${SOLVER_LOG}" /dev/null 2>/dev/null) 2>&1 &
 elif [[ "${_HC_JOURNAL_MODE}" == "pipe" ]]; then
-  setsid "${SOLVER_NICE_PREFIX[@]}" /usr/bin/python3 "${PROJECT_ROOT}/tools/runtime/process_supervisor.py" --parent "$$" --slice hc-rt.slice --slice-tag "hc-${CONTROL_BACKEND}-solver" -- "${CONTROLLER_COMMAND[@]}" \
+  setsid "${SOLVER_NICE_PREFIX[@]}" /usr/bin/python3 "${PROJECT_ROOT}/tools/runtime/process_supervisor.py" --parent "$$" "${SOLVER_SLICE[@]}" --slice-tag "hc-${CONTROL_BACKEND}-solver" -- "${CONTROLLER_COMMAND[@]}" \
     > >(trap '' HUP INT TERM; exec tee --output-error=warn "${SOLVER_LOG}" >(trap '' HUP INT TERM; exec systemd-cat -t "hc-${CONTROL_BACKEND}-solver") >/dev/null 2>/dev/null) 2>&1 &
 else
-  setsid "${SOLVER_NICE_PREFIX[@]}" /usr/bin/python3 "${PROJECT_ROOT}/tools/runtime/process_supervisor.py" --parent "$$" --slice hc-rt.slice --slice-tag "hc-${CONTROL_BACKEND}-solver" -- "${CONTROLLER_COMMAND[@]}" \
+  setsid "${SOLVER_NICE_PREFIX[@]}" /usr/bin/python3 "${PROJECT_ROOT}/tools/runtime/process_supervisor.py" --parent "$$" "${SOLVER_SLICE[@]}" --slice-tag "hc-${CONTROL_BACKEND}-solver" -- "${CONTROLLER_COMMAND[@]}" \
     >"${SOLVER_LOG}" 2>&1 &
 fi
 SOLVER_PID="$!"

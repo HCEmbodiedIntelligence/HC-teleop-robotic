@@ -127,6 +127,10 @@ _forward_motion_sig() {
 trap '_forward_motion_sig' INT TERM
 ros2 launch "${PROJECT_ROOT}/tools/motion.launch.py" "${ARGS[@]}" "$@" &
 _LAUNCH_PID=$!
-_rc=0
-wait "${_LAUNCH_PID}" || _rc=$?
+# A trapped signal interrupts wait before launch has reaped its nodes.
+while true; do
+  _rc=0
+  wait "${_LAUNCH_PID}" || _rc=$?
+  kill -0 "${_LAUNCH_PID}" 2>/dev/null || break
+done
 exit "${_rc}"
