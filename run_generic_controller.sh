@@ -15,7 +15,7 @@ if [[ "${_HC_CALLER_V23_SET}" == "1" && -z "${_HC_CALLER_V23_RAW//[[:space:]]/}"
 fi
 source "${PROJECT_ROOT}/tools/runtime/motion_paths.sh"
 CONTROLLER_PREFIX="${HC_CONTROLLER_PREFIX:-${HOME:+${HOME}/miniconda3/envs/hc-teleop-controller}}"
-MIDDLEWARE_CONFIG="${HC_MIDDLEWARE_CONFIG:-${SCRIPT_DIR}/middleware/config.yaml}"
+MIDDLEWARE_CONFIG="${HC_MIDDLEWARE_CONFIG:-${HC_DEFAULT_MIDDLEWARE_CONFIG}}"
 export PYTHONPATH="${SCRIPT_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
 ROBOT_CONFIG_ROOT="${HC_ROBOT_CONFIG_ROOT:-$(/usr/bin/python3 -m middleware.profile_cli root --config "${MIDDLEWARE_CONFIG}")}"
 ROBOT_NAME="${HC_ROBOT_NAME:-$(/usr/bin/python3 -m middleware.profile_cli active --config "${MIDDLEWARE_CONFIG}")}"

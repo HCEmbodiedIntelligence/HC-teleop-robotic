@@ -17,6 +17,18 @@ _REPO_RUNTIME_ROOTS = (
 )
 
 
+def site_root() -> Path:
+    return Path(os.environ.get("HC_TELEOP_CONFIG_DIR") or Path.home() / "HC-teleop-config").expanduser().resolve()
+
+
+def default_config_path() -> Path:
+    explicit = os.environ.get("HC_MIDDLEWARE_CONFIG")
+    if explicit:
+        return Path(explicit).expanduser().resolve()
+    site = site_root() / "middleware/config.yaml"
+    return site if site.is_file() else REPO_DEFAULT_CONFIG_PATH
+
+
 def _path_is_writable_or_creatable(path: Path) -> bool:
     try:
         probe = path
@@ -51,6 +63,11 @@ def resolve_runtime_path(raw: str | Path, config_dir: Path) -> Path:
         return path.resolve()
     candidate = (Path(config_dir) / path).resolve()
     runtime_root = resolve_runtime_root()
+    site = site_root()
+    if Path(config_dir).resolve() == site / "middleware":
+        for prefix in (site / "runtime", site / "middleware/runtime"):
+            if candidate.is_relative_to(prefix):
+                return runtime_root / candidate.relative_to(prefix)
     if runtime_root != _REPO_RUNTIME_ROOTS[0]:
         for repo_rt in _REPO_RUNTIME_ROOTS:
             if candidate == repo_rt:
@@ -101,6 +118,8 @@ def resolve_local_state_path(config_path: str | Path) -> Path | None:
     if env_override:
         return Path(env_override).expanduser().resolve()
     resolved = Path(config_path).expanduser().resolve()
+    if resolved == site_root() / "middleware/config.yaml":
+        return site_root() / "state/local_state.yaml"
     if resolved == REPO_DEFAULT_CONFIG_PATH:
         return (resolve_runtime_root() / "local_state.yaml").resolve()
     return None

@@ -143,6 +143,7 @@ class MiddlewareRuntime:
 
     def __init__(self, config: dict[str, Any], config_dir: Path):
         self.config = copy.deepcopy(config)
+        self._configured_domain = config.get("ros", {}).get("domain_id", 14)
         self.config_dir = config_dir
         self.ros: RosBridge | None = None
         self.recording_ros: RosRecordingExecutor | None = None
@@ -692,9 +693,15 @@ class MiddlewareRuntime:
             diagnostics = getattr(self, "diagnostics", None)
             if callable(getattr(diagnostics, "mark_runtime_restart", None)):
                 diagnostics.mark_runtime_restart()
-            self.config = copy.deepcopy(config)
+            # A recovery or unrelated web save must keep the effective site
+            # domain, even when the host YAML still contains a factory default.
+            incoming_domain = config["ros"]["domain_id"]
             if self.control_runtime is not None and self.control_runtime.enabled:
-                os.environ["ROS_DOMAIN_ID"] = str(config["ros"]["domain_id"])
+                changed = incoming_domain != self._configured_domain
+                domain = incoming_domain if changed else self.config["ros"]["domain_id"]
+                os.environ["ROS_DOMAIN_ID"] = os.environ.get("HC_ROS_DOMAIN_ID") or str(domain)
+            self._configured_domain = incoming_domain
+            self.config = copy.deepcopy(config)
             await self.start()
 
     def _configure_publication_capture(self, recorder: Any) -> None:

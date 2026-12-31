@@ -1,0 +1,8 @@
+#!/bin/bash
+set -eu
+dpkg-maintscript-helper rm_conffile /etc/default/hc-teleop -- "$@"
+if [[ "${1:-}" == remove || "${1:-}" == purge ]]; then
+  if [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null; then
+    systemctl daemon-reload || true
+  fi
+fi

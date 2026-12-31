@@ -3,19 +3,19 @@ Description=HC Teleop Robotic Middleware & Control Stack
 Documentation=file://@PREFIX@/README.md
 After=network-online.target systemd-journald.service watchdog-camera-driver.service hc-x1.service
 Wants=network-online.target
+StartLimitIntervalSec=120
+StartLimitBurst=5
 
 [Service]
 Type=simple
 User=@SERVICE_USER@
-Group=@SERVICE_USER@
 WorkingDirectory=@PREFIX@
-EnvironmentFile=-/etc/default/hc-teleop
 Environment=HC_TELEOP_RUNTIME_DIR=/var/lib/hc-teleop-robotic
 Environment=HC_TELEOP_DEPS_DIR=@PREFIX@/.deps
 Environment=HC_MOTION_INSTALL=@PREFIX@/install_motion
-ExecStart=@PREFIX@/run.sh teleop
+ExecStart=/usr/bin/python3 -I -B @PREFIX@/tools/packaging/site_config.py launch
 Restart=on-failure
-RestartSec=3
+RestartSec=10
 TimeoutStopSec=20
 KillMode=control-group
 StandardOutput=journal

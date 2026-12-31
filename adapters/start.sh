@@ -7,7 +7,7 @@ PROJECT_ROOT="$(cd -- "${COMPONENT_DIR}/.." && pwd)"
 source "${PROJECT_ROOT}/tools/runtime/common_env.sh"
 hc_init_runtime_paths "${PROJECT_ROOT}"
 source "${PROJECT_ROOT}/tools/runtime/motion_paths.sh"
-MIDDLEWARE_CONFIG="${HC_MIDDLEWARE_CONFIG:-${PROJECT_ROOT}/middleware/config.yaml}"
+MIDDLEWARE_CONFIG="${HC_MIDDLEWARE_CONFIG:-${HC_DEFAULT_MIDDLEWARE_CONFIG}}"
 LOG_DIR=""
 PIDS=()
 _CLEANED=0

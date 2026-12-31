@@ -72,6 +72,7 @@ def find_topology_env_file(repo_root: Path | None = None) -> Path | None:
     explicit = os.environ.get("HC_CPU_TOPOLOGY_FILE", "").strip()
     if explicit:
         candidates.append(Path(explicit))
+    candidates.append(Path(os.environ.get("HC_TELEOP_CONFIG_DIR") or Path.home() / "HC-teleop-config") / "cpu_topology.env")
     candidates.append(Path("/etc/hc-robot/cpu_topology.env"))
     try:
         candidates.append(Path.home() / ".config" / "hc-robot" / "cpu_topology.env")

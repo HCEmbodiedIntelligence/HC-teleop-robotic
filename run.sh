@@ -24,6 +24,11 @@ set -euo pipefail
 # 解析脚本自身所在目录的绝对路径作为项目根目录，先展开符号链接（支持 /usr/bin/hc-teleop -> /opt/hc-teleop-robotic/run.sh）
 _RUN_SH_PATH="$(readlink -f -- "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")"
 PROJECT_ROOT="$(cd -- "$(dirname -- "${_RUN_SH_PATH}")" && pwd -P)"
+# Apply the same per-user site environment to the CLI and the installed service.
+if [[ "${1:-}" == teleop && "$EUID" != 0 && "${HC_SITE_ENV_LOADED:-}" != 1 &&
+      -f "${HC_TELEOP_CONFIG_DIR:-${HOME}/HC-teleop-config}/hc-teleop" ]]; then
+  exec /usr/bin/python3 -I -B "${PROJECT_ROOT}/tools/packaging/site_config.py" cli "$@"
+fi
 if [[ -f "${PROJECT_ROOT}/tools/runtime/common_env.sh" ]]; then
   source "${PROJECT_ROOT}/tools/runtime/common_env.sh"
   hc_init_runtime_paths "${PROJECT_ROOT}"
@@ -77,7 +82,7 @@ fi
 # 默认运行模式为 middleware（仅启动中间件，不自动拉起控制层和仿真器）
 MODE="middleware"
 # 中间件配置文件路径：优先使用环境变量 HC_MIDDLEWARE_CONFIG，否则默认为 middleware/config.yaml
-MIDDLEWARE_CONFIG="${HC_MIDDLEWARE_CONFIG:-${PROJECT_ROOT}/middleware/config.yaml}"
+MIDDLEWARE_CONFIG="${HC_MIDDLEWARE_CONFIG:-${HC_DEFAULT_MIDDLEWARE_CONFIG:-${PROJECT_ROOT}/middleware/config.yaml}}"
 EXPLICIT_PROFILE_ARGS=()
 [[ -z "${HC_MIDDLEWARE_CONFIG:-}" ]] || EXPLICIT_PROFILE_ARGS+=(--explicit-profile)
 # 是否开启无头仿真模式（不弹出 PyBullet GUI 窗口，仅 sim 模式有效）
@@ -337,7 +342,11 @@ hc_resolve_ros_domains "${MIDDLEWARE_CONFIG}"
 # A bound workstation starts its existing managed Agent with the normal teleop stack.
 # Setting HC_TELEOP_DEVICE_CONFIG to an empty string explicitly selects LAN-only use.
 if [[ "${MODE}" == teleop ]]; then
-  SITE_DEVICE="${HC_TELEOP_DEVICE_CONFIG-${XDG_CONFIG_HOME:-${HOME}/.config}/hc-platform-teleop/live.json}"
+  SITE_DEVICE="${HC_TELEOP_CONFIG_DIR:-${HOME}/HC-teleop-config}/state/live.json"
+  if [[ ! -f "${SITE_DEVICE}" ]]; then
+    SITE_DEVICE="${XDG_CONFIG_HOME:-${HOME}/.config}/hc-platform-teleop/live.json"
+  fi
+  SITE_DEVICE="${HC_TELEOP_DEVICE_CONFIG-${SITE_DEVICE}}"
   if [[ -n "${SITE_DEVICE}" && ( -v HC_TELEOP_DEVICE_CONFIG || -f "${SITE_DEVICE}" ) ]]; then
     mapfile -d '' -t SITE_SELECTION < <(/usr/bin/python3 -m middleware.platform_device.startup \
       "${SITE_DEVICE}" "${MIDDLEWARE_CONFIG}" "${EXPLICIT_PROFILE_ARGS[@]}")

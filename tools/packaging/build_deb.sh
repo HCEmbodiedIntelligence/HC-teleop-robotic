@@ -14,6 +14,7 @@
 #   --version VER           Debian package version (default: 2.0.0+<date>.<sha>)
 #   --prefix PATH           Install prefix inside .deb (default: /opt/hc-teleop-robotic)
 #   --service-user USER     User in hc-teleop.service (default: niic)
+#   --service-home DIR      Explicit service home (default: passwd home of --service-user)
 #   --with-deps             Bundle .deps/ for offline installs (default if .deps exists)
 #   --without-deps          Omit .deps/ (thin package; target must provide deps)
 #   --compression TYPE      dpkg-deb compression: auto|zstd|gzip (default: auto)
@@ -22,6 +23,7 @@
 #   --allow-missing-native  Allow packaging without compiled C++/motion binaries (CI/test only)
 #   -h, --help              Show this help
 set -euo pipefail
+umask 022
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd -- "${SCRIPT_DIR}/../.." && pwd)"
@@ -30,6 +32,7 @@ OUTPUT_DIR="${PROJECT_ROOT}/dist"
 VERSION=""
 PREFIX="/opt/hc-teleop-robotic"
 SERVICE_USER="niic"
+SERVICE_HOME=""
 WITH_DEPS="auto"
 COMPRESSION="auto"
 DO_BUILD_NATIVE=0
@@ -38,7 +41,7 @@ ALLOW_MISSING_NATIVE=0
 PKG_NAME="hc-teleop-robotic"
 
 usage() {
-  sed -n '2,23p' "${BASH_SOURCE[0]}"
+  sed -n '2,24p' "${BASH_SOURCE[0]}"
 }
 
 while [[ $# -gt 0 ]]; do
@@ -52,6 +55,9 @@ while [[ $# -gt 0 ]]; do
     --prefix)
       [[ $# -ge 2 ]] || { echo "ERROR: --prefix requires a path" >&2; exit 2; }
       PREFIX="$2"; shift 2 ;;
+    --service-home)
+      [[ $# -ge 2 && -n "$2" && "$2" != / ]] || { echo "ERROR: --service-home requires a path" >&2; exit 2; }
+      SERVICE_HOME="${2%/}"; shift 2 ;;
     --service-user)
       [[ $# -ge 2 ]] || { echo "ERROR: --service-user requires a username" >&2; exit 2; }
       SERVICE_USER="$2"; shift 2 ;;
@@ -75,12 +81,16 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ "${PREFIX}" != /* || "${PREFIX}" == "/" || "${PREFIX}" == *".."* ]]; then
+if [[ -n "${SERVICE_HOME}" ]] && [[ ! "${SERVICE_HOME}" =~ ^/[A-Za-z0-9_./+-]+$ || "${SERVICE_HOME}" == *".."* || "${SERVICE_HOME}" == /root ]]; then
+  echo "ERROR: invalid --service-home: ${SERVICE_HOME}" >&2
+  exit 2
+fi
+if [[ ! "${PREFIX}" =~ ^/[A-Za-z0-9_./+-]+$ || "${PREFIX}" == *".."* ]]; then
   echo "ERROR: invalid --prefix: ${PREFIX}" >&2
   exit 2
 fi
 PREFIX="${PREFIX%/}"
-if [[ ! "${SERVICE_USER}" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; then
+if [[ "${SERVICE_USER}" == root || ! "${SERVICE_USER}" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; then
   echo "ERROR: invalid --service-user: ${SERVICE_USER}" >&2
   exit 2
 fi
@@ -169,6 +179,11 @@ if [[ "${ALLOW_MISSING_NATIVE}" -eq 0 ]]; then
     echo "Run with --build-native --build-motion (or build them first)." >&2
     exit 1
   fi
+  if [[ ! -e "${PROJECT_ROOT}/.git" ]]; then
+    echo "ERROR: a production package requires a Git checkout with both motion submodules" >&2
+    exit 1
+  fi
+  /usr/bin/python3 "${PROJECT_ROOT}/tools/runtime/verify_checkout.py" --motion-install "${MOTION_INSTALL_SRC}"
 fi
 
 INCLUDE_DEPS=0
@@ -191,7 +206,6 @@ mkdir -p \
   "${APP_DST}" \
   "${STAGE_DIR}/usr/bin" \
   "${STAGE_DIR}/lib/systemd/system" \
-  "${STAGE_DIR}/etc/default" \
   "${STAGE_DIR}/var/lib/hc-teleop-robotic"
 
 echo "[build_deb] Staging ${PKG_NAME} ${VERSION} (${ARCH}) -> ${PREFIX} (with_deps=${INCLUDE_DEPS})"
@@ -434,7 +448,11 @@ manifest = {
 )
 PY
 
-# Install CLI symlink, systemd unit, and default env conffile
+# Keep the factory unit under dpkg control. User-editable unit sources are
+# reviewed separately. Never give PID 1 a path inside a writable home.
+printf '{"user":"%s","home":"%s"}\n' "${SERVICE_USER}" "${SERVICE_HOME}" > "${APP_DST}/tools/packaging/service.json"
+ln -s "${PREFIX}/tools/packaging/site_config.py" "${STAGE_DIR}/usr/bin/hc-teleop-units"
+chmod 0755 "${APP_DST}/tools/packaging/site_config.py"
 ln -s "${PREFIX}/run.sh" "${STAGE_DIR}/usr/bin/hc-teleop"
 
 sed \
@@ -444,8 +462,8 @@ sed \
   > "${STAGE_DIR}/lib/systemd/system/hc-teleop.service"
 chmod 0644 "${STAGE_DIR}/lib/systemd/system/hc-teleop.service"
 
-cp "${SCRIPT_DIR}/systemd/hc-teleop.default" "${STAGE_DIR}/etc/default/hc-teleop"
-chmod 0644 "${STAGE_DIR}/etc/default/hc-teleop"
+# Package the fully rendered unit as the review baseline, even in offline images.
+cp "${STAGE_DIR}/lib/systemd/system/hc-teleop.service" "${APP_DST}/tools/packaging/systemd/hc-teleop.service"
 
 # Ensure executable bits on runtime shell scripts & helpers
 chmod 0755 \
@@ -472,9 +490,7 @@ Description: HC Teleop universal dual-arm/humanoid VR teleoperation, WebRTC & MC
  MCAP/MP4 recorder, and systemd slice/service integration).
 EOF
 
-cat > "${STAGE_DIR}/DEBIAN/conffiles" <<'EOF'
-/etc/default/hc-teleop
-EOF
+install -m 0755 "${SCRIPT_DIR}/debian/"{preinst,postrm} "${STAGE_DIR}/DEBIAN/"
 
 cat > "${STAGE_DIR}/DEBIAN/postinst" <<EOF
 #!/usr/bin/env bash
@@ -482,30 +498,18 @@ set -euo pipefail
 
 if [[ "\${1:-}" == "configure" ]]; then
   RUNTIME_DIR="/var/lib/hc-teleop-robotic"
-  mkdir -p "\${RUNTIME_DIR}"
-  if id -u "${SERVICE_USER}" >/dev/null 2>&1; then
-    chown "${SERVICE_USER}:${SERVICE_USER}" "\${RUNTIME_DIR}"
-  fi
-  chmod 0755 "\${RUNTIME_DIR}"
-
-  # Ensure /etc/hc-robot/cpu_topology.env exists as a real packaged file if missing or dangling.
-  if [[ -f "${PREFIX}/tools/runtime/cpu_topology.env" ]]; then
-    mkdir -p /etc/hc-robot
-    if [[ ! -e /etc/hc-robot/cpu_topology.env ]]; then
-      rm -f /etc/hc-robot/cpu_topology.env 2>/dev/null || true
-      install -m 0644 "${PREFIX}/tools/runtime/cpu_topology.env" /etc/hc-robot/cpu_topology.env
-    fi
-  fi
+  /usr/bin/python3 -I -B "${PREFIX}/tools/packaging/site_config.py" configure
+  dpkg-maintscript-helper rm_conffile /etc/default/hc-teleop -- "\$@"
 
   if [[ -x "${PREFIX}/tools/runtime/systemd/install_slices.sh" ]] && [[ -d /run/systemd/system ]]; then
     # Install hc-*.slice + hc-teleop.service RT limits drop-in without fencing active user sessions automatically.
     SLICE_OK=0
     if id -u "${SERVICE_USER}" >/dev/null 2>&1; then
       "${PREFIX}/tools/runtime/systemd/install_slices.sh" \
-        --apply --allow-degraded --allow-user "${SERVICE_USER}" --service-unit hc-teleop.service && SLICE_OK=1 || true
+        --apply --preserve-site-units --allow-degraded --allow-user "${SERVICE_USER}" --service-unit hc-teleop.service && SLICE_OK=1 || true
     else
       "${PREFIX}/tools/runtime/systemd/install_slices.sh" \
-        --apply --allow-degraded --no-allow-user --service-unit hc-teleop.service && SLICE_OK=1 || true
+        --apply --preserve-site-units --allow-degraded --no-allow-user --service-unit hc-teleop.service && SLICE_OK=1 || true
     fi
     # Stop superseded user-space polling fence if present so it does not evict /opt/hc-teleop-robotic workers from hc-*.slice.
     if [[ "\${SLICE_OK}" -eq 1 ]] && systemctl is-active --quiet hc-rt-cpu-fence.service 2>/dev/null; then
@@ -516,10 +520,9 @@ if [[ "\${1:-}" == "configure" ]]; then
   fi
 
   echo "[hc-teleop-robotic] Installed to ${PREFIX} (runtime state: \${RUNTIME_DIR})."
-  echo "[hc-teleop-robotic] Review site config in /etc/default/hc-teleop (ROS_DOMAIN_ID, HC_AUTH_ENABLED/HC_AUTH_TOKEN, HC_ROBOT_NAME)."
-  echo "[hc-teleop-robotic] Recommended on dedicated robot hosts: enable RT CPU fencing & start service:"
-  echo "  sudo ${PREFIX}/tools/runtime/systemd/install_slices.sh --apply --fence-system --allow-user ${SERVICE_USER} --service-unit hc-teleop.service"
-  echo "  sudo systemctl enable --now hc-teleop.service"
+  echo "[hc-teleop-robotic] Review ${SERVICE_USER} home HC-teleop-config/hc-teleop (ROS_DOMAIN_ID, HC_AUTH_ENABLED/HC_AUTH_TOKEN, HC_ROBOT_NAME)."
+  echo "[hc-teleop-robotic] Review pending systemd changes with sudo hc-teleop-units review."
+  echo "[hc-teleop-robotic] When the site is ready, start with sudo systemctl enable --now hc-teleop.service."
 fi
 EOF
 chmod 0755 "${STAGE_DIR}/DEBIAN/postinst"
@@ -529,9 +532,14 @@ cat > "${STAGE_DIR}/DEBIAN/prerm" <<'EOF'
 set -euo pipefail
 
 if [[ "${1:-}" == "remove" || "${1:-}" == "deconfigure" ]]; then
-  if [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null 2>&1; then
-    systemctl stop hc-teleop.service >/dev/null 2>&1 || true
-    systemctl disable hc-teleop.service >/dev/null 2>&1 || true
+  if command -v systemctl >/dev/null 2>&1; then
+    if [[ -d /run/systemd/system ]]; then
+      systemctl stop hc-teleop.service >/dev/null 2>&1 || true
+    fi
+    systemctl --root=/ disable hc-teleop.service >/dev/null 2>&1 || true
+  fi
+  if [[ -x /usr/bin/hc-teleop-units ]]; then
+    /usr/bin/hc-teleop-units remove-managed
   fi
 fi
 EOF

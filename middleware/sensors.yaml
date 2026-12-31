@@ -1,0 +1,8 @@
+# 只配置录制输入，不改变驱动、关节输出或 ROS 域。启动时读取。
+# auto 保留机型选中的必选项，并探测未选中的完整传感器组。
+# profile 完全沿用机型配置。physical 强制实测。disabled 关闭该组录制。
+# simulated 明确使用本地模拟数据，不能上传。不会自动从实测降级到模拟。
+hands: auto
+left_wrist: auto
+right_wrist: auto
+discovery_sec: 3

@@ -6,7 +6,7 @@ PROJECT_ROOT="$(cd -- "${COMPONENT_DIR}/.." && pwd)"
 source "${PROJECT_ROOT}/tools/runtime/common_env.sh"
 hc_init_runtime_paths "${PROJECT_ROOT}"
 source "${PROJECT_ROOT}/tools/runtime/motion_paths.sh"
-CONFIG_PATH="${HC_MIDDLEWARE_CONFIG:-${COMPONENT_DIR}/config.yaml}"
+CONFIG_PATH="${HC_MIDDLEWARE_CONFIG:-${HC_DEFAULT_MIDDLEWARE_CONFIG}}"
 LOG_DIR=""
 START_MONITOR=true
 SERVER_ARGS=()

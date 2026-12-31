@@ -119,7 +119,11 @@ async def enroll(cfg, local, link, *, config_path=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    from middleware.core.host_state import default_config_path, site_root
     site = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "hc-platform-teleop/live.json"
+    central = site_root() / "state/live.json"
+    if central.is_file():
+        site = central
     parser.add_argument("--config", default=os.environ.get("HC_TELEOP_DEVICE_CONFIG") or site)
     parser.add_argument("--middleware-config", default=os.environ.get("HC_MIDDLEWARE_CONFIG"))
     args = parser.parse_args()
@@ -127,7 +131,7 @@ def main():
         parser.error("enrollment requires an interactive terminal")
     try:
         cfg = settings(args.config)
-        store = ConfigStore(args.middleware_config or Path(__file__).resolve().parents[1] / "config.yaml")
+        store = ConfigStore(args.middleware_config or default_config_path())
         middleware = store.load()
         if not args.middleware_config and not os.environ.get("HC_ROBOT_NAME") and cfg.get("robot_profile"):
             middleware["robot_profiles"]["active"] = validate_profile_id(cfg["robot_profile"])

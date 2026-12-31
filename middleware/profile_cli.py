@@ -30,6 +30,7 @@ def load_selection(config_path: Path) -> tuple[str, RobotProfileManager]:
 
 
 def main() -> None:
+    from middleware.core.host_state import default_config_path
     parser = argparse.ArgumentParser(description="Resolve the active robot profile")
     parser.add_argument(
         "field",
@@ -37,7 +38,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--config",
-        default=str(Path(__file__).resolve().parent / "config.yaml"),
+        default=str(default_config_path()),
     )
     parser.add_argument("--profile", help="explicit profile directory (offline inspection/generation)")
     parser.add_argument("--output", help="runtime directory for generate; zip file for export")

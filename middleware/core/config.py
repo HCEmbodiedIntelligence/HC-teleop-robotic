@@ -1277,6 +1277,9 @@ def _is_profile_target_writable(path: Path) -> bool:
 
 
 def _should_use_profile_override(path: Path, override_path: Path | None) -> bool:
+    from .host_state import site_root
+    if path.parent.parent == site_root() / "robots":
+        return True
     if os.environ.get("HC_PROFILE_READONLY_OVERRIDE", "").strip().lower() in {"1", "true", "yes", "on"}:
         return True
     if not _is_profile_target_writable(path):
@@ -1524,7 +1527,7 @@ class ConfigStore:
         return root.resolve() / active / "middleware.yaml"
 
     def _profile_override_path(self, value: dict[str, Any]) -> Path | None:
-        from middleware.core.host_state import resolve_local_state_path
+        from middleware.core.host_state import resolve_local_state_path, site_root
         from .robot.robot_profiles import RobotProfileError, validate_profile_id
 
         active = str(value.get("robot_profiles", {}).get("active") or "").strip()
@@ -1539,7 +1542,19 @@ class ConfigStore:
             return None
         root_hash = hashlib.sha256(str(mw_path.parent.parent.resolve()).encode("utf-8")).hexdigest()[:8]
         runtime_env = os.environ.get("HC_TELEOP_RUNTIME_DIR", "").strip()
-        if runtime_env:
+        site = site_root()
+        if self.path == site / "middleware/config.yaml":
+            base = site / "state"
+            if mw_path.parent.parent == site / "robots":
+                # Retain existing sparse overrides after moving packaged profiles.
+                overrides = base / "robot_overrides"
+                if not (overrides / f"{safe_active}-{root_hash}/middleware.yaml").exists():
+                    for factory in (Path(__file__).resolve().parents[2], Path("/opt/hc-teleop-robotic")):
+                        old = hashlib.sha256(str(factory / "adapters/robots").encode()).hexdigest()[:8]
+                        if (overrides / f"{safe_active}-{old}/middleware.yaml").is_file():
+                            root_hash = old
+                            break
+        elif runtime_env:
             base = Path(runtime_env).expanduser().resolve()
         else:
             local_state = resolve_local_state_path(self.path)

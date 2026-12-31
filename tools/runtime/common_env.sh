@@ -3,6 +3,11 @@
 
 hc_init_runtime_paths() {
   local root="$1"
+  export HC_TELEOP_CONFIG_DIR="${HC_TELEOP_CONFIG_DIR:-${HOME}/HC-teleop-config}"
+  HC_DEFAULT_MIDDLEWARE_CONFIG="${root}/middleware/config.yaml"
+  if [[ -f "${HC_TELEOP_CONFIG_DIR}/middleware/config.yaml" ]]; then
+    HC_DEFAULT_MIDDLEWARE_CONFIG="${HC_TELEOP_CONFIG_DIR}/middleware/config.yaml"
+  fi
   export HC_TELEOP_DEPS_DIR="${HC_TELEOP_DEPS_DIR:-${root}/.deps}"
   if [[ -z "${HC_TELEOP_RUNTIME_DIR:-}" ]]; then
     if [[ -d "${root}/runtime" && -w "${root}/runtime" ]] || [[ ! -e "${root}/runtime" && -w "${root}" ]]; then
@@ -64,11 +69,15 @@ hc_configure_rmw() {
 
   if [[ "${RMW_IMPLEMENTATION}" != "rmw_cyclonedds_cpp" ]]; then
     unset CYCLONEDDS_URI
+    if [[ -z "${FASTRTPS_DEFAULT_PROFILES_FILE:-}" && -n "${FASTDDS_DEFAULT_PROFILES_FILE:-}" ]]; then
+      export FASTRTPS_DEFAULT_PROFILES_FILE="${FASTDDS_DEFAULT_PROFILES_FILE}"
+    fi
     if [[ -z "${FASTRTPS_DEFAULT_PROFILES_FILE:-}" ]]; then
       local _env_dir _env_root _shm_cand
       _env_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || true)"
       _env_root="$(cd -- "${_env_dir}/../.." 2>/dev/null && pwd || true)"
       for _shm_cand in \
+        "${HC_TELEOP_CONFIG_DIR:-${HOME}/HC-teleop-config}/shm_profile.xml" \
         "/etc/hc-robot/shm_profile.xml" \
         "${HOME:+${HOME}/shm_profile.xml}" \
         "${_env_root:+${_env_root}/tools/runtime/shm_profile.default.xml}"; do
@@ -157,6 +166,7 @@ hc_find_cpu_topology_file() {
   fi
   for cand in \
     "${HC_CPU_TOPOLOGY_FILE:-}" \
+    "${HC_TELEOP_CONFIG_DIR:-${HOME}/HC-teleop-config}/cpu_topology.env" \
     "/etc/hc-robot/cpu_topology.env" \
     "${HOME:+${HOME}/.config/hc-robot/cpu_topology.env}" \
     "${root:+$root/runtime/cpu_topology.local.env}" \
@@ -319,8 +329,27 @@ hc_load_cpu_topology() {
         HC_STD_MARVIN_RT_CPU HC_STD_RT_EXCLUSIVE_CPUS HC_STD_SUPPORT_CPUS \
         HC_MARVIN_RT_CPU HC_RT_EXCLUSIVE_CPUS HC_SUPPORT_CPUS HC_X1_SUPPORT_CPUS
   if topo_file="$(hc_find_cpu_topology_file "${root}")"; then
-    # shellcheck disable=SC1090
-    source "${topo_file}"
+    # A site topology is data, including when a privileged installer renders slices.
+    local line name value
+    local assignment='^[[:space:]]*(export[[:space:]]+)?(HC_[A-Z0-9_]+)[[:space:]]*=[[:space:]]*(.*)$'
+    local scalar="^([\"']?)([a-zA-Z0-9_,.+:-]*)\\1[[:space:]]*(#.*)?$"
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      line="${line%$'\r'}"
+      [[ "$line" =~ ^[[:space:]]*(#.*)?$ ]] && continue
+      if [[ ! "$line" =~ $assignment ]]; then
+        echo "[HC] Invalid assignment in ${topo_file}" >&2
+        return 2
+      fi
+      name="${BASH_REMATCH[2]}"
+      value="${BASH_REMATCH[3]}"
+      if [[ ! "$value" =~ $scalar ]]; then
+        echo "[HC] Invalid value for ${name} in ${topo_file}" >&2
+        return 2
+      fi
+      if [[ " ${_managed_vars[*]} " == *" ${name} "* ]]; then
+        printf -v "$name" '%s' "${BASH_REMATCH[2]}"
+      fi
+    done < "${topo_file}"
     export HC_CPU_TOPOLOGY_RESOLVED="${topo_file}"
   fi
   local _file_x1l_marvin="${HC_X1L_MARVIN_RT_CPU-__UNSET__}"

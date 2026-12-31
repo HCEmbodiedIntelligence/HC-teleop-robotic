@@ -15,6 +15,7 @@ sys.path.insert(0, str(PROJECT_ROOT / "upload_client"))
 
 
 def main() -> None:
+    from middleware.core.host_state import default_config_path
     # ROS, UDP and WebRTC share this process.  A shorter GIL quantum keeps the
     # asyncio video sender responsive while Python ROS callbacks run at 100 Hz.
     switch_ms = float(os.environ.get("HC_PYTHON_SWITCH_INTERVAL_MS", "1"))
@@ -25,7 +26,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="ROS 2 / VR teleoperation middleware")
     parser.add_argument(
         "--config",
-        default=str(Path(__file__).resolve().parent / "config.yaml"),
+        default=str(default_config_path()),
         help="YAML configuration path",
     )
     parser.add_argument("--host", help="override HTTP listen host")

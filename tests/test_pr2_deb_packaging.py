@@ -16,6 +16,7 @@ from middleware.core.config import ConfigStore
 from middleware.core.recording.recording_artifacts import RecordingArtifacts
 from middleware.core.recording.topic_recorder import TopicRecorder
 from tools.runtime import verify_checkout
+from tools.packaging import site_config
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -130,13 +131,23 @@ def test_build_deb_produces_valid_readonly_installable_package(tmp_path):
     assert "./opt/hc-teleop-robotic/run.sh" in contents
     assert "./opt/hc-teleop-robotic/PACKAGE_MANIFEST.json" in contents
     assert "./lib/systemd/system/hc-teleop.service" in contents
-    assert "./etc/default/hc-teleop" in contents
+    assert "./etc/default/hc-teleop" not in contents
+    assert "./usr/bin/hc-teleop-units -> /opt/hc-teleop-robotic/tools/packaging/site_config.py" in contents
     assert "./usr/bin/hc-teleop -> /opt/hc-teleop-robotic/run.sh" in contents
 
     extract_dir = tmp_path / "extracted"
     subprocess.run(["dpkg-deb", "-x", str(deb_path), str(extract_dir)], check=True)
     installed_app = extract_dir / "opt/hc-teleop-robotic"
     assert not (installed_app / ".git").exists()
+    unit = extract_dir / "lib/systemd/system/hc-teleop.service"
+    assert not unit.is_symlink()
+    service = unit.read_text()
+    assert "User=niic" in service and "EnvironmentFile=" not in service
+    assert "ExecStart=/usr/bin/python3 -I -B /opt/hc-teleop-robotic/tools/packaging/site_config.py launch" in service
+    assert "StartLimitBurst=5" in service and "StartLimitIntervalSec=120" in service
+    assert json.loads((installed_app / "tools/packaging/service.json").read_text()) == {"user": "niic", "home": ""}
+    assert (installed_app / "middleware/sensors.yaml").is_file()
+    assert (installed_app / "tools/packaging/systemd/hc-teleop.service").read_text() == service
 
     # Verify zero build-host paths remain in relocated install_motion text files (including extensionless ament_index)
     install_motion = installed_app / "install_motion"
@@ -326,3 +337,206 @@ def test_run_sh_symlink_resolves_project_root(tmp_path):
     assert Path(check.stdout.strip()) == REPO_ROOT.resolve()
 
 
+
+
+def test_site_environment_parsed_as_data_without_shell_execution(monkeypatch, tmp_path):
+    marker = tmp_path / "must-not-run"
+    env = tmp_path / "hc-teleop"
+    env.write_text(
+        "# comment\n; other comment\nROS_DOMAIN_ID=73\nHC_TELEOP_CONFIG_DIR=/wrong\n"
+        'HC_REQUIRED_SENSOR_TOPICS="/head,/left wrist"\n'
+        "HC_RECORDING_READINESS=0\nHC_AUTH_TOKEN='no $expansion = here'\n"
+        f"HC_TEST_LITERAL=$(touch {marker})\n"
+        "HC_LINES=abc\\\ndef\n"
+    )
+    called = []
+    monkeypatch.setattr(site_config.os, "execv", lambda exe, args: called.append((exe, args)))
+    monkeypatch.setattr(site_config.os, "environ", {})
+    site_config.launch(tmp_path)
+    assert called[0][1][1] == "teleop"
+    assert os.environ["HC_TELEOP_CONFIG_DIR"] == str(tmp_path)
+    assert os.environ["HC_RECORDING_READINESS"] == "0"
+    assert os.environ["HC_SITE_ENV_LOADED"] == "1"
+    assert os.environ["HC_STARTUP_STABLE_SEC"] == "10"
+    assert os.environ["HC_CONTROL_START_DISABLED"] == "1"
+    assert os.environ["HC_REQUIRED_SENSOR_TOPICS"] == "/head,/left wrist"
+    assert os.environ["HC_AUTH_TOKEN"] == "no $expansion = here"
+    assert os.environ["HC_TEST_LITERAL"] == f"$(touch {marker})"
+    assert os.environ["HC_LINES"] == "abcdef"
+    assert not marker.exists()
+    for unsafe in ("BASH_ENV=/tmp/file", "LD_PRELOAD=evil.so", "PATH=/tmp", "NO_EQUALS", "HC_TOKEN='secret"):
+        with pytest.raises(ValueError, match="line 1") as exc:
+            site_config.read_environment(unsafe)
+        assert "secret" not in str(exc.value)
+
+
+def test_site_service_home_comes_from_target_passwd_not_installer_home(monkeypatch, tmp_path):
+    monkeypatch.setattr(site_config, "PACKAGE", tmp_path)
+    monkeypatch.setenv("HOME", "/root")
+    info = site_config.pwd.struct_passwd(("robot", "x", 1005, 1005, "", "/srv/robot", "/bin/bash"))
+    monkeypatch.setattr(site_config.pwd, "getpwnam", lambda name: {"robot": info}[name])
+    meta = tmp_path / "service.json"
+    meta.write_text('{"user":"robot","home":""}')
+    assert site_config.service_identity()[1] == Path("/srv/robot")
+    meta.write_text('{"user":"robot","home":"/data/pilot"}')
+    assert site_config.service_identity()[1] == Path("/data/pilot")
+    meta.write_text('{"user":"robot","home":"/root"}')
+    with pytest.raises(SystemExit, match="invalid service home"):
+        site_config.service_identity()
+    meta.write_text('{"user":"missing","home":""}')
+    with pytest.raises(SystemExit, match="Service user missing not found"):
+        site_config.service_identity()
+
+
+def test_site_units_reject_symlinks_and_review_binds_both_snapshots(tmp_path):
+    system, vendor = tmp_path / "etc", tmp_path / "vendor"
+    source = tmp_path / "home/HC-teleop-config"
+    for name in site_config.UNITS:
+        path = source / "systemd" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("[Unit]\nDescription=safe\n")
+    system.mkdir()
+    units = site_config.snapshot(source)
+    changes, digest = site_config.reviewed_changes(units, system, vendor)
+    assert changes and not list(system.iterdir())
+    service = source / "systemd/hc-teleop.service"
+    service.write_text("[Unit]\nDescription=changed\n")
+    assert site_config.reviewed_changes(site_config.snapshot(source), system, vendor)[1] != digest
+    installed = system / "hc-teleop.service"
+    installed.write_text("[Unit]\nDescription=existing\n")
+    assert site_config.reviewed_changes(units, system, vendor)[1] != digest
+    installed.unlink()
+    installed.symlink_to(service)
+    with pytest.raises(SystemExit, match="system symlink"):
+        site_config.reviewed_changes(units, system, vendor)
+    service.unlink()
+    service.symlink_to(tmp_path / "outside")
+    with pytest.raises(SystemExit, match="regular unit"):
+        site_config.snapshot(source)
+
+
+def test_site_fresh_install_and_upgrade_refresh_only_unedited_defaults(tmp_path, monkeypatch):
+    prefix = tmp_path / "app"
+    package = prefix / "tools/packaging"
+    monkeypatch.setattr(site_config, "PREFIX", prefix)
+    monkeypatch.setattr(site_config, "PACKAGE", package)
+    files = {
+        "tools/packaging/systemd/hc-teleop.default": "HC_TELEOP_CONFIG_DIR=@CONFIG_DIR@\nHC_CONTROL_START_DISABLED=1\n",
+        "tools/packaging/systemd/hc-teleop.service": "[Service]\nUser=robot\n",
+        "tools/runtime/cpu_topology.env": "HC_CONTROL_CPU=3\n",
+        "tools/runtime/shm_profile.default.xml": "<dds/>\n",
+        "middleware/config.yaml": "robot_profiles:\n  root: ../adapters/robots\n",
+        "middleware/sensors.yaml": "hands: auto\n",
+        "adapters/robots/x1/profile.yaml": "model: x1\n",
+        "adapters/robots/x1/motion/motion.yaml": "version: 1\n",
+    }
+    for name, body in files.items():
+        dest = prefix / name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(body)
+
+    def render(cmd, **kwargs):
+        assert "--render-dir" in cmd and "--apply" not in cmd
+        for name in site_config.UNITS:
+            path = Path(cmd[2]) / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("[Unit]\nDescription=Test\n")
+
+    monkeypatch.setattr(site_config.subprocess, "run", render)
+    site = tmp_path / "HC-teleop-config"
+    runtime = tmp_path / "runtime"
+    site_config.configure_site(site, None, runtime)
+    assert (site / "hc-teleop").read_text().startswith(f"HC_TELEOP_CONFIG_DIR={site}\n")
+    assert (site / "local_state.yaml").resolve() == site / "state/local_state.yaml"
+    assert (site / "local_state.yaml").read_text().strip() == "{}"
+    assert "root: ../robots" in (site / "middleware/config.yaml").read_text()
+    (site / "sensors.yaml").write_text("hands: disabled\n")
+    (prefix / "middleware/sensors.yaml").write_text("hands: physical\n")
+    (prefix / "adapters/robots/x1/motion/motion.yaml").write_text("version: 2\n")
+    site_config.configure_site(site, None, runtime)
+    assert (site / "sensors.yaml").read_text() == "hands: disabled\n"
+    assert (site / "robots/x1/motion/motion.yaml").read_text() == "version: 2\n"
+
+
+def test_site_state_migration_never_merges_conflicting_operator_files(tmp_path):
+    state, runtime = tmp_path / "state", tmp_path / "runtime"
+    state.mkdir()
+    runtime.mkdir()
+    (runtime / "local_state.yaml").write_text("old: 1")
+    (state / "local_state.yaml").write_text("new: 2")
+    with pytest.raises(SystemExit, match="Two state locations"):
+        site_config.migrate_state(runtime, state)
+    assert (runtime / "local_state.yaml").read_text() == "old: 1"
+    assert (state / "local_state.yaml").read_text() == "new: 2"
+
+
+def test_site_migration_reverses_only_exact_preseed_link(tmp_path):
+    runtime, state = tmp_path / "runtime", tmp_path / "state"
+    runtime.mkdir()
+    state.mkdir()
+    old, new = runtime / "local_state.yaml", state / "local_state.yaml"
+    old.write_text("ros: {domain_id: 17}\n")
+    old.chmod(0o664)
+    new.symlink_to(old)
+    site_config.migrate_state(runtime, state)
+    site_config.migrate_state(runtime, state)
+    assert not new.is_symlink()
+    assert old.is_symlink() and old.resolve(strict=True) == new
+    assert new.read_text() == "ros: {domain_id: 17}\n"
+    assert stat.S_IMODE(new.stat().st_mode) == 0o600
+    old.write_text("ros: {domain_id: 23}\n")
+    assert new.read_text() == old.read_text()
+
+
+def test_site_migration_rejects_indirect_foreign_and_circular_links(tmp_path):
+    runtime, state = tmp_path / "runtime", tmp_path / "state"
+    runtime.mkdir()
+    state.mkdir()
+    old, new = runtime / "local_state.yaml", state / "local_state.yaml"
+    other = tmp_path / "other"
+    old.write_text("unchanged")
+    other.symlink_to(old)
+    new.symlink_to(other)
+    with pytest.raises(SystemExit, match="state link"):
+        site_config.migrate_state(runtime, state)
+    assert old.read_text() == "unchanged"
+    new.unlink()
+    new.symlink_to(old)
+    old.unlink()
+    old.symlink_to(new)
+    with pytest.raises(SystemExit, match="state link"):
+        site_config.migrate_state(runtime, state)
+    assert new.is_symlink() and old.is_symlink()
+
+
+@pytest.mark.parametrize("old", ["/etc/hc-robot/shm_profile.xml", "/opt/hc-teleop-robotic/tools/runtime/shm_profile.default.xml"])
+def test_site_legacy_dds_path_changes_only_known_default_assignments(tmp_path, old):
+    custom = "/srv/custom/profile.xml"
+    site = tmp_path / "HC-teleop-config"
+    original = f'# FASTRTPS_DEFAULT_PROFILES_FILE={old}\nFASTRTPS_DEFAULT_PROFILES_FILE="{old}"\nHC_TEST="{old}"\n'
+    migrated = site_config.migrate_dds_path(original, site)
+    assert f"# FASTRTPS_DEFAULT_PROFILES_FILE={old}\n" in migrated
+    assert site_config.read_environment(migrated)["FASTRTPS_DEFAULT_PROFILES_FILE"] == str(site / "shm_profile.xml")
+    assert site_config.read_environment(migrated)["HC_TEST"] == old
+    original = f"FASTRTPS_DEFAULT_PROFILES_FILE={custom}\n"
+    assert site_config.migrate_dds_path(original, site) == original
+
+
+def test_site_cli_keeps_explicit_environment_preserves_arguments_and_marks_loading(monkeypatch, tmp_path):
+    config = tmp_path / "my site"
+    config.mkdir()
+    (config / "hc-teleop").write_text("ROS_DOMAIN_ID=73\nHC_TEST='a b'\nHC_TELEOP_CONFIG_DIR=/wrong\n")
+    called = []
+    monkeypatch.setattr(site_config.os, "execv", lambda exe, args: called.append((exe, args)))
+    monkeypatch.setattr(site_config.os, "geteuid", lambda: 1000)
+    monkeypatch.setattr(site_config.os, "environ", {"ROS_DOMAIN_ID": "77", "HC_TELEOP_CONFIG_DIR": str(config)})
+    argv = ["teleop", "--config", "directory with spaces/config.yaml", "--test"]
+    site_config.main(["cli", *argv])
+    assert called == [(str(REPO_ROOT / "run.sh"), [str(REPO_ROOT / "run.sh"), *argv])]
+    assert os.environ["ROS_DOMAIN_ID"] == "77"
+    assert os.environ["HC_SITE_ENV_LOADED"] == "1"
+    assert os.environ["HC_RECORDING_READINESS"] == "1"
+    assert os.environ["HC_STARTUP_STABLE_SEC"] == "10"
+    assert os.environ["HC_CONTROL_START_DISABLED"] == "1"
+    assert os.environ["HC_TEST"] == "a b"
+    assert os.environ["HC_TELEOP_CONFIG_DIR"] == str(config)

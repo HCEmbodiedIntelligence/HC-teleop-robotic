@@ -1,10 +1,17 @@
-# Site-specific runtime environment for hc-teleop.service (/etc/default/hc-teleop)
-# Preserved across .deb upgrades (listed in DEBIAN/conffiles).
+# Site-specific runtime environment for hc-teleop.service (~/HC-teleop-config/hc-teleop)
+# Site edits are preserved across .deb upgrades. Use KEY=value, without shell expansion.
+
+# The service also provides these defaults for sites upgraded from the old layout.
+HC_TELEOP_CONFIG_DIR=@CONFIG_DIR@
+HC_RECORDING_READINESS=1
+HC_STARTUP_STABLE_SEC=10
+# Optional additional required sensor topics, comma separated.
+# HC_REQUIRED_SENSOR_TOPICS=/observation/cameras/head/color/compressed
 
 # Must match external hardware driver (e.g. HC_X1) ROS_DOMAIN_ID (HC_X1 defaults to 0).
 ROS_DOMAIN_ID=0
 
-# Writable state, logs, recordings, and sparse profile overrides.
+# Writable logs, recordings and caches. Site overrides live in ~/HC-teleop-config/state.
 HC_TELEOP_RUNTIME_DIR=/var/lib/hc-teleop-robotic
 
 # LAN Dashboard / WebRTC authentication:
@@ -24,9 +31,9 @@ HC_AUTH_ENABLED=false
 # HC_LEROBOT_VENV=/var/lib/hc-teleop-robotic/.venv-lerobot
 
 # Optional: explicit Fast DDS transport profile XML.
-# Auto-falls back to /etc/hc-robot/shm_profile.xml -> $HOME/shm_profile.xml ->
+# Auto-falls back to ~/HC-teleop-config/shm_profile.xml, then legacy site profiles and
 # /opt/hc-teleop-robotic/tools/runtime/shm_profile.default.xml.
-# FASTRTPS_DEFAULT_PROFILES_FILE=/etc/hc-robot/shm_profile.xml
+# FASTRTPS_DEFAULT_PROFILES_FILE=@CONFIG_DIR@/shm_profile.xml
 
 # Safety default: start with robot control output disarmed until operator enables it.
 HC_CONTROL_START_DISABLED=1

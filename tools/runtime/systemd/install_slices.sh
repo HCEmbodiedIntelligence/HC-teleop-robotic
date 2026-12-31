@@ -26,6 +26,7 @@ MODE_FLAG=""
 RENDER_DIR=""
 FENCE_SYSTEM=0
 ALLOW_DEGRADED=0
+PRESERVE_SITE_UNITS=0
 ALLOW_USER=""
 NO_ALLOW_USER=0
 SERVICE_UNITS=()
@@ -77,6 +78,8 @@ while [[ $# -gt 0 ]]; do
       FENCE_SYSTEM=1; shift ;;
     --unfence)
       _set_mode "unfence" "--unfence"; RENDER_DIR=""; shift ;;
+    --preserve-site-units)
+      PRESERVE_SITE_UNITS=1; shift ;;
     --allow-degraded)
       ALLOW_DEGRADED=1; shift ;;
     --allow-user)
@@ -240,7 +243,7 @@ PY
 )"
 
 mkdir -p "${TARGET_DIR}"
-"${PYTHON_BIN}" - "${PROJECT_ROOT}" "${TARGET_DIR}" "${ONLINE_CPUS_OVERRIDE}" <<'PY'
+"${PYTHON_BIN}" - "${PROJECT_ROOT}" "${TARGET_DIR}" "${ONLINE_CPUS_OVERRIDE}" "${PRESERVE_SITE_UNITS}" <<'PY'
 import sys
 from pathlib import Path
 from tools.runtime.cpu_topology import parse_cpu_list
@@ -252,6 +255,11 @@ online = parse_cpu_list(sys.argv[3]) if sys.argv[3].strip() else None
 units = render_systemd_slice_units(repo_root=repo_root, online_cpus=online)
 for name, body in sorted(units.items()):
     dest = target_dir / name
+    if sys.argv[4] == "1" and (dest.exists() or dest.is_symlink()):
+        print(f"Preserved {dest}")
+        continue
+    if dest.is_symlink():
+        raise SystemExit(f"Refusing to overwrite symlink {dest}")
     dest.write_text(body, encoding="utf-8")
     print(f"Wrote {dest}")
 PY
@@ -261,6 +269,11 @@ if [[ ${#SERVICE_UNITS[@]} -gt 0 ]]; then
     _dropin_dir="${TARGET_DIR}/${_svc_unit}.d"
     _dropin_dst="${_dropin_dir}/10-hc-rt-limits.conf"
     mkdir -p "${_dropin_dir}"
+    if [[ "${PRESERVE_SITE_UNITS}" == 1 && ( -e "${_dropin_dst}" || -L "${_dropin_dst}" ) ]]; then
+      echo "Preserved ${_dropin_dst}"
+      continue
+    fi
+    [[ ! -L "${_dropin_dst}" ]] || { echo "Refusing to overwrite symlink ${_dropin_dst}" >&2; exit 1; }
     _render_service_dropin_body > "${_dropin_dst}"
     chmod 0644 "${_dropin_dst}"
     echo "Installed ${_dropin_dst}"
