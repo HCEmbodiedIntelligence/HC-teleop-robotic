@@ -4,11 +4,14 @@ import json
 import os
 import queue
 import shutil
+import struct
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from fractions import Fraction
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import NAMESPACE_URL, uuid5
 
 try:
@@ -70,14 +73,121 @@ def ensure_available():
     av.codec.Codec(DEPTH_MKV_CODEC, 'w')
 
 
+def _inherit_background_policy(job, cpus):
+    """Use the existing nice+10 worker only inside an isolated X1L background slice."""
+    profile = (job.get('local_robot') or {}).get('profile_id') or job.get('profile_id')
+    if (str(profile).strip().lower() != 'x1l' or not cpus
+            or os.environ.get('HC_TOPOLOGY_ACTIVE') != '1'
+            or os.environ.get('HC_BUNDLE_SCHEDULING', 'auto').strip().lower() != 'auto'):
+        return False
+    from tools.runtime.cpu_topology import load_cpu_topology
+    from tools.runtime.process_policy import current_systemd_slice
+
+    try:
+        # The scheduler's safe-system subset (e.g. 8-11) is narrower than
+        # the actual background slice (5-11). Check the entire inherited
+        # mask against the recording/media fence, including reserved CPUs.
+        topo = load_cpu_topology(prefer_mode_specific=True)
+        inherited = set(os.sched_getaffinity(0))
+        reserved = topo.rt_exclusive_cpus | {
+            topo.control_cpu, topo.v23_cpu, topo.ecat_cpu, topo.marvin_rt_cpu, topo.fence_daemon_cpu,
+        }
+        return (current_systemd_slice() == 'hc-background.slice'
+                and os.sched_getscheduler(0) == os.SCHED_OTHER
+                and os.getpriority(os.PRIO_PROCESS, 0) >= 10
+                and len(inherited) >= 6 and inherited.isdisjoint(reserved)
+                and set(cpus) <= inherited <= (topo.media_cpus & topo.recording_cpus))
+    except (AttributeError, OSError, ValueError):
+        return False
+
+
+class _SharedReadLimiter(Limiter):
+    """Account all checksum reads against one aggregate budget."""
+
+    def __init__(self, rate):
+        super().__init__(rate)
+        self._lock = threading.Lock()
+
+    def account(self, size):
+        with self._lock:
+            super().account(size)
+
+
+def _committed_assets(staging, limiter, encode_cpus):
+    paths = sorted(p for p in staging.rglob('*') if p.is_file())
+
+    def inspect(path):
+        return {'path': path.relative_to(staging).as_posix(), **checksum(path, limiter)}
+
+    # The encoders are already joined. Use idle scheduling for
+    # the three large depth videos and keep the manifest in stable path order.
+    workers = min(3, len(encode_cpus), len(paths))
+    if workers < 2:
+        return [inspect(path) for path in paths]
+    largest_first = sorted(paths, key=lambda path: path.stat().st_size, reverse=True)
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix='bundle-check',
+                            initializer=configure_bundle_encoder, initargs=(encode_cpus,)) as pool:
+        pending = {path: pool.submit(inspect, path) for path in largest_first}
+        return [pending[path].result() for path in paths]
+
+
+def _compressed_cdr(raw):
+    """Keep a view of the encoded image while it waits in the bounded stream queue."""
+    from .recording_cdr import Reader
+
+    reader = Reader(raw)
+    if len(raw) < 12:
+        raise ValueError('Truncated CompressedImage header')
+    sec, nanosec = struct.unpack_from(reader.endian + 'iI', raw, 4)
+    reader.offset = 12
+    frame_id, image_format = reader.string(), reader.string()
+    size = reader.uint()
+    end = reader.offset + size
+    if not size or end > len(raw):
+        raise ValueError('Invalid ROS CompressedImage data length')
+    stamp = SimpleNamespace(sec=sec, nanosec=nanosec)
+    return SimpleNamespace(header=SimpleNamespace(stamp=stamp, frame_id=frame_id),
+                           format=image_format, data=memoryview(raw)[reader.offset:end])
+
+
+def _decode_rgb(message, compressed):
+    if not compressed or not isinstance(message.data, memoryview):
+        from .lerobot_export import decode_rgb
+        return decode_rgb(message, compressed)
+
+    import cv2
+    import numpy as np
+
+    mode = getattr(cv2, 'IMREAD_COLOR_RGB', cv2.IMREAD_COLOR)
+    pixels = cv2.imdecode(np.frombuffer(message.data, np.uint8), mode)
+    if pixels is None:
+        raise ValueError('Cannot decode compressed camera image')
+    return cv2.cvtColor(pixels, cv2.COLOR_BGR2RGB) if mode == cv2.IMREAD_COLOR else pixels
+
+
+def _video_frame(frame_type, pixels, fmt):
+    # PyAV retains the array while the encoder holds the frame. Older releases
+    # may not support borrowed buffers for every pixel format (e.g. gray16le).
+    if hasattr(frame_type, 'from_numpy_buffer'):
+        try:
+            return frame_type.from_numpy_buffer(pixels, format=fmt)
+        except (ValueError, NotImplementedError):
+            pass
+    return frame_type.from_ndarray(pixels, format=fmt)
+
+
 def decode_depth_16uc1(message, compressed: bool):
     """Decode a 16-bit single-channel depth message into a contiguous ``uint16`` array."""
     import cv2
     import numpy as np
 
-    raw_bytes = bytes(message.data)
+    raw_bytes = message.data if isinstance(message.data, memoryview) else bytes(message.data)
     if compressed:
-        png_offset = raw_bytes[:32].find(_PNG_SIGNATURE)
+        from .depth_png16 import try_png
+        pixels = try_png(raw_bytes)
+        if pixels is not None:
+            return pixels
+        png_offset = bytes(raw_bytes[:32]).find(_PNG_SIGNATURE)
         encoded = raw_bytes[png_offset:] if png_offset >= 0 else raw_bytes
         image = cv2.imdecode(np.frombuffer(encoded, np.uint8), cv2.IMREAD_UNCHANGED)
         if image is None or image.ndim != 2 or image.dtype != np.uint16:
@@ -123,6 +233,7 @@ class _StreamEncodeWorker:
         thread_count: int,
         encode_cpus: frozenset[int],
         abort_event: threading.Event,
+        inherit_background: bool = False,
     ) -> None:
         self.out_path = out_path
         self.kind = kind
@@ -131,6 +242,7 @@ class _StreamEncodeWorker:
         self.height = int(height)
         self.thread_count = int(thread_count)
         self.encode_cpus = encode_cpus
+        self.inherit_background = inherit_background
         self.abort_event = abort_event
         self.queue: queue.Queue = queue.Queue(maxsize=_STREAM_QUEUE_MAXSIZE)
         self.error: Exception | None = None
@@ -169,10 +281,10 @@ class _StreamEncodeWorker:
             self._thread.join()
 
     def _run(self) -> None:
-        configure_bundle_encoder(self.encode_cpus)
+        if not self.inherit_background:
+            configure_bundle_encoder(self.encode_cpus)
         import av
         import numpy as np
-        from .lerobot_export import decode_rgb
 
         container = None
         try:
@@ -207,7 +319,7 @@ class _StreamEncodeWorker:
                 else:
                     value, is_compressed = raw_payload
                     if self.kind == 'rgb':
-                        pixels = decode_rgb(value, is_compressed)
+                        pixels = _decode_rgb(value, is_compressed)
                     else:
                         pixels = decode_depth_16uc1(value, is_compressed)
                 if (self.height, self.width) != pixels.shape[:2]:
@@ -218,11 +330,9 @@ class _StreamEncodeWorker:
                     )
                     raise UploadError('CAMERA_LAYOUT_CHANGED', msg)
                 if self.kind == 'rgb':
-                    frame = av.VideoFrame.from_ndarray(np.ascontiguousarray(pixels), format='rgb24')
+                    frame = _video_frame(av.VideoFrame, np.ascontiguousarray(pixels), 'rgb24')
                 else:
-                    frame = av.VideoFrame.from_ndarray(
-                        np.ascontiguousarray(pixels, dtype='<u2'), format=DEPTH_MKV_PIX_FMT
-                    )
+                    frame = _video_frame(av.VideoFrame, np.ascontiguousarray(pixels, dtype='<u2'), DEPTH_MKV_PIX_FMT)
                 frame.pts = pts
                 frame.time_base = Fraction(1, 1_000_000)
                 for packet in video.encode(frame):
@@ -325,11 +435,8 @@ def prepare(source, target, job, *, read_bytes_per_second=256*1024**2):
     from mcap.records import Channel, Message, Metadata, Schema
     from mcap.stream_reader import StreamReader
     from mcap.writer import Writer
-    from .lerobot_export import decode_rgb
 
-    limiter = Limiter(read_bytes_per_second)
-    def file_checksum(path):
-        return checksum(path, limiter)
+    limiter = _SharedReadLimiter(read_bytes_per_second)
 
     source, target = Path(source), Path(target)
     if source.is_symlink() or any(p.is_symlink() for p in (*source.parents, target, *target.parents)):
@@ -347,7 +454,7 @@ def prepare(source, target, job, *, read_bytes_per_second=256*1024**2):
             relative = Path(entry['path'])
             if relative.is_absolute() or '..' in relative.parts or (target / relative).is_symlink():
                 raise UploadError('UNSAFE_PATH')
-            if file_checksum(target / entry['path']) != {k: entry[k] for k in ('size_bytes', 'sha256', 'crc64')}:
+            if checksum(target / entry['path'], limiter) != {k: entry[k] for k in ('size_bytes', 'sha256', 'crc64')}:
                 raise UploadError('ASSET_INTEGRITY', '已整理原始包发生变化，不能覆盖')
     else:
         # A failed staging directory is retained as evidence, and a retry gets a new one.
@@ -378,6 +485,7 @@ def prepare(source, target, job, *, read_bytes_per_second=256*1024**2):
         workers: dict[int, _StreamEncodeWorker] = {}
         abort_event = threading.Event()
         encode_cpus = bundle_encode_cpus(job)
+        inherit_background = _inherit_background_policy(job, encode_cpus)
         fps = Fraction(str(job.get('video_fps', 30)))
 
         def first_worker_error() -> Exception | None:
@@ -433,8 +541,10 @@ def prepare(source, target, job, *, read_bytes_per_second=256*1024**2):
                             value = None
                             if is_image:
                                 if channel.message_encoding == 'json':
-                                    from types import SimpleNamespace
                                     value = SimpleNamespace(**json.loads(payload))
+                                elif (channel.message_encoding == 'cdr' and schema.name == 'sensor_msgs/msg/CompressedImage'
+                                      and payload[:2] in (b'\x00\x00', b'\x00\x01')):
+                                    value = _compressed_cdr(payload)
                                 else:
                                     if schema.id not in decoders:
                                         try:
@@ -466,13 +576,14 @@ def prepare(source, target, job, *, read_bytes_per_second=256*1024**2):
                             if is_image and not depth:
                                 predecoded = None
                                 if channel.id not in workers:
-                                    predecoded = decode_rgb(value, is_compressed)
+                                    predecoded = _decode_rgb(value, is_compressed)
                                     relative = 'videos/' + hashlib.sha256((channel.topic + ':' + str(channel.id)).encode()).hexdigest()[:16] + '.mp4'
                                     (staging / 'videos').mkdir(exist_ok=True)
                                     height, width = int(predecoded.shape[0]), int(predecoded.shape[1])
                                     worker = _StreamEncodeWorker(
                                         out_path=staging / relative,
                                         kind='rgb',
+                                        inherit_background=inherit_background,
                                         fps=fps,
                                         width=width,
                                         height=height,
@@ -519,6 +630,7 @@ def prepare(source, target, job, *, read_bytes_per_second=256*1024**2):
                                     worker = _StreamEncodeWorker(
                                         out_path=staging / relative,
                                         kind='depth',
+                                        inherit_background=inherit_background,
                                         fps=fps,
                                         width=width,
                                         height=height,
@@ -624,8 +736,7 @@ def prepare(source, target, job, *, read_bytes_per_second=256*1024**2):
             takeovers = takeover_file(source)
             if takeovers:
                 shutil.copyfile(takeovers, staging / 'takeovers.json')
-            committed = [{'path': p.relative_to(staging).as_posix(), **file_checksum(p)}
-                         for p in sorted(staging.rglob('*')) if p.is_file()]
+            committed = _committed_assets(staging, limiter, encode_cpus)
             atomic_json(staging / 'manifest.json', {'state': 'completed', 'committed': committed,
                         'session_sha256': hashlib.sha256(canonical(session)).hexdigest()})
             atomic_json(staging / 'session.json', session)
@@ -666,7 +777,7 @@ def prepare(source, target, job, *, read_bytes_per_second=256*1024**2):
     for path in sorted(target.rglob('*')):
         if not path.is_file() or path == marker_path:
             continue
-        relative, facts = path.relative_to(target).as_posix(), file_checksum(path)
+        relative, facts = path.relative_to(target).as_posix(), checksum(path, limiter)
         assets.append({'path': relative, 'size': facts['size_bytes'], 'sha256': facts['sha256'],
                        'crc64': int(facts['crc64']), 'part_count': 1, 'role': 'AUXILIARY',
                        'camera_id': None, 'media_type': (

@@ -201,3 +201,49 @@ def test_artifact_worker_enters_hc_background_slice_first_and_keeps_sched_idle(m
     )
     assert bg._artifact_cpus == frozenset({8, 9, 10, 11})
     assert bg.bundle_encode_cpus(X1L) == {8, 9, 10, 11}
+
+
+def test_inherit_nice_only_inside_verified_x1l_background_pool(monkeypatch):
+    from types import SimpleNamespace
+    cpus = frozenset(range(8, 12))
+    media = set(range(5, 12))
+    topo = SimpleNamespace(media_cpus=media, recording_cpus=media, rt_exclusive_cpus={1, 2, 3, 4},
+                           control_cpu=3, v23_cpu=2, ecat_cpu=1, marvin_rt_cpu=4, fence_daemon_cpu=0)
+    monkeypatch.setattr('tools.runtime.cpu_topology.load_cpu_topology', lambda **kwargs: topo)
+    monkeypatch.setenv('HC_TOPOLOGY_ACTIVE', '1')
+    monkeypatch.delenv('HC_BUNDLE_SCHEDULING', raising=False)
+    monkeypatch.setattr('tools.runtime.process_policy.current_systemd_slice', lambda: 'hc-background.slice')
+    monkeypatch.setattr(os, 'sched_getaffinity', lambda _: media)
+    monkeypatch.setattr(os, 'sched_getscheduler', lambda _: os.SCHED_OTHER)
+    monkeypatch.setattr(os, 'getpriority', lambda *_: 10)
+    assert vb._inherit_background_policy(X1L, cpus)
+    assert vb._inherit_background_policy({'profile_id': 'x1l'}, cpus)
+    assert not vb._inherit_background_policy({'profile_id': 'x1'}, cpus)
+    assert not vb._inherit_background_policy(X1L, frozenset())
+    assert not vb._inherit_background_policy(X1L, cpus | {12})
+    monkeypatch.setattr(os, 'sched_getaffinity', lambda _: cpus)
+    assert not vb._inherit_background_policy(X1L, cpus)
+    monkeypatch.setattr(os, 'sched_getaffinity', lambda _: media | {3})
+    assert not vb._inherit_background_policy(X1L, cpus)
+    monkeypatch.setattr(os, 'sched_getaffinity', lambda _: media)
+    topo.control_cpu = 5
+    assert not vb._inherit_background_policy(X1L, cpus)
+    topo.control_cpu = 3
+    monkeypatch.delenv('HC_TOPOLOGY_ACTIVE')
+    assert not vb._inherit_background_policy(X1L, cpus)
+    monkeypatch.setenv('HC_TOPOLOGY_ACTIVE', '1')
+    monkeypatch.setenv('HC_BUNDLE_SCHEDULING', 'idle')
+    assert not vb._inherit_background_policy(X1L, cpus)
+    monkeypatch.setenv('HC_BUNDLE_SCHEDULING', 'auto')
+    monkeypatch.setattr(os, 'getpriority', lambda *_: 0)
+    assert not vb._inherit_background_policy(X1L, cpus)
+    monkeypatch.setattr(os, 'getpriority', lambda *_: 10)
+    monkeypatch.setattr('tools.runtime.process_policy.current_systemd_slice', lambda: 'hc-media.slice')
+    assert not vb._inherit_background_policy(X1L, cpus)
+    monkeypatch.setattr('tools.runtime.process_policy.current_systemd_slice', lambda: 'hc-background.slice')
+    monkeypatch.setattr(os, 'sched_getscheduler', lambda _: os.SCHED_FIFO)
+    assert not vb._inherit_background_policy(X1L, cpus)
+    def denied(_):
+        raise PermissionError()
+    monkeypatch.setattr(os, 'sched_getscheduler', denied)
+    assert not vb._inherit_background_policy(X1L, cpus)
