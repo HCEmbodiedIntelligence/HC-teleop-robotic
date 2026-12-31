@@ -31,7 +31,7 @@ def test_runtime_uses_spawned_authority_and_keeps_observer_health(tmp_path, monk
             'subscriptions': [{'topic': '/test/isolated_observer', 'type': 'std_msgs/msg/String',
                                'outputs': ['websocket']},
                               {'topic': '/observation/joint_states', 'type': 'sensor_msgs/msg/JointState',
-                               'outputs': ['websocket']},
+                               'outputs': []},
                               {'topic': '/test/required', 'type': 'std_msgs/msg/String',
                                'enabled': True, 'outputs': ['record']}]},
         'uploads': {'queue_directory': str(tmp_path/'uploads')}})

@@ -568,6 +568,14 @@ class RosBridgeRunner:
             # Recording readers reset their statistics on prepare. A required
             # sensor needs an independent, continuous observation through that reset.
             required_sensor = topic in bridge.config.get("_required_sensor_topics", ())
+            # A generic mux has no robot API boundary tracking feedback. Its
+            # observation remains mandatory even without dashboard consumers.
+            if (bridge.config.get("_startup_feedback_guard")
+                    and not bridge.config.get("legacy_control_profile")
+                    and not bridge.config.get("robot_api_profile")
+                    and topic == bridge.config.get("command_mux", {}).get(
+                        "observation_topic", "/observation/joint_states")):
+                required_sensor = True
             if not event_outputs and not is_webrtc_color and not required_sensor:
                 continue
             max_hz = float(item.get("max_hz", 0))

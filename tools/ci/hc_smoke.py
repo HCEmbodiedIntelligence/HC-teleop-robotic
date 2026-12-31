@@ -473,15 +473,19 @@ def run_live_smoke(
 
                     spin_thread = threading.Thread(target=_spin, daemon=True)
                     spin_thread.start()
-                    # Wait for hardware_ready and observation feedback from headless PyBullet.
-                    deadline = time.monotonic() + 8.0
+                    # Exercise the same full startup interval as an operator, with
+                    # the probe still counting any premature commands as leaks.
+                    deadline = time.monotonic() + startup_timeout
                     while time.monotonic() < deadline:
                         with lock:
                             has_obs = bool(latest_obs)
                         st = runtime.ros.status()
-                        if st.get("state") == "running" and has_obs:
+                        if (st.get("state") == "running" and has_obs
+                                and runtime.startup_readiness.status()["ready"]):
                             break
                         await asyncio.sleep(0.05)
+                    else:
+                        raise RuntimeError(f"Startup readiness timed out: {runtime.startup_readiness.status()}")
 
                     with lock:
                         base_pose = {
