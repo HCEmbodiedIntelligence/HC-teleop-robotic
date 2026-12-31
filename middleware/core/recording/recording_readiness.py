@@ -66,6 +66,21 @@ def enabled(runtime):
             or simulated(getattr(runtime, "session_profile_metadata", {})))
 
 
+def writer_needs_stop(writer):
+    check = getattr(writer, "writer_needs_stop", None)
+    return callable(check) and check() is True
+
+
+def writer_denial(writer):
+    # Full recorder status can poll storage and exports. Read only the current
+    # writer latch here, before resetting any readers or replaying a request.
+    if writer_needs_stop(writer):
+        return "录制写入进程异常退出，请先停录，再重启中间件"
+    if getattr(writer, "_writer_faulted", False) is True:
+        return "录制写入进程已隔离，请重启中间件后再录制"
+    return ""
+
+
 def _source_matches(topic, sources):
     from .sensor_sources import GROUPS, PREFIX
 
@@ -150,6 +165,8 @@ def inspect_inputs(runtime: Any, status: dict, selection=None):
         not isinstance(selection, dict) or selection.get("mode") != "local"
     ):
         issues.append(_issue("selection", "local_only", "模拟数据或锁定时的观测录制仅支持本机保存"))
+    if reason := writer_denial(getattr(runtime, "recorder", None)):
+        issues.insert(0, _issue("recorder", "writer_faulted", reason))
     scope = "locked_observations" if waiting else "with_actions" if actions else "observations_only"
     summary = dict(
         ready=not issues, topic_count=len(topics), scope=scope, waiting_for_actions=waiting,
@@ -165,18 +182,50 @@ def status_summary(runtime, status):
 
 
 def prepare(runtime, selection=None):
+    if reason := writer_denial(runtime.recorder):
+        raise RuntimeError(reason)
     if runtime.recording_ros is None:
         raise RuntimeError("录制读取进程未运行")
-    if runtime.recorder.status().get("recording"):
+    started = time.monotonic()
+    # A managed start already owns the resolved selection. A general precheck
+    # still needs the full status to determine the current task selection.
+    snapshot = getattr(runtime, "recording_input_status", None) if selection is not None else None
+    if not callable(snapshot):
+        snapshot = runtime.status
+    is_recording = getattr(runtime.recorder, "is_recording", None)
+    active = is_recording() if callable(is_recording) else runtime.recorder.status().get("recording")
+    if active:
         # A precheck is not permission to reset a live reader.
-        return inspect_inputs(runtime, runtime.status(), selection)
+        return inspect_inputs(runtime, snapshot(), selection)
+    reset_started = time.monotonic()
     runtime.recording_ros.prepare_recording()
-    deadline = time.monotonic() + SETTLE_SEC
+    prepared = time.monotonic()
+    deadline = prepared + SETTLE_SEC
+    wait_for_update = getattr(runtime.recording_ros, "wait_for_reader_update", None)
+    checks, check_time = 0, 0.
     while True:
-        result = inspect_inputs(runtime, runtime.status(), selection)
-        if not result[2] or time.monotonic() >= deadline:
+        checking = time.monotonic()
+        result = inspect_inputs(runtime, snapshot(), selection)
+        now = time.monotonic()
+        checks += 1
+        check_time += now - checking
+        if not result[2] or now >= deadline:
+            writer = getattr(runtime.recorder, "recorder", runtime.recorder)
+            if selection is not None and getattr(writer, "_prewarm_enabled", False):
+                writer._report_timing(
+                    f"MCAP preflight active_ms={(reset_started - started) * 1000:.1f} "
+                    f"reset_ms={(prepared - reset_started) * 1000:.1f} "
+                    f"check_ms={check_time * 1000:.1f} wait_ms={(now - prepared - check_time) * 1000:.1f} "
+                    f"checks={checks} ready={not result[2]}"
+                )
             return result
-        time.sleep(.1)
+        # Wake on the next fresh reader report during normal startup. Retain
+        # bounded retries for a silent reader or a persistent readiness failure.
+        timeout = min(.1, deadline - now)
+        if selection is not None and callable(wait_for_update) and now - prepared < .5:
+            wait_for_update(timeout)
+        else:
+            time.sleep(timeout)
 
 
 def start_checked(runtime, filename, selection=None):

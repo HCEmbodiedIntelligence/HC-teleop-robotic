@@ -411,6 +411,9 @@ class RecordingController:
             self._runtime._log("info", "DAgger 会话按所选范围录制，X/Y 普通录制已停用")
             return
         status = recorder.status()
+        if status.get("writer_needs_stop"):
+            self.notify_stop_failed("录制写入进程异常退出，请先停录，再重启中间件")
+            return
         if (status.get("task_recording") or {}).get("stop_retry_pending"):
             self.notify_stop_failed("上次停录未完成，请先重试停录")
             return
@@ -431,6 +434,8 @@ class RecordingController:
             )
             return
         try:
+            if reason := recording_readiness.writer_denial(recorder):
+                raise RuntimeError(reason)
             filename = f"teleop_{time.strftime('%Y%m%d_%H%M%S')}.mcap"
             if recording_readiness.enabled(self._runtime):
                 path, identity = recording_readiness.start_checked(self._runtime, filename)
@@ -531,7 +536,7 @@ class RecordingController:
         if recorder is None:
             return
         status = recorder.status()
-        if not status.get("recording", False):
+        if not status.get("recording", False) and not status.get("writer_needs_stop"):
             self._runtime._log("info", "VR requested record stop, but not currently recording")
             self._runtime.emit(
                 envelope(

@@ -11,6 +11,28 @@ from middleware.core.recording.ros_recording_executor import RosRecordingExecuto
 from middleware.core.recording.topic_recorder import TopicRecorder
 
 
+def test_x1l_resident_capture_describes_configured_qos_and_excludes_health_only_input(tmp_path, monkeypatch):
+    monkeypatch.setenv("HC_MCAP_PREWARM_READERS", "1")
+    pose = '/observation/left_arm/pose'
+    action = '/action/joint_states'
+    items = [dict(topic=pose, type="geometry_msgs/msg/PoseStamped", qos_reliability="reliable", outputs=["record"]),
+             dict(topic=action, type="sensor_msgs/msg/JointState", outputs=["record"])]
+    recorder = TopicRecorder(dict(directory=str(tmp_path)), tmp_path, topics=items)
+    try:
+        RosRecordingExecutor(dict(legacy_control_profile='x1l', subscriptions=items,
+                                  record_action_at_publication=True), recorder)
+        recorder.prepare_capture_window = None
+        path = Path(recorder.start('resident', {'profile_id': 'x1l'}))
+        result = recorder.stop()
+        window = read_capture_metadata(path)['capture_window']
+        assert window == result['capture_window']
+        assert pose in window['buffered_topics']
+        assert 'configured recording QoS retained for ' + pose in window['warm_sensor_qos']
+        assert action not in window['warm_sensor_qos']
+    finally:
+        recorder.shutdown()
+
+
 def frame(stamp, data):
     message = CompressedImage(format='png', data=data)
     message.header.stamp.sec, message.header.stamp.nanosec = divmod(stamp, 1_000_000_000)

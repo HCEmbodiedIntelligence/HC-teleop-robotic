@@ -12,12 +12,18 @@ from middleware.core.recording import ros_recording_executor as module
 from middleware.core.recording.capture_window import CaptureWindow, header_stamp_ns
 
 
+@pytest.mark.parametrize('resident', [False, True])
 @pytest.mark.parametrize(('profile','ordinary','at_publication'), [
     ('x1l', True, True), ('x1', True, True), ('HC_REALMAN', True, False), ('openarmx', True, False),
     ('custom_bimanual', True, False), ('custom_bimanual', True, True),
     ('x1', False, True), ('custom_bimanual', False, False),
 ])
-def test_warm_readers_survive_generation_and_late_rgbd_is_recorded_once(profile, ordinary, at_publication):
+def test_warm_readers_survive_generation_and_late_rgbd_is_recorded_once(
+        profile, ordinary, at_publication, resident, monkeypatch):
+    monkeypatch.setenv('HC_MCAP_PREWARM_READERS', str(int(resident)))
+    resident = resident and profile == 'x1l'
+    pose = '/observation/left_arm/pose'
+    info = '/observation/cameras/head/camera_info'
     color = '/observation/cameras/head/color/compressed'
     depth = color.replace('/color/', '/depth/')
     state = '/observation/joint_states'
@@ -25,7 +31,9 @@ def test_warm_readers_survive_generation_and_late_rgbd_is_recorded_once(profile,
     action = '/action/joint_states'
     idle_action_subscribed = []
     items = [dict(topic=t, type='sensor_msgs/msg/CompressedImage') for t in (color, depth)]
-    items += [dict(topic=state, type='sensor_msgs/msg/JointState'),
+    items += [dict(topic=pose, type='geometry_msgs/msg/PoseStamped', qos_reliability='reliable'),
+              dict(topic=info, type='sensor_msgs/msg/CameraInfo', qos_reliability='reliable'),
+              dict(topic=state, type='sensor_msgs/msg/JointState'),
               dict(topic=command, type='sensor_msgs/msg/JointState'),
               dict(topic=action, type='sensor_msgs/msg/JointState'),
               dict(topic='/other', type='std_msgs/msg/String')]
@@ -68,7 +76,7 @@ def test_warm_readers_survive_generation_and_late_rgbd_is_recorded_once(profile,
                 accepting.set()
             if n <= 35:
                 callbacks[state](raw(clock[0]))
-                for topic in (command, action):
+                for topic in (command, action, pose, info):
                     if topic in callbacks:
                         callbacks[topic](raw(clock[0]))
                 if n % 3 == 2 or n == 31:
@@ -112,7 +120,10 @@ def test_warm_readers_survive_generation_and_late_rgbd_is_recorded_once(profile,
         config = {'legacy_control_profile':profile, 'record_action_at_publication':at_publication}
         module._raw_recording_process(config, items, None,
             accepting, None, stop, reset, ready, queue.Queue(), None, window)
-    assert idle_action_subscribed == [not at_publication]
+    assert idle_action_subscribed == [resident or not at_publication]
+    if resident:
+        assert qos_seen[pose] == qos_seen[info] == ['configured']
+        assert creations[action] == 1
     if not ordinary:
         # Snapshot/correction mode still replaces idle readers with configured
         # recording QoS, then returns to idle after close. No override is
@@ -123,6 +134,9 @@ def test_warm_readers_survive_generation_and_late_rgbd_is_recorded_once(profile,
         return
     assert {topic:creations[topic] for topic in (state,color,depth)} == {state:1,color:1,depth:1}
     keys = [(event['topic'], event['_raw']) for event in recorded]
+    if resident:
+        for topic in (pose, info):
+            assert (topic, raw(100.11)) in keys
     assert (command, raw(100.11)) in keys  # The raw command arrived 200 ms before admission.
     assert ((action, raw(100.11)) in keys) == (not at_publication)
     if at_publication:
@@ -135,3 +149,20 @@ def test_warm_readers_survive_generation_and_late_rgbd_is_recorded_once(profile,
     assert 100_310_000_000 in colors and 100_310_000_000 in depths
     assert 100_380_000_000 not in colors
     assert sorted(colors) == sorted(depths)
+
+
+def test_resident_inputs_do_not_add_unselected_channels_or_change_public_mirrors(monkeypatch):
+    pose = '/observation/left_arm/pose'
+    action = '/action/joint_states'
+    selected = [dict(topic=pose, type='geometry_msgs/msg/PoseStamped'),
+                dict(topic=action, type='sensor_msgs/msg/JointState'),
+                dict(topic='/observation/right_arm/twist', type='std_msgs/msg/String'),
+                dict(topic='/observation/cameras/left_wrist/camera_info',
+                     type='sensor_msgs/msg/CameraInfo', public_servo=True)]
+    config = dict(legacy_control_profile='/robots/x1l')
+    monkeypatch.delenv('HC_MCAP_PREWARM_READERS', raising=False)
+    assert not module._resident_topics(config, selected)
+    monkeypatch.setenv('HC_MCAP_PREWARM_READERS', '1')
+    assert module._resident_topics(config, selected) == {pose}
+    config.update(record_action_at_publication=True, public_servo_recording_topics={pose: 'mirror'})
+    assert module._resident_topics(config, selected) == {action}

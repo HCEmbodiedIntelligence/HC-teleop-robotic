@@ -1084,3 +1084,75 @@ def test_upgrade_queue_with_only_the_original_mcap_receipt(tmp_path, monkeypatch
             assert provider.upload_file.call_count == 2
     finally:
         queue.stop()
+
+
+@pytest.mark.parametrize("entry", ["vr", "replay", "precheck"])
+def test_dead_writer_still_owns_task_until_interrupted_stop(mcap_runtime, entry):
+    from humanoid_upload.common import UploadError
+    from middleware.core.recording import recording_readiness
+    from middleware.core.recording.recording_controller import RecordingController
+
+    runtime = mcap_runtime
+    task, writer = runtime.recorder, runtime.recorder.recorder
+    selection = {"mode": "local", "request_id": "dead"}
+    task.start("lost", selection=selection)
+    identity = task.active
+    writer._process.kill()
+    writer._process.join(timeout=3)
+    assert not writer._process.is_alive()
+    if entry == "replay":
+        with pytest.raises(UploadError) as exc:
+            task.start("lost", selection=selection)
+        assert exc.value.code == "RECORDING_INTERRUPTED"
+    elif entry == "precheck":
+        runtime.recording_ros = Mock()
+        runtime.status = Mock(side_effect=AssertionError("dead writer must not reset readers"))
+        with pytest.raises(RuntimeError, match="停录"):
+            recording_readiness.prepare(runtime)
+        runtime.recording_ros.prepare_recording.assert_not_called()
+    else:
+        controller = RecordingController(runtime)
+        controller.vr_start()
+        assert runtime.emit.call_args.args[0]["kind"] == "recording_error"
+        assert task.status()["writer_needs_stop"] and task.is_recording()
+        controller.vr_stop()
+        assert task.active is None and not task.is_recording()
+        assert task.jobs[identity]["state"] == "interrupted"
+        assert runtime.emit.call_args.args[0]["kind"] == "recording_error"
+        assert not task.status()["writer_needs_stop"] and task.status()["writer_faulted"]
+        with pytest.raises(UploadError) as exc:
+            task.start("next")
+        assert exc.value.code == "RECORDING_INTERRUPTED" and "重启" in exc.value.action
+        assert list(task.jobs) == [identity]
+    task.submit.assert_not_called()
+
+
+@pytest.mark.parametrize("managed", [True, False])
+def test_faulted_writer_rejects_http_precheck_and_forced_start(mcap_runtime, monkeypatch, managed):
+    import asyncio
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+    from middleware.core.recording import recording_readiness
+    from middleware.core.recording.recording_api import register_recording_routes
+
+    runtime = mcap_runtime
+    runtime.recording_ros = Mock()
+    monkeypatch.setattr(recording_readiness, "enabled", lambda _: managed)
+    runtime.recorder.recorder._quarantine_writer()
+
+    async def check():
+        app = web.Application()
+        register_recording_routes(app, None, runtime)
+        async with TestClient(TestServer(app)) as client:
+            response = await client.get("/api/recording/precheck")
+            result = await response.json()
+            assert response.status == 503 and not result["ready"] and not result["can_force"]
+            assert "重启" in result["reason"]
+            response = await client.post("/api/recording/start", json={"force": True})
+            result = await response.json()
+            assert response.status == 409 and result["code"] == "RECORDING_INTERRUPTED"
+            assert not result["ok"] and not result["can_force"]
+
+    asyncio.run(check())
+    runtime.recording_ros.prepare_recording.assert_not_called()
+    assert not runtime.recorder.jobs

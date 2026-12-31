@@ -55,11 +55,27 @@ def buffered_sensor(item):
             and item.get('type') in _HEADER_TYPES)
 
 
+class _WriterWindow:
+    """Read-only audit view. A dead writer must not strand the ingress lock."""
+    def __init__(self, window):
+        self.window = window
+        self.values = window._values.get_obj()
+
+    def enabled(self):
+        return bool(self.values[0])
+
+    def snapshot(self):
+        # During capture only the stop timestamp changes for action auditing.
+        # The complete metadata snapshot is taken after the finish fence.
+        return self.window._snapshot(self.values[:])
+
+
 class CaptureWindow:
     """Small shared lifecycle record; raw callback reads never touch send locks."""
     def __init__(self, context):
         self._values = context.Array('q', 9, lock=True)
         self.buffered_topics = ()
+        self.configured_reader_topics = ()
         self.motion_snapshot = context.Value('b', False)
 
     def reset(self, enabled, *, action_at_publication=False):
@@ -103,11 +119,20 @@ class CaptureWindow:
         return (not enabled or bool(start and stamp >= start - pre_roll
                 and (not end or stamp <= end))), clock
 
+    def writer_view(self):
+        return _WriterWindow(self)
+
     def snapshot(self):
         with self._values.get_lock():
-            enabled, start, end, closed, pre_roll, late, stop_mono, start_mono, action = self._values[:]
+            values = self._values[:]
+        return self._snapshot(values)
+
+    def _snapshot(self, values):
+        enabled, start, end, closed, pre_roll, late, stop_mono, start_mono, action = values
         if not enabled or not start:
             return {}
+        configured = ('; configured recording QoS retained for ' + ', '.join(self.configured_reader_topics)
+                      if self.configured_reader_topics else '')
         return dict(schema_version='hc-capture-window/v1', admission_start_ns=start,
             window_start_ns=start-pre_roll, stop_requested_ns=end,
             raw_ingress_closed_ns=closed, pre_roll_ns=pre_roll,
@@ -117,7 +142,7 @@ class CaptureWindow:
             buffered_topics=list(self.buffered_topics),
             warm_sensor_qos=('BEST_EFFORT except reliable Servo events and logical grip samples; small stamped evidence '
                              'depth=64 minimum; images use configured recording depth; persistent across '
-                             'ordinary idle/active transitions'),
+                             'ordinary idle/active transitions' + configured),
             sample_clock=('action: publication_ns (MCAP log_time)' if action else 'action: DDS wall receive time in MCAP log_time; window uses sensor clock (no publication proof)')
                 + '; header-bearing sensors: unchanged ROS header.stamp; other/invalid-header: wall receive time (fallback counted)',
             action_reserved_before_stop='drained without new admission; may complete after stop')

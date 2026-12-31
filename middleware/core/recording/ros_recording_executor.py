@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import math
 import multiprocessing as mp
+from multiprocessing.connection import wait as wait_connections
 import os
 import queue
 import struct
@@ -24,6 +25,7 @@ from .recording_ingress import (
     recording_subscriptions,
 )
 from .reader_affinity import apply_dataset_affinity
+from .mcap_writer_worker import _cancel_failed_feeders
 from .topic_recorder import (
     TopicRecorder,
     _apply_recording_cpu_affinity,
@@ -38,6 +40,29 @@ from ..control.control_worker import _offer_latest as _put_latest
 
 _LOG = logging.getLogger(__name__)
 _DEFAULT_PREPARE_READY_TIMEOUT_SEC = 15.0
+
+
+def _resident_topics(config, items):
+    """Opt-in for dedicated X1L readers. Retain capture QoS and direct DDS sources."""
+    if (os.environ.get('HC_MCAP_PREWARM_READERS') != '1'
+            or Path(config.get('legacy_control_profile') or '').name != 'x1l'):
+        return set()
+    eligible = {
+        f'/{role}/{arm}_arm/pose': 'geometry_msgs/msg/PoseStamped'
+        for role in ('action', 'observation') for arm in ('left', 'right')
+    }
+    for arm in ('left', 'right'):
+        eligible[f'/observation/{arm}_arm/twist'] = 'geometry_msgs/msg/TwistStamped'
+    for camera in ('head', 'left_wrist', 'right_wrist'):
+        root = '/observation/cameras/' + camera
+        eligible[root + '/camera_info'] = 'sensor_msgs/msg/CameraInfo'
+        eligible[root + '/extrinsics'] = 'geometry_msgs/msg/TransformStamped'
+    if config.get('record_action_at_publication'):
+        # Health only. Published actions continue to use the publication fence.
+        eligible['/action/joint_states'] = 'sensor_msgs/msg/JointState'
+    return {i['topic'] for i in items if i.get('topic') in eligible
+            and eligible[i['topic']] == i.get('type') and not i.get('public_servo')
+            and recording_inputs(i['topic'], config) == (i['topic'],)}
 
 
 _CDR_HEADER_TYPES = {
@@ -400,15 +425,18 @@ def _raw_recording_process(
     message_counts = {str(item["topic"]): 0 for item in subscriptions}
     latest_clock_info: dict[str, tuple[float, float]] = {}
     seen_in_prepared: set[str] = set()
+    local = None
     gate = RateGate()
     sensor_window = capture_window is not None
-    # A publication-owned action already has its own pre-roll. Its DDS copy is
-    # subscribed only during capture for health reporting and never recorded twice.
+    # A publication-owned action has its own pre-roll. Its DDS copy is health only.
+    resident_topics = _resident_topics(config, subscriptions) if sensor_window else set()
     idle_candidates = [item for item in subscriptions
-                       if item['topic'] != '/action/joint_states' or not config.get('record_action_at_publication')]
+                       if item['topic'] not in resident_topics
+                       and (item['topic'] != '/action/joint_states' or not config.get('record_action_at_publication'))]
     idle_subscriptions = idle_monitoring_subscriptions(idle_candidates, buffer_sensors=sensor_window)
     warm_topics = {item['topic'] for item in idle_subscriptions if sensor_window and buffered_sensor(item)}
-    preroll = SensorPreroll(warm_topics) if sensor_window else StatePreroll()
+    idle_subscriptions.extend(item for item in subscriptions if item['topic'] in resident_topics)
+    preroll = SensorPreroll(warm_topics | resident_topics) if sensor_window else StatePreroll()
     capture_active = False
     active_window = None
     max_rates = {str(item['topic']): float(item.get('max_hz', 0.))
@@ -507,6 +535,7 @@ def _raw_recording_process(
     warming_up = False
     prepare_gen = 0
     last_status = 0.0
+    waiting_for_rate = False
     expected_ppid, parent_proc = _resolve_parent_guard()
     last_parent_check = time.monotonic() - 0.25
     parent_gone = False
@@ -525,10 +554,21 @@ def _raw_recording_process(
         return False
 
     def publish_status(state: str, error: str | None = None) -> None:
-        nonlocal last_status
+        nonlocal last_status, waiting_for_rate
         flush_pending_events()
         now = time.monotonic()
         last_status = now
+        health = _health_snapshot(
+            subscriptions,
+            timestamps,
+            message_counts,
+            now,
+            {source.removeprefix('/internal/recording') for source in ros_subscriptions},
+            clock_info=latest_clock_info,
+        )
+        # The first two samples can be too far apart or arrive in one DDS
+        # burst. Report recovery promptly rather than waiting for idle cadence.
+        waiting_for_rate = state == "ready" and any(row["state"] == "low_rate" for row in health.values())
         _put_latest(
             status_queue,
             {
@@ -537,21 +577,16 @@ def _raw_recording_process(
                 "active": accepting_event.is_set(),
                 "prepare_gen": prepare_gen,
                 "active_subscriptions": len(ros_subscriptions),
+                **({"simulated_hand_inputs": local.hand_inputs()} if local is not None else {}),
                 "idle_monitor_subscriptions": len(
                     idle_topics.intersection(ros_subscriptions)
                 ),
+                "resident_topics": sorted(resident_topics),
                 "capture_subscriptions": len(
                     set(ros_subscriptions).difference(idle_topics)
                 ),
                 "subscriptions": [str(item["topic"]) for item in subscriptions],
-                "topic_health": _health_snapshot(
-                    subscriptions,
-                    timestamps,
-                    message_counts,
-                    now,
-                    {source.removeprefix('/internal/recording') for source in ros_subscriptions},
-                    clock_info=latest_clock_info,
-                ),
+                "topic_health": health,
                 "pid": __import__("os").getpid(),
                 "priority": "normal" if normal_priority else "low",
                 "reader_group": config.get('_recording_reader_group', 'all'),
@@ -606,7 +641,6 @@ def _raw_recording_process(
             )
         executor = create_single_threaded_executor(SingleThreadedExecutor, context=context)
         executor.add_node(node)
-        local = None
         if reader_group == "simulated":
             from .simulated_sensors import LocalSensors
             local = LocalSensors(node, config, subscriptions)
@@ -668,7 +702,8 @@ def _raw_recording_process(
         def create_subscription(item: dict[str, Any], source: str, *, recording: bool,
                                 warm: bool = False) -> None:
             topic = str(item["topic"])
-            mode = 'warm' if warm else 'recording' if recording else 'idle'
+            resident = topic in resident_topics
+            mode = 'resident' if resident else 'warm' if warm else 'recording' if recording else 'idle'
             if source in ros_subscriptions:
                 if subscription_modes[source] == mode:
                     return
@@ -696,6 +731,9 @@ def _raw_recording_process(
                     (prepared_active or has_capture_subscriptions)
                     and not warming_up
                     and not accepting_event.is_set()
+                    # Readiness needs two samples to measure rate. Switching to
+                    # idle status cadence after only one costs up to 500 ms.
+                    and message_counts[topic] >= 2
                     and topic not in seen_in_prepared
                 ):
                     seen_in_prepared.add(topic)
@@ -770,7 +808,7 @@ def _raw_recording_process(
                 if (topic == '/action/joint_states' and config.get('record_action_at_publication', False))
                 else (
                     warm_recording_subscription_qos(item) if warm else recording_subscription_qos(item)
-                    if recording
+                    if recording or resident
                     else qos_profile_sensor_data
                 )
             )
@@ -993,7 +1031,8 @@ def _raw_recording_process(
             ready_active = prepared_active or has_capture_subscriptions
             status_interval = (
                 0.05
-                if (ready_active and not accepting and len(seen_in_prepared) < len(subscriptions))
+                if (ready_active and not accepting
+                    and (waiting_for_rate or len(seen_in_prepared) < len(subscriptions)))
                 else 0.5
             )
             if now - last_status >= status_interval:
@@ -1012,6 +1051,7 @@ def _raw_recording_process(
         publish_status("error", fatal_error)
     finally:
         flush_pending_events()
+        _cancel_failed_feeders(ingress_resources)
         frame_log.close()
         obs_still_alive = False
         if qos_observer is not None:
@@ -1095,6 +1135,12 @@ class RosRecordingExecutor:
             self._capture_window.reset(True)
         self.domain_id = int(config.get("domain_id", 14))
         self.subscriptions = recording_subscriptions(config)
+        if self._capture_window is not None:
+            extra = _resident_topics(config, self.subscriptions)
+            if extra:
+                self._capture_window.configured_reader_topics = tuple(sorted(extra - {'/action/joint_states'}))
+                self._capture_window.buffered_topics = tuple(dict.fromkeys(
+                    (*self._capture_window.buffered_topics, *sorted(extra))))
         self._mp = mp.get_context("spawn")
         self._stop_event = self._mp.Event()
         self._reset_event = self._mp.Event()
@@ -1201,7 +1247,8 @@ class RosRecordingExecutor:
             with self._lock:
                 self._status.update(state='draining', active=False)
             status = self.recorder.status()
-            if status.get('error') and not _idle_publication_error(status):
+            if (status.get('error') and not status.get('writer_faulted')
+                    and not _idle_publication_error(status)):
                 raise RuntimeError('writer failed while ROS input was draining; source is incomplete')
         self._refresh_status()
         with self._refresh_lock, self._lock:
@@ -1310,6 +1357,19 @@ class RosRecordingExecutor:
 
     def get_topic_health(self) -> dict[str, Any]:
         return dict(self.status().get("topic_health", {}))
+
+    def wait_for_reader_update(self, timeout: float) -> None:
+        """Wait without consuming a status or holding the dashboard refresh lock."""
+        readers = [getattr(worker["status_queue"], "_reader", None) for worker in self._workers]
+        if readers and all(reader is not None for reader in readers):
+            try:
+                # Queue writes are asynchronous. A reset acknowledgement may
+                # precede the status arriving on the actual multiprocessing pipe.
+                wait_connections(readers, timeout=timeout)
+                return
+            except (OSError, ValueError):
+                pass  # A concurrent shutdown may have closed the queue.
+        self._stop_event.wait(timeout)
 
     def _ordinary_window(self) -> bool:
         window = self._capture_window

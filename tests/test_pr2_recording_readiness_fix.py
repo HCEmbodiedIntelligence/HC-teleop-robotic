@@ -9,6 +9,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
+
 from middleware.core.recording import reader_affinity
 from middleware.core.recording import ros_recording_executor as rec_mod
 
@@ -43,7 +45,8 @@ def test_apply_dataset_affinity_returns_true_when_slice_entered(monkeypatch):
     assert reader_affinity.apply_dataset_affinity() is False
 
 
-def test_warm_only_worker_reports_fast_ready_and_publishes_before_ready_event(monkeypatch):
+@pytest.mark.parametrize("recovering", [False, True])
+def test_warm_only_worker_reports_fast_ready_and_publishes_before_ready_event(monkeypatch, recovering):
     statuses: queue.Queue = queue.Queue()
     stop = threading.Event()
     accepting = threading.Event()
@@ -95,7 +98,10 @@ def test_warm_only_worker_reports_fast_ready_and_publishes_before_ready_event(mo
         def spin_once(self, timeout_sec=0.01):
             if ready.is_set() and "/cam/color" in callbacks:
                 spin_count["n"] += 1
-                if spin_count["n"] <= 3:
+                if recovering and spin_count["n"] == 2:
+                    # Two frames are not enough if the measured rate is still low.
+                    time.sleep(.06)
+                if spin_count["n"] <= (6 if recovering else 3):
                     callbacks["/cam/color"](b"\x00" * 16)
             time.sleep(0.005)
 
@@ -136,6 +142,8 @@ def test_warm_only_worker_reports_fast_ready_and_publishes_before_ready_event(mo
     }
 
     subs = [{"topic": "/cam/color", "type": "sensor_msgs/msg/Image", "outputs": ["record"]}]
+    if recovering:
+        subs[0]["min_hz"] = 20
     # Enable capture_window so /cam/color is an idle warm sensor topic (has_capture_subscriptions == False).
     capture_window = SimpleNamespace(enabled=lambda: True, bounds=lambda: (0, 0), id=lambda: None, snapshot=lambda: None)
 
@@ -174,21 +182,49 @@ def test_warm_only_worker_reports_fast_ready_and_publishes_before_ready_event(mo
             # publish_status("ready") MUST have been enqueued BEFORE subscriptions_ready_event.set()
             assert event_order and not event_order[0].endswith("qsize=0")
 
-            # Warm-only worker must immediately report has_data=True on first camera frame (well under 0.5s!)
+            # Admission needs two samples. Reporting only the first before
+            # the normal 500 ms refresh delays an otherwise ready camera.
             seen_data = False
+            seen_low_rate = False
             deadline = time.monotonic() + 0.35
             while time.monotonic() < deadline:
                 try:
                     snap = statuses.get(timeout=0.02)
                 except queue.Empty:
                     continue
-                if snap.get("prepare_gen") == 1 and snap.get("topic_health", {}).get("/cam/color", {}).get("has_data"):
+                camera = snap.get("topic_health", {}).get("/cam/color", {})
+                if snap.get("prepare_gen") == 1 and camera.get("has_data") and camera["messages"] >= 2:
+                    if recovering and camera["state"] == "low_rate":
+                        seen_low_rate = True
+                        continue
                     seen_data = True
                     break
             assert seen_data is True
+            if recovering:
+                assert seen_low_rate and camera["state"] == "ok"
         finally:
             stop.set()
             worker_thread.join(timeout=2.0)
+
+
+def test_preflight_wakes_on_another_reader_without_consuming_its_status():
+    executor = rec_mod.RosRecordingExecutor({"subscriptions": []}, SimpleNamespace())
+    other = executor._mp.Queue(maxsize=4)
+    executor._workers.append({"status_queue": other})
+    try:
+        updated = threading.Event()
+        waiter = threading.Thread(target=lambda: (executor.wait_for_reader_update(2.), updated.set()))
+        waiter.start()
+        assert not updated.wait(.02)
+        status = {"state": "ready", "prepare_gen": 3, "topic_health": {}}
+        other.put(status)
+        assert updated.wait(.5)
+        assert other.get_nowait() == status
+    finally:
+        waiter.join(2.5)
+        for worker in executor._workers:
+            worker["status_queue"].close()
+            worker["status_queue"].join_thread()
 
 
 def test_prepare_recording_clears_stale_topic_health_and_filters_old_prepare_gen():
@@ -436,4 +472,3 @@ def test_prepare_recording_timeout_defaults_to_15s_and_supports_overrides(monkey
     with pytest.raises(TimeoutError, match=r"within 0\.05 seconds"):
         ex_short.prepare_recording()
     assert time.monotonic() - t0 < 1.5
-

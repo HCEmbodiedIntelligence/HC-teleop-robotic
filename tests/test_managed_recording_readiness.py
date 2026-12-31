@@ -74,6 +74,37 @@ def test_scope_tracks_effective_selection_and_reader_only(rig):
     assert gate.status_summary(rig, rig.status())["ready"]
 
 
+def test_resolved_start_waits_for_reader_reports_and_rechecks_safety(rig, monkeypatch):
+    monkeypatch.setattr(gate, "SETTLE_SEC", 1)
+    status = rig.status()
+    health = status["recording_executor"]["topic_health"]
+    health[WRIST]["messages"] = 1
+    waits = []
+
+    def updated(timeout):
+        waits.append(timeout)
+        if len(waits) == 1:
+            health[WRIST]["messages"] = 2
+            status["startup_readiness"] = {"ready": False}
+        else:
+            status["startup_readiness"] = {"ready": True}
+            status["safety_generation"] = 4
+
+    rig.recording_ros.wait_for_reader_update = updated
+    rig.recording_input_status = rig.status
+    rig.recorder.is_recording = lambda: False
+    rig.recorder.status = lambda: pytest.fail("queried the full task status on the start path")
+    result = gate.prepare(rig, {"mode": "local"})[-1]
+    assert result["ready"] and result["safety_generation"] == 4
+    assert len(waits) == 2 and all(0 < t <= .1 for t in waits)
+
+
+def test_resolved_precheck_cannot_reset_active_reader(rig):
+    rig.recorder.is_recording = lambda: True
+    rig.recording_ros.prepare_recording = lambda: pytest.fail("active reader reset")
+    gate.prepare(rig, {"mode": "local"})
+
+
 @pytest.mark.parametrize("path, value", [
     ("ros.state", "stopped"), ("safety_stop_active", None), ("ros.ownership.state", "VR"),
     ("ros.command_mux.hardware_ready", True), ("ros.command_mux.output_enabled", True),

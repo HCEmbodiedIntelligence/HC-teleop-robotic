@@ -418,6 +418,7 @@ class MiddlewareRuntime:
         self.vr.on_owner_release = lambda: SafetyController.pause_on_vr_release(self)
         await asyncio.to_thread(self.ros.start)
         await asyncio.to_thread(self.recording_ros.start)
+        await asyncio.to_thread(base_recorder.prewarm_writer, self._log)
         await asyncio.to_thread(self.vr.start)
         for camera in self.cameras.values():
             await asyncio.to_thread(camera.start)
@@ -944,7 +945,8 @@ class MiddlewareRuntime:
             ros_domain_id=int(domain_id) if isinstance(domain_id, int) else None,
         )
 
-    def status(self) -> dict[str, Any]:
+    def recording_input_status(self) -> dict[str, Any]:
+        """Sample live recording gates without polling dashboard-only services."""
         recording_executor_status = (
             self.recording_ros.status()
             if self.recording_ros
@@ -977,6 +979,19 @@ class MiddlewareRuntime:
             **ros_status.get("topic_health", {}),
             **recording_executor_status.get("topic_health", {}),
         }
+        return {
+            "startup_readiness": self.startup_readiness.status(ros_status) if self.startup_readiness else None,
+            "safety_stop_active": bool(safety_reason),
+            "safety_reason": safety_reason,
+            "safety_generation": safety_generation,
+            "ros": ros_status,
+            "recording_executor": recording_executor_status,
+            "replay": self.player.status() if self.player else {"state": "idle", "is_active": False},
+        }
+
+    def status(self) -> dict[str, Any]:
+        inputs = MiddlewareRuntime.recording_input_status(self)
+        ros_status = inputs["ros"]
         camera_streams = [camera.status() for camera in self.cameras.values()]
         camera_enabled = bool(self.config.get("camera", {}).get("enabled", False))
         camera_status = (
@@ -1044,7 +1059,7 @@ class MiddlewareRuntime:
             "status": "ok",
             "version": 1,
             "runtime_mode": os.environ.get("HC_RUNTIME_MODE", "simulation"),
-            "startup_readiness": self.startup_readiness.status() if self.startup_readiness else None,
+            **inputs,
             "jog_ws_control": True,
             "runtime_profile": self.session_profile_metadata,
             "control_runtime": (
@@ -1055,22 +1070,12 @@ class MiddlewareRuntime:
             "control_backend": os.environ.get("HC_CONTROL_BACKEND") or None,
             "uptime_seconds": round(time.time() - self.started_at, 1),
             "websocket_clients": len(self.websockets),
-            "safety_stop_active": bool(safety_reason),
-            "safety_reason": safety_reason,
-            "safety_generation": safety_generation,
-            "ros": ros_status,
-            "recording_executor": recording_executor_status,
             "vr": self.vr.status() if self.vr else {"state": "stopped"},
             "camera": camera_status,
             "hardware_manifest": manifest,
             "recording": recording_status,
             "storage": storage_snapshot,
             "performance": perf_summary,
-            "replay": (
-                self.player.status()
-                if self.player
-                else {"state": "idle", "is_active": False}
-            ),
         }
         raw_drag = getattr(self.ros, "_latest_drag_status", None) if self.ros else None
         raw_drag_mono = getattr(self.ros, "_latest_drag_status_mono", None) if self.ros else None

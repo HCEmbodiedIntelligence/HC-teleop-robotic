@@ -55,9 +55,12 @@ tests/test_main_upload_app.py
 tests/test_managed_gateway_agent.py
 tests/test_managed_holobrain_gateway.py
 tests/test_managed_recording_readiness.py
+tests/test_mcap_bulk_pipe.py
 tests/test_mcap_logical_grips.py
 tests/test_mcap_required_body.py
 tests/test_mcap_timing_audit.py
+tests/test_mcap_writer_fault_isolation.py
+tests/test_mcap_writer_prewarm.py
 tests/test_media_qos.py
 tests/test_motion_teleop_bridge.py
 tests/test_network_discovery.py
@@ -105,6 +108,7 @@ tests/test_recording_epoch_grid.py
 tests/test_recording_frame_log.py
 tests/test_recording_reader_groups.py
 tests/test_recording_review_regressions.py
+tests/test_recording_start_stop_latency.py
 tests/test_recording_upload_handoff.py
 tests/test_robot_profile_api.py
 tests/test_robot_profiles.py

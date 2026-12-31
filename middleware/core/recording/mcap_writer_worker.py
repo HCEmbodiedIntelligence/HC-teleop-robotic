@@ -254,23 +254,63 @@ def _lower_recording_priority(nice_delta: int | None = None) -> None:
         pass
 
 
+class _PendingBytes:
+    """Producers reserve under ingress_lock. Only the writer retires bytes.
+
+    The writer must never own a producer lock, even briefly: a killed process
+    cannot release a multiprocessing lock. These aligned 64-bit counters each
+    have one writer at a time on our x86_64 and arm64 targets. A stale retired
+    count can only make admission more conservative.
+    """
+    def __init__(self, ctx):
+        self.reserved = ctx.RawValue("Q", 0)
+        self.retired = ctx.RawValue("Q", 0)
+
+    @property
+    def value(self):
+        retired = self.retired.value
+        return self.reserved.value - retired
+
+    @value.setter
+    def value(self, value):
+        # Only reset between generations, with ingress closed and writer idle.
+        self.retired.value = 0
+        self.reserved.value = value
+
+
 def _counter_get(counter: Any) -> int:
-    with counter.get_lock():
-        return int(counter.get_obj().value)
+    return int(counter.value)
 
 
 def _counter_set(counter: Any, value: int) -> None:
-    with counter.get_lock():
-        counter.get_obj().value = int(value)
+    counter.value = int(value)
 
 
 def _counter_add(counter: Any, value: int = 1) -> None:
+    if isinstance(counter, _PendingBytes):
+        counter.reserved.value += int(value)
+        return
     with counter.get_lock():
         counter.get_obj().value += int(value)
 
 
+def _writer_ipc_failed(resources) -> bool:
+    # Older callers supply only the original queue/counter tuple.
+    return bool(resources and len(resources) > 9 and resources[9].value)
+
+
+def _cancel_failed_feeders(resources) -> None:
+    """Only the producer can cancel its exit-time wait for an abandoned pipe."""
+    if _writer_ipc_failed(resources):
+        for channel in (resources[0], resources[8]):
+            if channel is not None:
+                channel.cancel_join_thread()
+
+
 def enqueue_record(resources, event, *, allow_closed=False, finished=None, capture_window=None):
     """Bound both message count and payload bytes under the ingress barrier."""
+    if _writer_ipc_failed(resources):
+        return False
     target, accepting, dropped, lock, accepted, queued_bytes, budget = resources[:7]
     stats = resources[7] if len(resources) > 7 else None
     bulk_target = resources[8] if len(resources) > 8 else None
@@ -304,7 +344,7 @@ def enqueue_record(resources, event, *, allow_closed=False, finished=None, captu
                 stats[1] += 1
             return False
         payload = {**event, "_queue_bytes": size}
-        _counter_set(queued_bytes, next_bytes)
+        _counter_add(queued_bytes, size)
         if stats is not None:
             stats[4] = max(stats[4], next_bytes)
         _counter_add(accepted)
@@ -323,7 +363,7 @@ def enqueue_record(resources, event, *, allow_closed=False, finished=None, captu
 
 def enqueue_records_batch(resources, events, *, capture_window=None) -> int:
     """Admit and enqueue a batch of events under a single ingress lock acquisition."""
-    if not events:
+    if not events or _writer_ipc_failed(resources):
         return 0
     if len(events) == 1:
         return 1 if enqueue_record(resources, events[0], capture_window=capture_window) else 0
@@ -387,7 +427,7 @@ def enqueue_records_batch(resources, events, *, capture_window=None) -> int:
                 stats[1] += budget_drops
         admitted_n = len(small_payloads) + len(bulk_payloads)
         if admitted_n:
-            _counter_set(queued_bytes, cur_bytes)
+            _counter_add(queued_bytes, small_bytes + bulk_bytes)
             if stats is not None:
                 stats[4] = max(stats[4], cur_bytes)
             _counter_add(accepted, admitted_n)
@@ -537,6 +577,24 @@ def _parent_exited(expected_ppid: int, parent_proc: Any) -> bool:
     return os.getppid() != expected_ppid
 
 
+def _tune_bulk_pipe(bulk_queue: Any) -> None:
+    """Reduce feeder/writer wakeups for camera frames larger than a default Linux pipe."""
+    if bulk_queue is None:
+        return
+    try:
+        from fcntl import F_GETPIPE_SZ, F_SETPIPE_SZ, fcntl
+
+        fd = bulk_queue._reader.fileno()
+        target = 1024 * 1024
+        if fcntl(fd, F_GETPIPE_SZ) < target:
+            # The pipe is shared with producers. Ingress byte/count limits still
+            # cover each admitted frame until the writer processes its batch.
+            fcntl(fd, F_SETPIPE_SZ, target)
+    except (ImportError, AttributeError, OSError, TypeError, ValueError):
+        # Unsupported queue/platform or kernel quota. Keep the original pipe.
+        pass
+
+
 def _mcap_writer_process(
     path: str,
     event_queue: Any,
@@ -556,10 +614,16 @@ def _mcap_writer_process(
     optional_align_topics: Any = None,
     expected_ppid: int | None = None,
     sealing=None,
-) -> None:
+    prepared_schemas: dict[str, bytes] | None = None,
+    seal_times=None,
+    writer_progress=None,
+    writer_generation: int = 0,
+) -> bool:
     """Write MCAP in a process isolated from WebRTC and the dashboard."""
-    os.environ.update(background_environment())
-    _lower_recording_priority()
+    if prepared_schemas is None:  # Standby already set the environment and process policy.
+        os.environ.update(background_environment())
+        _lower_recording_priority()
+    _tune_bulk_pipe(bulk_queue)
     record_only_topics = set()
     arm_samples = wire_copies = 0
     x1_capture = ordinary_x1_capture(metadata)
@@ -584,6 +648,8 @@ def _mcap_writer_process(
     )
     schemas: dict[str, int] = {}
     channels: dict[tuple[str, str], int] = {}
+    if capture_window is not None:
+        capture_window = capture_window.writer_view()
     capture_audit = (
         CaptureAudit(capture_window=capture_window)
         if capture_window is not None and capture_window.enabled()
@@ -621,7 +687,8 @@ def _mcap_writer_process(
                     continue
                 if msg_type not in schemas:
                     schemas[msg_type] = writer.register_schema(
-                        name=msg_type, encoding=SchemaEncoding.ROS2, data=_get_msg_def(msg_type)
+                        name=msg_type, encoding=SchemaEncoding.ROS2,
+                        data=(prepared_schemas or {}).get(msg_type) or _get_msg_def(msg_type),
                     )
                 channels[(topic, msg_type)] = writer.register_channel(
                     topic=topic, message_encoding=MessageEncoding.CDR, schema_id=schemas[msg_type]
@@ -707,6 +774,8 @@ def _mcap_writer_process(
 
             # Do not report a recording as active until the destination file
             # has actually been opened and the MCAP header has been written.
+            if writer_progress is not None:
+                writer_progress[0] = writer_generation
             ready_event.set()
             excluded_align = set(optional_align_topics or ())
             required_align_topics = {
@@ -760,7 +829,9 @@ def _mcap_writer_process(
                 while True:
                     now_mono = time.monotonic()
                     if finish_event.is_set():
-                        written, admitted = _counter_get(messages), _counter_get(accepted)
+                        # Finish fences new reservations. A producer can still
+                        # roll back a full queue, so re-read accepted each poll.
+                        written, admitted = messages.get_obj().value, accepted.get_obj().value
                         if written >= admitted:
                             break
                         # A producer can exit with admitted records still in its feeder.
@@ -834,13 +905,19 @@ def _mcap_writer_process(
                     if x1l_action_buffer is not None:
                         for output in x1l_action_buffer.ready(time.time_ns()):
                             write_event(output)
-                    with ingress_lock:
-                        _counter_add(messages, len(batch))
-                        _counter_add(queued_bytes, -batch_bytes)
+                    if isinstance(queued_bytes, _PendingBytes):
+                        queued_bytes.retired.value += batch_bytes
+                        messages.get_obj().value += len(batch)
+                    else:  # Legacy direct callers share one byte counter.
+                        with ingress_lock:
+                            _counter_add(messages, len(batch))
+                            _counter_add(queued_bytes, -batch_bytes)
             finally:
                 # Message counts cannot advance during index, footer and stream flush.
                 if sealing is not None:
                     sealing.value = True
+                if seal_times is not None:
+                    seal_times[0] = time.monotonic()
                 if aligner is not None:
                     if not aligner.released:
                         for aligned in aligner.flush_timeout():
@@ -903,12 +980,22 @@ def _mcap_writer_process(
                         {"json": json.dumps(audit, separators=(",", ":"))},
                     )
                 writer.finish()
+        # A clean exit is not enough. The footer and the file close must
+        # both have succeeded for this exact request before it can be reused.
+        if writer_progress is not None:
+            writer_progress[1] = writer_generation
+        if seal_times is not None:
+            seal_times[1] = time.monotonic()
+        return True
     except Exception as exc:
-        ready_event.set()
         try:
-            error_queue.put_nowait(f"{type(exc).__name__}: {exc}")
+            # Fit a single Linux PIPE_BUF write even with four-byte UTF-8.
+            # A partial error frame left by SIGKILL can block get_nowait().
+            error_queue.put_nowait(f"{type(exc).__name__}: {exc}"[:768])
         except queue.Full:
             pass
+        ready_event.set()
+        return False
 
 
 def _reusable_writer_process(
@@ -925,6 +1012,7 @@ def _reusable_writer_process(
     capture_window=None,
     parent_poll_timeout: float = 0.5,
     sealing=None,
+    writer_progress=None,
 ):
     """Prepared correction slots reuse a warm writer process between files."""
     guard_ppid, guard_parent = _resolve_parent_guard()
@@ -941,8 +1029,8 @@ def _reusable_writer_process(
             return
         if _parent_exited(guard_ppid, guard_parent):
             return
-        path, metadata, recording_topics = request
-        _mcap_writer_process(
+        path, metadata, recording_topics, generation = request
+        if not _mcap_writer_process(
             path,
             event_queue,
             messages,
@@ -957,7 +1045,10 @@ def _reusable_writer_process(
             capture_window,
             expected_ppid=guard_ppid,
             sealing=sealing,
-        )
+            writer_progress=writer_progress,
+            writer_generation=generation,
+        ):
+            return
         finished.set()
         if _parent_exited(guard_ppid, guard_parent):
             return

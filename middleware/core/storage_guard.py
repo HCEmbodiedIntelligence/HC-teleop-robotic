@@ -935,14 +935,14 @@ class StorageMonitor:
                 return set()
         return set()
 
-    def status(self, *, force: bool = False) -> dict[str, Any]:
+    def status(self, *, force: bool = False, refresh_disk: bool = False) -> dict[str, Any]:
         now = time.monotonic()
         with self._lock:
             disk_cached = self._disk_cache
             dir_cached = self._dir_cache
             last_reclaim = dict(self._last_reclaim) if self._last_reclaim is not None else None
 
-        if force or disk_cached is None or (now - disk_cached[0]) >= 2.0:
+        if force or refresh_disk or disk_cached is None or (now - disk_cached[0]) >= 2.0:
             disk_snap = inspect_disk_usage(
                 self.recordings_dir,
                 self.policy,
@@ -1027,7 +1027,9 @@ class StorageMonitor:
 
     def ensure_can_start_recording(self) -> dict[str, Any]:
         """Verify free disk space before starting a capture; attempt safe auto-reclaim first if low."""
-        snap = self.status(force=True)
+        # Both task admission and writer open check live filesystem capacity.
+        # The dashboard's historical log/source sizes do not affect this gate.
+        snap = self.status(refresh_disk=True)
         if snap.get("can_record", True):
             return snap
         # Attempt emergency reclamation of already-verified sources and expired logs before blocking.

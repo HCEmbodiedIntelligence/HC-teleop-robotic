@@ -49,6 +49,9 @@ def test_demo_recording_is_private_and_survives_two_captures(tmp_path, monkeypat
             raise AssertionError(status)
         pid = status["readers"][0]["pid"]
         assert status["readers"][0]["group"] == "simulated"
+        inputs = status["readers"][0]["simulated_hand_inputs"]
+        assert set(inputs) == {"left", "right"}
+        assert not any(h["fresh"] or h["accepted"] for h in inputs.values())
         assert status["readers"][0]["reported_at"] > time.time() - 1.2
         assert not any(node.count_publishers(item["topic"]) for item in items)
         assert not node.count_publishers(HAND)
@@ -92,3 +95,21 @@ def test_trigger_echo_expires_and_does_not_contaminate_other_hand():
     assert left.sample(250_000_100) == left.opened
     left.receive(msg, 2_000_000_000, 300)
     assert left.sample(310) == left.opened
+
+
+def test_x1l_demo_distinguishes_no_input_from_open_rejected_and_expired():
+    left, right = load_hands(PROFILE.parent / "x1l")
+    assert right.input_status(0)["last_valid_age_ms"] is None
+    msg = JointState(name=list(left.names), position=list(left.opened))
+    msg.header.stamp.sec = 1
+    left.receive(msg, 1_000_000_000, 0)
+    assert left.input_status(0) == dict(accepted=1, rejected=0, non_open=0,
+                                        fresh=True, closure=0., last_valid_age_ms=0.)
+    msg.position = list(left.closed)
+    left.receive(msg, 1_050_000_000, 50_000_000)
+    assert left.input_status(60_000_000)["closure"] == 1.
+    assert left.input_status(250_000_000) == dict(accepted=2, rejected=0, non_open=1,
+                                                  fresh=False, closure=0., last_valid_age_ms=250.)
+    left.receive(msg, 2_000_000_000, 1_000_000_000)
+    assert left.input_status(1_000_000_000)["rejected"] == 1
+    assert not right.input_status(1_000_000_000)["accepted"]

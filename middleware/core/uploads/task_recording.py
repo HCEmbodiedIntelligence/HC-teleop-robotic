@@ -32,7 +32,9 @@ def _format_incompatible(save_format, upload_format):
 
 
 from ..recording.correction_support import CorrectionSupport
-from ..recording.recording_readiness import SIMULATED_PREFIX, dataset_local_only, local_only, simulated
+from ..recording.recording_readiness import (
+    SIMULATED_PREFIX, dataset_local_only, local_only, simulated, writer_denial, writer_needs_stop,
+)
 
 
 class TaskRecorder(CorrectionSupport):
@@ -221,6 +223,8 @@ class TaskRecorder(CorrectionSupport):
             if self.corrections and _prepared_writer is None:
                 raise ValueError('correction capture owns recording; exit the intervention session first')
             writer = _prepared_writer or self.recorder
+            if reason := writer_denial(writer):
+                raise UploadError('RECORDING_INTERRUPTED', reason)
             ensure_disk = getattr(self.recorder, 'ensure_disk_space_for_start', None)
             if callable(ensure_disk):
                 ensure_disk()
@@ -929,11 +933,11 @@ class TaskRecorder(CorrectionSupport):
             path = active_snap.get('path', '') if active_snap else ''
             writer_status = {'path': path, 'active_file': Path(path).name if capturing else ''}
         task_job = copy.deepcopy(active_snap) if active_snap is not None else None
+        needs_stop = bool(task_job and (task_job.get('stop_retry_pending') or writer_status.get('writer_needs_stop')))
         return {
             **writer_status,
             'task_recording': task_job,
-            'recording': capturing or bool(task_job and task_job.get('stop_retry_pending'))
-                         or bool(correction_status and correction_status.get('active')),
+            'recording': capturing or needs_stop or bool(correction_status and correction_status.get('active')),
             'recording_selection': selection,
             'corrections': correction_status,
         }
@@ -946,7 +950,7 @@ class TaskRecorder(CorrectionSupport):
         # samples before draining, so it can already report idle on a timeout.
         capturing = self._capture_active()
         active = self.__dict__.get('_active_job_snapshot')
-        return capturing or bool(active and active.get('stop_retry_pending'))
+        return capturing or bool(active and (active.get('stop_retry_pending') or writer_needs_stop(self.recorder)))
 
     def records(self):
         with self.lock:

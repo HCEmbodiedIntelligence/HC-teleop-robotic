@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 from pathlib import Path
 import threading
 import time
@@ -17,11 +18,15 @@ class _SlowReadyProcess:
         self.exitcode = None
         self._alive = True
         self._args = args
-        self._ready_event = args[4]
+        bound = inspect.signature(target).bind(*args, **(kwargs or {}))
+        self._ready_event = bound.arguments["ready_event"]
+        self._progress = bound.arguments["writer_progress"]
+        self._generation = bound.arguments["writer_generation"]
 
     def start(self) -> None:
         def _signal_later() -> None:
             time.sleep(0.4)
+            self._progress[0] = self._generation
             self._ready_event.set()
 
         threading.Thread(target=_signal_later, daemon=True).start()
@@ -36,6 +41,7 @@ class _SlowReadyProcess:
     def join(self, timeout=None) -> None:
         self._alive = False
         if self.exitcode is None:
+            self._progress[1] = self._generation
             self.exitcode = 0
 
 

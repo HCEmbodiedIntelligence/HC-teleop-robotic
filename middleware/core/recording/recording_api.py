@@ -157,6 +157,8 @@ def register_recording_routes(
                     recording_readiness.prepare, runtime
                 )
             else:
+                if reason := recording_readiness.writer_denial(getattr(runtime, "recorder", None)):
+                    raise RuntimeError(reason)
                 if runtime.recording_ros is not None:
                     await asyncio.to_thread(runtime.recording_ros.prepare_recording)
                     # 频率统计需要多个样本，在后台预热的同时避免阻塞媒体线程。
@@ -226,6 +228,11 @@ def register_recording_routes(
                 pass
         readiness: dict[str, Any] | None = None
         managed = recording_readiness.enabled(runtime)
+        if reason := recording_readiness.writer_denial(recorder):
+            return web.json_response(
+                {"ok": False, "can_force": False, "code": "RECORDING_INTERRUPTED", "reason": reason},
+                status=409,
+            )
         if not managed and runtime.recording_ros is not None:
             try:
                 await asyncio.to_thread(runtime.recording_ros.prepare_recording)

@@ -29,7 +29,8 @@ class SimHand:
             raise ValueError(f'invalid {side} X1 hand profile')
         self.axis = tuple(b - a for a, b in zip(self.opened, self.closed))
         self.norm2 = sum(v*v for v in self.axis)
-        self.accepted = self.rejected = 0
+        self.accepted = self.rejected = self.non_open = 0
+        self.last_valid_ns = None
         self.clear()
 
     def valid(self, values):
@@ -61,8 +62,18 @@ class SimHand:
                     self.values = values
                     self.deadline = mono_ns + TIMEOUT_NS - max(age, 0)
                     self.accepted += 1
+                    self.last_valid_ns = mono_ns - max(age, 0)
+                    self.non_open += int(any(abs(v - a) > 1e-6 for v, a in zip(values, self.opened)))
                     return
         self.rejected += 1
+
+    def input_status(self, mono_ns):
+        """Per-reader lifetime totals. A running timer alone says nothing about trigger input."""
+        fresh = self.deadline is not None and mono_ns < self.deadline
+        return dict(accepted=self.accepted, rejected=self.rejected, non_open=self.non_open,
+                    fresh=fresh, closure=round(self.closure(self.values), 4) if fresh else 0.,
+                    last_valid_age_ms=None if self.last_valid_ns is None
+                    else round((mono_ns - self.last_valid_ns) / 1e6, 1))
 
     def sample(self, mono_ns):
         if self.deadline is not None and mono_ns >= self.deadline:
@@ -131,6 +142,7 @@ class LocalSensors:
         if not topics or any(allowed.get(t) != kind for t, kind in topics.items()):
             raise ValueError("Unexpected simulated recording input")
         self.hand_topic = PREFIX + HAND
+        self.hands = ()
         if self.hand_topic in topics:
             self.hands = load_hands(config["_simulated_hand_profile"])
             self.joints = JointState(name=[n for hand in self.hands for n in hand.names])
@@ -148,6 +160,10 @@ class LocalSensors:
                 self.cameras[root] = _wrist_messages(side)
         if self.cameras:
             node.create_timer(1 / 30, self._emit_cameras)
+
+    def hand_inputs(self):
+        now = time.monotonic_ns()
+        return {side: hand.input_status(now) for side, hand in zip(SIDES, self.hands)}
 
     def _send(self, topic, message, now):
         from rclpy.serialization import serialize_message

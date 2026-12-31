@@ -14,6 +14,12 @@
 
 真机冷启动后先查看[启动就绪状态](docs/STARTUP_READINESS.md)，所有必需模块连续稳定 10 秒后才允许人工恢复。使用双手或腕部相机模拟时，请先阅读[录制预检与数据标记](docs/RECORDING_READINESS.md)。
 
+普通 `mcap_mp4` 录制可在 `~/HC-teleop-config/hc-teleop` 设置 `HC_MCAP_PREWARM_WRITER=1`，在启动时预热写入进程，并在成功封存后复用该进程。每段录制独立创建写入器、元数据和索引。只有本次文件完成封存并关闭后才确认成功，异常进程不会复用。X1L 可另设 `HC_MCAP_PREWARM_READERS=1`，让选中的手臂位姿、速度、相机内外参和发布点动作健康检查订阅常驻。两个开关默认关闭，重启中间件后生效。常驻订阅会增加待机负载，保留原有录制 QoS。每次开录仍重新检查新鲜度、频率、存储和安全状态。写入进程预热时不会建档或打开采集窗口。诊断日志中的 `MCAP preflight`、`MCAP start` 和 `MCAP stop` 分别记录预检、开窗与封存各阶段耗时。成包转换在后台进行，停录确认时可能仍在排队。
+
+若写入进程异常退出、开文件超时，或封存时记录数与待写字节核对失败，录制器会隔离本次队列并报告 `writer_faulted`。若故障发生时正在录制，仍可在 VR 按 Y 停录，任务将标为中断。请保留异常段供排查，勿将其用于训练。按现场规程结束操作并确保设备安全后，重启中间件以重建录制器，再次通过预检后才能开录。此保护也适用于未启用预热的录制。
+
+双手模拟时，`/api/status` 的 `recording_executor.readers` 中，`simulated` 组的 `simulated_hand_inputs` 分别报告左右手在该进程内累计接受、拒绝和偏离张开姿态的指令数，以及最近有效指令的年龄。未收到有效指令或指令超时后，模拟观测回到张开姿态。计数仅用于排查输入，不能证明真手动作。
+
 ## 目录
 
 - [核心工程设计原则](#核心工程设计原则)
@@ -124,7 +130,9 @@ ROS_DOMAIN_ID=14 ./run.sh teleop
 
 真机启动默认检查 Motion 子模块版本。仅当部署时已完成校验且源码不再变化，才可为该次源码启动设置 `HC_VERIFY_SOURCE_ON_START=0`，详见 [源码启动校验](docs/MOTION.md#源码启动校验)。
 
-启动后访问 `http://<机器人IP>:7876/dashboard/`。停止整套服务可在前台按 `Ctrl+C`，或通过启动日志打印的主进程 PID 结束：
+启动后访问 `http://<机器人IP>:7876/dashboard/`。页面顶部显示当前阻塞原因和处理操作，“运行日志”旁的角标显示最近 5 分钟的错误数。查看告警和错误详情请打开“运行日志”。
+
+停止整套服务可在前台按 `Ctrl+C`，或通过启动日志打印的主进程 PID 结束：
 
 ```bash
 ps -ef | grep '[r]un.sh'
@@ -161,6 +169,8 @@ kill <PID>
 
 - **独立录制执行器**：MCAP 录制运行在独立 ROS Context 与多线程执行器上，不与控制或视频流共享回调组；X1 默认启用发布点动作捕获（记录真实下发命令）、头部相机内外参 JSON（`/observation/cameras/head/{calibration,extrinsics}`）及基座坐标系头部实际/目标位姿。
 - **多格式保存**：支持 `mcap`、`lerobot`、`both`、`mcap_mp4`。LeRobot 在停录后调用 `.venv-lerobot` 异步转换为 H.264 MP4 + Parquet，遵循严格因果采样（不借用未来帧），并在 `observation.source_{available,valid,age,time}` 与 `meta/teleop_sync.json` 中显式记录可用性与过期掩码（数值 0.2 s / 相机 0.25 s）。
+- **X1L 录制包转换**。彩色仍使用 H.264 MP4，深度使用无损 16 位 FFV1 MKV。安装 `libdeflate-dev` 后运行 `tools/build_native.sh` 可加速 640×400 和 640×480 单通道深度 PNG 解码。未安装加速库或遇到不支持的图像时自动使用 OpenCV。
+- 在 X1L 的 `hc-background.slice` 内，转码线程只在进程被限制在录制与媒体共用核且避开实时控制核、至少有 6 核且 nice 值不小于 10 时继承低优先级调度。录制开始时仍暂停后台转换。将服务环境设为 `HC_BUNDLE_SCHEDULING=idle` 可恢复空闲调度。
 - **数据集管理**：列表和详情中的「生成时间」统一显示为北京时间（`YYYY-MM-DD HH:mm:ss`）。
 - **离线优先自动上传（`upload_client/`）**：
   - 独立零 ROS 依赖包 `humanoid_upload`，通过 SQLite WAL 持久队列、`flock` 单实例锁、流式 Hash/CRC 校验和限速分片断点续传对接平台 `robot-ingest/v1` API；
