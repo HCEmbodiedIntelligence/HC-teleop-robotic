@@ -129,7 +129,7 @@ class RemotePublicationCapture:
         self._closed = False
         self._error = ""
         self._admission_fence = None
-        self._last_status_at = 0
+        self._last_status_at = -1
         self._last = dict(
             generation=0,
             active=False,
@@ -148,9 +148,11 @@ class RemotePublicationCapture:
         snapshot = self.client.snapshot()
         current = snapshot.get("publication_capture")
         observed_at = snapshot.get("snapshot_monotonic_ns", 0)
-        if current and not self._closed and observed_at >= self._last_status_at:
+        if current and not self._closed and observed_at > self._last_status_at:
             self._last = current
         result = dict(self._last)
+        if self.client._failure:
+            result["control_process_failed"] = True
         if self._error or self.client._failure:
             result["error"] = self._error or self.client._failure
         return result
@@ -199,14 +201,18 @@ class RemotePublicationCapture:
         deadline = time.monotonic() + timeout
         while not self._closed:
             try:
-                self._last = self.client.call("capture_status", allow_failed=True)
+                drained = self.client.call("capture_status", allow_failed=True)
+                # The RPC can finish before the periodic snapshot catches up.
+                # Keep its result until a strictly newer snapshot arrives.
                 self._last_status_at = self.client.snapshot().get(
                     "snapshot_monotonic_ns", 0
                 )
+                self._last = drained
             except RuntimeError as exc:
                 self._error = str(exc) + "; published action drain incomplete"
                 return
-            if not self._last["inflight"] and not self._last["pending_ingress"]:
+            if not drained["inflight"] and not drained["pending_ingress"]:
+                self._error = self._error or drained.get("error") or ""
                 return
             if time.monotonic() >= deadline:
                 self._error = "published action drain timed out; capture incomplete"

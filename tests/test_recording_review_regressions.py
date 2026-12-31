@@ -323,6 +323,78 @@ def test_upload_does_not_queue_behind_future_artifact_pause():
     assert selected is upload
 
 
+def _exiting_reader(recorder):
+    reader = RosRecordingExecutor({"subscriptions": []}, recorder)
+    proc = Mock(exitcode=0)
+    proc.is_alive.return_value = True
+    proc.join.side_effect = lambda timeout: setattr(proc.is_alive, "return_value", False)
+    reader._process = reader._workers[0]["process"] = proc
+    return reader
+
+
+@pytest.mark.parametrize("sealed_messages", [0, 9])
+def test_idle_control_crash_does_not_abort_reader_cleanup(tmp_path, sealed_messages):
+    from middleware.core.control.control_proxies import RemotePublicationCapture
+
+    rec = TopicRecorder({"directory": str(tmp_path)}, tmp_path)
+    rec._accepted.value = rec._messages.value = sealed_messages
+    client = SimpleNamespace(_failure="control process exited", snapshot=lambda: {})
+    rec.publication_capture = RemotePublicationCapture(client, lambda: True)
+    try:
+        reader = _exiting_reader(rec)
+        reader.stop()
+        assert reader._process is None
+        assert reader._workers[0]["process"] is None
+        assert reader.status()["state"] == "stopped"
+        assert rec.status()["error"] == client._failure
+    finally:
+        rec.publication_capture = None
+        rec.shutdown()
+
+
+@pytest.mark.parametrize("change", [
+    {"control_process_failed": False},
+    {"dropped": 1},
+    {"failed": 1},
+    {"inflight": 1},
+    {"queued": 1},
+    {"pending_ingress": 1},
+    {"active": True},
+])
+def test_reader_drain_rejects_unconfirmed_or_incomplete_publication(change):
+    capture = dict(error="capture failure", control_process_failed=True, dropped=0, failed=0,
+                   active=False, queued=0, inflight=0, pending_ingress=0)
+    capture.update(change)
+    status = dict(error=capture["error"], source_error=None, recording=False, writer_pid=None,
+                  queued_bytes=0, accepted=9, messages=9, publication_capture=capture)
+    with pytest.raises(RuntimeError, match="source is incomplete"):
+        _exiting_reader(SimpleNamespace(status=lambda: status)).stop()
+
+
+@pytest.mark.parametrize("change", [
+    {"source_error": "control process exited"},
+    {"error": "disk full"},
+    {"writer_pid": 123},
+    {"recording": True},
+    {"queued_bytes": 1},
+    {"accepted": 10},
+    {"publication_capture": {"active": True, "error": "control process exited"}},
+])
+def test_reader_drain_keeps_source_and_pending_data_failures(change):
+    status = {
+        "error": "control process exited", "source_error": None,
+        "recording": False, "writer_pid": None, "queued_bytes": 0,
+        "accepted": 9, "messages": 9,
+        "publication_capture": {"active": False, "error": "control process exited",
+                                "control_process_failed": True, "dropped": 0, "failed": 0,
+                                "queued": 0, "inflight": 0, "pending_ingress": 0},
+        **change,
+    }
+    reader = _exiting_reader(SimpleNamespace(status=lambda: status))
+    with pytest.raises(RuntimeError, match="source is incomplete"):
+        reader.stop()
+
+
 def test_one_shot_preflight_and_mode_change(tmp_path, monkeypatch):
     rec = TopicRecorder({"directory": str(tmp_path)}, tmp_path)
     ros = RosRecordingExecutor({"subscriptions": []}, rec)

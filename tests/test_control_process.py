@@ -351,6 +351,24 @@ def test_core_failure_stops_and_never_automatically_reauthorizes(failure):
         client.stop()
 
 
+@pytest.mark.parametrize("error", ["", "published action outbox full"])
+def test_capture_drain_result_survives_stale_snapshot(error):
+    stale = dict(active=True, pending_ingress=1, inflight=0, error="")
+    final = dict(active=False, pending_ingress=0, inflight=0, error=error)
+    snapshot = dict(snapshot_monotonic_ns=45, publication_capture=stale)
+    client = SimpleNamespace(
+        _failure="", snapshot=lambda: snapshot,
+        call=lambda op, **kwargs: (1, 2) if op == "capture_fence" else final,
+    )
+    capture = RemotePublicationCapture(client, lambda: True)
+    capture.end_generation()
+    assert capture.status()["active"] is False
+    assert capture.status()["error"] == error
+    snapshot.update(snapshot_monotonic_ns=46, publication_capture=dict(final, error="", captured=3))
+    assert capture.status()["captured"] == 3
+    assert capture.status()["error"] == error
+
+
 def test_dead_core_capture_cleanup_is_idempotent_and_explicitly_incomplete(client):
     capture = RemotePublicationCapture(client, lambda: True)
     client.process.terminate()

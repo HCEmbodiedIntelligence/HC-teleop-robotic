@@ -870,6 +870,7 @@ class TopicRecorder(TopicRecorderCatalogMixin, CorrectionSupport):
                 "capture_window": self._capture_window.snapshot(),
                 "capture_audit": capture_evidence.get("capture_audit"),
                 "storage": self.storage_status(),
+                "source_error": last_error,
                 "error": last_error or (capture_status or {}).get("error") or None,
             }
 

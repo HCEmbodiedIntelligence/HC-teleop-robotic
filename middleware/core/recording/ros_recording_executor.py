@@ -1055,6 +1055,24 @@ def _raw_recording_process(
             publish_status("error", fatal_error)
 
 
+def _idle_publication_error(status: dict[str, Any]) -> bool:
+    # A dead control process also reports a publication error between captures.
+    # Only ignore it for reader teardown when no source data can be outstanding.
+    capture = status.get("publication_capture") or {}
+    return (
+        status.get("error") == capture.get("error")
+        and capture.get("control_process_failed") is True
+        and "source_error" in status and status["source_error"] is None
+        and status.get("recording") is False
+        and "writer_pid" in status and status["writer_pid"] is None
+        and status.get("queued_bytes") == 0
+        and status.get("accepted") is not None
+        and status["accepted"] == status.get("messages")
+        and capture.get("active") is False
+        and all(capture.get(key) == 0 for key in ("queued", "inflight", "pending_ingress", "dropped", "failed"))
+    )
+
+
 class RosRecordingExecutor:
     """Independent raw readers share one immutable recording window/ingress."""
 
@@ -1182,7 +1200,8 @@ class RosRecordingExecutor:
             # bytes. Normal stop must not kill it and silently truncate them.
             with self._lock:
                 self._status.update(state='draining', active=False)
-            if self.recorder.status().get('error'):
+            status = self.recorder.status()
+            if status.get('error') and not _idle_publication_error(status):
                 raise RuntimeError('writer failed while ROS input was draining; source is incomplete')
         self._refresh_status()
         with self._refresh_lock, self._lock:
