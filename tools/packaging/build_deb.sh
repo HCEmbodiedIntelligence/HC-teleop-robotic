@@ -411,6 +411,7 @@ candidates = [
     f"adapters/core/_collision_guard_cpp{ext_suffix}",
     f"middleware/core/media/_rtp_fec_cpp{ext_suffix}",
     f"middleware/core/recording/_recording_cdr_cpp{ext_suffix}",
+    "middleware/core/recording/_depth_png16.so",
     f"upload_client/humanoid_upload/_crc64_{host_arch}.so",
     "install_motion/humanoid_motion_server/lib/humanoid_motion_server/humanoid_motion_control_node",
     "install_motion/humanoid_motion_server/lib/humanoid_motion_server/hc_pinocchio_sim_node",
