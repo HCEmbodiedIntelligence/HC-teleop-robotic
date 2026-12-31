@@ -604,4 +604,3 @@ def test_install_slices_render_dir_emits_service_dropin_and_rescues_humanoid_dri
     assert "LimitRTPRIO=60:80" in body
     assert "LimitNICE=-20" in body
     assert "NoNewPrivileges=no" in body
-

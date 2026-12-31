@@ -934,6 +934,3 @@ def test_dataset_worker_ready_timeout_defaults_to_15s_and_supports_overrides(mon
         worker.start()
     assert time.monotonic() - t0 < 1.5
     assert worker.process is None
-
-
-
