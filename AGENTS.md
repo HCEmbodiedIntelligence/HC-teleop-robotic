@@ -30,7 +30,7 @@
 ### 常用验证命令
 
 ```bash
-# Phase 1 快速检查（语法 + shell + 前端 .cjs + CI 门禁自测 + 纯 Python 核心单测 + metric_gate，无需 ROS）
+# Phase 1 快速检查（语法 + shell + 前端 .cjs + 本地指标与冒烟工具自测 + 纯 Python 核心单测 + metric_gate，无需 ROS）
 ./tools/ci/run_fast_tests.sh
 
 # Phase 2 隔离域 ROS 2 + PyBullet 集成测试（自动每文件独立 ROS_DOMAIN_ID + ROS_LOCALHOST_ONLY=1 + metric_gate）
@@ -91,10 +91,10 @@ PYTHONPATH="$PWD:$PWD/upload_client:$PWD/.deps${PYTHONPATH:+:$PYTHONPATH}" \
 
 ## 4. PR 描述与 AI 披露要求
 
-严格按 [`.github/pull_request_template.md`](.github/pull_request_template.md) 填写，所有英文粗体标题供 `tools/ci/pr_check.py` 机读校验，**不可删除或保留占位符**。
+严格按 [`.github/pull_request_template.md`](.github/pull_request_template.md) 填写，保留模板中的英文粗体标题并填写真实内容，提交前删除占位符。
 
 - 在 `**AI use**` 中**必须写明精确工具名与模型名**（例如 `Antigravity / Gemini 4 Neon` 或 `Claude Code / Claude Opus 4`）以及 AI 实际承担的工作；不知道精确型号就明确写“unknown”，禁止猜测。
-- 本仓库当前采取“实名披露 + 严格门禁与人工复核”策略（不预设小模型黑名单，但在 `tools/ci/pr_check.py` 保留可按需启用的 `BANNED_MODELS` 开关）。
+- 贡献者须如实披露 AI 使用情况，提供本地验证结果并完成人工复核。
 
 ---
 

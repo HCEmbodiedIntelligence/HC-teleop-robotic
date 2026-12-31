@@ -16,7 +16,7 @@ domain (never touching real-robot LAN domain 14):
        command leak verification (`stale_leak_count`).
      - Real PyBullet self-collision guard probe via `adapters.core.collision_guard`
        (`collision_blocks`).
-  4. Prints an `hc-smoke v1` block for PR descriptions (`tools/ci/pr_check.py`)
+  4. Prints an `hc-smoke v1` block for review
      and optionally writes JSON for `tools/ci/metric_gate.py`.
 """
 from __future__ import annotations
@@ -122,7 +122,7 @@ def load_profile_spec(profile_dir: Path) -> dict[str, Any]:
 
 
 def format_smoke_block(result: Mapping[str, Any]) -> str:
-    """Format a machine-parseable `hc-smoke v1` block matching `tools/ci/pr_check.py`."""
+    """Format the `hc-smoke v1` block for comparing two revisions."""
     commit_str = str(result["commit"])
     if result.get("dirty"):
         commit_str += " (uncommitted changes)"

@@ -7,14 +7,9 @@
 
 ## 1. 选单与认领（防多个验证者重复劳动）
 
-1. 在动手复核前，先确认目标 PR：
-   - 非 Draft 状态；
-   - 与 `origin/main` 无合并冲突；
-   - `CI` 与 `PR checks` 均已通过（绿灯）。
-   - 也可直接拉取由 `.github/workflows/testing-feed.yml` 自动维护的机器可读待验队列（已过滤掉 Draft、冲突、CI/PR 检查未绿或已达标 `ready-to-merge` 的 PR，按 `safety-critical` > `checks-disagree` > `needs-human-safety-signoff` 优先排序）：
-     `https://raw.githubusercontent.com/HCEmbodiedIntelligence/HC-teleop-robotic/testing-feed/queue.json`
+1. 从开放的 PR 中选择非 Draft、与 `origin/main` 无合并冲突的变更。核对当前 `head` 提交及作者记录的本地测试结果，按第 2 节确定复核范围。
 2. 如需执行完整 `merge-check`，先检查当前 `head` commit 是否已有 2 个有效认领/复核（已有 2 个时，仅当出现意见分歧或需要补齐未覆盖硬件环境如真机/Jetson/Windows 时才介入）。
-3. 在**该 PR 下**发布认领评论（首行固定英文协议，6 小时后自动过期；完成后直接编辑该评论为正式 `merge-check` 报告）：
+3. 有发布权限并获授权时，在该 PR 下按以下格式认领。复核者仅计入最近 6 小时内针对当前 `head` 的认领，完成后将原评论编辑为正式 `merge-check` 报告。
 
 ```text
 merge-check claim
@@ -29,9 +24,9 @@ head: <full PR head commit SHA>
 
 | Tier | 触及路径范围 | 必须完成的验证 | 合并签核要求 |
 | :--- | :--- | :--- | :--- |
-| **Tier 0** | `docs/`、`*.md`、`.github/`、`tools/ci/`、纯测试文件、纯前端文案/样式 | 全 diff 审读 + `./tools/ci/run_fast_tests.sh`（语法、`bash -n`、`.cjs`、`scripts/ci` 自测）+ 改动到的单测 | 1–2 次独立 `safe to merge` |
+| **Tier 0** | `docs/`、`*.md`、`.github/`、`tools/ci/`、纯测试文件、纯前端文案/样式 | 全 diff 审读 + `./tools/ci/run_fast_tests.sh`（语法、`bash -n`、`.cjs`、本地工具自测）+ 改动到的单测 | 1–2 次独立 `safe to merge` |
 | **Tier 1** | `upload_client/`、`middleware/core/config.py`、Profile 导入解析、非控制 Web API、离线诊断工具、`windows_client/` 纯逻辑 | 独立 `git worktree` clean merge 到 `origin/main` + 全 diff 审读 + `./tools/ci/run_fast_tests.sh` + 对应模块 pytest / `.cjs` | 2 次独立 `safe to merge` |
-| **Tier 2** | `middleware/core/{media,recording,robot,uploads}/`、`simulation/`、`tools/camera/`、非控制 C++ 扩展（`_rtp_fec_cpp` / `_recording_cdr_cpp`）、`adapters/robots/*` | Tier 1 全部项 + 隔离域 ROS 2 pytest（`ROS_LOCALHOST_ONLY=1`）+（改动 C++ 时）`./tools/build_native.sh` +（Phase 2 起）`hc-smoke v1` 无头 PyBullet `main` vs `PR` 对比 | 2 次独立 `safe to merge`（如涉 Jetson/Windows 需注明硬件盲区） |
+| **Tier 2** | `middleware/core/{media,recording,robot,uploads}/`、`simulation/`、`tools/camera/`、非控制 C++ 扩展（`_rtp_fec_cpp` / `_recording_cdr_cpp`）、`adapters/robots/*` | Tier 1 全部项 + 隔离域 ROS 2 pytest（`ROS_LOCALHOST_ONLY=1`）+（改动 C++ 时）`./tools/build_native.sh` + `hc-smoke v1` 无头 PyBullet `main` vs `PR` 对比 | 2 次独立 `safe to merge`（如涉 Jetson/Windows 需注明硬件盲区） |
 | **Tier 3（安全关键）** | `middleware/core/control/`、`adapters/core/`、`adapters/v23/`、`interfaces/hardware_interface_v2.yaml`、`run.sh`、`src/humanoid_motion_*` | Tier 2 全部项 + DAgger/控制边界测试 + 安全不变量逐条核查（见第 4 节）+ 离线日志/MCAP 指标检查 | **至少包含 1 位人类维护者的 `safe to merge` 安全终审**；涉及真机路径须注明 `needs:real-robot-test` 或附台架实测 |
 
 ---
@@ -92,7 +87,7 @@ git branch -D pr-<PR>
 
 ## 5. 标准机读 `merge-check` 报告格式
 
-自动化分诊脚本（Phase 3 `tools/ci/triage_pr.py`）解析首行 `merge-check`、`head:` SHA 与 `verdict:` 行。**请严格保持英文键名与裁决前缀**（内容可用中文或英文简洁陈述，**禁止只贴原始计数不下结论**）：
+请按以下格式记录本地验证结果，方便维护者按提交核对独立复核意见。保留英文键名与裁决前缀，正文可用中文或英文。**必须给出明确裁决和依据。**
 
 ```text
 merge-check

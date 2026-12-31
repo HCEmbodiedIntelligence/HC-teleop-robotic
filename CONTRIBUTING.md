@@ -4,22 +4,22 @@
 
 > **让每一个 PR 审查成本低到 1 分钟、验证证据可复现、真机安全边界不可突破。**
 
-无论代码由人类手写还是 AI 辅助生成，适用完全相同的准入标准。不符合准入要求的 PR 会被 CI 拦截，或在不做深度审查的情况下被退回/关闭。
+无论代码由人类手写还是 AI 辅助生成，适用完全相同的准入标准。提交者负责在本地验证变更并附上证据，维护者按风险等级复核。
 
 ---
 
 ## 1. PR 合并准入清单（What a PR needs to be merged）
 
-1. **必填自动检查全绿**：
-   - `CI`（GitHub 免费 Ubuntu Runner 快速检查；Phase 2 起增加隔离 ROS 2 Humble 容器集成测试）；
-   - `PR checks`（基于 `pull_request_target` 运行主干分支上的 `tools/ci/pr_check.py`，校验模板必填章节、占位符、文件红线、PR 体积、子模块声明及回归块）。
+1. **完成对应等级的本地测试与复核**
+   - 按 [TESTING.md](TESTING.md) 中改动涉及的最高风险等级执行验证。所有等级都运行 `./tools/ci/run_fast_tests.sh`，Tier 2/3 另运行 `./tools/ci/run_ros_tests.sh` 和对应的冒烟测试。
+   - 复核者按当前提交核对 PR 描述、文件范围、改动体积、子模块声明与回归结果，按手册记录 `merge-check` 裁决。
 2. **完整的安全影响与真实测试证据**：
    - 在 `**Safety & Blast Radius**` 中说明是否触及控制输出、权限仲裁、急停/自碰撞、真机 ROS 域或外部硬件契约；
    - 在 `**Tested**` 中给出精确运行环境、命令与真实的 `passed / failed / skipped` 计数（`skipped` 不算覆盖）；
    - 在 `**Not tested**` 中诚实列出未验证的硬件或环境（例如真机 X1/OpenArmX/RealMan、Jetson NVENC、PICO VR 实机、Windows 客户端）。
-3. **运行时/控制改动的定量回归（Phase 2 强制）**：
+3. **运行时/控制改动的定量回归**
    - 修改控制/仿真/契约核心路径时，需附带 `tools/ci/hc_smoke.py` 在 `main` 祖先提交与 PR `head` 提交（无未提交改动）上产出的两份 `hc-smoke v1` 回归块；每次 push 需重跑。
-   - 若仅修改测试代码却触及核心目录，维护者审查后可加贴 `test-only` 标签豁免当次修订的冒烟校验（推送新 commit 后需重新审查并重贴）。
+   - 若仅修改测试代码却触及核心目录，维护者可在审查后用 `test-only` 标签记录当次修订的冒烟测试豁免。推送新提交后需重新审查并确认豁免。
 4. **无禁止文件与敏感数据**：
    - 严禁提交 `.mcap`、`.bag`、`.mp4`、`.avi`、`.mkv`、`.parquet`、`.so`、`.dll`、`.exe`、`.zip`、`.tar.gz`、`.pem`、`.key`、明文凭据，或白名单以外的大于 1 MB 的二进制文件；
    - 白名单仅限内置机型模型（`adapters/robots/{openarmx,x1,x1l,HC_REALMAN}/meshes/**/*.stl`）与 ≤ 1 MB 的合成测试固件（`tests/fixtures/`）。
@@ -56,7 +56,7 @@ AI 可以在一小时内生成 2,000 行代码，但没有任何审查者能在�
 
 ## 4. PR 描述模板
 
-使用 [`.github/pull_request_template.md`](.github/pull_request_template.md)。其中英文粗体标题为 `tools/ci/pr_check.py` 机读锚点，**请勿改名或删减**：
+使用 [`.github/pull_request_template.md`](.github/pull_request_template.md)。保留英文粗体标题，逐项填写本次变更的实际情况，便于复核者逐项核对。
 
 ```markdown
 <!-- 用 2-4 句话说明改了什么、为什么改；关联 Issue：Fixes #N / Part of #N；堆叠 PR 顶部写 Stacked on #N -->
@@ -73,7 +73,7 @@ AI 可以在一小时内生成 2,000 行代码，但没有任何审查者能在�
 - 明确列出 skipped 原因（如无 ROS / 无真机）
 
 **Regression run**
-- Phase 2 起，改动核心控制/仿真路径需贴入 `main` 与本 PR `head` 的两份 `hc-smoke v1` 块；纯文档/测试 PR 写 N/A 并简述原因
+- 改动核心控制、仿真或契约路径时，贴入 `main` 与本 PR `head` 的两份 `hc-smoke v1` 块。纯文档或测试 PR 写 N/A 并简述原因
 
 **Not tested**
 - 诚实列出未验证范围，例如：真机 X1/OpenArmX/RealMan、Jetson NVENC、PICO VR 实机、Windows 客户端
@@ -91,7 +91,7 @@ AI 可以在一小时内生成 2,000 行代码，但没有任何审查者能在�
 ```text
 control: revoke queued servo targets when motion permit epoch changes
 profiles: normalize auxiliary joint limits during ZIP import
-ci: enforce zero-trust PR description and artifact guardrails
+tests: verify recording readiness after a reader restart
 ```
 
 - **允许的 `<area>`**：`control`、`v23`、`motion`、`media`、`recording`、`profiles`、`sim`、`upload`、`windows`、`interfaces`、`frontend`、`tools`、`tests`、`ci`、`docs`。
@@ -116,7 +116,7 @@ ci: enforce zero-trust PR description and artifact guardrails
 
 1. **人类是唯一责任人**：提交 PR 的人必须完整阅读并理解每一行 diff，能够不依赖 AI 直接回答审查问题。审查中“这是 AI 写的”不是有效答复。
 2. **禁止无人值守自动开 PR**：PR 必须由人类开发者检查后打开或确认；AI 辅助撰写的审查意见须经人类核对每一条后再发布。
-3. **如实披露模型**：在 `**AI use**` 中写清工具名、精确模型名与承担范围。本仓库暂不设硬性模型黑名单，但对低质量、未经自测或充斥生成套话的 PR 直接退回（并在 `tools/ci/pr_check.py` 保留可按需启用的黑名单机制）。
+3. **如实披露模型**：在 `**AI use**` 中写清工具名、精确模型名与承担范围。对低质量、未经自测或充斥生成套话的 PR 直接退回。
 4. **保持描述精炼真实**：删除营销式空话与逐行复述 diff 的废话，确保维护者能在 1 分钟内抓住变更本质与风险点。
 
 AI 编码代理的精简执行手册见 [`AGENTS.md`](AGENTS.md)（Claude Code 同时读取 [`CLAUDE.md`](CLAUDE.md)）。

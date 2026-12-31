@@ -7,7 +7,6 @@ import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import hc_smoke  # noqa: E402
-import pr_check  # noqa: E402
 
 
 class HcSmokeTests(unittest.TestCase):
@@ -28,7 +27,7 @@ class HcSmokeTests(unittest.TestCase):
         # errors: 0.02, 0.02, 0.04, 0.04 -> mean 0.03
         self.assertAlmostEqual(hc_smoke.compute_tracking_mae(samples), 0.03, places=5)
 
-    def test_format_smoke_block_roundtrips_through_pr_check(self) -> None:
+    def test_format_smoke_block_preserves_all_metrics(self) -> None:
         result = {
             "commit": "abcdef1234567890abcdef1234567890abcdef12",
             "dirty": False,
@@ -45,9 +44,15 @@ class HcSmokeTests(unittest.TestCase):
             "crashes": 0,
         }
         block_text = hc_smoke.format_smoke_block(result)
-        parsed = pr_check.parse_smoke_blocks(block_text)
-        self.assertEqual(len(parsed), 1)
-        self.assertEqual(pr_check.validate_smoke_fields(parsed[0], "PR"), [])
+        lines = block_text.splitlines()
+        self.assertEqual(lines[:2], ["```", "hc-smoke v1"])
+        self.assertEqual(lines[-1], "```")
+        metrics = dict(row.split(": ", 1) for row in lines[2:-1])
+        self.assertEqual(len(lines[2:-1]), len(result) - 1)
+        self.assertEqual(set(metrics), set(result) - {"dirty"})
+        for key, value in result.items():
+            if key != "dirty":
+                self.assertEqual(type(value)(metrics[key]), value, key)
 
         dirty_text = hc_smoke.format_smoke_block(dict(result, dirty=True))
         self.assertIn("(uncommitted changes)", dirty_text)
