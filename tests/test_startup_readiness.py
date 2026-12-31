@@ -242,6 +242,7 @@ def test_first_core_error_snapshot_denies_status_recording_and_control(monkeypat
     gate = startup.StartupReadiness(10, ())
     runtime = rig(gate)
     runtime._build_hardware_manifest = lambda: {}
+    runtime.recording_input_status = MiddlewareRuntime.recording_input_status.__get__(runtime)
     runtime.storage_status = lambda: {}
     runtime._perf_sampler = NS(sample=lambda **kwargs: {})
     runtime.session_profile_metadata = {}

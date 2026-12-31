@@ -990,7 +990,7 @@ class MiddlewareRuntime:
         }
 
     def status(self) -> dict[str, Any]:
-        inputs = MiddlewareRuntime.recording_input_status(self)
+        inputs = self.recording_input_status()
         ros_status = inputs["ros"]
         camera_streams = [camera.status() for camera in self.cameras.values()]
         camera_enabled = bool(self.config.get("camera", {}).get("enabled", False))
