@@ -352,6 +352,17 @@ fi
 if [[ -f "${PROJECT_ROOT}/tools/runtime/motion_paths.sh" ]]; then
   source "${PROJECT_ROOT}/tools/runtime/motion_paths.sh"
 fi
+if [[ "${MODE}" == teleop && ( "${HC_VERIFY_SOURCE_ON_START:-1}" != 0 || ! -e "${PROJECT_ROOT}/.git" ) ]]; then
+  if [[ -f "${PROJECT_ROOT}/PACKAGE_MANIFEST.json" || -x "${HC_MOTION_CPP_BIN:-}" ]]; then
+    /usr/bin/python3 "${PROJECT_ROOT}/tools/runtime/verify_checkout.py" --root "${PROJECT_ROOT}" \
+      --motion-install "${HC_MOTION_INSTALL}"
+    if [[ ! "${HC_MOTION_CPP_BIN}" -ef "${HC_MOTION_INSTALL}/humanoid_motion_server/lib/humanoid_motion_server/humanoid_motion_control_node" &&
+          ! "${HC_MOTION_CPP_BIN}" -ef "${HC_MOTION_INSTALL}/lib/humanoid_motion_server/humanoid_motion_control_node" ]]; then
+      echo "[HC] HC_MOTION_CPP_BIN must match the verified motion overlay" >&2
+      exit 1
+    fi
+  fi
+fi
 if declare -F hc_source_motion_setup >/dev/null 2>&1; then
   hc_source_motion_setup "${HC_MOTION_INSTALL:-${PROJECT_ROOT}/runtime/motion/install}"
 fi

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Reject a motion-server checkout that differs from the parent repository pin.
 
-This check is local and read-only: it never fetches, checks out, or repairs code.
+Verification is local and read-only. Only the build step writes a build stamp.
 Run before starting robot control, while output is disabled.
 """
 from __future__ import annotations
@@ -105,7 +105,58 @@ def verify_checkout(root: Path, *, allow_missing_native: bool = False) -> dict[s
         raise ValueError(f'motion-server revision mismatch: expected={entry[2]} actual={actual}')
     if git(child, 'status', '--porcelain', '--untracked-files=no'):
         raise ValueError('motion-server has tracked local changes; cannot verify a unified version')
-    return {'main_commit': main, 'motion_server_commit': actual}
+    result = {'main_commit': main, 'motion_server_commit': actual}
+    iface = root / 'src/humanoid_motion_interfaces'
+    pin = git(root, 'ls-tree', 'HEAD', 'src/humanoid_motion_interfaces').split()
+    if pin:
+        if pin[:2] != ['160000', 'commit'] or not (iface / '.git').exists():
+            raise ValueError('motion interfaces submodule is not initialized, run git submodule update --init')
+        if git(iface, 'rev-parse', 'HEAD') != pin[2] or git(iface, 'status', '--porcelain', '--untracked-files=no'):
+            raise ValueError('motion interfaces revision mismatch or tracked local changes')
+        result['motion_interfaces_commit'] = pin[2]
+    return result
+
+
+def verify_motion_build(install: Path, revisions: dict[str, str], *, stamp: bool = False) -> None:
+    """Tie a colcon overlay to the checked-out source and its installed binary."""
+    server = install / 'humanoid_motion_server/lib/humanoid_motion_server'
+    if not server.is_dir():
+        server = install / 'lib/humanoid_motion_server'
+    binary = server / 'humanoid_motion_control_node'
+    marker = install / '.hc-motion-build.json'
+    rebuild = 'run ./bootstrap_colcon.sh build for the selected HC_MOTION_INSTALL'
+    if not binary.is_file() or not binary.stat().st_size:
+        raise ValueError(f'missing motion binary {binary}, {rebuild}')
+    expected = {key: value for key, value in revisions.items() if key.startswith('motion_')}
+    expected['node_sha256'] = _sha256_file(binary)
+    if stamp:
+        import tempfile
+        with tempfile.NamedTemporaryFile(dir=install, mode='w', delete=False) as out:
+            json.dump(expected, out, sort_keys=True)
+        Path(out.name).chmod(0o644)
+        Path(out.name).replace(marker)
+        return
+    if not marker.is_file():
+        raise ValueError(f'unverified motion build in {install}, {rebuild}')
+    if json.loads(marker.read_text(encoding='utf-8')) != expected:
+        raise ValueError(f'motion build mismatch in {install}, {rebuild}')
+
+
+def verify_packaged_motion(root: Path, install: Path) -> None:
+    """After manifest verification, check provenance of the selected production overlay."""
+    if install.resolve() != (root / 'install_motion').resolve():
+        raise ValueError('packaged runtime requires its verified install_motion directory')
+    manifest = json.loads((root / 'PACKAGE_MANIFEST.json').read_text())
+    node = 'install_motion/humanoid_motion_server/lib/humanoid_motion_server/humanoid_motion_control_node'
+    # strip and patchelf run after the source build. The final binary's hash
+    # is verified by _verify_package_manifest, the stamp ties both source pins.
+    if node not in manifest['required_artifacts'] or not (manifest.get('artifact_sha256') or {}).get(node):
+        raise ValueError('package lacks the motion node digest')
+    stamp = json.loads((install / '.hc-motion-build.json').read_text())
+    for key in ('motion_server_commit', 'motion_interfaces_commit'):
+        value = manifest.get(key)
+        if not isinstance(value, str) or not _HEX_COMMIT_RE.fullmatch(value) or stamp.get(key) != value:
+            raise ValueError(f'packaged motion build mismatch for {key}')
 
 
 def main() -> int:
@@ -114,9 +165,20 @@ def main() -> int:
                         default=Path(__file__).resolve().parents[2])
     parser.add_argument('--allow-missing-native', action='store_true',
                         help='Allow CI test manifests built with --allow-missing-native')
+    builds = parser.add_mutually_exclusive_group()
+    builds.add_argument('--motion-install', type=Path, help='Verify the installed source-built motion overlay')
+    builds.add_argument('--stamp-built-motion', type=Path, help='Record the output of a successful colcon build')
     args = parser.parse_args()
     try:
         result = verify_checkout(args.root, allow_missing_native=args.allow_missing_native)
+        if args.motion_install or args.stamp_built_motion:
+            if result.get('source') == 'package_manifest':
+                if args.stamp_built_motion:
+                    raise ValueError('cannot stamp an installed package')
+                verify_packaged_motion(args.root, args.motion_install)
+            else:
+                verify_motion_build(args.motion_install or args.stamp_built_motion, result,
+                                    stamp=bool(args.stamp_built_motion))
     except (ValueError, subprocess.SubprocessError, OSError) as error:
         print(f'[version-check] BLOCKED: {error}')
         return 1

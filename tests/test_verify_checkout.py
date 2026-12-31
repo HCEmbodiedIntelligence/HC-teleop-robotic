@@ -123,3 +123,69 @@ def test_ci_allows_empty_artifact_list_but_not_blank_entries(tmp_path):
     write_manifest(tmp_path, [' '])
     with pytest.raises(ValueError, match='required_artifacts'):
         module.verify_checkout(tmp_path, allow_missing_native=True)
+
+
+def test_rejects_stale_motion_binary_and_unmarked_builds(checkout, tmp_path):
+    root, _, _, pin = checkout
+    install = tmp_path / 'overlay'
+    binary = install / 'humanoid_motion_server/lib/humanoid_motion_server/humanoid_motion_control_node'
+    binary.parent.mkdir(parents=True)
+    binary.write_bytes(b'first build')
+    revisions = module.verify_checkout(root)
+    with pytest.raises(ValueError, match='bootstrap_colcon'):
+        module.verify_motion_build(install, revisions)
+    module.verify_motion_build(install, revisions, stamp=True)
+    module.verify_motion_build(install, revisions)
+    with pytest.raises(ValueError, match='motion build mismatch'):
+        module.verify_motion_build(install, dict(revisions, motion_server_commit='0' * 40))
+    binary.write_bytes(b'stale binary')
+    with pytest.raises(ValueError, match='motion build mismatch'):
+        module.verify_motion_build(install, revisions)
+
+
+def test_also_rejects_dirty_or_uninitialized_pinned_interfaces(checkout):
+    root, _, _, _ = checkout
+    iface = root / 'src/humanoid_motion_interfaces'
+    iface.mkdir()
+    git(iface, 'init')
+    source = iface / 'schema.msg'
+    source.write_text('float64 state')
+    git(iface, 'add', 'schema.msg')
+    git(iface, 'commit', '-m', 'Schema')
+    pin = git(iface, 'rev-parse', 'HEAD')
+    git(root, 'update-index', '--add', '--cacheinfo', f'160000,{pin},src/humanoid_motion_interfaces')
+    git(root, 'commit', '-m', 'Pin interfaces')
+    assert module.verify_checkout(root)['motion_interfaces_commit'] == pin
+    source.write_text('float64 changed')
+    with pytest.raises(ValueError, match='interfaces'):
+        module.verify_checkout(root)
+    shutil.rmtree(iface)
+    with pytest.raises(ValueError, match='interfaces'):
+        module.verify_checkout(root)
+
+
+def test_production_overlay_checks_final_binary_and_source_revision(tmp_path):
+    import hashlib
+    install = tmp_path / 'install_motion'
+    binary = install / 'humanoid_motion_server/lib/humanoid_motion_server/humanoid_motion_control_node'
+    binary.parent.mkdir(parents=True)
+    binary.write_bytes(b'relocated executable')
+    rel = str(binary.relative_to(tmp_path))
+    write_manifest(tmp_path, [rel])
+    path = tmp_path / 'PACKAGE_MANIFEST.json'
+    data = json.loads(path.read_text())
+    data.update(motion_interfaces_commit='c' * 40, artifact_sha256={rel: hashlib.sha256(binary.read_bytes()).hexdigest()})
+    path.write_text(json.dumps(data))
+    stamp = install / '.hc-motion-build.json'
+    source = dict(motion_server_commit='b' * 40, motion_interfaces_commit='c' * 40, node_sha256='0' * 64)
+    stamp.write_text(json.dumps(source))
+    module.verify_packaged_motion(tmp_path, install)
+    stamp.write_text(json.dumps(dict(source, motion_interfaces_commit='d' * 40)))
+    with pytest.raises(ValueError, match='motion_interfaces_commit'):
+        module.verify_packaged_motion(tmp_path, install)
+    with pytest.raises(ValueError, match='verified install_motion'):
+        module.verify_packaged_motion(tmp_path, tmp_path / 'other')
+    data.pop('artifact_sha256')
+    path.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match='digest'):
+        module.verify_packaged_motion(tmp_path, install)

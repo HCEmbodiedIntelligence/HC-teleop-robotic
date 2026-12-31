@@ -51,9 +51,13 @@ if [[ "${MODE}" == deps ]]; then
   exit
 fi
 if [[ "${MODE}" == build ]]; then
+  verify=(/usr/bin/python3 "${PROJECT_ROOT}/tools/runtime/verify_checkout.py" --root "${PROJECT_ROOT}")
+  before="$("${verify[@]}")"
   colcon --log-base "${MOTION_LOG}" build \
     --base-paths "${SOURCE}" "${INTERFACES}" --packages-select "${PACKAGES[@]}" \
     --build-base "${MOTION_BUILD}" --install-base "${MOTION_INSTALL}"
+  [[ "${before}" == "$("${verify[@]}")" ]] || { echo "Checkout changed during build" >&2; exit 1; }
+  "${verify[@]}" --stamp-built-motion "${MOTION_INSTALL}"
 else
   [[ -f "${MOTION_INSTALL}/setup.bash" ]] || { echo 'Run ./bootstrap_colcon.sh build first.' >&2; exit 2; }
   set +u
