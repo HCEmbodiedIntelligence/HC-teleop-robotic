@@ -772,6 +772,23 @@ def test_explicit_upload_to_new_task_preserves_original(tmp_path, monkeypatch):
         recorder.close()
 
 
+def test_reclaimed_source_points_to_the_active_site_environment(tmp_path, monkeypatch):
+    site = tmp_path / 'robot home' / 'HC-teleop-config'
+    monkeypatch.setenv('HC_TELEOP_CONFIG_DIR', str(site))
+    _, service, recorder = connected(tmp_path, monkeypatch)
+    try:
+        capture(recorder, {'mode': 'local'})
+        job = next(iter(recorder.jobs.values()))
+        job['path'] = str(recorder.directory / '.bundle_sources' / 'reclaimed.mcap')
+        with pytest.raises(UploadError, match='MCAP_INCOMPLETE') as error:
+            recorder.upload_recording(job['recording_id'], choice(service, 'B'), 'MCAP', True)
+        assert str(site / 'hc-teleop') in error.value.action
+        assert 'HC_BUNDLE_SOURCE_POLICY' in error.value.action
+        assert not service.upload.queue.jobs()
+    finally:
+        recorder.close()
+
+
 def test_historical_bundle_upload_preserves_original_package_and_retries(tmp_path, monkeypatch):
     _, service, recorder = connected(tmp_path, monkeypatch)
     try:

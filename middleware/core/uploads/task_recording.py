@@ -13,6 +13,7 @@ from uuid import uuid4
 
 from humanoid_upload.common import UploadError, atomic_json, read_json
 
+from ..host_state import site_root
 from ..recording.capture_formats import SOURCE_FORMATS, artifact_formats, artifact_identity, upload_formats, job_artifact_formats
 from ..recording.background_process import BackgroundProcess, BackgroundProcessError, BackgroundProcessStopped
 
@@ -710,7 +711,9 @@ class TaskRecorder(CorrectionSupport):
                         if source.parent.name == '.bundle_sources':
                             raise UploadError(
                                 'MCAP_INCOMPLETE',
-                                '原始 .bundle_sources 源包已按验证清理策略回收，如需重复投递至新任务请在 /etc/default/hc-teleop 中设置 HC_BUNDLE_SOURCE_POLICY=keep_recent 或 keep',
+                                '原始 .bundle_sources 源包已回收，无法再次投递。'
+                                f'如需保留后续录制的源包，请在 {site_root() / "hc-teleop"} 中设置 '
+                                'HC_BUNDLE_SOURCE_POLICY=keep_recent 或 keep',
                             )
                         raise UploadError('MCAP_INCOMPLETE', '本地 MCAP 文件不存在')
                     job = copy.deepcopy(job)
