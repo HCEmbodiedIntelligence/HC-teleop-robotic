@@ -240,3 +240,61 @@ def test_ingress_interface_subnet_and_changed_hotspot(monkeypatch):
     finally:
         receiver.close()
         video.close()
+
+
+@pytest.mark.parametrize("endpoint", ["gateway", "workstation"])
+def test_udp_discovery_with_high_descriptors(monkeypatch, endpoint):
+    """Exercise real UDP sockets above FD_SETSIZE without opening 1024 files."""
+    import sys
+
+    from middleware.core.media.vr_gateway import VrGateway
+
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+        client.bind(("127.0.0.1", 0))
+        client.settimeout(.1)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as a, \
+                socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as b:
+            a.bind(("127.0.0.1", 0))
+            b.bind(("127.0.0.1", 0))
+            pose_port, discovery = a.getsockname()[1], b.getsockname()
+
+        if sys.platform.startswith("linux"):
+            import fcntl
+            import resource
+
+            # Platforms with a lower resource limit still exercise discovery.
+            if resource.getrlimit(resource.RLIMIT_NOFILE)[0] >= 1030:
+                original = socket.socket
+
+                def high_socket(*args, **kwargs):
+                    sock = original(*args, **kwargs)
+                    if sock.type != socket.SOCK_DGRAM:
+                        return sock
+                    with sock:
+                        return original(fileno=fcntl.fcntl(sock, fcntl.F_DUPFD_CLOEXEC, 1024))
+
+                monkeypatch.setattr(socket, "socket", high_socket)
+
+        if endpoint == "gateway":
+            server = VrGateway(dict(listen_host="127.0.0.1", pose_port=pose_port,
+                                    discovery_port=discovery[1], pose_timeout_ms=500),
+                               lambda *_: None, lambda *_: None, lambda *_: None)
+            close = server.stop
+        else:
+            server = Receiver(pose_port, discovery[1])
+            close = server.close
+        server.start()
+        try:
+            for _ in range(15):
+                client.sendto(DISCOVERY_REQUEST, discovery)
+                try:
+                    reply, source = client.recvfrom(256)
+                except socket.timeout:
+                    continue
+                assert source == discovery
+                assert reply == f"PICO_RECEIVER_V1|{pose_port}".encode()
+                break
+            else:
+                pytest.fail("No UDP discovery response")
+        finally:
+            close()

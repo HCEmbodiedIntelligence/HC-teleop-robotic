@@ -5,7 +5,7 @@ from __future__ import annotations
 import hmac
 import json
 import secrets
-import select
+import selectors
 import socket
 import threading
 import time
@@ -135,12 +135,17 @@ class Receiver:
                         if self.platform_video:
                             network[sock] = InterfaceDatagrams(sock)
                         inputs.append(sock)
+                    selector = sockets.enter_context(selectors.DefaultSelector())
+                    for sock in inputs:
+                        selector.register(sock, selectors.EVENT_READ)
                     self.error = ""
                     while not self.closed.is_set():
-                        ready, _, _ = select.select(inputs, [], [], 0.1)
+                        ready = {key.fileobj for key, _ in selector.select(0.1)}
                         if self.platform_video and self.peer and time.perf_counter() - self.received >= DEVICE_LEASE:
                             self.release_peer("timeout")
-                        for sock in ready:
+                        for sock in inputs:
+                            if sock not in ready:
+                                continue
                             if self.platform_video:
                                 packet, sender, index, destination = network[sock].receive()
                             else:

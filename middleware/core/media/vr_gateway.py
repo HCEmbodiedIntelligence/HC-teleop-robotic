@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import os
 import queue
-import select
+import selectors
 import socket
 import threading
 import time
@@ -598,6 +598,7 @@ class VrGateway:
         """网络主循环线程入口：创建套接字、多路复用收包及派发看门狗检查。"""
         self._elevate_vr_thread_nice(-5)
         pose_socket = discovery_socket = hand_socket = None
+        selector = None
         try:
             pose_socket, pose_packet_info = self._open_udp_socket(
                 self.config["pose_port"], rcvbuf=1024 * 1024
@@ -627,6 +628,10 @@ class VrGateway:
                 listen_sockets.append(hand_socket)
                 socket_pkt_info[hand_socket] = hand_packet_info
 
+            selector = selectors.DefaultSelector()
+            for sock in listen_sockets:
+                selector.register(sock, selectors.EVENT_READ)
+
             self._set_status(
                 state="running",
                 error=None,
@@ -655,10 +660,12 @@ class VrGateway:
             }
 
             while not self._stop.is_set():
-                readable, _, _ = select.select(
-                    listen_sockets, [], [], min(0.05, timeout_seconds / 2)
-                )
-                for current_socket in readable:
+                events = selector.select(min(0.05, timeout_seconds / 2))
+                readable = {key.fileobj for key, _ in events}
+                # Preserve pose, discovery, hand order when several ports wake up.
+                for current_socket in listen_sockets:
+                    if current_socket not in readable:
+                        continue
                     pkt_info_flag = socket_pkt_info[current_socket]
                     while True:
                         try:
@@ -711,6 +718,8 @@ class VrGateway:
         except OSError as exc:
             self._set_status(state="error", error=f"{type(exc).__name__}: {exc}")
         finally:
+            if selector is not None:
+                selector.close()
             for sock in (pose_socket, hand_socket, discovery_socket):
                 if sock is not None:
                     sock.close()
