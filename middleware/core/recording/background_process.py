@@ -58,10 +58,10 @@ def bundle_encode_cpus(job: dict) -> frozenset[int]:
             topo.recording_cpus
             and os.environ.get('HC_TOPOLOGY_ACTIVE', '').strip() != '0'
             and not (allowed_set & set(topo.recording_cpus))
-            and allowed_set in {
+            and allowed_set in (
                 set(topo.media_cpus) & effective_online,
                 set(topo.support_cpus) & effective_online,
-            }
+            )
         ):
             allowed_set |= set(topo.recording_cpus) & effective_online
         policy = resolve_role_policy(

@@ -247,3 +247,20 @@ def test_inherit_nice_only_inside_verified_x1l_background_pool(monkeypatch):
         raise PermissionError()
     monkeypatch.setattr(os, 'sched_getscheduler', denied)
     assert not vb._inherit_background_policy(X1L, cpus)
+
+
+@pytest.mark.parametrize("profile", ["x1", "x1l"])
+@pytest.mark.parametrize("inherited,expected", [
+    ({19, 20, 21, 22, 23}, set()),
+    ({8, 9}, {10, 11}),
+    ({8}, set()),
+])
+def test_disjoint_affinity_only_expands_exact_launcher_pools(
+    media_pool, monkeypatch, profile, inherited, expected
+):
+    monkeypatch.setenv("HC_TOPOLOGY_ACTIVE", "1")
+    monkeypatch.setenv("HC_MEDIA_CPUS", "8-9")
+    monkeypatch.setenv("HC_RECORDING_CPUS", "10-11")
+    monkeypatch.setattr(bg, "_artifact_online_cpus", frozenset(range(24)))
+    monkeypatch.setattr(bg, "_artifact_cpus", frozenset(inherited))
+    assert bg.bundle_encode_cpus({"profile_id": profile}) == expected
