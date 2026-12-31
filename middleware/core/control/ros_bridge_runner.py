@@ -503,7 +503,10 @@ class RosBridgeRunner:
             )
             self.subscription_names.append(topic)
 
-        if not bridge._legacy_enabled and CommandDispatcher.expected_action_joints(bridge):
+        # Both paths validate the schema under the final send lock. Resolve it
+        # before spinning so the first legacy command never has to parse YAML.
+        expected_joints = CommandDispatcher.expected_action_joints(bridge)
+        if not bridge._legacy_enabled and expected_joints:
             observation_topic = str(
                 mux_config.get("observation_topic", "/observation/joint_states")
             )

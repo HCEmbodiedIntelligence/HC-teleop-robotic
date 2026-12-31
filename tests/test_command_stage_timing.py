@@ -1,9 +1,53 @@
-"""Diagnostic aggregation must not run under the actuator send lock."""
+"""Profile loading and diagnostic aggregation must stay out of the actuator send lock."""
+import sys
 from types import SimpleNamespace
 import threading
 import time
+from unittest.mock import Mock
 
+from middleware.core.control import command_dispatcher, control_clock, legacy_control
 from middleware.core.control.ros_bridge import RosBridge
+from middleware.core.control.ros_bridge_runner import RosBridgeRunner
+
+
+def test_legacy_first_arm_command_uses_schema_loaded_during_mux_setup(tmp_path, monkeypatch):
+    (tmp_path / 'arm_teleop.yaml').write_text(
+        'arms: {right: {joint_names: [r]}, left: {joint_names: [l]}}\n'
+        'body: {enabled: true, waist_joint_names: [waist]}\n'
+    )
+    bridge = RosBridge({'legacy_control_profile': str(tmp_path)}, lambda *_: None)
+    # Stub only the ROS wiring and driver. Exercise real mux setup and dispatch.
+    for module in ('rclpy.qos', 'sensor_msgs.msg', 'std_msgs.msg'):
+        monkeypatch.setitem(sys.modules, module, Mock())
+    monkeypatch.setattr(control_clock, 'ControlClock', lambda _: SimpleNamespace(now_ns=time.time_ns))
+    boundary = SimpleNamespace(arms=('r', 'l'), prepare=lambda msg: (msg,), commit=Mock(return_value=True))
+    monkeypatch.setattr(legacy_control, 'LegacyTopicControl', Mock(return_value=boundary))
+    bridge._publisher = Mock()
+    bridge._setup_ownership_ros = Mock()
+    bridge._ownership_callback_group = bridge._command_callback_group = None
+    runner = RosBridgeRunner(bridge)
+    runner.node = runner.control_node = runner.command_node = Mock()
+    load = Mock(wraps=command_dispatcher.load_profile_action_schema)
+    monkeypatch.setattr(command_dispatcher, 'load_profile_action_schema', load)
+    runner._setup_command_mux()
+    assert '/observation/joint_states' not in runner.subscription_names
+    load.assert_called_once_with(str(tmp_path))
+    load.reset_mock()
+
+    bridge.receive_hardware_ready(True)
+    sec, nanosec = divmod(time.time_ns(), 10**9)
+    message = SimpleNamespace(name=['r', 'l', 'waist'], position=[0.1, 0.2, 0.3],
+        header=SimpleNamespace(stamp=SimpleNamespace(sec=sec, nanosec=nanosec)))
+    sent = []
+    assert bridge.forward_live_command('vr', message, sent.append)
+    assert sent == [message]
+    boundary.commit.assert_called_once_with((message,))
+    load.assert_not_called()
+    assert command_dispatcher.CommandDispatcher.expected_arm_joints(bridge) == {'r', 'l'}
+
+    bridge.config['command_mux'] = {'expected_joints': ['l', 'r']}
+    assert command_dispatcher.CommandDispatcher.expected_action_joints(bridge) == ('l', 'r')
+    load.assert_called_once_with(str(tmp_path))
 
 
 def test_sampled_command_diagnostics_leave_the_final_gate_and_targets_unchanged():
