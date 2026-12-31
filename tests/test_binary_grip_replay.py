@@ -320,3 +320,36 @@ def test_motion_manual_native_replay_preserves_destination_during_slew():
                 assert fields['left_grip.action'] == 0.
             else:
                 assert 'left_grip.action' not in fields
+
+
+def test_motion_grip_callbacks_remain_schedulable_while_an_arm_callback_runs():
+    from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
+    from middleware.core.control.motion_grips import MotionGrips
+
+    api = RobotApiProfile(ROOT/'adapters/robots/openarmx')
+    bridge, hand_node = Mock(), Mock()
+    arms = bridge._command_callback_group = MutuallyExclusiveCallbackGroup()
+    hands = bridge._hand_command_callback_group = MutuallyExclusiveCallbackGroup()
+    arm_event = Mock()
+    arms.add_entity(arm_event)
+
+    def subscribe(*args, callback_group):
+        event = Mock(callback_group=callback_group)
+        callback_group.add_entity(event)
+        return event
+
+    hand_node.create_subscription.side_effect = subscribe
+    events = MotionGrips(hand_node, Mock(), bridge, api).subscriptions
+    assert len(events) == 4  # Left and right, both VR and program control.
+    assert arms.beginning_execution(arm_event)
+    try:
+        assert all(event.callback_group.can_execute(event) for event in events)
+        assert all(event.callback_group is hands for event in events)
+    finally:
+        arms.ending_execution(arm_event)
+    assert hands.beginning_execution(events[0])
+    try:
+        assert arms.can_execute(arm_event)
+        assert not hands.can_execute(events[1])
+    finally:
+        hands.ending_execution(events[0])

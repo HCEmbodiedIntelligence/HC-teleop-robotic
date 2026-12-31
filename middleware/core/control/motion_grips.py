@@ -42,9 +42,11 @@ class MotionGrips:
             self.publishers[group] = node.create_publisher(JointState, topic, 10)
             for source, endpoint in (('motion', api.servo_j_endpoints[group]),
                                      ('vr', f'/internal/vr/{group}/grip_target')):
+                # The hand executor cannot be woken by an arm executor releasing
+                # a shared mutually exclusive group. Serialize hands locally.
                 self.subscriptions.append(node.create_subscription(
                     JointState, endpoint, partial(self.receive, source, group), command_qos,
-                    callback_group=bridge._command_callback_group))
+                    callback_group=bridge._hand_command_callback_group))
         bridge.register_hand_channels(group.removesuffix('_hand') for group in self.groups)
 
     def receive(self, source, group, message):
