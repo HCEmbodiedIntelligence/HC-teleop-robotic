@@ -237,6 +237,9 @@ def test_crash_is_actionable_and_no_auto_resume_after_new_core(clock):
 def test_blocked_routes_reject_resume_source_and_model_but_never_stop():
     gate = startup.StartupReadiness(1, ())
     runtime = rig(gate)
+    # Isolate readiness from both the software latch and automatic recording.
+    runtime._safety_reason = ""
+    runtime.ros.ownership.recording_enabled = False
     webapp = web.Application()
     register_teleop_routes(webapp, NS(), runtime)
     register_intervention_routes(webapp, runtime)
