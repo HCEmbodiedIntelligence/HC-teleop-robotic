@@ -8,7 +8,7 @@ if (!JSDOM) {
   test('overview alerts suite skipped when jsdom is not installed', {skip: 'jsdom not installed'}, () => {});
   return;
 }
-const {createAlertCenter, mount, watchBadge} = require('../middleware/core/static/diagnostic_logs.js');
+const {watchBadge, explainEntry} = require('../middleware/core/static/diagnostic_logs.js');
 
 const response = body => ({ok: true, json: async () => body});
 const settle = () => new Promise(resolve => setImmediate(resolve));
@@ -29,80 +29,33 @@ function createMockTimers() {
   };
 }
 
-test('alert center deduplicates blockers, keeps blocked sticky, auto-dismisses warnings, and pauses on hover', () => {
-  const dom = new JSDOM('<div id="alertPopupStack"></div>', {url: 'http://localhost/#overview'});
-  const timers = createMockTimers();
-  const stack = dom.window.document.getElementById('alertPopupStack');
-  const center = createAlertCenter(stack, {
-    window: dom.window,
-    setTimeout: timers.setTimeout,
-    clearTimeout: timers.clearTimeout,
-    warnAutoDismissMs: 5000,
-  });
-
-  const blockers = {
-    state: 'blocked',
-    updated_at: 1798098798,
-    items: [
-      {code: 'qos_mismatch', severity: 'blocked', subsystem: 'ros', title: 'DDS QoS 协议不匹配', detail: '/observation/joint_states 不兼容'},
-      {code: 'safety_stop_active', severity: 'warning', subsystem: 'control', title: '安全急停锁定中', detail: '等待恢复'},
-      {code: 'hardware_readonly_groups', severity: 'info', subsystem: 'hardware', title: '只读模式', detail: '腰部未开启'},
-    ],
-  };
-
-  center.syncBlockers(blockers);
-  assert.equal(center.size(), 2);
-  assert.equal(stack.querySelectorAll('.alert-popup.blocked').length, 1);
-  assert.equal(stack.querySelectorAll('.alert-popup.warning').length, 1);
-  assert.equal(timers.tasks.size, 1);
-
-  // Repeated identical sync does not duplicate or schedule extra timers.
-  center.syncBlockers(blockers);
-  assert.equal(center.size(), 2);
-  assert.equal(timers.tasks.size, 1);
-
-  // Hovering warning card pauses auto-dismiss; leaving reschedules it.
-  const warnCard = stack.querySelector('.alert-popup.warning');
-  warnCard.dispatchEvent(new dom.window.Event('mouseenter'));
-  assert.equal(timers.tasks.size, 0);
-  warnCard.dispatchEvent(new dom.window.Event('mouseleave'));
-  assert.equal(timers.tasks.size, 1);
-
-  // Auto-dismiss removes warning only; blocked stays sticky.
-  timers.fireAll();
-  assert.equal(center.size(), 1);
-  assert.equal(stack.querySelectorAll('.alert-popup.blocked').length, 1);
-
-  // Dismissing blocked hides it while it stays active, then clearing + recurring re-shows it.
-  stack.querySelector('.alert-popup.blocked .alert-popup-close').click();
-  assert.equal(center.size(), 0);
-  center.syncBlockers(blockers);
-  assert.equal(center.size(), 0);
-  center.syncBlockers({state: 'ready', items: []});
-  center.syncBlockers(blockers);
-  assert.equal(center.size(), 2);
-
-  // Clearing removes resolved blocker popups automatically.
-  center.syncBlockers({state: 'ready', items: []});
-  assert.equal(center.size(), 0);
-
-  center.dispose();
-  dom.window.close();
+test('dashboard removes floating alert UI while keeping logs, safety, and confirmation UI', () => {
+  const dir = path.join(__dirname, '../middleware/core/static');
+  const dom = new JSDOM(fs.readFileSync(path.join(dir, 'index.html'), 'utf8'));
+  try {
+    const doc = dom.window.document;
+    assert.equal(doc.querySelector('#alertPopupStack, .alert-popup-stack'), null);
+    assert.ok(doc.querySelector('#globalBlockerBanner'));
+    assert.ok(doc.querySelector('#stopButton'));
+    assert.ok(doc.querySelector('#toast[role="status"]'));
+    assert.ok(doc.querySelector('nav a[href="#logs"]'));
+    assert.ok(doc.querySelector('#precheckWarningDialog'));
+    for (const name of ['styles.css', 'diagnostic_logs.js', 'modules/telemetry.js', 'app.js']) {
+      const source = fs.readFileSync(path.join(dir, name), 'utf8');
+      assert.equal(/alert-popup|alertPopupStack|TeleopAlerts|createAlertCenter/.test(source), false, name);
+    }
+  } finally {
+    dom.window.close();
+  }
 });
 
-test('watchBadge ignores baseline history, pops up new translated errors, and replaces redundant subsystem warning', async () => {
+test('new errors update the log badge without floating messages or navigation', async () => {
   const dom = new JSDOM('<a data-page="logs"></a><div id="alertPopupStack"></div>', {url: 'http://localhost/#overview'});
   const doc = dom.window.document;
   Object.defineProperty(doc, 'hidden', {get: () => false});
   const navLink = doc.querySelector('a');
   const stack = doc.getElementById('alertPopupStack');
   const timers = createMockTimers();
-  const center = createAlertCenter(stack, {
-    window: dom.window,
-    setTimeout: timers.setTimeout,
-    clearTimeout: timers.clearTimeout,
-  });
-
   const oldErr = {
     id: 10, level: 'error', source: 'vr_gateway', subsystem: 'middleware',
     kind: 'vr_input_fault', time: '2026-12-24T07:00:00.000Z', message: 'head tracking invalid',
@@ -139,42 +92,21 @@ test('watchBadge ignores baseline history, pops up new translated errors, and re
   let watcher;
   try {
     dom.window.localStorage.setItem('hc_diag_cleared_v1:s1', JSON.stringify({allBeforeId: 0, bySubsystem: {control: 8}}));
-    watcher = watchBadge(navLink, {fetch: () => Promise.resolve(response(pollPayload())), alertCenter: center, interval: 5000});
+    watcher = watchBadge(navLink, {fetch: () => Promise.resolve(response(pollPayload())), interval: 5000});
     await settle();
-    assert.equal(center.size(), 0);
-
-    // Seed redundant warning blocker for same subsystem; new error should replace it.
-    center.syncBlockers({
-      state: 'warning',
-      items: [{code: 'recent_subsystem_error', severity: 'warning', subsystem: 'middleware', title: 'middleware 子系统近期有 1 条错误', detail: 'no VR pose data'}],
-    });
-    assert.equal(center.size(), 1);
-
+    assert.equal(watcher.badge.hidden, true);
     phase = 2;
     timers.fireAll();
     await settle();
-    assert.equal(center.size(), 2);
-    const card = stack.querySelector('.alert-popup.error');
-    assert.ok(card);
-    assert.match(card.querySelector('.alert-popup-title').textContent, /VR 位姿数据断流/);
-    const warnCards = stack.querySelectorAll('.alert-popup.warning');
-    assert.equal(warnCards.length, 1);
-    assert.match(warnCards[0].textContent, /速度限幅已截断/);
-
-    // Subsequent identical blocker sync must not add back a redundant warning popup.
-    center.syncBlockers({
-      state: 'warning',
-      items: [{code: 'recent_subsystem_error', severity: 'warning', subsystem: 'middleware', title: 'middleware 子系统近期有 1 条错误', detail: 'no VR pose data'}],
-    });
-    assert.equal(center.size(), 2);
-
-    // Clicking "查看运行日志" routes to #logs and closes popup.
-    card.querySelector('.alert-popup-actions button').click();
-    assert.equal(dom.window.location.hash, '#logs');
-    assert.equal(center.size(), 1);
+    assert.equal(watcher.badge.textContent, '1');
+    assert.equal(watcher.badge.hidden, false);
+    assert.match(navLink.title, /1 条错误/);
+    assert.match(explainEntry(newErr).title, /VR 位姿数据断流/);
+    assert.match(explainEntry({...newWarn, level: 'warning'}).title, /速度限幅已截断/);
+    assert.equal(stack.childElementCount, 0, 'an old dashboard shell must not regain floating alerts');
+    assert.equal(dom.window.location.hash, '#overview');
   } finally {
     if (watcher) watcher.dispose();
-    center.dispose();
     global.setTimeout = origSetTimeout;
     global.clearTimeout = origClearTimeout;
     dom.window.close();
@@ -188,11 +120,8 @@ test('modules/telemetry.js wires global blocker banner and compact camera summar
   const appUrl = 'file://' + path.join(__dirname, '../middleware/core/static/modules/telemetry.js');
   const prevDoc = global.document;
   const prevWin = global.window;
-  const prevAlerts = global.TeleopAlerts;
-  const synced = [];
   global.document = doc;
   global.window = dom.window;
-  global.TeleopAlerts = {syncBlockers: b => synced.push(b)};
   try {
     const telemetry = await import(appUrl);
     telemetry.renderStatus({
@@ -226,7 +155,8 @@ test('modules/telemetry.js wires global blocker banner and compact camera summar
     assert.match(banner.className, /blocked/);
     assert.equal(doc.getElementById('globalBlockerBadge').textContent, '阻塞');
     assert.match(doc.getElementById('globalBlockerDetails').textContent, /DDS QoS 协议不匹配/);
-    assert.equal(synced.length, 1);
+    assert.equal(doc.querySelector('.alert-popup'), null);
+    assert.ok(doc.getElementById('stopButton'));
 
     const meta = doc.getElementById('cameraMeta');
     const detail = doc.getElementById('cameraMetaDetail');
@@ -242,49 +172,8 @@ test('modules/telemetry.js wires global blocker banner and compact camera summar
   } finally {
     global.document = prevDoc;
     global.window = prevWin;
-    global.TeleopAlerts = prevAlerts;
     dom.window.close();
   }
-});
-
-test('alert center renders blocker action buttons and invokes action handler', () => {
-  const dom = new JSDOM('<div id="alertPopupStack"></div>', {url: 'http://localhost/#overview'});
-  const timers = createMockTimers();
-  const stack = dom.window.document.getElementById('alertPopupStack');
-  const invoked = [];
-  const center = createAlertCenter(stack, {
-    window: dom.window,
-    setTimeout: timers.setTimeout,
-    clearTimeout: timers.clearTimeout,
-    onAction: (actionId, ctx) => invoked.push({actionId, ctx}),
-  });
-  center.syncBlockers({
-    state: 'blocked',
-    updated_at: 1798098798,
-    items: [{
-      code: 'arm_driver_fault',
-      severity: 'blocked',
-      subsystem: 'hardware',
-      title: '机械臂驱动报错',
-      detail: '右臂故障',
-      actions: [
-        {id: 'clear_arms', label: '机械臂清错', primary: true},
-        {id: 'open_logs', label: '查看日志'},
-      ],
-    }],
-  });
-  const btns = stack.querySelectorAll('.alert-popup-actions button');
-  assert.equal(btns.length, 2);
-  assert.equal(btns[0].textContent, '机械臂清错');
-  btns[0].click();
-  assert.equal(invoked.length, 1);
-  assert.equal(invoked[0].actionId, 'clear_arms');
-  assert.equal(invoked[0].ctx.subsystem, 'hardware');
-  btns[1].click();
-  assert.equal(dom.window.location.hash, '#logs');
-  assert.equal(center.size(), 0);
-  center.dispose();
-  dom.window.close();
 });
 
 test('telemetry humanizes intervention errors and exposes blocker action buttons on banner', async () => {
@@ -294,15 +183,8 @@ test('telemetry humanizes intervention errors and exposes blocker action buttons
   const appUrl = 'file://' + path.join(__dirname, '../middleware/core/static/modules/telemetry.js');
   const prevDoc = global.document;
   const prevWin = global.window;
-  const prevAlerts = global.TeleopAlerts;
-  const synced = [];
-  let handlerSet = null;
   global.document = doc;
   global.window = dom.window;
-  global.TeleopAlerts = {
-    syncBlockers: b => synced.push(b),
-    setActionHandler: fn => { handlerSet = fn; },
-  };
   try {
     const telemetry = await import(appUrl);
     telemetry.renderStatus({
@@ -326,7 +208,7 @@ test('telemetry humanizes intervention errors and exposes blocker action buttons
       vr: {state: 'running', tracking: {}},
       camera: {state: 'disabled'},
     });
-    assert.equal(typeof handlerSet, 'function');
+    assert.equal(doc.querySelector('.alert-popup-actions'), null);
     const actionBtns = doc.querySelectorAll('#globalBlockerActions button[data-action-id]');
     assert.equal(actionBtns.length, 2);
     assert.equal(actionBtns[0].dataset.actionId, 'recover_intervention');
@@ -361,7 +243,6 @@ test('telemetry humanizes intervention errors and exposes blocker action buttons
   } finally {
     global.document = prevDoc;
     global.window = prevWin;
-    global.TeleopAlerts = prevAlerts;
     dom.window.close();
   }
 });
@@ -511,51 +392,6 @@ test('resetSafetyTuningDefaults restores active profile defaults instead of gene
   }
 });
 
-test('alert center does not flicker or evict sticky blocked cards when 4+ blocked items are active', () => {
-  const dom = new JSDOM('<div id="alertPopupStack"></div>', {url: 'http://localhost/#overview'});
-  const timers = createMockTimers();
-  const stack = dom.window.document.getElementById('alertPopupStack');
-  const center = createAlertCenter(stack, {
-    window: dom.window,
-    setTimeout: timers.setTimeout,
-    clearTimeout: timers.clearTimeout,
-    maxVisible: 3,
-  });
-
-  const makeBlockers = () => ({
-    state: 'blocked',
-    updated_at: 1798098798,
-    items: [
-      {code: 'b1', severity: 'blocked', subsystem: 'ros', title: 'Blocked 1', detail: 'd1'},
-      {code: 'b2', severity: 'blocked', subsystem: 'hardware', title: 'Blocked 2', detail: 'd2'},
-      {code: 'b3', severity: 'blocked', subsystem: 'control', title: 'Blocked 3', detail: 'd3'},
-      {code: 'b4', severity: 'blocked', subsystem: 'middleware', title: 'Blocked 4', detail: 'd4'},
-    ],
-  });
-
-  center.syncBlockers(makeBlockers());
-  const firstIds = Array.from(stack.querySelectorAll('.alert-popup')).map(el => el.dataset.alertId);
-  assert.equal(firstIds.length, 3);
-  assert.deepEqual(firstIds, ['blocker:b3:control', 'blocker:b2:hardware', 'blocker:b1:ros']);
-
-  // Repeated polling must keep the exact same 3 sticky cards instead of cycling/flickering.
-  center.syncBlockers(makeBlockers());
-  center.syncBlockers(makeBlockers());
-  const stableIds = Array.from(stack.querySelectorAll('.alert-popup')).map(el => el.dataset.alertId);
-  assert.deepEqual(stableIds, firstIds);
-
-  // Dismissing one sticky card promotes the 4th blocked item cleanly on next sync.
-  stack.querySelector('[data-alert-id="blocker:b1:ros"] .alert-popup-close').click();
-  center.syncBlockers(makeBlockers());
-  const afterDismissIds = Array.from(stack.querySelectorAll('.alert-popup')).map(el => el.dataset.alertId);
-  assert.equal(afterDismissIds.length, 3);
-  assert.ok(afterDismissIds.includes('blocker:b4:middleware'));
-  assert.ok(!afterDismissIds.includes('blocker:b1:ros'));
-
-  center.dispose();
-  dom.window.close();
-});
-
 test('renderGlobalBlockers preserves identical DOM nodes across 1s ticks and shared lock blocks concurrent mutations', async () => {
   const html = fs.readFileSync(path.join(__dirname, '../middleware/core/static/index.html'), 'utf8');
   const dom = new JSDOM(html, {url: 'http://localhost/#overview'});
@@ -565,13 +401,11 @@ test('renderGlobalBlockers preserves identical DOM nodes across 1s ticks and sha
   const prevWin = global.window;
   const prevFetch = global.fetch;
   const prevCrypto = global.crypto;
-  const prevAlerts = global.TeleopAlerts;
   const calls = [];
   let releaseSecond = null;
 
   global.document = doc;
   global.window = dom.window;
-  global.TeleopAlerts = {syncBlockers: () => {}, setActionHandler: () => {}};
   global.crypto = {getRandomValues: (arr) => { arr.fill(7); return arr; }};
   global.fetch = async (url, opts) => {
     calls.push({url, body: opts && opts.body ? JSON.parse(opts.body) : null});
@@ -635,77 +469,6 @@ test('renderGlobalBlockers preserves identical DOM nodes across 1s ticks and sha
     global.window = prevWin;
     global.fetch = prevFetch;
     global.crypto = prevCrypto;
-    global.TeleopAlerts = prevAlerts;
-    dom.window.close();
-  }
-});
-
-test('alert center keeps unseen errors when sticky-full and suppresses paired blocker after log dismiss', async () => {
-  const dom = new JSDOM('<a data-page="logs"></a><div id="alertPopupStack"></div>', {url: 'http://localhost/#overview'});
-  const doc = dom.window.document;
-  Object.defineProperty(doc, 'hidden', {get: () => false});
-  const navLink = doc.querySelector('a');
-  const stack = doc.getElementById('alertPopupStack');
-  const timers = createMockTimers();
-  const center = createAlertCenter(stack, {
-    window: dom.window,
-    setTimeout: timers.setTimeout,
-    clearTimeout: timers.clearTimeout,
-    maxVisible: 3,
-  });
-
-  // Fill all 3 slots with sticky blocked cards.
-  center.syncBlockers({
-    state: 'blocked',
-    items: [
-      {code: 'b1', severity: 'blocked', subsystem: 'ros', title: 'B1', detail: 'd1'},
-      {code: 'b2', severity: 'blocked', subsystem: 'hardware', title: 'B2', detail: 'd2'},
-      {code: 'b3', severity: 'blocked', subsystem: 'control', title: 'B3', detail: 'd3'},
-    ],
-  });
-  assert.equal(center.size(), 3);
-
-  let phase = 1;
-  const origSetTimeout = global.setTimeout;
-  const origClearTimeout = global.clearTimeout;
-  global.setTimeout = timers.setTimeout;
-  global.clearTimeout = timers.clearTimeout;
-  let watcher;
-  try {
-    watcher = watchBadge(navLink, {
-      fetch: () => Promise.resolve(response(phase === 1
-        ? {session_id: 's1', summary: [{subsystem: 'middleware', recent_errors: 0, latest_error: {id: 1, message: 'old'}}]}
-        : {session_id: 's1', summary: [{subsystem: 'middleware', recent_errors: 1, latest_error: {id: 2, level: 'error', source: 'middleware', message: 'unseen critical fault'}}]}
-      )),
-      alertCenter: center,
-      interval: 5000,
-    });
-    await settle();
-    phase = 2;
-    timers.fireAll();
-    await settle();
-    // Capacity full -> not yet displayed, must NOT be permanently dropped.
-    assert.equal(center.size(), 3);
-    // Free one slot and poll again -> unseen error surfaces.
-    stack.querySelector('[data-alert-id="blocker:b1:ros"] .alert-popup-close').click();
-    timers.fireAll();
-    await settle();
-    const errCard = Array.from(stack.querySelectorAll('.alert-popup.error'))[0];
-    assert.ok(errCard);
-    assert.match(errCard.textContent, /unseen critical fault/);
-
-    // Dismissing the log error popup suppresses immediate paired blocker re-pop.
-    errCard.querySelector('.alert-popup-close').click();
-    center.syncBlockers({
-      state: 'warning',
-      items: [{code: 'recent_subsystem_error', severity: 'warning', subsystem: 'middleware', title: 'middleware 子系统近期有 1 条错误', detail: 'unseen critical fault'}],
-    });
-    assert.equal(stack.querySelectorAll('[data-alert-id="blocker:recent_subsystem_error:middleware"]').length, 0);
-  } finally {
-    if (watcher) watcher.dispose();
-    center.dispose();
-    global.setTimeout = origSetTimeout;
-    global.clearTimeout = origClearTimeout;
     dom.window.close();
   }
 });

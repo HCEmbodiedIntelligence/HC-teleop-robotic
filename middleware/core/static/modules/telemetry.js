@@ -247,7 +247,7 @@ function syncSafetyButtonDisabled() {
 function syncBlockerActionDisabled() {
   if (typeof document?.querySelectorAll !== 'function') return;
   const busy = isControlBusy();
-  for (const btn of $$('#globalBlockerActions button[data-action-id], #alertPopupStack button[data-action-id]')) {
+  for (const btn of $$('#globalBlockerActions button[data-action-id]')) {
     const actId = String(btn?.dataset?.actionId || '');
     if (NON_MUTATING_ACTION_IDS.has(actId)) {
       btn.disabled = false;
@@ -1044,20 +1044,15 @@ export async function toggleSafety() {
 
 export function renderGlobalBlockers(blockers) {
   const banner = $('#globalBlockerBanner');
-  if (!banner) {
-    globalThis.TeleopAlerts?.syncBlockers?.(blockers);
-    return;
-  }
+  if (!banner) return;
   if (!blockers || typeof blockers !== 'object') {
     banner.hidden = true;
-    globalThis.TeleopAlerts?.syncBlockers?.(null);
     return;
   }
   const state = String(blockers.state || 'ready');
   const items = Array.isArray(blockers.items) ? blockers.items : [];
   if (state === 'ready' && items.length === 0) {
     banner.hidden = true;
-    globalThis.TeleopAlerts?.syncBlockers?.(blockers);
     return;
   }
   banner.hidden = false;
@@ -1147,8 +1142,6 @@ export function renderGlobalBlockers(blockers) {
       syncBlockerActionDisabled();
     }
   }
-  globalThis.TeleopAlerts?.setActionHandler?.(executeBlockerAction);
-  globalThis.TeleopAlerts?.syncBlockers?.(blockers);
   syncBlockerActionDisabled();
 }
 
@@ -1291,10 +1284,7 @@ export function renderStatus(data, { authoritativeSession = false } = {}) {
   }
   if (incomingSessionId) {
     if (authoritativeSession) {
-      globalThis.TeleopAlerts?.setSessionId?.(incomingSessionId, {
-        authoritative: true,
-        startedAt: incomingStartedAt,
-      });
+      globalThis.TeleopDiagnosticLogs?.badgeWatcher?.notifySessionId?.(incomingSessionId, incomingStartedAt);
     }
     globalThis.TeleopDiagnosticLogs?.panel?.notifySessionId?.(incomingSessionId);
   }

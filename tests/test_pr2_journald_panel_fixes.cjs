@@ -6,11 +6,13 @@ if (!JSDOM) {
   test('pr2 journald panel suite skipped when jsdom is not installed', {skip: 'jsdom not installed'}, () => {});
   return;
 }
+const diagnosticLogs = require('../middleware/core/static/diagnostic_logs.js');
 const {
   mount,
   explainEntry,
-  createAlertCenter,
-} = require('../middleware/core/static/diagnostic_logs.js');
+  collapseEntries,
+  watchBadge,
+} = diagnosticLogs;
 
 const response = body => ({ok: true, json: async () => body});
 const settle = () => new Promise(resolve => setImmediate(resolve));
@@ -251,7 +253,7 @@ test('renderJournal preserves scrollTop and skips DOM rebuild when journal entri
   }
 });
 
-test('explainEntry provides distinct groupKey for all branches and alert cards never collide on undefined', () => {
+test('distinct explanations in the same subsystem stay separate in the log panel', () => {
   const samples = [
     {kind: 'control_rejection', message: 'ik rejected target pose'},
     {kind: 'recording_failed', message: 'disk full while writing mcap'},
@@ -268,39 +270,10 @@ test('explainEntry provides distinct groupKey for all branches and alert cards n
   });
   assert.equal(new Set(keys).size, samples.length, 'all 5 branches must have distinct groupKeys');
 
-  // Verify createAlertCenter keeps distinct alerts in the same subsystem separate.
-  const dom = new JSDOM('<div id="alerts"></div>');
-  const container = dom.window.document.querySelector('#alerts');
-  const center = createAlertCenter(container, {window: dom.window, maxVisible: 5});
-  try {
-    center.setSessionId('s1');
-    const shown1 = center.pushLogEntry({
-      id: 10,
-      level: 'error',
-      subsystem: 'control',
-      kind: 'control_rejection',
-      message: 'ik rejected target pose',
-      time: '2026-12-28T03:00:00.000Z',
-    });
-    const shown2 = center.pushLogEntry({
-      id: 11,
-      level: 'error',
-      subsystem: 'control',
-      kind: 'safety_stop',
-      message: 'dashboard emergency stop',
-      time: '2026-12-28T03:00:01.000Z',
-    });
-    assert.equal(shown1, true);
-    assert.equal(shown2, true);
-    assert.equal(center.size(), 2, 'distinct alerts in same subsystem must not collide');
-    const cardIds = Array.from(container.querySelectorAll('[data-alert-id]')).map(n => n.dataset.alertId);
-    for (const cid of cardIds) {
-      assert.equal(cid.includes('undefined'), false, `alert id must never contain undefined: ${cid}`);
-    }
-  } finally {
-    center.dispose();
-    dom.window.close();
-  }
+  const groups = collapseEntries(samples.map((sample, id) => ({
+    ...sample, id, level: 'error', subsystem: 'control', source: 'control',
+  })));
+  assert.equal(groups.length, samples.length);
 });
 
 test('notifySessionId self-heals after failed fetch with auto-refresh off and handles alpha->beta->alpha on journal tab', async () => {
@@ -390,18 +363,48 @@ test('notifySessionId self-heals after failed fetch with auto-refresh off and ha
   }
 });
 
-test('createAlertCenter ignores older out-of-order session_started_at without retiring live session', () => {
-  const dom = new JSDOM('<div id="alerts"></div>');
-  const container = dom.window.document.querySelector('#alerts');
-  const center = createAlertCenter(container, {window: dom.window, maxVisible: 5});
+test('the log badge ignores out-of-order sessions and follows authoritative status changes', async () => {
+  const dom = new JSDOM('<nav><a href="#logs"></a></nav>', {pretendToBeVisual: true});
+  const link = dom.window.document.querySelector('a');
+  const original = global.setTimeout;
+  const notifications = [];
+  const previousPanel = diagnosticLogs.panel;
+  diagnosticLogs.panel = {notifySessionId: id => notifications.push(id)};
+  let tick;
+  global.setTimeout = (fn, ms) => ms === 1234 ? (tick = fn) : original(fn, ms);
+  let watcher;
+  let next;
+  const payload = (id, start, count) => ({
+    session_id: id, session_started_at: start,
+    summary: [{subsystem: 'control', recent_errors: count}],
+  });
   try {
-    assert.equal(center.setSessionId('S2', {authoritative: true, startedAt: 2000}), true);
-    assert.equal(center.setSessionId('S1', {startedAt: 1000}), false);
-    assert.equal(center.getSessionId(), 'S2');
-    assert.equal(center.isRetiredSession('S2'), false);
-    assert.equal(center.isRetiredSession('S1'), true);
+    next = payload('s2', 2000, 2);
+    watcher = watchBadge(link, {interval: 1234, fetch: async () => response(next)});
+    await settle();
+    assert.equal(watcher.badge.textContent, '2');
+    next = payload('s1', 1000, 5);
+    await tick();
+    assert.equal(watcher.badge.textContent, '2');
+    next = payload('s2', 2000, 3);
+    await tick();
+    assert.equal(watcher.badge.textContent, '3');
+    watcher.notifySessionId('s1', 1000);
+    assert.equal(watcher.badge.hidden, true);
+    next = payload('s1', 1000, 1);
+    await tick();
+    assert.equal(watcher.badge.textContent, '1');
+    next = payload('s2', 2000, 7);
+    await tick();
+    assert.equal(watcher.badge.textContent, '1');
+    assert.deepEqual(notifications, ['s2'], 'the first poll notifies the panel, stale and repeated sessions do not');
+    next = payload('s3', 3000, 4);
+    await tick();
+    assert.deepEqual(notifications, ['s2', 's3']);
   } finally {
-    center.dispose();
+    diagnosticLogs.panel = previousPanel;
+    watcher?.dispose();
+    global.setTimeout = original;
     dom.window.close();
   }
 });
