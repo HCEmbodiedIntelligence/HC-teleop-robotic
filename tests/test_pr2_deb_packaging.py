@@ -540,3 +540,30 @@ def test_site_cli_keeps_explicit_environment_preserves_arguments_and_marks_loadi
     assert os.environ["HC_CONTROL_START_DISABLED"] == "1"
     assert os.environ["HC_TEST"] == "a b"
     assert os.environ["HC_TELEOP_CONFIG_DIR"] == str(config)
+
+
+@pytest.mark.skipif(shutil.which("dpkg-deb") is None, reason="dpkg-deb not installed")
+def test_private_checkout_produces_service_readable_runtime(tmp_path):
+    # dpkg installs as root but postinst drops privileges before reading these files.
+    root = tmp_path / "private-checkout"
+    shutil.copytree(REPO_ROOT / "tools/packaging", root / "tools/packaging")
+    (root / "adapters").mkdir()
+    for name in ("run.sh", "run_generic_controller.sh"):
+        shutil.copyfile(REPO_ROOT / name, root / name)
+    template = root / "tools/packaging/systemd/hc-teleop.default"
+    template.chmod(0o600)
+    template.parent.chmod(0o700)
+    helper = root / "tools/private-helper"
+    helper.write_text("#!/bin/sh\nexit 0\n")
+    helper.chmod(0o700)
+    out = tmp_path / "dist"
+    subprocess.run([
+        "bash", str(root / "tools/packaging/build_deb.sh"), "--output-dir", str(out),
+        "--version", "2.0.0+pytest.2", "--without-deps", "--allow-missing-native",
+    ], check=True, umask=0o077)
+    dest = tmp_path / "unpacked"
+    subprocess.run(["dpkg-deb", "-x", str(next(out.glob("*.deb"))), str(dest)], check=True, umask=0o022)
+    app = dest / "opt/hc-teleop-robotic"
+    for original, mode in ((template.parent, 0o755), (template, 0o644), (helper, 0o755)):
+        assert stat.S_IMODE((app / original.relative_to(root)).stat().st_mode) == mode
+        assert not original.stat().st_mode & 0o077

@@ -473,6 +473,11 @@ chmod 0755 \
   "${APP_DST}/tools/runtime/systemd/install_slices.sh" \
   "${APP_DST}/tools/runtime/systemd/hc-move-to-slice" 2>/dev/null || true
 
+# cp -a and tar preserve private checkout modes even with umask 022.
+# dpkg owns the application as root. The unprivileged service and postinst
+# must be able to read it. Never change the checkout or site configuration.
+chmod -R u=rwX,go=rX "${APP_DST}"
+
 INSTALLED_SIZE_KB="$(du -sk "${STAGE_DIR}" | awk '{print $1}')"
 
 cat > "${STAGE_DIR}/DEBIAN/control" <<EOF
