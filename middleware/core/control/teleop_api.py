@@ -13,7 +13,7 @@ from aiohttp import web
 
 from ..config import ConfigStore
 from ..protocol import envelope
-from ..startup_readiness import readiness_denial
+from .startup_readiness import readiness_denial
 from ..robot.robot_api import GRIP_TARGETS, SERVO_J_COMMANDED_STATE
 from .command_dispatcher import is_drag_disable_payload
 from .safety_controller import SafetyController

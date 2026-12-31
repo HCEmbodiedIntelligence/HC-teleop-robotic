@@ -9,7 +9,7 @@ import uuid
 from typing import Any
 
 from ..protocol import envelope
-from ..startup_readiness import readiness_denial
+from .startup_readiness import readiness_denial
 
 _CONTROL_SOURCE_LABELS: dict[str, str] = {
     "motion": "程序",

@@ -2,7 +2,7 @@
 import asyncio
 from aiohttp import web
 
-from ..startup_readiness import readiness_denial
+from .startup_readiness import readiness_denial
 
 
 async def _capture_work(operation, *args, **kwargs):

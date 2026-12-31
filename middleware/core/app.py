@@ -75,7 +75,7 @@ from .robot.robot_api import RobotApiProfile, selected_profile, selected_profile
 from .robot.robot_profiles import RobotProfileManager
 from .robot.simulation import SimulationService, register_simulation_routes
 from .runtime_mode import configure_environment
-from .startup_readiness import StartupReadiness
+from .control.startup_readiness import StartupReadiness
 from .uploads.platform_api import register_platform_routes
 from .uploads.storage.keys import AUTH_TOKEN_PROVIDER_KEY, SECURITY_CONFIG_KEY
 from .uploads.upload_integration import (

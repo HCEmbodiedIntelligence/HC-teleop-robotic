@@ -10,7 +10,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 import pytest
 
-from middleware.core import startup_readiness as startup
+from middleware.core.control import startup_readiness as startup
 from middleware.core.control.active_blockers import evaluate_active_blockers
 from middleware.core.control.control_ownership import ControlOwnership
 from middleware.core.control.intervention_api import register_intervention_routes
