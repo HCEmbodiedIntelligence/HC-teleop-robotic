@@ -121,6 +121,7 @@ let safetyStopInFlight = false;
 let safetyResumeInFlight = false;
 let blockerResumeInFlight = false;
 let latestReplayWaiting = false;
+let controlReadinessReason = '';
 let latestSafetyGeneration = null;
 let latestSafetySessionId = '';
 let latestSafetySessionStartedAt = null;
@@ -235,11 +236,11 @@ function syncSafetyButtonDisabled() {
         ? '急停状态未知'
         : '急停');
   } else {
-    button.disabled = safetyStopInFlight || isControlBusy();
+    button.disabled = safetyStopInFlight || isControlBusy() || Boolean(controlReadinessReason);
     button.className = 'primary';
     button.textContent = safetyResumeInFlight
       ? '正在处理…'
-      : (latestReplayWaiting ? '恢复遥操作' : '解除急停');
+      : (controlReadinessReason ? '等待控制就绪' : latestReplayWaiting ? '恢复遥操作' : '解除急停');
   }
 }
 
@@ -904,8 +905,9 @@ export let safetyOutputEnabled=null;
 export let safetyRequestPending=false;
 export let safetyStatusReceivedAt=0;
 
-export function renderSafetyButton(ros, replayWaiting = false) {
+export function renderSafetyButton(ros, replayWaiting = false, readiness = null) {
   latestReplayWaiting = Boolean(replayWaiting);
+  controlReadinessReason = readiness?.ready === false ? readiness.reason || '正在等待控制就绪' : '';
   const button=$('#stopButton');
   if(!button)return;
   const enabled=ros?.command_mux?.output_enabled;
@@ -921,7 +923,7 @@ export function renderSafetyButton(ros, replayWaiting = false) {
     stopSafetyFreshnessTimer();
   }
   syncSafetyButtonDisabled();
-  button.title='状态来自中间件命令输出开关，不代表实体硬件急停按钮状态';
+  button.title=(!isEmergencyStopMode() && controlReadinessReason) || '状态来自中间件命令输出开关，不代表实体硬件急停按钮状态';
 }
 
 export async function toggleSafety() {
@@ -966,7 +968,7 @@ export async function toggleSafety() {
     return;
   }
 
-  if (safetyRequestPending || isControlBusy()) return;
+  if (safetyRequestPending || isControlBusy() || controlReadinessReason) return;
   if (Date.now() - safetyStatusReceivedAt > 3000) {
     renderSafetyButton({});
     try {
@@ -1307,7 +1309,7 @@ export function renderStatus(data, { authoritativeSession = false } = {}) {
   renderCommandMux(ros);
   renderControlPipeline(ros);
   renderIntervention(ros.ownership, (data.recording?.status||data.recording)?.corrections);
-  renderSafetyButton(ros, data.replay?.requires_reset && data.safety_stop_active === false);
+  renderSafetyButton(ros, data.replay?.requires_reset && data.safety_stop_active === false, data.startup_readiness);
   setState('#vrState', vr.state);
   setText('#vrMeta',vr.timeout ? '位姿流已超时' : `v${vr.protocol_version||'--'} · ${vr.received||0} 包`);
   renderCameraStatus(cam,ros.topic_health||{});
@@ -1398,7 +1400,7 @@ export function renderStatus(data, { authoritativeSession = false } = {}) {
     setText('#jointCommandMeta',commandInfo[1]+' · /action/joint_states');
     setState('#jointFeedbackState',feedbackInfo[0]);
     setText('#jointFeedbackMeta',feedbackInfo[1]+' · /observation/joint_states');
-    updateReadinessBanner();
+    updateReadinessBanner(data);
     if (window.location.hash === '#topics' || (!window.location.hash && $('#topics')?.classList.contains('active'))) {
       renderStandardTopics();
       renderRecordingRules();

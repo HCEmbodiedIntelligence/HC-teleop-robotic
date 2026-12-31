@@ -177,10 +177,29 @@ export function renderTopicHealthBadge(topic, defaultMinHz = 10, defaultTargetHz
   return { rateCell, stdCell, statusCell };
 }
 
-export function updateReadinessBanner() {
+export function updateReadinessBanner(data = {}) {
   const banner = $('#recordingReadinessBanner');
   const text = $('#recordingReadinessText');
   if (!banner || !text || !config) return;
+
+  const check = data.recording_readiness;
+  if (check) {
+    const names = {hands: '双手', left_hand: '左手', right_hand: '右手', left_wrist: '左腕相机', right_wrist: '右腕相机', head: '头部相机'};
+    const simulated = Object.entries(check.sensor_sources || {})
+      .filter(([, source]) => source === 'simulated')
+      .map(([name]) => names[name] || name);
+    const notice = simulated.length ? `${simulated.join('、')}为模拟数据，仅限本机保存。` : '';
+    const waiting = check.waiting_for_actions?.length || 0;
+    banner.className = 'recording-readiness-banner ' + (check.ready ? 'ready' : 'warn');
+    if (!check.ready) {
+      text.textContent = '⚠️ ' + notice + (check.reason || '等待读取进程就绪');
+    } else if (waiting) {
+      text.textContent = `🟢 ${notice}当前输出锁定，${check.topic_count - waiting} 路观测就绪，${waiting} 路动作等待输出。可在本机录制观测。`;
+    } else {
+      text.textContent = `🟢 ${notice}已选的 ${check.topic_count} 路录制话题全部就绪。`;
+    }
+    return;
+  }
 
   const recordingSubs = (config.ros?.subscriptions || []).filter(
     item => item.enabled !== false && (item.outputs || []).includes('record')

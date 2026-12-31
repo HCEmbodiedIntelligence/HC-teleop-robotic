@@ -5,6 +5,7 @@ tests/test_dataset_frontend.cjs
 tests/test_diagnostic_logs.cjs
 tests/test_intervention_frontend.cjs
 tests/test_issue26_frontend_fixes.cjs
+tests/test_managed_recording_banner.cjs
 tests/test_overview_alerts.cjs
 tests/test_platform_connection_errors.cjs
 tests/test_platform_frontend.cjs

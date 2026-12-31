@@ -919,6 +919,7 @@ let safetyStopInFlight = false;
 let safetyResumeInFlight = false;
 let blockerResumeInFlight = false;
 let latestReplayWaiting = false;
+let controlReadinessReason = '';
 let latestSafetyGeneration = null;
 let latestSafetySessionId = '';
 let latestSafetySessionStartedAt = null;
@@ -1033,11 +1034,11 @@ function syncSafetyButtonDisabled() {
         ? '急停状态未知'
         : '急停');
   } else {
-    button.disabled = safetyStopInFlight || isControlBusy();
+    button.disabled = safetyStopInFlight || isControlBusy() || Boolean(controlReadinessReason);
     button.className = 'primary';
     button.textContent = safetyResumeInFlight
       ? '正在处理…'
-      : (latestReplayWaiting ? '恢复遥操作' : '解除急停');
+      : (controlReadinessReason ? '等待控制就绪' : latestReplayWaiting ? '恢复遥操作' : '解除急停');
   }
 }
 
@@ -1702,8 +1703,9 @@ let safetyOutputEnabled=null;
 let safetyRequestPending=false;
 let safetyStatusReceivedAt=0;
 
-function renderSafetyButton(ros, replayWaiting = false) {
+function renderSafetyButton(ros, replayWaiting = false, readiness = null) {
   latestReplayWaiting = Boolean(replayWaiting);
+  controlReadinessReason = readiness?.ready === false ? readiness.reason || '正在等待控制就绪' : '';
   const button=$('#stopButton');
   if(!button)return;
   const enabled=ros?.command_mux?.output_enabled;
@@ -1719,7 +1721,7 @@ function renderSafetyButton(ros, replayWaiting = false) {
     stopSafetyFreshnessTimer();
   }
   syncSafetyButtonDisabled();
-  button.title='状态来自中间件命令输出开关，不代表实体硬件急停按钮状态';
+  button.title=(!isEmergencyStopMode() && controlReadinessReason) || '状态来自中间件命令输出开关，不代表实体硬件急停按钮状态';
 }
 
 async function toggleSafety() {
@@ -1764,7 +1766,7 @@ async function toggleSafety() {
     return;
   }
 
-  if (safetyRequestPending || isControlBusy()) return;
+  if (safetyRequestPending || isControlBusy() || controlReadinessReason) return;
   if (Date.now() - safetyStatusReceivedAt > 3000) {
     renderSafetyButton({});
     try {
@@ -2105,7 +2107,7 @@ function renderStatus(data, { authoritativeSession = false } = {}) {
   renderCommandMux(ros);
   renderControlPipeline(ros);
   renderIntervention(ros.ownership, (data.recording?.status||data.recording)?.corrections);
-  renderSafetyButton(ros, data.replay?.requires_reset && data.safety_stop_active === false);
+  renderSafetyButton(ros, data.replay?.requires_reset && data.safety_stop_active === false, data.startup_readiness);
   setState('#vrState', vr.state);
   setText('#vrMeta',vr.timeout ? '位姿流已超时' : `v${vr.protocol_version||'--'} · ${vr.received||0} 包`);
   renderCameraStatus(cam,ros.topic_health||{});
@@ -2196,7 +2198,7 @@ function renderStatus(data, { authoritativeSession = false } = {}) {
     setText('#jointCommandMeta',commandInfo[1]+' · /action/joint_states');
     setState('#jointFeedbackState',feedbackInfo[0]);
     setText('#jointFeedbackMeta',feedbackInfo[1]+' · /observation/joint_states');
-    updateReadinessBanner();
+    updateReadinessBanner(data);
     if (window.location.hash === '#topics' || (!window.location.hash && $('#topics')?.classList.contains('active'))) {
       renderStandardTopics();
       renderRecordingRules();
@@ -2785,10 +2787,29 @@ function renderTopicHealthBadge(topic, defaultMinHz = 10, defaultTargetHz = 50) 
   return { rateCell, stdCell, statusCell };
 }
 
-function updateReadinessBanner() {
+function updateReadinessBanner(data = {}) {
   const banner = $('#recordingReadinessBanner');
   const text = $('#recordingReadinessText');
   if (!banner || !text || !config) return;
+
+  const check = data.recording_readiness;
+  if (check) {
+    const names = {hands: '双手', left_hand: '左手', right_hand: '右手', left_wrist: '左腕相机', right_wrist: '右腕相机', head: '头部相机'};
+    const simulated = Object.entries(check.sensor_sources || {})
+      .filter(([, source]) => source === 'simulated')
+      .map(([name]) => names[name] || name);
+    const notice = simulated.length ? `${simulated.join('、')}为模拟数据，仅限本机保存。` : '';
+    const waiting = check.waiting_for_actions?.length || 0;
+    banner.className = 'recording-readiness-banner ' + (check.ready ? 'ready' : 'warn');
+    if (!check.ready) {
+      text.textContent = '⚠️ ' + notice + (check.reason || '等待读取进程就绪');
+    } else if (waiting) {
+      text.textContent = `🟢 ${notice}当前输出锁定，${check.topic_count - waiting} 路观测就绪，${waiting} 路动作等待输出。可在本机录制观测。`;
+    } else {
+      text.textContent = `🟢 ${notice}已选的 ${check.topic_count} 路录制话题全部就绪。`;
+    }
+    return;
+  }
 
   const recordingSubs = (config.ros?.subscriptions || []).filter(
     item => item.enabled !== false && (item.outputs || []).includes('record')

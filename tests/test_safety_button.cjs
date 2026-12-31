@@ -47,3 +47,19 @@ test('dagger handover keeps emergency stop button active instead of flashing res
  vm.runInContext(`renderSafetyButton({state:'running',command_mux:{output_enabled:false},ownership:{state:'FAULT'}})`,ctx);
  assert.equal(button.textContent,'解除急停');
 });
+test('waiting for startup disables only resume and never hides emergency stop',async()=>{
+ const {ctx,button,calls}=setup();
+ vm.runInContext(`renderSafetyButton({state:'running',command_mux:{output_enabled:false}},false,{ready:false,reason:'等待控制心跳'})`,ctx);
+ assert.equal(button.disabled,true);
+ assert.equal(button.title,'等待控制心跳');
+ await vm.runInContext('toggleSafety()',ctx);
+ assert.deepEqual(calls,[]);
+ vm.runInContext(`renderSafetyButton({state:'running',command_mux:{output_enabled:true}},false,{ready:false,reason:'等待控制心跳'})`,ctx);
+ assert.equal(button.disabled,false);
+ assert.equal(button.textContent,'急停');
+ await vm.runInContext('toggleSafety()',ctx);
+ assert.equal(calls[0],'/api/safety/stop');
+ vm.runInContext(`renderSafetyButton({state:'running',command_mux:{output_enabled:false}},false,{ready:true,reason:''})`,ctx);
+ assert.equal(button.disabled,false);
+ assert.equal(button.textContent,'解除急停');
+});
