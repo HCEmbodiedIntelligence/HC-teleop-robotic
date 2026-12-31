@@ -7,6 +7,7 @@
 
 #include <hpp/fcl/BVH/BVH_model.h>
 #include <hpp/fcl/mesh_loader/loader.h>
+#include "humanoid_motion_server/mesh_vertex.hpp"
 
 #include <urdf_parser/urdf_parser.h>
 
@@ -278,7 +279,7 @@ std::shared_ptr<const std::vector<btVector3>> build_convex_hull_vertices_uncache
     if (bvh && bvh->num_vertices > 0 && bvh->vertices != nullptr) {
       pts.reserve(static_cast<std::size_t>(bvh->num_vertices));
       for (unsigned int i = 0; i < bvh->num_vertices; ++i) {
-        const auto& v = bvh->vertices[i];
+        const auto& v = hc::collision::mesh_vertex(bvh->vertices, i);
         pts.emplace_back(static_cast<btScalar>(v[0]),
                          static_cast<btScalar>(v[1]),
                          static_cast<btScalar>(v[2]));

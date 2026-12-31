@@ -36,6 +36,7 @@ set_target_properties(_arm_teleop_math_cpp PROPERTIES
 pybind11_add_module(_collision_guard_cpp MODULE collision_guard_cpp.cpp)
 target_compile_definitions(_collision_guard_cpp PRIVATE BT_USE_DOUBLE_PRECISION)
 target_include_directories(_collision_guard_cpp PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/../../../src/humanoid_motion_server/include
   ${EIGEN3_INCLUDE_DIR}
   ${BULLET_INCLUDE_DIRS}
   ${urdfdom_INCLUDE_DIRS}
