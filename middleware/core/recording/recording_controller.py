@@ -8,6 +8,7 @@ import time
 from typing import Any
 
 from ..protocol import envelope
+from . import recording_readiness
 from ..storage_guard import DiskSpaceLowError
 from ..uploads.upload_integration import upload_failure
 
@@ -430,11 +431,15 @@ class RecordingController:
             )
             return
         try:
-            if self._runtime.platform is None and self._runtime.recording_ros is not None:
-                self._runtime.recording_ros.prepare_recording()
-                wait_for_recording_topics_ready(self._runtime)
             filename = f"teleop_{time.strftime('%Y%m%d_%H%M%S')}.mcap"
-            path, identity = start_capture(recorder, filename, self._runtime.session_profile_metadata)
+            if recording_readiness.enabled(self._runtime):
+                path, identity = recording_readiness.start_checked(self._runtime, filename)
+                filename = str(path).rsplit("/", 1)[-1]
+            else:
+                if self._runtime.platform is None and self._runtime.recording_ros is not None:
+                    self._runtime.recording_ros.prepare_recording()
+                    wait_for_recording_topics_ready(self._runtime)
+                path, identity = start_capture(recorder, filename, self._runtime.session_profile_metadata)
             self._runtime._log("info", f"Checking VR X recording request: {filename}")
             outcome = self.confirm_started(recorder, filename, path, identity)
             if outcome == "stop_retry_pending":

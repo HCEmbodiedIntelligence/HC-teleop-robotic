@@ -18,6 +18,7 @@ from aiohttp import web
 from ..config import ConfigStore
 from ..storage_guard import DiskSpaceLowError
 from ..uploads.upload_integration import upload_failure, upload_failure_status
+from . import recording_readiness
 from .recording_controller import (
     RecordingController,
     check_recording_topics,
@@ -148,20 +149,27 @@ def register_recording_routes(
     """注册录制预检、启停、数据集列举、导入、下载与批量操作路由。"""
 
     async def precheck_recording(_request: web.Request) -> web.Response:
-        if runtime.recording_ros is not None:
-            try:
-                await asyncio.to_thread(runtime.recording_ros.prepare_recording)
-                # 频率统计需要多个样本，在后台预热的同时避免阻塞媒体线程。
-                await asyncio.sleep(1.9)
-            except (RuntimeError, TimeoutError) as exc:
-                return web.json_response(
-                    {"ok": False, "ready": False, "reason": str(exc), "issues": []},
-                    status=503,
+        managed = recording_readiness.enabled(runtime)
+        summary = {}
+        try:
+            if managed:
+                recording_topics, checked, issues, summary = await asyncio.to_thread(
+                    recording_readiness.prepare, runtime
                 )
-        subs = store.value.get("ros", {}).get("subscriptions", [])
-        recording_topics, checked, issues = check_recording_topics(
-            subs, runtime.topic_health(), detailed=True
-        )
+            else:
+                if runtime.recording_ros is not None:
+                    await asyncio.to_thread(runtime.recording_ros.prepare_recording)
+                    # 频率统计需要多个样本，在后台预热的同时避免阻塞媒体线程。
+                    await asyncio.sleep(1.9)
+                subs = store.value.get("ros", {}).get("subscriptions", [])
+                recording_topics, checked, issues = check_recording_topics(
+                    subs, runtime.topic_health(), detailed=True
+                )
+        except (RuntimeError, TimeoutError) as exc:
+            return web.json_response(
+                {"ok": False, "ready": False, "can_force": False, "reason": str(exc), "issues": []},
+                status=503,
+            )
         storage_fn = getattr(runtime, "storage_status", None)
         storage_snap = (
             await asyncio.to_thread(storage_fn, force=True)
@@ -180,12 +188,13 @@ def register_recording_routes(
                 *issues,
             ]
         ready = len(issues) == 0 and len(recording_topics) > 0
-        can_force = bool(recording_topics) and not any(
+        can_force = not managed and bool(recording_topics) and not any(
             item.get("kind") == "disk_low" or item.get("state") == "disk_low"
             for item in issues
         )
         return web.json_response(
             {
+                **summary,
                 "ok": True,
                 "ready": ready,
                 "can_force": can_force,
@@ -200,7 +209,7 @@ def register_recording_routes(
                         "未勾选任何录制话题"
                         if not recording_topics and not issues
                         else _issues_summary_reason(
-                            issues, fallback=f"{len(issues)} 个待录制话题未达标"
+                            issues, fallback=summary.get("reason") or f"{len(issues)} 个待录制话题未达标"
                         )
                     )
                 ),
@@ -216,7 +225,8 @@ def register_recording_routes(
             except Exception:
                 pass
         readiness: dict[str, Any] | None = None
-        if runtime.recording_ros is not None:
+        managed = recording_readiness.enabled(runtime)
+        if not managed and runtime.recording_ros is not None:
             try:
                 await asyncio.to_thread(runtime.recording_ros.prepare_recording)
                 readiness = await asyncio.to_thread(wait_for_recording_topics_ready, runtime)
@@ -251,7 +261,7 @@ def register_recording_routes(
                     status=507,
                 )
 
-        if not force:
+        if not managed and not force:
             subs = store.value.get("ros", {}).get("subscriptions", [])
             recording_topics, _checked, issues = check_recording_topics(
                 subs, runtime.topic_health(), detailed=False
@@ -289,13 +299,26 @@ def register_recording_routes(
                 )
 
         try:
-            path, identity = await asyncio.to_thread(
-                start_capture,
-                recorder,
-                filename,
-                runtime.session_profile_metadata,
-                *([data.get("selection")] if runtime.platform is not None else []),
+            if managed:
+                path, identity = await asyncio.to_thread(
+                    recording_readiness.start_checked, runtime, filename, data.get("selection")
+                )
+                filename = Path(path).name
+            else:
+                path, identity = await asyncio.to_thread(
+                    start_capture,
+                    recorder,
+                    filename,
+                    runtime.session_profile_metadata,
+                    *([data.get("selection")] if runtime.platform is not None else []),
+                )
+        except recording_readiness.ReadinessError as exc:
+            return web.json_response(
+                {"ok": False, "can_force": False, "reason": str(exc), "issues": exc.issues,
+                 "code": exc.issues[0]["kind"]}, status=exc.status,
             )
+        except TimeoutError as exc:
+            return web.json_response({"ok": False, "can_force": False, "reason": str(exc)}, status=503)
         except DiskSpaceLowError as exc:
             return web.json_response(
                 {
@@ -313,6 +336,8 @@ def register_recording_routes(
             failure = upload_failure(exc)
             if failure is None:
                 raise
+            if managed and failure["code"] in {"RECORDING_ACTIVE", "RECORDING_INTERRUPTED", "RECORDING_REQUEST_CONFLICT"}:
+                return web.json_response(failure, status=409)
             return web.json_response(
                 failure, status=upload_failure_status(failure["code"])
             )

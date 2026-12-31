@@ -20,6 +20,7 @@ from ...recording.recording_datasets import (
     file_identity,
     resolve_dataset,
 )
+from ...recording.recording_readiness import dataset_local_only
 from ...recording.takeover_log import takeover_file, takeover_path
 from .base import (
     StorageError,
@@ -170,6 +171,9 @@ class StorageJobQueueMixin:
                 local_target = resolve_dataset(self.data_directory, identifier)
             except (ValueError, FileNotFoundError) as exc:
                 failed.append({"dataset_id": identifier, "error": str(exc)})
+                continue
+            if dataset_local_only(local_target):
+                failed.append({"dataset_id": identifier, "error": "模拟或锁定观测数据只能保存在本机"})
                 continue
             ds_name, ds_format = _detect_dataset_meta(identifier, local_target)
             file_entries: list[dict[str, Any]] = []

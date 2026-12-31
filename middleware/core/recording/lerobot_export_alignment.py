@@ -741,6 +741,11 @@ def _build_export_manifest(
         "joint_max_age_ns": plan.joint_max_age_ns,
         "camera_max_age_ns": camera_max_age_ns,
     }
+    provenance = {key: plan.metadata[key] for key in (
+        "sensor_sources", "recording_start_scope", "recording_waiting_for_actions", "hc7_simulated"
+    ) if key in plan.metadata}
+    if provenance:
+        manifest["recording_profile"] = provenance
     if proj.live_recording:
         manifest["live_camera_keys"] = aligned.live_camera_keys
         manifest["live_source_keys"] = aligned.live_source_keys

@@ -31,6 +31,7 @@ def _format_incompatible(save_format, upload_format):
 
 
 from ..recording.correction_support import CorrectionSupport
+from ..recording.recording_readiness import SIMULATED_PREFIX, dataset_local_only, local_only, simulated
 
 
 class TaskRecorder(CorrectionSupport):
@@ -201,13 +202,16 @@ class TaskRecorder(CorrectionSupport):
                     current['bundle_source_freed_bytes'] = int(res.get('freed_bytes') or 0)
                     self.save(current)
 
-    def start_for_notification(self, filename, metadata, selection=None):
+    def start_for_notification(self, filename, metadata, selection=None, *, preflight=None):
         """Return the resolved task ID even on replay or a resumed preparation."""
         receipt = {}
-        path = self.start(filename, metadata, selection, receipt)
+        if preflight is None:
+            path = self.start(filename, metadata, selection, receipt)
+        else:
+            path = self.start(filename, metadata, selection, receipt, _preflight=preflight)
         return path, receipt.get('recording_id')
 
-    def start(self, filename='', metadata=None, selection=None, _receipt=None, *, _prepared_writer=None):
+    def start(self, filename='', metadata=None, selection=None, _receipt=None, *, _prepared_writer=None, _preflight=None):
         with self.lock:
             # A retransmission of the last start must not replay its path as a
             # live recording after admission has closed. Only stop can retry.
@@ -242,6 +246,16 @@ class TaskRecorder(CorrectionSupport):
                             and j['intent'] == intent and j['requested_filename'] == filename), None)
             if self.active or self.recorder.is_recording():
                 raise UploadError('RECORDING_ACTIVE', '已有录制正在进行，请先停止')
+            # A retry that already owns a path must never reset the active ROS readers.
+            if _preflight is not None:
+                metadata = _preflight(selection)
+                if job is not None:
+                    if job['metadata'].get('sensor_sources') != metadata.get('sensor_sources'):
+                        raise UploadError('RECORDING_REQUEST_CONFLICT', '录制来源已变更，请重新发起录制')
+                    for key in ('recording_start_scope', 'recording_waiting_for_actions'):
+                        job['metadata'][key] = metadata[key]
+            if intent['mode'] != 'local' and local_only(metadata):
+                raise UploadError('LOCAL_RECORDING_ONLY', '模拟或锁定观测数据只能保存在本机')
             uploads_enabled = bool(self.platform.state.get('uploads_enabled', False))
             if intent['mode'] == 'platform':
                 self.platform.require_uploads_enabled()
@@ -260,6 +274,8 @@ class TaskRecorder(CorrectionSupport):
                 identity = uuid4().hex
                 chosen = filename or ('ros2_' + datetime.now().strftime('%Y%m%d_%H%M%S') + '_' + identity[:8])
                 chosen = Path(chosen).name
+                if simulated(metadata):
+                    chosen = SIMULATED_PREFIX + chosen
                 if not chosen.endswith('.mcap'): chosen += '.mcap'
                 job = dict(recording_id=identity, request_id=request_id, intent=intent,
                            requested_filename=filename, chosen_filename=chosen,
@@ -555,7 +571,8 @@ class TaskRecorder(CorrectionSupport):
                     self._maybe_reclaim_verified_bundle_source(ready_snapshot)
                 except Exception:
                     pass
-            if ready_snapshot is not None and callable(self.on_recording_ready):
+            if (ready_snapshot is not None and callable(self.on_recording_ready)
+                    and not local_only(ready_snapshot.get('metadata'))):
                 ready_ids = []
                 src_path = Path(ready_snapshot['path'])
                 for fmt in ready_snapshot.get('artifacts', {}):
@@ -652,6 +669,8 @@ class TaskRecorder(CorrectionSupport):
                             or any(artifact_identity(j, fmt) == identity for fmt in job_artifact_formats(j))), None)
             if job is None:
                 job = self.adopt_history(identity)
+            if local_only(job.get('metadata')) or Path(job['path']).name.startswith(SIMULATED_PREFIX):
+                raise UploadError('LOCAL_RECORDING_ONLY', '模拟或锁定观测数据只能保存在本机')
             identity = job['recording_id']
             formats = upload_formats(job)
             if requested != identity:
@@ -752,6 +771,8 @@ class TaskRecorder(CorrectionSupport):
         from ..recording.recording_datasets import resolve_dataset
         from ..recording.topic_recorder import read_recording_metadata
         target = resolve_dataset(self.directory, identifier)
+        if dataset_local_only(target):
+            raise UploadError('LOCAL_RECORDING_ONLY', '模拟数据只能保存在本机')
         dataset = target if identifier.startswith('lerobot:') else None
         if dataset:
             from ..recording.export_progress import progress_path, read_progress

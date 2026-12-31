@@ -533,6 +533,7 @@ def _raw_recording_process(
             status_queue,
             {
                 "state": state,
+                "reported_at": time.time(),
                 "active": accepting_event.is_set(),
                 "prepare_gen": prepare_gen,
                 "active_subscriptions": len(ros_subscriptions),
@@ -605,6 +606,10 @@ def _raw_recording_process(
             )
         executor = create_single_threaded_executor(SingleThreadedExecutor, context=context)
         executor.add_node(node)
+        local = None
+        if reader_group == "simulated":
+            from .simulated_sensors import LocalSensors
+            local = LocalSensors(node, config, subscriptions)
         qos_observer = QosEventObserver([node])
         qos_observer.start()
 
@@ -626,6 +631,9 @@ def _raw_recording_process(
 
         def destroy_subscription_safe(subscription: Any) -> None:
             nonlocal qos_observer
+            if local is not None:
+                local.sinks.pop(subscription, None)
+                return
             # Close any suspended CachedWaitSetExecutor callback generator first so open
             # subscription handle contexts exit cleanly and stale ready pointers are dropped.
             _reset_recording_executor_iterator(executor)
@@ -723,6 +731,11 @@ def _raw_recording_process(
                     else:
                         preroll.remember(now, event)
 
+            if local is not None:
+                local.sinks[topic] = _handle_raw_sample
+                ros_subscriptions[source] = topic
+                subscription_modes[source] = mode
+                return
             sub_holder: list[Any] = [None]
 
             def callback(
@@ -1070,7 +1083,14 @@ class RosRecordingExecutor:
         self._subscriptions_ready_event = self._mp.Event()
         self._status_queue = self._mp.Queue(maxsize=4)
         self._process: Any = None
-        groups = recording_reader_groups(config, self.subscriptions)
+        from .sensor_sources import PREFIX
+        simulated = [i for i in self.subscriptions if i["topic"].startswith(PREFIX + "/")]
+        physical = [i for i in self.subscriptions if not i["topic"].startswith(PREFIX + "/")]
+        if simulated and not config.get("_local_sensor_demo"):
+            raise ValueError("Simulated channels require explicit sensors.yaml selection")
+        groups = recording_reader_groups(config, physical) if physical or not simulated else []
+        if simulated:
+            groups.append(("simulated", simulated))
         self._isolated_readers = groups[0][0] != 'all'
         legacy_profile_name = Path(config.get('legacy_control_profile') or '').name
         self._normal_priority = (
@@ -1230,7 +1250,7 @@ class RosRecordingExecutor:
                     combined['state'] = 'stopped'
                 elif any(state.get('active') for state in states):
                     combined['state'] = 'recording'
-                elif len(states) != len(self._workers):
+                elif len(states) != len(self._workers) or any(state.get('state') == 'starting' for state in states):
                     combined['state'] = 'starting'
                 elif all(state.get('state') == 'ready' for state in states):
                     combined['state'] = 'ready'
@@ -1255,7 +1275,10 @@ class RosRecordingExecutor:
                         ):
                             dedup_qos[qkey] = dict(item)
                 combined['qos_mismatches'] = list(dedup_qos.values())
-            combined['readers'] = [{**worker['status'], 'group': worker['name']} for worker in self._workers]
+            combined['readers'] = [
+                {'group': worker['name'], 'state': 'starting', 'pid': getattr(worker['process'], 'pid', None),
+                 **worker['status']} for worker in self._workers
+            ]
             with self._lock:
                 self._status.update(combined)
 
@@ -1319,7 +1342,7 @@ class RosRecordingExecutor:
                             int(drained['prepare_gen']),
                         )
                 worker['expected_prepare_gen'] = int(worker.get('last_prepare_gen', 0)) + 1
-                worker['status'] = {}
+                worker['status'] = {'state': 'starting', 'pid': getattr(worker['process'], 'pid', None)}
                 worker['ready'].clear()
                 worker['reset'].set()
             self._status.update(

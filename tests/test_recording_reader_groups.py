@@ -166,3 +166,14 @@ def test_x1l_full_topics_split_into_four_reader_groups():
     assert by_name['poses'] == [pose, twist]
     assert by_name['camera_meta'] == [cam_info, extrinsics]
     assert by_name['images'] == [COLOR, DEPTH]
+
+
+def test_prepare_reports_identity_without_reusing_stale_topic_health():
+    receiver, _ = reader()
+    receiver.start()
+    small, images = receiver._workers
+    images["process"].pid = 12
+    small["status_queue"].put(dict(state="ready", pid=11, reported_at=42., topic_health={}))
+    status = receiver.status()
+    assert status["state"] == "starting"
+    assert status["readers"][1] == {"group": "images", "pid": 12, "state": "starting"}

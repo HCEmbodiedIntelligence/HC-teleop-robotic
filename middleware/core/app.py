@@ -54,6 +54,7 @@ from .media.vr_gateway import VrGateway
 from .media.vr_pose_handler import VrPoseHandler
 from .media.ws_broadcaster import WebSocketBroadcaster
 from .protocol import envelope
+from .recording import recording_readiness
 from .recording.public_servo import public_servo_topics
 from .recording.recording_api import register_recording_routes
 from .recording.recording_controller import (
@@ -378,7 +379,10 @@ class MiddlewareRuntime:
         self._control_commands = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="control-command"
         )
+        from .recording.sensor_sources import configure_sources
+        sensor_metadata = await asyncio.to_thread(configure_sources, self.config, self.config_dir)
         self.session_profile_metadata = self._load_session_profile_metadata()
+        self.session_profile_metadata.update(sensor_metadata)
         self._configure_profile_on_ros_config()
         base_recorder = await self._init_recorder_and_uploads()
         self.player = TopicPlayer(
@@ -1070,6 +1074,8 @@ class MiddlewareRuntime:
         if isinstance(session_started_at, (int, float)) and session_started_at > 0:
             blockers["session_started_at"] = float(session_started_at)
         payload["active_blockers"] = blockers
+        if recording_readiness.enabled(self):
+            payload["recording_readiness"] = recording_readiness.status_summary(self, payload)
         self._last_status_snapshot = (time.monotonic(), payload)
         return payload
 

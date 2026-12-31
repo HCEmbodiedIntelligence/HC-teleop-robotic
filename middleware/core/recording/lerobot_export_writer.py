@@ -606,6 +606,8 @@ def write_dataset(manifest_path: Path, destination: Path) -> dict:
         filename = public_events["file"]
         shutil.copyfile(manifest_path.parent / filename, destination / "meta" / filename)
         synchronization["public_servo_actions"] = public_events
+    if "recording_profile" in manifest:
+        synchronization["recording_profile"] = manifest["recording_profile"]
     (destination / "meta" / "teleop_sync.json").write_text(
         json.dumps(synchronization, ensure_ascii=False, indent=2)
     )

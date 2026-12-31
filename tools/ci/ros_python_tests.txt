@@ -64,6 +64,7 @@ tests/test_ros_bridge_drain.py
 tests/test_ros_executor.py
 tests/test_shared_body_config.py
 tests/test_sim_base_control.py
+tests/test_simulated_sensors_ros.py
 tests/test_simulation_feedback_batch.py
 tests/test_simulation_startup_rendering.py
 tests/test_standard_action_fields.py
