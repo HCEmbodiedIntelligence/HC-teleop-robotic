@@ -13,6 +13,7 @@ from aiohttp import web
 
 from ..config import ConfigStore
 from ..protocol import envelope
+from ..startup_readiness import readiness_denial
 from ..robot.robot_api import GRIP_TARGETS, SERVO_J_COMMANDED_STATE
 from .command_dispatcher import is_drag_disable_payload
 from .safety_controller import SafetyController
@@ -101,6 +102,7 @@ def external_publish_rejection(
     mux_status = ros_status.get("command_mux") if isinstance(ros_status, dict) else {}
     safety_active = bool(
         getattr(runtime, "_safety_reason", "")
+        or readiness_denial(runtime)
         or (ros is not None and getattr(ros, "_estop_latched", False))
         or (isinstance(mux_status, dict) and mux_status.get("output_enabled") is False)
     )
@@ -173,6 +175,9 @@ def register_teleop_routes(
         return web.json_response({"accepted": True}, status=202)
 
     async def safety_resume(request: web.Request) -> web.Response:
+        denied = readiness_denial(runtime)
+        if denied:
+            return web.json_response({"accepted": False, "error": denied}, status=409)
         if (
             runtime.control_runtime.enabled
             and runtime.control_runtime.status()["state"] != "running"
@@ -243,14 +248,14 @@ def register_teleop_routes(
             return web.json_response(
                 {
                     "accepted": False,
-                    "error": "安全恢复请求未被接收，请确认控制状态与授权围栏后重试",
+                    "error": readiness_denial(runtime) or "安全恢复请求未被接收，请确认控制状态与授权围栏后重试",
                 },
                 status=409,
             )
         return web.json_response({"accepted": True}, status=202)
 
     def _teleop_enabled_for_source(target_source: str) -> bool:
-        if target_source != "vr":
+        if target_source != "vr" or readiness_denial(runtime):
             return False
         if bool(getattr(runtime, "_safety_reason", "")):
             return False
@@ -263,6 +268,8 @@ def register_teleop_routes(
         return True
 
     async def teleop_home(_request: web.Request) -> web.Response:
+        if denied := readiness_denial(runtime):
+            raise web.HTTPConflict(text=denied)
         if getattr(runtime, "_safety_reason", ""):
             raise web.HTTPConflict(text="安全停机仍有效，请先解除急停后再回零")
         ros_status = runtime.ros.status() if runtime.ros is not None else None
@@ -312,6 +319,8 @@ def register_teleop_routes(
         async with source_switch_lock:
             async with restart_lock:
                 async with (rt_restart_lock if rt_restart_lock is not None else nullcontext()):
+                    if denied := readiness_denial(runtime):
+                        return web.json_response({"accepted": False, "error": denied}, status=409)
                     if runtime.ros is None or runtime.ros.status().get("state") != "running":
                         raise web.HTTPServiceUnavailable(text="ROS bridge is not running")
                     if runtime.ros.ownership.active:
@@ -674,9 +683,9 @@ def register_teleop_routes(
             or (new_ros_status.get("error") if isinstance(new_ros_status, dict) else None)
             or "控制进程重启失败"
         )
-        restart_msg = (
-            "控制进程已重启，请人工确认安全后解除急停" if ok else err_detail
-        )
+        restart_msg = "控制进程已重启，请人工确认安全后解除急停" if ok else err_detail
+        if ok and getattr(runtime, "startup_readiness", None):
+            restart_msg = "控制进程已重启，请等待启动检查通过并确认安全后手动恢复"
         restart_out: dict[str, Any] = {
             "ok": ok,
             "control_runtime": status,

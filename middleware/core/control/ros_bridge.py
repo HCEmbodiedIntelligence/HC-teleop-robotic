@@ -138,6 +138,11 @@ class RosBridge:
         self._trackers: dict[str, TopicHealthTracker] = {}
         mux_config = config.get("command_mux", {})
         self._mux_enabled = bool(mux_config.get("enabled", True))
+        self._feedback_guard = bool(self._mux_enabled and config.get("_startup_feedback_guard"))
+        self._feedback_generation = 0
+        self._feedback_ready = False
+        self._feedback_resume_after = 0.0
+        self._missing_control_peers: tuple[str, ...] = ()
         self._command_source = str(mux_config.get("source", "vr"))
         self._mux_output_topic = str(
             mux_config.get("output_topic", "/action/joint_states")
@@ -290,8 +295,11 @@ class RosBridge:
                 "enabled": self._mux_enabled,
                 "output_enabled": self._command_output_enabled,
                 "hardware_ready": ready,
+                "feedback_ready": self._feedback_ready if self._feedback_guard else None,
+                "feedback_generation": self._feedback_generation,
+                "missing_control_peers": self._missing_control_peers,
                 "hardware_ready_age": (
-                    now - self._hardware_ready_last
+                    max(0.0, now - self._hardware_ready_last)
                     if math.isfinite(self._hardware_ready_last)
                     else None
                 ),
@@ -736,6 +744,7 @@ class RosBridge:
                     raise ValueError("intervention resume must return to HOLD")
                 self.ownership.hold()
             if enabled:
+                self._require_feedback_for_resume_locked()
                 self._estop_latched = False
             self._revoke_locked()
             self._command_output_enabled = bool(enabled)
@@ -830,6 +839,8 @@ class RosBridge:
 
     def control_ready(self) -> bool:
         with self._lock:
+            if self._feedback_guard and time.monotonic() < self._feedback_resume_after:
+                return False
             return bool(
                 self._ready_locked(time.monotonic())
                 and self._boundary
@@ -843,6 +854,7 @@ class RosBridge:
         self, stop_topic: str | None = None, *, _from_safety_resume: bool = False
     ) -> None:
         with self._lock:
+            self._require_feedback_for_resume_locked()
             if getattr(self, "_estop_latched", False) and not _from_safety_resume:
                 raise ValueError(
                     "safety stop is active; clear emergency stop before recovering intervention"
@@ -892,6 +904,7 @@ class RosBridge:
             # In HOLD or active AUTO/MANUAL/TAKEOVER/RETURNING, unlatch ROS emergency stop
             # and hardware enable without interrupting running control or deadlocking HOLD
             # on hardware_ready before E-Stop clears.
+            self._require_feedback_for_resume_locked()
             self._estop_latched = False
             self._enqueue("resume_intervention_estop", (topic, control.token))
             return {"pending_recovery": False, "state": control.state}
@@ -1055,8 +1068,49 @@ class RosBridge:
             self._boundary.send_right_gripper(*gripper_target)
         return accepted
 
+    def _require_feedback_for_resume_locked(self) -> None:
+        if not self._feedback_guard:
+            return
+        now = time.monotonic()
+        if now - self._hardware_ready_last > self._ready_timeout:
+            raise ValueError("hardware heartbeat is stale")
+        if self._missing_control_peers:
+            raise ValueError("control participant heartbeat lost")
+        if not self._feedback_ready or (self._boundary and not self._boundary.feedback_fresh()):
+            raise ValueError("necessary robot feedback lost")
+        if now < self._feedback_resume_after:
+            raise ValueError("control feedback interrupted; wait for stable feedback")
+
+    def _mark_feedback_loss_locked(self) -> None:
+        # The parent samples at a lower rate. Even a resume arriving between
+        # the loss and the next parent sample must not re-arm the control core.
+        self._feedback_generation += 1
+        self._feedback_resume_after = time.monotonic() + self.config.get("_startup_stable_sec", 0)
+
+    def _observe_feedback_locked(self, fresh: bool) -> None:
+        """Preserve even a short loss across the slower parent status snapshots."""
+        owner = self.ownership
+        missing = ()
+        if self._legacy_enabled and self.config.get("intervention", {}).get("legacy_topics"):
+            now = owner.clock()
+            missing = tuple(sorted(
+                peer for peer in owner.required_peers
+                if now - owner.peer_times.get(peer, 0) > owner.peer_heartbeat_timeout_ns
+            ))
+        if self._feedback_ready and not self._missing_control_peers and (not fresh or missing):
+            self._mark_feedback_loss_locked()
+            # AUTO / MANUAL are already protected by the ownership watchdog.
+            # Ordinary VR and ServoJ need the same non-resuming interruption.
+            if not owner.active and self._command_output_enabled:
+                reason = "control participant heartbeat lost" if missing else "necessary robot feedback lost"
+                self.emergency_stop(self._stop_topic, reason)
+        self._missing_control_peers = missing
+        self._feedback_ready = fresh
+
     def _ready_locked(self, now: float) -> bool:
         if self._hardware_ready and now - self._hardware_ready_last > self._ready_timeout:
+            if self._feedback_guard and self._command_output_enabled:
+                self._mark_feedback_loss_locked()
             self._hardware_ready = False
             self._command_output_enabled = False
             self._revoke_locked()
@@ -1066,8 +1120,15 @@ class RosBridge:
     def receive_hardware_ready(self, ready: bool, now: float | None = None) -> None:
         with self._lock:
             current = time.monotonic() if now is None else now
+            if (self._feedback_guard and math.isfinite(self._hardware_ready_last)
+                    and current - self._hardware_ready_last > self._ready_timeout
+                    and not (self._hardware_ready and self._command_output_enabled)):
+                # A disarmed heartbeat can lapse between two parent samples.
+                self._mark_feedback_loss_locked()
             self._ready_locked(current)
             if not ready and self._hardware_ready:
+                if self._feedback_guard and self._command_output_enabled:
+                    self._mark_feedback_loss_locked()
                 self._command_output_enabled = False
                 self._revoke_locked()
                 self.ownership.fault("hardware ready lost")

@@ -115,6 +115,7 @@ class CameraProcessService:
         with self._lock:
             status = dict(self._status)
             stale = time.monotonic() - self._status_at > 2
+        status["video_process_stale"] = stale
         inactive_state = str(status.get("state") or "") in {
             "error",
             "failed",

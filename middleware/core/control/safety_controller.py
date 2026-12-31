@@ -9,6 +9,7 @@ import uuid
 from typing import Any
 
 from ..protocol import envelope
+from ..startup_readiness import readiness_denial
 
 _CONTROL_SOURCE_LABELS: dict[str, str] = {
     "motion": "程序",
@@ -322,6 +323,9 @@ class SafetyController:
             if (button != "A" or type(earliest) not in (float, int) or not math.isfinite(earliest)
                     or earliest > time.monotonic()):
                 return False, "no proven A press"
+            denied = readiness_denial(runtime)
+            if denied:
+                return False, denied
             with runtime._safety_event_lock:
                 receipt = SafetyController.current_vr_release_receipt(runtime)
                 if not receipt or earliest < runtime._vr_release_at or not current():
@@ -368,6 +372,10 @@ class SafetyController:
         origin: str = "dashboard",
     ) -> bool:
         if getattr(runtime, "_stopping", False) or runtime.ros is None:
+            return False
+        denied = readiness_denial(runtime)
+        if denied:
+            runtime._log("warning", denied)
             return False
         cur_safety_generation = int(getattr(runtime, "_safety_event_generation", 0))
         if (
@@ -516,7 +524,11 @@ class SafetyController:
                 with (safety_lock_inline if safety_lock_inline is not None else nullcontext()):
                     if safety_generation != getattr(runtime, "_safety_event_generation", 0):
                         return False
-                    runtime.ros.set_command_output_enabled(True)
+                    try:
+                        runtime.ros.set_command_output_enabled(True)
+                    except (ValueError, RuntimeError) as exc:
+                        runtime._log("warning", str(exc))
+                        return False
                     runtime.ros.publish(stop_topic, "std_msgs/msg/Bool", {"data": False})
                     source = runtime.config.get("ros", {}).get("command_mux", {}).get("source", "vr")
                     runtime.ros.publish(
@@ -620,6 +632,8 @@ class SafetyController:
         runtime: Any, reason: str, *, origin: str = "dashboard"
     ) -> None:
         if getattr(runtime, "_stopping", False) or runtime.ros is None:
+            return
+        if readiness_denial(runtime):
             return
         isolated = getattr(runtime.ros, "isolated_control_process", False) is True
         safety_lock = getattr(runtime, "_safety_event_lock", None)

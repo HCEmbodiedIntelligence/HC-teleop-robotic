@@ -104,3 +104,29 @@ def test_old_input_is_still_rejected_and_real_heartbeat_loss_still_faults():
     timers['ownership_tick']()
     assert rig.control.state == 'FAULT'
     assert rig.control.reason == 'solver acknowledgement heartbeat lost'
+
+
+def test_teleop_timer_latches_ordinary_vr_on_body_loss_and_ignores_missing_hands():
+    rig = Rig()
+    rig.control.disable()
+    bridge = rig.bridge
+    bridge._feedback_guard = True
+    bridge.config["_startup_stable_sec"] = 10
+    _, timers, _, _ = setup_callbacks(rig)
+    rig.feed()
+    for names in rig.boundary.hands.values():
+        for name in names:
+            rig.boundary.received.pop(name, None)
+            rig.boundary.positions.pop(name, None)
+    timers['ownership_tick']()
+    assert bridge._feedback_ready
+    bridge.set_command_output_enabled(True)
+    rig.boundary.sample_ns[rig.boundary.feedback_order[0]] -= 300_000_000
+    timers['ownership_tick']()
+    assert not bridge._feedback_ready
+    assert bridge._estop_latched and not bridge._command_output_enabled
+    rig.feed()
+    timers['ownership_tick']()
+    assert bridge._feedback_ready
+    assert bridge._estop_latched and not bridge._command_output_enabled
+    assert bridge._feedback_generation == 1

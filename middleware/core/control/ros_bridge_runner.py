@@ -565,7 +565,10 @@ class RosBridgeRunner:
                 and "websocket" not in event_outputs
             ):
                 continue
-            if not event_outputs and not is_webrtc_color:
+            # Recording readers reset their statistics on prepare. A required
+            # sensor needs an independent, continuous observation through that reset.
+            required_sensor = topic in bridge.config.get("_required_sensor_topics", ())
+            if not event_outputs and not is_webrtc_color and not required_sensor:
                 continue
             max_hz = float(item.get("max_hz", 0))
             event_max_hz = float(item.get("event_max_hz", max_hz))

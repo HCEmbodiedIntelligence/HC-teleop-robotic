@@ -54,6 +54,7 @@ tests/test_lerobot_recording.py
 tests/test_main_upload_app.py
 tests/test_managed_gateway_agent.py
 tests/test_managed_holobrain_gateway.py
+tests/test_managed_recording_readiness.py
 tests/test_mcap_logical_grips.py
 tests/test_mcap_required_body.py
 tests/test_mcap_timing_audit.py
@@ -110,10 +111,13 @@ tests/test_robot_profiles.py
 tests/test_ros_recording_executor.py
 tests/test_runtime_mode.py
 tests/test_safety_sync.py
+tests/test_sensor_sources.py
 tests/test_server_upload_import.py
 tests/test_simulation_service.py
 tests/test_simulation_viewer.py
+tests/test_site_config_root.py
 tests/test_solver_rearm.py
+tests/test_startup_readiness.py
 tests/test_status_lock.py
 tests/test_status_lock_clock_reuse.py
 tests/test_storage_guard.py

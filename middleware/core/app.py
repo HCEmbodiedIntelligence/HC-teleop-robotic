@@ -75,6 +75,7 @@ from .robot.robot_api import RobotApiProfile, selected_profile, selected_profile
 from .robot.robot_profiles import RobotProfileManager
 from .robot.simulation import SimulationService, register_simulation_routes
 from .runtime_mode import configure_environment
+from .startup_readiness import StartupReadiness
 from .uploads.platform_api import register_platform_routes
 from .uploads.storage.keys import AUTH_TOKEN_PROVIDER_KEY, SECURITY_CONFIG_KEY
 from .uploads.upload_integration import (
@@ -174,6 +175,8 @@ class MiddlewareRuntime:
         self._restart_lock = _TaskReentrantAsyncLock()
         self._intervention_lifecycle_lock = asyncio.Lock()
         self._safety_sync_task = None
+        self.startup_readiness = None
+        self._readiness_task = None
         self._safety_reason = ""
         self._safety_event_lock = threading.RLock()
         self._safety_event_generation = 0
@@ -322,7 +325,14 @@ class MiddlewareRuntime:
         control_enabled = self.control_runtime is not None and self.control_runtime.enabled
         stop_on_startup = bool(self.config.get("safety", {}).get("stop_on_startup", True))
         self.config["ros"]["_initial_safety_latched"] = bool(
-            self._safety_reason or control_enabled or stop_on_startup
+            self._safety_reason or control_enabled or stop_on_startup or self.startup_readiness
+        )
+        self.config["ros"]["_startup_feedback_guard"] = self.startup_readiness is not None
+        self.config["ros"]["_startup_stable_sec"] = (
+            self.startup_readiness.stable_sec if self.startup_readiness else 0
+        )
+        self.config["ros"]["_required_sensor_topics"] = (
+            self.startup_readiness.topics if self.startup_readiness else ()
         )
         self.ros = control_bridge_class(self.config["ros"])(
             self.config["ros"],
@@ -363,6 +373,7 @@ class MiddlewareRuntime:
         self.loop = asyncio.get_running_loop()
         configured_domain_id = int(self.config.get("ros", {}).get("domain_id", 14))
         domain_id = configure_environment(configured_domain_id)
+        self.startup_readiness = StartupReadiness.from_environment()
         # 所有 ROS 上下文（VR、安全、录制、相机）统一使用当前运行时域 ID。
         self.config.setdefault("ros", {})["domain_id"] = domain_id
         try:
@@ -418,8 +429,10 @@ class MiddlewareRuntime:
             )
         elif self._safety_reason:
             self._on_safety_event(self._safety_reason, force=True)
-        elif self.config["safety"].get("stop_on_startup", True):
+        elif self.startup_readiness or self.config["safety"].get("stop_on_startup", True):
             self._on_safety_event("middleware startup", force=True)
+        if self.startup_readiness:
+            self._readiness_task = asyncio.create_task(self.startup_readiness.watch(self))
         self._safety_sync_task = asyncio.create_task(self._sync_safety_state())
         self._storage_watch_task = asyncio.create_task(self._watch_storage())
         if control_enabled:
@@ -589,6 +602,10 @@ class MiddlewareRuntime:
             await self._stop_after_intervention(already_stopped=stopped_with_safety_event)
 
     async def _stop_after_intervention(self, *, already_stopped: bool = False) -> None:
+        if getattr(self, "_readiness_task", None) is not None:
+            self._readiness_task.cancel()
+            await asyncio.gather(self._readiness_task, return_exceptions=True)
+            self._readiness_task = None
         if self.control_runtime is not None and self.control_runtime.enabled:
             if not already_stopped:
                 self._on_safety_event(
@@ -1027,6 +1044,7 @@ class MiddlewareRuntime:
             "status": "ok",
             "version": 1,
             "runtime_mode": os.environ.get("HC_RUNTIME_MODE", "simulation"),
+            "startup_readiness": self.startup_readiness.status() if self.startup_readiness else None,
             "jog_ws_control": True,
             "runtime_profile": self.session_profile_metadata,
             "control_runtime": (

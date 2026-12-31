@@ -2,6 +2,8 @@
 import asyncio
 from aiohttp import web
 
+from ..startup_readiness import readiness_denial
+
 
 async def _capture_work(operation, *args, **kwargs):
     """Do not release the lifecycle lease while a cancelled disk job still runs."""
@@ -86,6 +88,9 @@ def register_intervention_routes(app, runtime):
             if name not in operations:
                 raise web.HTTPNotFound(text='unknown intervention operation')
             try:
+                if name in {'enable', 'enable_dagger', 'takeover', 'recover', 'start_model', 'return'}:
+                    if denied := readiness_denial(runtime):
+                        raise ValueError(denied)
                 if (
                     name in {'takeover', 'recover', 'start_model', 'return'}
                     and bool(getattr(runtime, '_safety_reason', ''))

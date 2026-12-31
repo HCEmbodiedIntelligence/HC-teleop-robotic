@@ -186,9 +186,15 @@ class OwnershipRosWiring:
         ):
             bridge._publish_hardware_enable_locked(self.node, self.publishers, False)
 
-    def tick(self) -> None:
+    def tick(self, *, periodic: bool = True) -> None:
         bridge = self.bridge
         recovery_settled = False
+        # Only the 20 ms timer needs this additional check. Do not perform an
+        # extra ROS clock lookup under the actuator lock on every input / ACK.
+        watch_feedback = periodic and getattr(bridge, "_feedback_guard", False)
+        boundary = bridge._boundary
+        wall_ns = (boundary.clock_now_ns()
+                   if watch_feedback and bridge._legacy_enabled and boundary else None)
         with bridge._lock:
             ownership = bridge.ownership
             ownership.watchdog()
@@ -227,11 +233,16 @@ class OwnershipRosWiring:
                     bridge._estop_latched = False
                     ownership.recover(control_ready=True)
                     recovery_settled = True
-            if (
-                ownership.state in {"AUTO", "MANUAL"}
-                and bridge._boundary
-                and not bridge._boundary.feedback_fresh()
-            ):
+            watch_owned = ownership.state in {"AUTO", "MANUAL"}
+            fresh = True
+            if bridge._boundary and (watch_owned or watch_feedback):
+                if not watch_owned and wall_ns is not None and bridge._boundary is boundary:
+                    fresh = boundary.fresh(boundary.feedback_order, wall_ns=wall_ns)
+                else:
+                    fresh = bridge._boundary.feedback_fresh()
+            if watch_feedback or (watch_owned and not fresh and getattr(bridge, "_feedback_guard", False)):
+                bridge._observe_feedback_locked(fresh)
+            if watch_owned and not fresh:
                 if bridge._legacy_enabled:
                     bridge._status["last_feedback_failure"] = dict(
                         stamp_ns=self.node.get_clock().now().nanoseconds,
@@ -290,7 +301,7 @@ class OwnershipRosWiring:
                     value.get("success") is True,
                     value.get("reason", ""),
                 )
-            self.tick()
+            self.tick(periodic=False)
         except (ValueError, KeyError, TypeError):
             return
 
@@ -300,7 +311,7 @@ class OwnershipRosWiring:
         try:
             value = json.loads(msg.data)
             bridge.receive_intervention_input(value, callback_entry_ns=entered_ns)
-            self.tick()
+            self.tick(periodic=False)
         except (ValueError, KeyError, TypeError) as error:
             with bridge._lock:
                 bridge._status["last_input_callback_error"] = dict(

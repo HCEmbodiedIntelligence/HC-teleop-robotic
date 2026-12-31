@@ -447,6 +447,24 @@ def evaluate_active_blockers(
             }
         )
 
+    readiness = status_payload.get("startup_readiness")
+    if isinstance(readiness, dict) and readiness.get("ready") is False:
+        for item in items:
+            if "actions" in item:
+                item["actions"] = [
+                    action for action in item["actions"]
+                    if action["id"] not in {"resume_safety", "recover_intervention", "switch_source_vr"}
+                ]
+        position = sum(item["code"] in {"control_runtime_failed", "ros_control_error"} for item in items)
+        items.insert(position, {
+            "code": "startup_readiness",
+            "severity": "blocked",
+            "title": "正在等待控制就绪",
+            "detail": readiness["reason"],
+            "subsystem": "control",
+            "actions": [{"id": "open_logs", "label": "查看日志", "primary": True}],
+        })
+
     severities = {item["severity"] for item in items}
     if "blocked" in severities:
         state = "blocked"
