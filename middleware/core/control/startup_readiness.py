@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import math
 import os
 import threading
@@ -17,7 +18,23 @@ _READER_MAX_AGE = 3.0
 
 def readiness_denial(runtime: Any) -> str:
     gate = getattr(runtime, "startup_readiness", None)
-    return gate.status()["reason"] if gate is not None else ""
+    if gate is None:
+        return ""
+    try:
+        ros = runtime.ros.status()
+        if not isinstance(ros, dict):
+            return "控制状态读取失败"
+        return gate.status(ros)["reason"]
+    except Exception as exc:
+        return f"控制状态读取失败 ({type(exc).__name__})"
+
+
+def _core_blocker(ros: dict) -> str:
+    if ros.get("state") == "error":
+        return "ROS 控制核心异常，请检查日志并手动重启控制进程"
+    if ros.get("state") != "running" or ros.get("command_mux", {}).get("enabled") is not True:
+        return "ROS 控制核心未运行"
+    return ""
 
 
 class StartupReadiness:
@@ -57,9 +74,8 @@ class StartupReadiness:
         blockers = []
         if self._invalid_config:
             blockers.append("HC_STARTUP_STABLE_SEC 必须是有限正数")
-        if ros.get("state") != "running" or mux.get("enabled") is not True:
-            blockers.append("ROS 控制核心异常，请检查日志并手动重启控制进程"
-                            if ros.get("state") == "error" else "ROS 控制核心未运行")
+        if reason := _core_blocker(ros):
+            blockers.append(reason)
         snapshot_age = 0.0
         if ros.get("isolated_control_process"):
             snapshot_age = time.monotonic() - (ros.get("snapshot_monotonic_ns") or 0) / 1e9
@@ -197,16 +213,46 @@ class StartupReadiness:
                     runtime._on_safety_event("控制就绪中断，需手动恢复，" + "，".join(blockers), force=True)
 
     async def watch(self, runtime: Any) -> None:
-        while not runtime._stopping and runtime.startup_readiness is self:
-            await asyncio.to_thread(self.sample, runtime)
-            await asyncio.sleep(_SAMPLE_PERIOD)
+        # Keep both the timer and the observation off the dashboard event loop
+        # and its shared executor. A slow request must not suspend the watchdog.
+        stop = threading.Event()
 
-    def status(self) -> dict[str, Any]:
+        def poll() -> None:
+            while not stop.is_set() and not runtime._stopping and runtime.startup_readiness is self:
+                self.sample(runtime)
+                stop.wait(_SAMPLE_PERIOD)
+
+        pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="hc-readiness")
+        worker = asyncio.get_running_loop().run_in_executor(pool, poll)
+        try:
+            await asyncio.shield(worker)
+        finally:
+            stop.set()
+            # A stalled status provider must not block shutdown or a reload.
+            # sample() rechecks the runtime identity before acting on a loss.
+            try:
+                if not worker.done():
+                    await asyncio.wait({worker}, timeout=_MAX_SAMPLE_GAP)
+            finally:
+                pool.shutdown(wait=worker.done(), cancel_futures=True)
+
+    def status(self, ros: dict | None = None) -> dict[str, Any]:
         with self._lock:
             expired = self._last is not None and time.monotonic() - self._last > _MAX_SAMPLE_GAP
             ready = self._ready and not expired
             blockers = ["控制状态采样过期"] if expired else list(self._blockers)
             stable = self._last - self._since if not expired and self._since is not None else 0.0
+            identity = self._identity
+        # A live snapshot can veto a cached grant between watcher ticks. Only
+        # the watcher advances stability time and raises safety events.
+        if ros is not None:
+            veto = _core_blocker(ros)
+            if (not veto and identity is not None
+                    and ros.get("control_process", {}).get("boot_id") != identity[0]):
+                veto = "控制核心或反馈发生中断"
+            if veto:
+                blockers = list(dict.fromkeys([veto, *blockers]))
+                ready, stable = False, 0.0
         remaining = max(0.0, self.stable_sec - stable)
         reason = "，".join(blockers)
         if not ready and not reason:

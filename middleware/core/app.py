@@ -2197,7 +2197,7 @@ def create_app(store: ConfigStore, *, listen_port: int | None = None) -> web.App
     register_log_routes(app, diagnostics)
     register_intervention_routes(app, runtime)
     register_simulation_routes(app, simulation)
-    register_profile_routes(app, store, runtime, profiles)
+    register_profile_routes(app, store, runtime, profiles, profile_lock=simulation.lock)
     register_teleop_routes(app, store, runtime, simulation=simulation)
     register_runtime_upload_routes(app, store, runtime)
     if get_security_config()["enable_generic_storage"]:

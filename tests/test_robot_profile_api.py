@@ -1,4 +1,7 @@
+import asyncio
+import os
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -38,6 +41,82 @@ class RobotProfileApiTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await self.client.close()
         self.directory.cleanup()
+
+    async def test_profile_reads_leave_status_responsive_and_serialize_scans(self):
+        from middleware.core.robot.robot_profiles import RobotProfileManager
+
+        loop = asyncio.get_running_loop()
+        event_thread = threading.get_ident()
+        entered = asyncio.Event()
+        release = threading.Event()
+        calls = []
+
+        def read_profiles():
+            calls.append(("list", threading.get_ident()))
+            loop.call_soon_threadsafe(entered.set)
+            if threading.get_ident() != event_thread:
+                self.assertTrue(release.wait(5))
+            return [{"id": "x1l"}]
+
+        def read_topics(active):
+            calls.append(("topics", threading.get_ident()))
+            self.assertEqual(active, "x1l")
+            return {"joint_state": "/observation/joint_states"}
+
+        with patch.dict(os.environ, HC_ROBOT_NAME="x1l"), \
+                patch.object(RobotProfileManager, "list", side_effect=read_profiles), \
+                patch.object(RobotProfileManager, "get_profile_topics", side_effect=read_topics):
+            first = asyncio.create_task(self.client.get("/api/robot-profiles"))
+            await asyncio.wait_for(entered.wait(), 3)
+            second = asyncio.create_task(self.client.get("/api/robot-profiles"))
+            try:
+                status = await asyncio.wait_for(self.client.get("/api/status"), 3)
+                self.assertEqual(status.status, 200)
+                self.assertEqual([name for name, _ in calls], ["list"])
+            finally:
+                release.set()
+                replies = await asyncio.gather(first, second)
+            for response in replies:
+                body = await response.json()
+                self.assertEqual(body["active"], "x1l")
+                self.assertEqual(body["profiles"], [{"id": "x1l", "active": True}])
+                self.assertEqual(body["standard_topics"]["joint_state"], "/observation/joint_states")
+            self.assertEqual([name for name, _ in calls], ["list", "topics"] * 2)
+            self.assertTrue(all(tid != event_thread for _, tid in calls))
+
+    async def test_cancelled_profile_scan_keeps_write_lock_until_worker_exits(self):
+        from aiohttp import web
+        from middleware.core.robot.profile_api import register_profile_routes
+        from middleware.core.robot.robot_profiles import RobotProfileManager
+
+        lock = asyncio.Lock()
+        app = web.Application()
+        profiles = RobotProfileManager(Path(self.directory.name) / "profiles")
+        register_profile_routes(app, self.store, None, profiles, profile_lock=lock)
+        handler = next(r.handler for r in app.router.routes()
+                       if r.method == "GET" and r.resource.canonical == "/api/robot-profiles")
+        loop = asyncio.get_running_loop()
+        entered = asyncio.Event()
+        release = threading.Event()
+
+        def scan():
+            loop.call_soon_threadsafe(entered.set)
+            self.assertTrue(release.wait(5))
+            return []
+
+        with patch.object(profiles, "list", side_effect=scan):
+            request = asyncio.create_task(handler(None))
+            try:
+                await asyncio.wait_for(entered.wait(), 3)
+                for _ in range(2):
+                    request.cancel()
+                    await asyncio.sleep(0)
+                    self.assertTrue(lock.locked())
+            finally:
+                release.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await request
+            self.assertFalse(lock.locked())
 
     async def test_import_list_and_activate_profile(self):
         form = aiohttp.FormData()

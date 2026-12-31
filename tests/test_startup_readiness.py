@@ -234,6 +234,71 @@ def test_crash_is_actionable_and_no_auto_resume_after_new_core(clock):
     runtime.ros.set_command_output_enabled.assert_not_called()
 
 
+def test_first_core_error_snapshot_denies_status_recording_and_control(monkeypatch, clock):
+    from middleware.core.app import MiddlewareRuntime
+
+    monkeypatch.setenv("HC_RUNTIME_MODE", "teleop")
+    monkeypatch.setenv("HC_RECORDING_READINESS", "1")
+    gate = startup.StartupReadiness(10, ())
+    runtime = rig(gate)
+    runtime._build_hardware_manifest = lambda: {}
+    runtime.storage_status = lambda: {}
+    runtime._perf_sampler = NS(sample=lambda **kwargs: {})
+    runtime.session_profile_metadata = {}
+    runtime.started_at, runtime.websockets = time.time(), set()
+    topic = "/observation/joint_states"
+    item = dict(topic=topic, type="sensor_msgs/msg/JointState", outputs=["record"])
+    runtime.config["ros"]["subscriptions"] = [item]
+    executor = runtime.recording_ros.status()
+    executor["readers"][0]["state"] = "ready"
+    executor.update(state="ready", topic_health={topic: dict(
+        **item, state="ok", messages=10, has_data=True, hz=100, min_hz=5, clock_ok=True,
+        last_received_age=.01, header_stamp_sec=time.time())})
+    ros = runtime.ros.status()
+    ros["control_process"] = dict(boot_id="original")
+    gate.sample(runtime)
+    drive(runtime, clock, 10)
+    assert MiddlewareRuntime.status(runtime)["recording_readiness"]["ready"]
+    ros.update(state="error", error="control process exited")
+    # No watcher tick between detecting the crash and serving these reads.
+    status = MiddlewareRuntime.status(runtime)
+    assert status["ros"]["state"] == "error"
+    readiness = status["startup_readiness"]
+    assert not readiness["ready"] and readiness["phase"] == "waiting"
+    assert readiness["observed_sec"] == 0 and readiness["remaining_sec"] == 10
+    assert "手动重启" in readiness["reason"]
+    assert not status["recording_readiness"]["ready"]
+    assert status["recording_readiness"]["reason"] == readiness["reason"]
+    assert startup.readiness_denial(runtime) == readiness["reason"]
+    assert not SafetyController.resume(runtime, "explicit")
+    runtime._on_safety_event.assert_not_called()
+    # Even a replacement that arrived before the next sample cannot inherit readiness.
+    ros.update(state="running", control_process=dict(boot_id="replacement"))
+    assert not MiddlewareRuntime.status(runtime)["startup_readiness"]["ready"]
+    assert startup.readiness_denial(runtime)
+    gate.sample(runtime)
+    runtime._on_safety_event.assert_called_once()
+    drive(runtime, clock, 10)
+    for _ in range(3):
+        assert MiddlewareRuntime.status(runtime)["startup_readiness"]["observed_sec"] == 9.5
+        assert startup.readiness_denial(runtime)
+    drive(runtime, clock, .5)
+    assert MiddlewareRuntime.status(runtime)["startup_readiness"]["ready"]
+    assert not startup.readiness_denial(runtime)
+    runtime.ros.set_command_output_enabled.assert_not_called()
+
+
+def test_unreadable_live_control_state_cannot_reuse_cached_grant(clock):
+    gate = startup.StartupReadiness(1, ())
+    runtime = rig(gate)
+    drive(runtime, clock, 2)
+    assert gate.status()["ready"]
+    runtime.ros.status = Mock(side_effect=[None, RuntimeError("bridge closed")])
+    assert not SafetyController.resume(runtime, "explicit")
+    assert "控制状态读取失败" in startup.readiness_denial(runtime)
+    runtime.ros.set_command_output_enabled.assert_not_called()
+
+
 def test_blocked_routes_reject_resume_source_and_model_but_never_stop():
     gate = startup.StartupReadiness(1, ())
     runtime = rig(gate)
@@ -285,6 +350,91 @@ def test_watch_progresses_without_status_clients(monkeypatch):
         finally:
             runtime._stopping = True
             await task
+    asyncio.run(run())
+
+
+def test_watch_keeps_sampling_and_detects_feedback_loss_during_web_stall(monkeypatch):
+    monkeypatch.setattr(startup, "_SAMPLE_PERIOD", 0.01)
+    gate = startup.StartupReadiness(0.02, ())
+    runtime = rig(gate)
+    mux = runtime.ros.status()["command_mux"]
+    mux.update(output_enabled=True, hardware_ready=True)
+    stopped = threading.Event()
+    runtime._on_safety_event.side_effect = lambda *args, **kwargs: stopped.set()
+
+    async def run():
+        task = asyncio.create_task(gate.watch(runtime))
+        try:
+            deadline = time.monotonic() + 1
+            while not gate.status()["ready"] and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
+            assert gate.status()["ready"]
+            before = runtime.recording_ros.status.call_count
+            # Block the dashboard loop beyond the real watchdog deadline.
+            # Neither healthy sampling nor a genuine stop may wait for asyncio.
+            time.sleep(startup._MAX_SAMPLE_GAP + 0.1)
+            assert runtime.recording_ros.status.call_count >= before + 2
+            assert gate.status()["ready"]
+            runtime._on_safety_event.assert_not_called()
+            mux["feedback_ready"] = False
+            assert stopped.wait(0.75)
+            assert not gate.status()["ready"]
+            runtime._on_safety_event.assert_called_once()
+            assert "必要关节反馈缺失或过期" in runtime._on_safety_event.call_args.args[0]
+            assert runtime._on_safety_event.call_args.kwargs == {"force": True}
+        finally:
+            runtime._stopping = True
+            await asyncio.wait_for(task, timeout=1)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("end", ["cancel", "reload", "shutdown"])
+def test_watch_retires_its_sampler_before_returning(monkeypatch, end):
+    monkeypatch.setattr(startup, "_SAMPLE_PERIOD", 0.01)
+    gate = startup.StartupReadiness(0.02, ())
+    runtime = rig(gate)
+    ros = runtime.ros.status()
+    samplers = set()
+    release = threading.Event()
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        in_flight = asyncio.Event()
+
+        def observe():
+            samplers.add(threading.current_thread())
+            if gate.status()["ready"] and not release.is_set():
+                loop.call_soon_threadsafe(in_flight.set)
+                release.wait(2)
+            return ros
+
+        runtime.ros.status = observe
+        task = asyncio.create_task(gate.watch(runtime))
+        try:
+            await asyncio.wait_for(in_flight.wait(), timeout=1)
+            if end == "cancel":
+                task.cancel()
+                release.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, timeout=1)
+            else:
+                # An in-flight read from a retired generation must never
+                # propagate its error to the new configuration.
+                ros["state"] = "error"
+                if end == "reload":
+                    runtime.startup_readiness = startup.StartupReadiness(1, ())
+                else:
+                    runtime._stopping = True
+                release.set()
+                await asyncio.wait_for(task, timeout=1)
+            assert len(samplers) == 1
+            assert not next(iter(samplers)).is_alive()
+            runtime._on_safety_event.assert_not_called()
+        finally:
+            release.set()
+            runtime._stopping = True
+
     asyncio.run(run())
 
 

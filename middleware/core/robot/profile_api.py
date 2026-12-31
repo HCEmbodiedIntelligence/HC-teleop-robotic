@@ -20,10 +20,13 @@ def register_profile_routes(
     store: ConfigStore,
     runtime: Any,
     profiles: RobotProfileManager,
+    *,
+    profile_lock: asyncio.Lock | None = None,
 ) -> None:
     """Register profile management without coupling it to the runtime module."""
+    scan_lock = profile_lock if profile_lock is not None else asyncio.Lock()
 
-    async def get_robot_profiles(_request: web.Request) -> web.Response:
+    def read_profiles() -> dict[str, Any]:
         active = str(os.environ.get("HC_ROBOT_NAME") or store.value["robot_profiles"].get("active", ""))
         values = profiles.list()
         active_topics = dict(STANDARD_TOPICS)
@@ -34,14 +37,31 @@ def register_profile_routes(
                 logger.warning("读取活动型号 %s 的标准话题失败: %s", active, exc)
         for value in values:
             value["active"] = value["id"] == active
-        return web.json_response(
-            {
-                "active": active,
-                "root": str(profiles.root),
-                "profiles": values,
-                "standard_topics": active_topics,
-            }
-        )
+        return {
+            "active": active,
+            "root": str(profiles.root),
+            "profiles": values,
+            "standard_topics": active_topics,
+        }
+
+    async def get_robot_profiles(_request: web.Request) -> web.Response:
+        # Scanning URDF/YAML can also fill missing metadata. Serialize with
+        # profile writes without stalling the HTTP loop or safety requests.
+        async with scan_lock:
+            job = asyncio.create_task(asyncio.to_thread(read_profiles))
+            try:
+                result = await asyncio.shield(job)
+            except asyncio.CancelledError:
+                # An HTTP disconnect cannot cancel a running thread.
+                while not job.done():
+                    try:
+                        await asyncio.wait({job})
+                    except asyncio.CancelledError:
+                        continue
+                if not job.cancelled():
+                    job.exception()
+                raise
+        return web.json_response(result)
 
     async def import_robot_profile(request: web.Request) -> web.Response:
         if not request.content_type.startswith("multipart/"):
