@@ -9,6 +9,7 @@ from typing import Any
 
 from ..protocol import envelope
 from .command_dispatcher import _copy_actor_message
+from .ownership_relay import OWNERSHIP_TOPIC
 
 
 class OwnershipRosWiring:
@@ -63,7 +64,7 @@ class OwnershipRosWiring:
                 reliability=ReliabilityPolicy.RELIABLE,
                 durability=DurabilityPolicy.TRANSIENT_LOCAL,
             )
-            self.state_pub = node.create_publisher(String, "/status/control/ownership", status_qos)
+            self.state_pub = node.create_publisher(String, OWNERSHIP_TOPIC, status_qos)
             self.events_pub = node.create_publisher(String, "/events/control/intervention", 100)
             self.action_pub = node.create_publisher(
                 String, "/internal/control/action_evidence", 100
@@ -131,12 +132,14 @@ class OwnershipRosWiring:
             callback_group=bridge._ownership_callback_group,
         )
 
-    def publish_observer(self, topic: str, payload: dict[str, Any], publisher: Any) -> None:
+    def publish_observer(self, topic: str, payload: dict[str, Any], publisher: Any) -> bool:
         if self.observer_hook is not None:
             if self.observer_hook(topic, payload) is False:
                 self.bridge._actor_counts["observer_ros_dropped"] += 1
+                return False
         else:
             publisher.publish(self._String(data=json.dumps(payload, allow_nan=False)))
+        return True
 
     def evidence_sink(self, evidence: dict[str, Any]) -> None:
         self.previous_sink(evidence)
@@ -384,6 +387,11 @@ class OwnershipRosWiring:
             )
         return counts
 
+    def _publish_state(self, state: dict[str, Any], now: float, sequence: int) -> None:
+        if self.publish_observer(OWNERSHIP_TOPIC, state, self.state_pub):
+            self._state_last = now
+            self._state_sequence = sequence
+
     def publish_status(self) -> None:
         bridge = self.bridge
         wall_ns = bridge.ownership.ros_clock()
@@ -452,6 +460,10 @@ class OwnershipRosWiring:
                         self._clip_previous = arm_clips
                     bridge._boundary.arm_publish_gap_max_ms = 0.0
 
+        # Only the isolated observer has a non-blocking ownership channel.
+        if state is not None and self.observer_hook is not None:
+            self._publish_state(state, now, sequence)
+
         while self.actor_evidence:
             evidence = self.actor_evidence.popleft()
             self.publish_observer("/internal/control/action_evidence", evidence, self.action_pub)
@@ -480,10 +492,9 @@ class OwnershipRosWiring:
                 )
         if clip_diagnostic is not None:
             bridge.on_event(envelope("control_clip", "ros_bridge", clip_diagnostic), [])
-        if state is not None:
-            self.publish_observer("/status/control/ownership", state, self.state_pub)
-            self._state_last = now
-            self._state_sequence = sequence
+        # Direct DDS writes may block or fail. Deliver events first as before.
+        if state is not None and self.observer_hook is None:
+            self._publish_state(state, now, sequence)
 
 
 def setup_ownership_ros(

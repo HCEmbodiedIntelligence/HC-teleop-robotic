@@ -6,7 +6,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections import deque
+from collections import Counter, deque
 from types import SimpleNamespace
 
 import pytest
@@ -214,7 +214,7 @@ class FakeBridge:
                 hook = getattr(self, '_observer_ros_publish', None)
                 if hook:
                     for topic in ('/status/control/ownership', '/events/control/intervention', '/internal/control/action_evidence'):
-                        hook(topic, {'sequence':self.pumps})
+                        hook(topic, {'sequence':self.pumps, 'published_stamp_ns':time.time_ns()})
             time.sleep(.001)
 
 
@@ -641,3 +641,192 @@ def test_original_manual_close_is_delivered_after_later_revoke(client, full_sess
     assert boundaries == ['open', 'close']
     assert not error
 
+
+def test_ownership_bypasses_stalled_action_evidence_and_never_replays_grants():
+    """Drive both IPC paths without a live ROS graph or control process."""
+    from middleware.core.control.control_worker import ControlWorkerHost
+    from unittest.mock import Mock
+
+    ownership = '/status/control/ownership'
+    evidence = '/internal/control/action_evidence'
+    facade = IsolatedRosBridge({}, lambda *_: None)
+    client, tele = facade._client, facade._telemetry
+    entered, release = threading.Event(), threading.Event()
+    frames, actions = [], []
+    def regular(topic, payload):
+        if topic == evidence:
+            entered.set()
+            release.wait(3.)
+            actions.append(payload['command_seq'])
+        else:
+            frames.append(payload)
+        return True
+    client.on_observer_ros = regular
+    host = SimpleNamespace(channels=client.channels, counters=Counter(), applied_parent=0, bridge=tele)
+    def send(topic, payload):
+        return ControlWorkerHost.observer_ros_publish(host, topic, payload)
+    def snapshot(seq, state='AUTO'):
+        return dict(sequence=seq, state=state, published_stamp_ns=time.time_ns())
+    relay = tele._ownership_relay
+    endpoint = Mock()
+    endpoint.publish.side_effect = lambda msg: frames.append(json.loads(msg.data))
+    relay.bind(endpoint, SimpleNamespace, time.time_ns)
+    for target in (client._observer_ros, client._ownership_ros):
+        thread = threading.Thread(target=target, daemon=True)
+        client._threads.append(thread)
+        thread.start()
+    try:
+        for i in range(30):
+            assert send(evidence, dict(command_seq=i))
+        assert entered.wait(1.)
+        manual = snapshot(1, 'MANUAL')
+        assert send(ownership, manual)
+        wait_until(lambda: frames == [manual], timeout=.45)
+        assert not actions
+        assert tele._commands.empty()
+        # While delivery is stalled a queued grant can be superseded by HOLD.
+        with relay.lock:
+            assert send(ownership, snapshot(2))
+            hold = snapshot(3, 'HOLD')
+            assert send(ownership, hold)
+        wait_until(lambda: frames[-1] == hold)
+        old = snapshot(4)
+        old['published_stamp_ns'] -= 605_000_000
+        assert send(ownership, old)
+        wait_until(lambda: client.snapshot()['control_process']['ownership_ros_stale'] == 1)
+        auto = snapshot(5)
+        assert send(ownership, auto)
+        wait_until(lambda: client.snapshot()['control_process']['ownership_ros_published'] == 3)
+        assert frames == [manual, hold, auto]
+        release.set()
+        wait_until(lambda: actions == list(range(30)))
+        stats = client.snapshot()['control_process']
+        assert stats['observer_ros_errors'] == 0
+        assert stats['ownership_ros_published'] == 3
+        assert stats['ownership_ros_superseded'] == 1
+        assert stats['ownership_ipc_max_ms'] > 0 and stats['ownership_relay_max_ms'] > 0
+    finally:
+        release.set()
+        client.stop()
+        relay.unbind()
+
+
+@pytest.mark.parametrize('revoke', ['actor', 'parent', 'exit', 'failure', 'close', 'saturation'])
+def test_pending_auto_snapshot_invalidated_before_next_heartbeat(revoke):
+    from middleware.core.control.control_worker import ControlWorkerHost
+    facade = IsolatedRosBridge({}, lambda *_: None)
+    client = facade._client
+    host = SimpleNamespace(channels=client.channels, counters=Counter(), applied_parent=0,
+                           bridge=facade._telemetry)
+    frames = []
+    relay = facade._telemetry._ownership_relay
+    relay.bind(SimpleNamespace(publish=frames.append), SimpleNamespace, time.time_ns)
+    def emit(state):
+        return ControlWorkerHost.observer_ros_publish(
+            host, '/status/control/ownership', dict(state=state, published_stamp_ns=time.time_ns()))
+    try:
+        assert emit('AUTO')
+        if revoke == 'actor':
+            ControlWorkerHost._on_bridge_revoked(host)
+        elif revoke == 'parent':
+            client.revoke_intent()
+        elif revoke == 'exit':
+            # The child exited before the watchdog could mark the failure.
+            client.process = SimpleNamespace(is_alive=lambda: False)
+        elif revoke == 'failure':
+            client._failed('control process died')
+        elif revoke == 'close':
+            client._closing = True
+        else:
+            for _ in range(3):
+                assert emit('AUTO')
+            assert not emit('HOLD')
+            assert host.counters['ownership_ros_dropped'] == 1
+        reader = threading.Thread(target=client._ownership_ros, daemon=True)
+        client._threads.append(reader)
+        reader.start()
+        want = 4 if revoke == 'saturation' else 1
+        wait_until(lambda: sum(client._ownership_counts.values()) >= want)
+        assert not frames
+        if revoke == 'saturation':
+            assert emit('HOLD')
+            wait_until(lambda: len(frames) == 1)
+            assert json.loads(frames[0].data)['state'] == 'HOLD'
+    finally:
+        client.stop()
+        relay.unbind()
+
+
+def test_generic_publication_cannot_bypass_the_ownership_relay():
+    from middleware.core.control.teleop_api import external_publish_rejection
+    proxy = IsolatedRosBridge({}, lambda *_: None)
+    try:
+        topic = '/status/control/ownership'
+        kind = 'std_msgs/msg/String'
+        payload = {'data': json.dumps({'state': 'AUTO'})}
+        assert external_publish_rejection(SimpleNamespace(config={}), topic, kind, payload)[0] == 403
+        for bridge in (proxy, proxy._telemetry):
+            for spelling in (topic, topic.lstrip('/')):
+                assert not bridge.publish(spelling, kind, payload)
+                assert not bridge.publish_raw(spelling, kind, b'old')
+        assert proxy._telemetry._commands.empty()
+    finally:
+        proxy._client.stop()
+
+
+def test_ownership_relay_enforces_both_clocks_and_discards_unbound_snapshots():
+    from middleware.core.control.ownership_relay import OwnershipRelay, MAX_RELAY_NS
+
+    relay = OwnershipRelay()
+    now = time.time_ns()
+    frames = []
+    endpoint = SimpleNamespace(publish=frames.append)
+    def publish(stamp, elapsed=0):
+        return relay.publish({'published_stamp_ns': stamp}, time.monotonic_ns() - elapsed, lambda: True)
+    assert publish(now) == 'unavailable'
+    relay.bind(endpoint, SimpleNamespace, lambda: now)
+    assert publish(now + 50_000_001) == 'stale'
+    assert publish(now, MAX_RELAY_NS + 1) == 'stale'
+    with pytest.raises(ValueError, match='source stamp'):
+        publish(True)
+    def unbind_during_encode(**kwargs):
+        relay.unbind()
+        return SimpleNamespace(**kwargs)
+    relay.bind(endpoint, unbind_during_encode, lambda: now)
+    assert publish(now) == 'superseded'
+    assert not frames
+
+
+def _write_large_snapshot(ch):
+    from middleware.core.control.control_worker import ControlWorkerHost
+    host = SimpleNamespace(channels=ch, counters=Counter(), applied_parent=0)
+    assert ControlWorkerHost.observer_ros_publish(host, '/status/control/ownership', {
+        'state': 'AUTO', 'reason': 'x' * (2 * 1024 * 1024), 'published_stamp_ns': time.time_ns()
+    })
+    time.sleep(10.)
+
+
+def test_ownership_reader_exits_when_child_dies_mid_snapshot():
+    bridge = IsolatedRosBridge({}, lambda *_: None)
+    client = bridge._client
+    channel = client.channels['ownership_ros']
+    child = client.process = client.context.Process(target=_write_large_snapshot, args=(client.channels,))
+    reader = threading.Thread(target=client._ownership_ros, daemon=True)
+    child.start()
+    try:
+        # Leave the reader stopped until the child fills the pipe and dies.
+        assert channel._reader.poll(3.)
+        child.kill()
+        child.join(2.)
+        assert not child.is_alive()
+        client._threads.append(reader)
+        reader.start()
+        reader.join(1.)
+        assert not reader.is_alive()
+        assert client.snapshot()['control_process']['ownership_ros_published'] == 0
+    finally:
+        if child.is_alive():
+            child.kill()
+            child.join(2.)
+        channel._writer.close()
+        client.stop()

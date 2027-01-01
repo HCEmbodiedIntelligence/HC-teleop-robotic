@@ -16,6 +16,7 @@ from ..protocol import envelope
 from .startup_readiness import readiness_denial
 from ..robot.robot_api import GRIP_TARGETS, SERVO_J_COMMANDED_STATE
 from .command_dispatcher import is_drag_disable_payload
+from .ownership_relay import OWNERSHIP_TOPIC
 from .safety_controller import SafetyController
 
 
@@ -82,6 +83,7 @@ def external_publish_rejection(
         or "/control/source"
     )
     if t in {
+        OWNERSHIP_TOPIC,
         "/control/joint_cmd",
         SERVO_J_COMMANDED_STATE,
         GRIP_TARGETS,

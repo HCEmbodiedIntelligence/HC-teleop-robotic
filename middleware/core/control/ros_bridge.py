@@ -20,6 +20,7 @@ from .handover_hold import (
     HandoverHoldController,
     _GripReturnHold,
 )
+from .ownership_relay import is_ownership_topic
 from .ownership_ros_wire import setup_ownership_ros
 from .replay_bridge import ReplayBridgeController
 from .ros_bridge_runner import RosBridgeRunner
@@ -372,7 +373,7 @@ class RosBridge:
     def _is_authoritative_control_topic(self, topic: str) -> bool:
         t = str(topic or "").strip()
         mux_cfg = self.config.get("command_mux", {}) if isinstance(self.config, dict) else {}
-        return t in {
+        return is_ownership_topic(t) or t in {
             "/control/joint_cmd",
             SERVO_J_COMMANDED_STATE,
             GRIP_TARGETS,
@@ -590,6 +591,8 @@ class RosBridge:
         return ReplayBridgeController.raw_replay_destination_allowed(topic)
 
     def publish_raw(self, topic: str, msg_type: str, raw_data: bytes) -> bool:
+        if is_ownership_topic(topic):
+            return False
         if not self._raw_replay_destination_allowed(topic):
             return False
         if str(topic) == "/control/joint_cmd" or "/msg/" not in str(msg_type):

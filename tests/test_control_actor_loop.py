@@ -420,7 +420,7 @@ def test_readonly_observer_hook_avoids_child_json_and_dds_but_retains_action_fif
                     if getattr(call.args[1], '_hc_timing_name', '') == 'ownership_status')
     with patch('json.dumps', side_effect=AssertionError('JSON in control actor')):
         observer()
-    assert any(topic == '/status/control/ownership' for topic,_ in calls)
+    assert calls[0][0] == '/status/control/ownership'
     assert ('/internal/control/action_evidence', evidence) in calls
     assert {topic for topic,_ in calls} <= readonly
 

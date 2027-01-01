@@ -136,3 +136,66 @@ def test_runtime_uses_spawned_authority_and_keeps_observer_health(tmp_path, monk
         assert runtime._record_commands is None
 
     asyncio.run(check())
+
+
+@pytest.mark.skipif(os.environ.get('ROS_DOMAIN_ID') != '231' or
+                    os.environ.get('ROS_LOCALHOST_ONLY') != '1',
+                    reason='isolated ROS integration requires localhost domain 231')
+def test_spawned_ownership_heartbeat_survives_blocked_manual_evidence():
+    """Exercise the real child, IPC, parent ROS publisher and a late subscriber."""
+    import json
+    import threading
+    import rclpy
+    from rclpy.context import Context
+    from rclpy.executors import SingleThreadedExecutor
+    from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+    from std_msgs.msg import String
+    from middleware.core.control.control_process import IsolatedRosBridge
+
+    config = dict(enabled=True, domain_id=231, subscriptions=[], command_mux={'enabled': True})
+    bridge = IsolatedRosBridge(config, lambda *_: None)
+    client = bridge._client
+    entered, release = threading.Event(), threading.Event()
+    regular = client.on_observer_ros
+
+    def stall(topic, payload):
+        if topic == '/internal/control/action_evidence':
+            entered.set()
+            release.wait(5.)
+        return regular(topic, payload)
+
+    client.on_observer_ros = stall
+    ctx = Context()
+    rclpy.init(args=[], context=ctx)
+    node = rclpy.create_node('isolated_ownership_listener', context=ctx)
+    executor = SingleThreadedExecutor(context=ctx)
+    executor.add_node(node)
+    frames = []
+    try:
+        bridge.start()
+        assert client.process.pid != os.getpid()
+        client.channels['observer_ros'].put(('/internal/control/action_evidence', {'command_seq': 1}))
+        assert entered.wait(1.)
+        start = time.time_ns()
+        node.create_subscription(
+            String, '/status/control/ownership', lambda msg: frames.append(json.loads(msg.data)),
+            QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
+                       durability=DurabilityPolicy.TRANSIENT_LOCAL))
+        deadline = time.monotonic() + 3.
+        while time.monotonic() < deadline:
+            executor.spin_once(timeout_sec=.05)
+            fresh = [m for m in frames if m['published_stamp_ns'] > start]
+            if len(fresh) >= 3 and fresh[-1]['published_stamp_ns'] - start >= 605_000_000:
+                break
+        else:
+            pytest.fail(f'no live ownership stream during backlog: {len(frames)} samples')
+        assert all(m['state'] == 'OFF' and 'motion_limits' in m for m in fresh)
+        assert fresh[-1]['controller_instance_id'] == bridge.ownership.snapshot()['controller_instance_id']
+        assert not bridge.status()['command_mux']['output_enabled']
+        assert bridge.status()['control_process']['ownership_ros_published'] >= 3
+    finally:
+        release.set()
+        bridge.stop()
+        executor.shutdown()
+        node.destroy_node()
+        ctx.shutdown()

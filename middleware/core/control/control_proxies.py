@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from .control_worker import ControlWorkerHost, _OWNER_METHODS, _READONLY_ROS_TOPICS
+from .ownership_relay import OwnershipRelay, is_ownership_topic
 
 _HOOKS = {"manual_changed", "dagger_changed", "open_segment", "close_segment", "capture_ready"}
 _CONTROL_PREFIXES = ("/control/", "/internal/", "/teleop/", "/action/", "/hc_teleop/")
@@ -269,6 +270,7 @@ class IsolatedRosBridge:
         self._telemetry = RosBridge(
             telemetry_config, on_event, on_frame, camera_topic, camera_topics
         )
+        self._telemetry._ownership_relay = OwnershipRelay()
         self._action_sink = lambda evidence: None
         hooks = {"action": lambda evidence: self._action_sink(evidence)}
         self._client = CoreProcessClient(
@@ -277,6 +279,7 @@ class IsolatedRosBridge:
             hooks=hooks,
             fallback_stop=self._fallback_stop,
             bridge_factory=bridge_factory,
+            ownership_relay=self._telemetry._ownership_relay,
             on_observer_ros=lambda topic, payload: publish_readonly_observation(
                 self._telemetry, topic, payload
             ),
@@ -415,7 +418,7 @@ class IsolatedRosBridge:
         cfg = getattr(self, "config", None)
         mux_cfg = cfg.get("command_mux", {}) if isinstance(cfg, dict) else {}
         stop_topic = str(cfg.get("stop_topic", "/control/emergency_stop")) if isinstance(cfg, dict) else "/control/emergency_stop"
-        if t in {
+        if is_ownership_topic(t) or t in {
             "/control/joint_cmd",
             str(mux_cfg.get("hardware_enable_topic", "/control/hardware/enabled")),
             "/control/hardware/enabled",

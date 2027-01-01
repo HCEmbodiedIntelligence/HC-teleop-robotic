@@ -14,6 +14,8 @@ import threading
 import time
 from typing import Any
 
+from .ownership_relay import OWNERSHIP_TOPIC
+
 _BRIDGE_METHODS = {
     "publish",
     "publish_raw",
@@ -60,7 +62,7 @@ _POSITIVE_OWNER = {
 }
 _READONLY_ROS_TOPICS = frozenset(
     {
-        "/status/control/ownership",
+        OWNERSHIP_TOPIC,
         "/events/control/intervention",
         "/internal/control/action_evidence",
     }
@@ -445,6 +447,7 @@ class ControlWorkerHost:
         self.counters = {
             "observer_dropped": 0,
             "observer_ros_dropped": 0,
+            "ownership_ros_dropped": 0,
             "observer_ros_rejected": 0,
             "recording_events_dropped": 0,
             "rpc_replies_dropped": 0,
@@ -545,13 +548,26 @@ class ControlWorkerHost:
             self.counters["observer_ros_rejected"] += 1
             return False
         try:
-            self.channels["observer_ros"].put_nowait((topic, payload))
+            if topic == OWNERSHIP_TOPIC and "ownership_ros" in self.channels:
+                # Single producer. Mark older snapshots obsolete even if the
+                # bounded transport is full. Never read back a pipe on the actor.
+                stamp = time.monotonic_ns()
+                self.channels["ownership_latest"].value = stamp
+                self.channels["ownership_ros"].put_nowait((stamp, self.applied_parent, payload))
+            else:
+                self.channels["observer_ros"].put_nowait((topic, payload))
             return True
         except queue.Full:
+            if topic == OWNERSHIP_TOPIC:
+                self.counters["ownership_ros_dropped"] += 1
             self.counters["observer_ros_dropped"] += 1
             return False
 
     def _on_bridge_revoked(self, _keep_replay: bool = False) -> None:
+        # Invalidate any queued AUTO before the next status timer runs.
+        latest = self.channels.get("ownership_latest")
+        if latest is not None:
+            latest.value = 0
         self._vr_release_fence = None
         with self.channels["core_epoch"].get_lock():
             self.channels["core_epoch"].value = self.bridge._output_epoch
@@ -1287,7 +1303,7 @@ class ControlWorkerHost:
                         capture.close()
                     except Exception:
                         pass
-            for name in ("observers", "observer_ros", "status", "replay", "replies", "hooks", "hook_replies"):
+            for name in ("observers", "observer_ros", "ownership_ros", "status", "replay", "replies", "hooks", "hook_replies"):
                 if name in self.channels:
                     flush_status = (
                         name == "status"

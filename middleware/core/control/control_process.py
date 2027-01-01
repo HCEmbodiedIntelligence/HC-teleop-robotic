@@ -37,6 +37,7 @@ from .control_worker import (
     _pin_control_actor_cpu,
     run_control_worker,
 )
+from .ownership_relay import OWNERSHIP_TOPIC
 
 
 def _clone_snapshot(value):
@@ -99,6 +100,7 @@ class CoreProcessClient:
         fallback_stop=lambda *a: None,
         bridge_factory=None,
         on_observer_ros=None,
+        ownership_relay=None,
     ):
         self.config = config
         self.context = mp.get_context("spawn")
@@ -126,7 +128,7 @@ class CoreProcessClient:
             capture_ready=self.context.Value("b", False),
             capture_ready_at=self.context.Value("d", 0.0),
             failure_stop=self.context.Event(),
-            observer_ros_enabled=on_observer_ros is not None,
+            observer_ros_enabled=on_observer_ros is not None or ownership_relay is not None,
         )
         self.on_event, self.hooks, self.fallback_stop = (
             on_event,
@@ -135,6 +137,16 @@ class CoreProcessClient:
         )
         self.bridge_factory = bridge_factory
         self.on_observer_ros = on_observer_ros
+        self._ownership_relay = ownership_relay
+        self._ownership_counts = {
+            "ownership_ros_" + key: 0
+            for key in ("published", "stale", "superseded", "unavailable")
+        }
+        self._ownership_peaks = {"ownership_ipc_max_ms": 0.0, "ownership_relay_max_ms": 0.0}
+        if ownership_relay is not None:
+            self.channels["ownership_ros"] = self.context.Queue(maxsize=4)
+            # Advisory single-writer watermark, never an actuator permit.
+            self.channels["ownership_latest"] = self.context.RawValue("Q", 0)
         self._observer_ros_errors = 0
         self._observer_ros_last_error = ""
         self.capture_spec = None
@@ -168,12 +180,14 @@ class CoreProcessClient:
         with self._lock:
             cache = self._cache
             failure = self._failure
+            ownership_counts = {**self._ownership_counts, **self._ownership_peaks}
             observer_ros_errors = self._observer_ros_errors
             observer_ros_last_error = self._observer_ros_last_error
             fallback_stop_completed = self._fallback_completed.is_set()
             fallback_stop_error = self._fallback_error
         result = _clone_snapshot(cache)
         result.setdefault("control_process", {}).update(
+            **ownership_counts,
             observer_ros_errors=observer_ros_errors,
             observer_ros_last_error=observer_ros_last_error,
             fallback_stop_completed=fallback_stop_completed,
@@ -317,6 +331,7 @@ class CoreProcessClient:
             ("control-record-hooks", self._record_hooks),
             ("control-observers", self._observers),
             ("control-observer-ros", self._observer_ros),
+            ("control-ownership-ros", self._ownership_ros),
             ("control-capture-ready", self._capture_readiness),
             ("control-watchdog", self._watchdog),
         ]:
@@ -583,12 +598,78 @@ class CoreProcessClient:
             except Exception:
                 pass
 
+    def _ownership_ros(self):
+        if self._ownership_relay is None:
+            return
+        channel = self.channels["ownership_ros"]
+        if getattr(self.process, "pid", None) is not None:
+            # Only the spawned child writes. Keeping its duplicate in the parent
+            # prevents EOF if the child dies partway through a large snapshot.
+            # Queue.get(timeout) bounds the initial poll, not the frame read.
+            channel._writer.close()
+        latest = self.channels["ownership_latest"]
+        parent = self.channels["parent_generation"]
+        lock = parent.get_lock()
+        while not self._stopped.is_set():
+            try:
+                try:
+                    item = channel.get(timeout=0.05)
+                except queue.Empty:
+                    continue
+                except (EOFError, OSError):
+                    # The watchdog handles child death. Do not spin on EOF.
+                    return
+                dequeued = time.monotonic_ns()
+                stamp, generation, payload = item
+                if not isinstance(payload, dict):
+                    raise ValueError("invalid ownership snapshot")
+
+                def current():
+                    # The child can exit before the watchdog reports failure.
+                    owner = self.process
+                    if owner is not None and not owner.is_alive():
+                        return False
+                    # A negative request fences snapshots even before the actor
+                    # sees it. A contended or abandoned lock is not a permit.
+                    if not lock.acquire(False):
+                        return False
+                    try:
+                        return (
+                            parent.get_obj().value == generation
+                            and latest.value == stamp
+                            and not self._closing
+                            and not self._failure
+                            and not self._stopped.is_set()
+                        )
+                    finally:
+                        lock.release()
+
+                outcome = self._ownership_relay.publish(payload, stamp, current)
+                finished = time.monotonic_ns()
+                with self._lock:
+                    self._ownership_counts["ownership_ros_" + outcome] += 1
+                    peaks = self._ownership_peaks
+                    peaks["ownership_ipc_max_ms"] = max(
+                        peaks["ownership_ipc_max_ms"], (dequeued - stamp) / 1e6
+                    )
+                    peaks["ownership_relay_max_ms"] = max(
+                        peaks["ownership_relay_max_ms"], (finished - dequeued) / 1e6
+                    )
+            except Exception as exc:
+                if self._stopped.is_set():
+                    break
+                with self._lock:
+                    self._observer_ros_errors += 1
+                    self._observer_ros_last_error = str(exc)
+
     def _observer_ros(self):
         while not self._stopped.is_set():
             try:
                 topic, payload = self.channels["observer_ros"].get(timeout=0.05)
                 if topic not in _READONLY_ROS_TOPICS or not isinstance(payload, dict):
                     raise ValueError("unsupported read-only control observation")
+                if self._ownership_relay is not None and topic == OWNERSHIP_TOPIC:
+                    raise ValueError("ownership cannot enter the ordinary telemetry queue")
                 if self.on_observer_ros is not None:
                     if self.on_observer_ros(topic, payload) is False:
                         raise RuntimeError(

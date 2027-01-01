@@ -4,6 +4,7 @@ import threading
 import time
 from types import SimpleNamespace
 from unittest.mock import Mock
+import pytest
 from std_msgs.msg import Header
 
 from test_legacy_control import Rig
@@ -72,6 +73,20 @@ def test_slow_status_publication_does_not_block_input_ack_or_immediate_pause():
     sequence = [event['sequence'] for event in events]
     assert sequence == sorted(set(sequence))
     assert sequence[-1] == rig.control.event_seq
+
+
+def test_direct_status_publisher_failure_cannot_starve_intervention_events():
+    rig = Rig('x1l')
+    _, timers, messages, publishers = setup_callbacks(rig)
+    rig.control.fault('offline test')
+    expected = [event['sequence'] for event in rig.control.events]
+    assert expected
+    publishers['/status/control/ownership'].publish = Mock(side_effect=RuntimeError('status failure'))
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match='status failure'):
+            timers['ownership_status']()
+    assert [json.loads(data)['sequence'] for topic, data in messages
+            if topic == '/events/control/intervention'] == expected
 
 
 def test_stable_tick_retains_feedback_guard():

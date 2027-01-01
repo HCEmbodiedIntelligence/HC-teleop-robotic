@@ -325,6 +325,17 @@ class RosBridgeRunner:
             except Exception:
                 pass
 
+            relay = getattr(bridge, "_ownership_relay", None)
+            if relay is not None:
+                from std_msgs.msg import String
+                from .ownership_relay import OWNERSHIP_TOPIC
+
+                publisher = bridge._publisher(
+                    self.node, self.publishers, OWNERSHIP_TOPIC, "std_msgs/msg/String", String
+                )
+                clock = self.node.get_clock()
+                relay.bind(publisher, String, lambda: clock.now().nanoseconds)
+
         if bridge.camera_topics and not bridge._control_actor_mode:
             self.camera_node = rclpy.create_node(
                 base_name + "_camera",
@@ -1027,6 +1038,9 @@ class RosBridgeRunner:
 
     def _teardown(self) -> None:
         bridge = self.bridge
+        relay = getattr(bridge, "_ownership_relay", None)
+        if relay is not None:
+            relay.unbind()
         direct_lock = getattr(bridge, "_direct_publish_lock", None)
         direct_pubs = getattr(bridge, "_direct_string_publishers", None)
         if direct_lock is not None and direct_pubs is not None:

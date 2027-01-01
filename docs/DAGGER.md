@@ -29,6 +29,22 @@ X1 开启 DAgger 后，握住右 Grip 可接管手臂和夹爪。模型处于 AU
 直到首条通过安全校验的手动/模型手臂命令下发。MCAP 中该期间的保持帧在
 `/action/joint_states` 上分别以 `header.frame_id = hc-dagger/takeover-hold` 与 `hc-dagger/return-hold` 标记。
 
+## 人工交还时的控制权延迟
+
+隔离控制进程把 `/status/control/ownership` 快照与人工动作记录分开发送。
+快照保留原始时间戳。撤权、已有更新快照、在中间件内等待超过 200 ms 或源时间
+超前超过 50 ms 时，待发旧快照会被丢弃。人工动作记录和干预事件仍按原队列顺序发送。
+
+交还超时时可在 `/api/status` 的 `ros.control_process` 检查以下进程启动以来的指标。
+
+- `ownership_ipc_max_ms` 记录从控制进程入队到父进程取出的最大耗时。
+- `ownership_relay_max_ms` 记录父进程取出到转发处理结束的最大耗时，包含同步 ROS 发布调用，不含订阅端等待。
+- `ownership_ros_stale`、`ownership_ros_superseded`、`ownership_ros_dropped` 和
+  `ownership_ros_unavailable` 分别统计时间异常、被取代或撤销、入队已满和发布器未就绪的次数。
+
+如客户端已因时间异常暂停，请先检查两端时钟、通信和反馈。待反馈恢复稳定后，
+按现场规程重新人工接管再交还。不要通过更改旧消息时间戳或放宽首帧校验恢复输出。
+
 以下统一 Robot API / Motion 说明对应其他部署路径。
 
 2026-10-22：从本地未上传的 humanoid 工作恢复到 main。父仓库来源为
